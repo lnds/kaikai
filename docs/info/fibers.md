@@ -170,6 +170,30 @@ KAI_THREADS=1 ./my_program
   driven straight from `main` at any N — see `kai info ffi`. Spawned
   fibers migrate freely; only the entry fiber carries the pin.
 
+## Faster time — `KAI_TIME_SCALE`
+
+`KAI_TIME_SCALE=<n>` runs a program's clock `n` times faster than real
+time, so a test of a timeout does not wait it out:
+
+```sh
+KAI_TIME_SCALE=100 ./my_program   # a 5 s receive_timeout lasts 50 ms
+```
+
+- In every fiber, `Clock.sleep_ns`, `receive_timeout` and
+  `recv_timeout` / `recv_bytes_timeout` (TCP and Unix sockets) wait
+  their budget divided by `n`, and `monotonic()` advances `n` times
+  faster, through the default `Clock` handler. `now()` stays real.
+- `n` is a decimal from 0.001 to 10000; below 1 slows time down. Any
+  other value prints a warning on stderr and the program runs in real
+  time. It is read once, when the process starts.
+- Time is faster, not simulated: runs are not deterministic, and a real
+  peer gets less time to answer a bounded read.
+- The variable reaches every kaikai process that inherits the
+  environment.
+- A wait inside C code (an FFI library's own timeout) is not scaled.
+- A `Clock` handler you install does not reach spawned fibers (a child
+  uses the default one), and no runtime deadline calls it.
+
 ## `main`'s stack — `KAI_MAIN_STACK_SIZE`
 
 `main` has one stack budget at every `KAI_THREADS`, on every host,

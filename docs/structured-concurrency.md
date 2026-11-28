@@ -43,6 +43,12 @@ inside a child), and a fiber-local effect (`Cancel`, `Link`,
 `Monitor`, `Spawn`, `Actor`), which binds the child's own disposition
 by construction.
 
+For an effect with a runtime-bridged default this means the child
+performs against that default even when the spawner runs under a handler
+of its own: a `Clock` handler around the `nursery` does not slow or
+speed the children, and the compiler does not report it. `KAI_TIME_SCALE`
+(`docs/effects-stdlib.md` §`Clock`) changes the pace of every fiber.
+
 A default written in kaikai is not a supplier the scheduler installs:
 it is installed at the program root only, and does not cross a
 `spawn`. The spawned body inherits it by writing

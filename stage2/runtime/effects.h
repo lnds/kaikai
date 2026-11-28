@@ -708,8 +708,10 @@ static KaiValue *kai_default_clock_monotonic_now(void *self, KaiCont *k) {
                 strerror(kai_errno()));
         kai_exit(1);
     }
+    uint64_t ns = kai_time_scaled_now_ns(
+        (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec);
     return kai_cont_resume(k, _kai_clock_make_record(
-        (int64_t) ts.tv_sec, (int64_t) ts.tv_nsec));
+        (int64_t) (ns / 1000000000ULL), (int64_t) (ns % 1000000000ULL)));
 }
 
 KAI_SCHED_FN KaiValue *kai_default_clock_sleep_ns(void *self, KaiValue *ns, KaiCont *k)
@@ -719,6 +721,7 @@ KAI_SCHED_FN KaiValue *kai_default_clock_sleep_ns(void *self, KaiValue *ns, KaiC
 {
     (void) self;
     int64_t ns_v = (kai_is_int(ns)) ? kai_intf(ns) : 0;
+    if (ns_v > 0) ns_v = (int64_t) kai_time_real_wait_ns((uint64_t) ns_v);
 #if KAI_HOST_JS
     /* A page only runs while the program yields: even a zero sleep waits for the host. */
     if (ns_v <= 0) kai_reactor_park_timer(kai_current_fiber(), kai_reactor_now_ns());

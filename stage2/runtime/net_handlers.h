@@ -575,7 +575,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_timeout(void *self, KaiValue *c,
     if (!buf) return _kai_net_err_msg(k, "recv_timeout: out of memory");
     kai_reactor_init();
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + (uint64_t) budget), &e);
+    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
         free(buf);
         return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
@@ -613,7 +613,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_bytes_timeout(void *self, KaiValu
     if (!buf) return _kai_net_err_msg(k, "recv_bytes_timeout: out of memory");
     kai_reactor_init();
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + (uint64_t) budget), &e);
+    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
         free(buf);
         return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
