@@ -1,0 +1,130 @@
+#[doc("""
+compiler.extern_type_reg — the `extern "C" type` and `extern "C" opaque`
+declarations of a program, and how a boundary type classifies against them.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.emit_shared_proto
+import compiler.infer_state.{extern_struct_sym}
+import compiler.scalar_ty
+import compiler.spec_names
+import compiler.symtab
+import compiler.type_text
+import compiler.util
+import compiler.written
+
+#[doc("A declared foreign type by its id: an extern struct with its fields, or an opaque handle.")]
+pub(pkg) type ExternTypeReg = ExtStruct(SymId, [FieldDecl]) | ExtOpaque(SymId)
+
+#[doc("Every `extern \"C\" type` and lowered `extern \"C\" opaque` of the decl stream; `tab` holds their declarations.")]
+pub(pkg) fn collect_extern_types(ds: [Decl], tab: SymTab) : [ExternTypeReg] =
+  collect_extern_types_loop(ds, tab, [])
+
+#[doc("The phantom field name marking the record an `extern \"C\" opaque` lowers to.")]
+fn ffi_opaque_phantom_field() : String = "__ffi_handle"
+
+fn collect_extern_types_loop(ds: [Decl], tab: SymTab, acc: [ExternTypeReg]) : [ExternTypeReg] =
+  match ds {
+    [] -> list_reverse(acc)
+    [d, ...rest] -> match d {
+      DExternType(_, name, ETStruct(fields), _, _, mo) -> match extern_struct_sym(tab, name, mo) {
+        Some(s) -> collect_extern_types_loop(rest, tab, [ExtStruct(s, fields), ...acc])
+        None -> collect_extern_types_loop(rest, tab, acc)
+      }
+      DType(_, s, _, TBRecord(fields), _, _, _, _, _, _) ->
+        if is_opaque_phantom_record(fields) {
+          collect_extern_types_loop(rest, tab, [ExtOpaque(s), ...acc])
+        } else {
+          collect_extern_types_loop(rest, tab, acc)
+        }
+      DDoc(_, _, inner, _, _) -> collect_extern_types_loop([inner, ...rest], tab, acc)
+      DAttr(_, inner, _, _) -> collect_extern_types_loop([inner, ...rest], tab, acc)
+      _ -> collect_extern_types_loop(rest, tab, acc)
+    }
+  }
+
+fn is_opaque_phantom_record(fields: [FieldDecl]) : Bool = match fields {
+  [FD(_, fname, _, _, _, _)] -> fname == ffi_opaque_phantom_field()
+  _ -> false
+}
+
+#[doc("The registry entry of the declaration `s`; None when `s` is no declared foreign type.")]
+pub(pkg) fn extern_type_of(reg: [ExternTypeReg], s: SymId) : Option[ExternTypeReg] =
+  if sym_raw(s) < 0 { None } else { find(reg, e => sym_same(extern_type_sym(e), s)) }
+
+#[doc("The declaration a registry entry is.")]
+fn extern_type_sym(e: ExternTypeReg) : SymId = match e {
+  ExtStruct(s, _) -> s
+  ExtOpaque(s) -> s
+}
+
+#[doc("The registry entry a type reference names: a settled reference by its declaration; a written one names none.")]
+fn extern_type_ref(reg: [ExternTypeReg], r: DeclRef) : Option[ExternTypeReg] = match r {
+  DrSym(s) -> extern_type_of(reg, s)
+  DrWritten(_, _) -> None
+}
+
+#[doc("Classify a boundary type: a declared struct or opaque by the declaration its reference names, anything else as `ffi_kind_of_ty` does. `tab` names an unsupported type for the `#error` that reports it.")]
+pub(pkg) fn ffi_kind_of_ty_reg(t: TypeExpr, reg: [ExternTypeReg], tab: SymTab) : FfiRetKind =
+  match t.tkind {
+    TyName(r, args) -> match extern_type_ref(reg, r) {
+      Some(ExtStruct(s, _)) ->
+        if list_is_empty(args) { FfiRetStruct(s) } else { FfiRetUnknown(ref_decl_name(tab, r)) }
+      Some(ExtOpaque(s)) -> FfiRetForeign(s)
+      None -> if list_is_empty(args) {
+        ffi_kind_of_ty(t, tab)
+      } else {
+        FfiRetUnknown(ref_decl_name(tab, r))
+      }
+    }
+    _ -> ffi_kind_of_ty(t, tab)
+  }
+
+#[doc("FFI v2 ret kind of an optional return type, registry-aware (None = Unit/void).")]
+pub(pkg) fn ffi_ret_kind_of_reg(
+  opt: Option[TypeExpr],
+  reg: [ExternTypeReg],
+  tab: SymTab
+) : FfiRetKind = match opt {
+  None -> FfiRetUnit
+  Some(t) -> ffi_kind_of_ty_reg(t, reg, tab)
+}
+
+#[doc("The C struct fields of the extern struct `s` (empty when `s` is no registered struct).")]
+pub(pkg) fn extern_struct_fields(reg: [ExternTypeReg], s: SymId) : [FieldDecl] =
+  match extern_type_of(reg, s) {
+    Some(ExtStruct(_, fields)) -> fields
+    _ -> []
+  }
+
+#[doc("The C member declaration of one extern-struct field.")]
+pub(pkg) fn extern_field_c_decl(fd: FieldDecl, reg: [ExternTypeReg], tab: SymTab) : String =
+  match fd {
+    FD(_, fname, fty, _, _, _) -> match fty.tkind {
+      TyName(r, []) -> concat_all([field_c_type(r, fty, reg, tab), " ", fname])
+      TyName(r, _) -> {
+        let w = ref_spelled(r)
+        if is_array_type_name(w) {
+          concat_all(["uint8_t ", fname, "[", array_type_len(w), "]"])
+        } else {
+          concat_all(["void *", fname])
+        }
+      }
+      _ -> concat_all(["/* unsupported FFI field type */ int ", fname])
+    }
+  }
+
+fn field_c_type(r: DeclRef, t: TypeExpr, reg: [ExternTypeReg], tab: SymTab) : String =
+  match extern_type_ref(reg, r) {
+    Some(ExtStruct(s, _)) -> extern_struct_c_tag(tab, s)
+    _ -> match ffi_kind_of_ty(t, tab) {
+      FfiRetString -> "const char *"
+      FfiRetFixed(fx) -> ffi_fixed_c_type(fx)
+      _ -> concat_all(["/* unsupported FFI field type ", ref_decl_name(tab, r), " */ int"])
+    }
+  }
+
+#[doc("The C type name of the extern struct `s`: the name it was declared with, a `typedef` the shared FFI header (`kai_ffi.h`) defines so a hand-written shim names the SAME type, not a layout-equivalent twin.")]
+pub(pkg) fn extern_struct_c_tag(tab: SymTab, s: SymId) : String = rt_name(tab, s)

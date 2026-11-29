@@ -279,7 +279,7 @@ stdlib/
   stream.kai     lazy streams as generators over the Emit[t] effect
   reader.kai     with_reader for Reader[t]
   writer.kai     with_writer for Writer[w]
-  ffi.kai        Userdata[t]: a kaikai value parked behind a void * for C callbacks (under Ffi)
+  ffi.kai        Userdata[t] for C callbacks; CBuffer + copy_bytes for C-owned buffers (under Ffi)
   array.kai      [t] / Array[t] bridge, plus `each` for `|!`
   string_builder.kai  amortised text accumulator; `append` rides Mutable, `build` is pure
   text.kai       Unicode text measurement (terminal-column width)

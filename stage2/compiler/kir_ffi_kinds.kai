@@ -1,0 +1,127 @@
+#[doc("""
+compiler.kir_ffi_kinds — the marshalling kind of each C parameter and of the
+C return of an `extern \"C\" fn`, read from its written types.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.emit_shared_proto
+import compiler.extern_type_reg
+import compiler.ffi_shape
+import compiler.fnreg
+import compiler.kir
+import compiler.util
+
+#[doc("The shim of the `extern` fn declared with `params` and `ret_ty`: its C parameters in C order, each `out` one taken from the return type.")]
+pub(pkg) fn ffi_fn_kind(
+  c_symbol: String,
+  params: [Param],
+  ret_ty: Option[TypeExpr],
+  body: Expr,
+  n: FfiNames
+) : KFnKind {
+  let outs = body_out_positions(body)
+  let ns = body_is_native_stack(body)
+  let visible = ffi_param_kinds(params, n)
+  match ret_ty {
+    Some(t) -> if list_is_empty(outs) {
+      KFnFfi(c_symbol, visible, kffi_kind_of_ret(ret_ty, n), ns)
+    } else {
+      let comps = ffi_return_components(n, t)
+      if list_length(comps) > list_length(outs) {
+        match comps {
+          [c_ret, ...rest] ->
+            KFnFfi(c_symbol, with_outs(visible, outs, rest, 0, n), kind_of(c_ret, n), ns)
+          [] -> KFnFfi(c_symbol, visible, KFfiUnknown("missing"), ns)
+        }
+      } else {
+        KFnFfi(c_symbol, with_outs(visible, outs, comps, 0, n), KFfiUnit, ns)
+      }
+    }
+    None -> KFnFfi(c_symbol, visible, KFfiUnit, ns)
+  }
+}
+
+fn with_outs(
+  visible: [KFfiKind],
+  outs: [Int],
+  tys: [TypeExpr],
+  i: Int,
+  n: FfiNames
+) : [KFfiKind] = match outs {
+  [] -> visible
+  [at, ...later] ->
+    if at == i {
+      match tys {
+        [t, ...rest] -> [out_kind(t, n), ...with_outs(visible, later, rest, i + 1, n)]
+        [] -> [KFfiUnknown("missing"), ...with_outs(visible, later, [], i + 1, n)]
+      }
+    } else {
+      match visible {
+        [k, ...rest] -> [k, ...with_outs(rest, outs, tys, i + 1, n)]
+        [] -> []
+      }
+    }
+}
+
+fn out_kind(t: TypeExpr, n: FfiNames) : KFfiKind = match ffi_out_desc(n, t) {
+  Some(d) -> KFfiOut(d)
+  None -> KFfiUnknown("an out value with no C layout")
+}
+
+#[doc("The kind of each param, in declaration order.")]
+pub(pkg) fn ffi_param_kinds(params: [Param], n: FfiNames) : [KFfiKind] = map(
+  params,
+  p => match p.ptype {
+    None -> KFfiUnknown("missing")
+    Some(t) -> kind_of(t, n)
+  }
+)
+
+#[doc("The kind of an optional return type (None is `void`).")]
+pub(pkg) fn kffi_kind_of_ret(ret_ty: Option[TypeExpr], n: FfiNames) : KFfiKind = match ret_ty {
+  None -> KFfiUnit
+  Some(t) -> kind_of(t, n)
+}
+
+fn kind_of(t: TypeExpr, n: FfiNames) : KFfiKind = match ffi_pointer_desc(n, t) {
+  Some(d) -> KFfiPtr(d)
+  None -> match n {
+    FfiNames(reg, tab, _) -> of_ret_kind(ffi_kind_of_ty_reg(t, reg, tab), n)
+  }
+}
+
+fn of_ret_kind(k: FfiRetKind, n: FfiNames) : KFfiKind = match k {
+  FfiRetUnit -> KFfiUnit
+  FfiRetInt -> KFfiInt
+  FfiRetReal -> KFfiReal
+  FfiRetBool -> KFfiBool
+  FfiRetChar -> KFfiChar
+  FfiRetString -> KFfiString
+  FfiRetForeign(_) -> KFfiForeign
+  FfiRetFixed(FxUSize) -> KFfiSize(false)
+  FfiRetFixed(FxISize) -> KFfiSize(true)
+  FfiRetFixed(fx) -> KFfiFixed(ffi_fixed_bits(fx), ffi_fixed_is_signed(fx), ffi_fixed_is_float(fx))
+  FfiRetFixedVal(t) -> of_fixed_val(t)
+  FfiRetStruct(s) -> match n {
+    FfiNames(reg, _, _) -> KFfiStruct(struct_kinds(extern_struct_fields(reg, s), n))
+  }
+  FfiRetUnknown(t) -> KFfiUnknown(t)
+}
+
+# The box of a fixed-width value type carries its width, so the shim reads the
+# width field instead of the Int an annotation boxes.
+fn of_fixed_val(t: Ty) : KFfiKind = match t {
+  TyInt32 -> KFfiFixedVal(32, true)
+  TyUInt32 -> KFfiFixedVal(32, false)
+  TyUInt64 -> KFfiFixedVal(64, false)
+  _ -> KFfiUnknown("Int128 across the FFI boundary is not supported")
+}
+
+fn struct_kinds(fields: [FieldDecl], n: FfiNames) : [KFfiField] = map(
+  fields,
+  fd => match fd {
+    FD(_, name, t, _, _, _) -> KFF(name, kind_of(t, n))
+  }
+)

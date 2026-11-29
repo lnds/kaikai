@@ -24,7 +24,9 @@ import compiler.emit_shared_rows
 import compiler.emit_shared_syms
 import compiler.enc_unit
 import compiler.symtab
-import compiler.extern_fn_types
+import compiler.ffi_shape
+import compiler.kir_ffi_kinds
+import compiler.extern_type_reg
 import compiler.fn_index
 import compiler.fnreg
 import compiler.home_dup
@@ -381,12 +383,7 @@ fn lower_fn(
     }
     KFn {
       unit: head.enc.unit,
-      kind: KFnFfi(
-        c_symbol,
-        ffi_param_kinds(params, freg, st.tab),
-        kffi_kind_of_ret(ret_ty, freg, st.tab),
-        body_is_native_stack(body)
-      ),
+      kind: ffi_fn_kind(c_symbol, params, ret_ty, body, FfiNames(freg, st.tab, None)),
       params: kparams,
       ret: slot_of_ty(ret_ty),
       blocks: [],
@@ -451,69 +448,6 @@ fn lower_kai_forwarder(body: Expr, name: String, params: [Param], st: LowerSt) :
     map(params, p => mk_local(p.binder.id, body.line, body.col)),
     st
   )
-
-# The KIR FFI marshalling kind of each `extern "C" fn` param, in
-# declaration order — the unbox direction the native shim applies before
-# the raw call. Reuses emit_shared's type→`FfiRetKind` classifier (the
-# typer's supported-FFI-type gate) and translates into the KIR's own
-# `KFfiKind`, so kir.kai stays free of an emit_shared dependency.
-fn ffi_param_kinds(params: [Param], freg: [ExternTypeReg], tab: SymTab) : [KFfiKind] =
-  match params {
-    [] -> []
-    [p, ...rest] -> [kffi_kind_of_param(p, freg, tab), ...ffi_param_kinds(rest, freg, tab)]
-  }
-
-fn kffi_kind_of_param(p: Param, freg: [ExternTypeReg], tab: SymTab) : KFfiKind = match p.ptype {
-  None -> KFfiUnknown("missing")
-  Some(t) -> kffi_of_ret_kind(ffi_kind_of_ty_reg(t, freg, tab), freg, tab)
-}
-
-fn kffi_kind_of_ret(ret_ty: Option[TypeExpr], freg: [ExternTypeReg], tab: SymTab) : KFfiKind =
-  kffi_of_ret_kind(ffi_ret_kind_of_reg(ret_ty, freg, tab), freg, tab)
-
-# Translate emit_shared's `FfiRetKind` to the KIR-local `KFfiKind`. An
-# opaque handle becomes `KFfiForeign`; a fixed-width annotation becomes
-# `KFfiFixed(bits, signed, is_float)`; a struct resolves its fields from
-# the registry into `KFfiStruct`. The native backend marshals all of
-# them directly.
-fn kffi_of_ret_kind(k: FfiRetKind, freg: [ExternTypeReg], tab: SymTab) : KFfiKind = match k {
-  FfiRetUnit -> KFfiUnit
-  FfiRetInt -> KFfiInt
-  FfiRetReal -> KFfiReal
-  FfiRetBool -> KFfiBool
-  FfiRetChar -> KFfiChar
-  FfiRetString -> KFfiString
-  FfiRetForeign(_) -> KFfiForeign
-  FfiRetFixed(fx) -> KFfiFixed(ffi_fixed_bits(fx), ffi_fixed_is_signed(fx), ffi_fixed_is_float(fx))
-  FfiRetFixedVal(t) -> kffi_of_fixed_val(t)
-  FfiRetStruct(s) -> KFfiStruct(kffi_struct_fields(extern_struct_fields(freg, s), freg, tab))
-  FfiRetUnknown(t) -> KFfiUnknown(t)
-}
-
-# Native FFI marshalling kind for an honest fixed-width VALUE type. The
-# box already carries the exact width (KAI_INT32/...), so it crosses as a
-# `KFfiFixedVal` whose shim reads the width field directly instead of the
-# `kai_intf` path the legacy `KFfiFixed` (Int-boxed annotation) uses.
-fn kffi_of_fixed_val(t: Ty) : KFfiKind = match t {
-  TyInt32 -> KFfiFixedVal(32, true)
-  TyUInt32 -> KFfiFixedVal(32, false)
-  TyUInt64 -> KFfiFixedVal(64, false)
-  _ -> KFfiUnknown("Int128 across the FFI boundary is not supported")
-}
-
-# Resolve each declared struct field into a `KFfiField` carrying its
-# marshalling kind (recursively, for nested structs).
-fn kffi_struct_fields(fields: [FieldDecl], freg: [ExternTypeReg], tab: SymTab) : [KFfiField] =
-  match fields {
-    [] -> []
-    [fd, ...rest] -> match fd {
-      FD(_, fname, fty, _, _, _) ->
-        [
-          KFF(fname, kffi_of_ret_kind(ffi_kind_of_ty_reg(fty, freg, tab), freg, tab)),
-          ...kffi_struct_fields(rest, freg, tab)
-        ]
-    }
-  }
 
 # Every `extern "C" fn` declaration (a DFn whose body is the magic FFI
 # tag). Seeds `LowerSt.ffi`, the set a call site consults to decide whether
@@ -1073,8 +1007,8 @@ fn lower_exports(
           KExport {
             sym: fn_enc(tab, specs, fid, mo).sym,
             csym: if over == "" { written_text(sym_name(tab, fnid_sym(fid))) } else { over },
-            params: ffi_param_kinds(params, freg, tab),
-            ret: kffi_kind_of_ret(ret_ty, freg, tab)
+            params: ffi_param_kinds(params, FfiNames(freg, tab, None)),
+            ret: kffi_kind_of_ret(ret_ty, FfiNames(freg, tab, None))
           },
           ...acc
         ]

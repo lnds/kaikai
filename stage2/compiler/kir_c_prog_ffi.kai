@@ -18,6 +18,7 @@ fn kcf_ctype(k: KFfiKind) : String = match k {
   KFfiForeign -> "void *"
   KFfiFixed(bits, s, isf) -> ffi_fixed_c_type_of(bits, s, isf)
   KFfiFixedVal(bits, s) -> ffi_fixed_c_type_of(bits, s, false)
+  KFfiSize(signed) -> if signed { "ptrdiff_t" } else { "size_t" }
   _ -> "void *"
 }
 
@@ -38,6 +39,7 @@ fn kcf_unbox(k: KFfiKind, a: String) : String = match k {
     }
   KFfiFixedVal(bits, s) ->
     kcf_cast(ffi_fixed_c_type_of(bits, s, false), kc_call("kaix_fixed_val_field", [a]))
+  KFfiSize(_) -> kcf_cast(kcf_ctype(k), kc_call("kaix_int_field", [a]))
   _ -> "NULL"
 }
 
@@ -62,6 +64,7 @@ fn kcf_rebox(k: KFfiKind, r: String) : String = match k {
     kc_call("kaix_int", [cat2("(int64_t)", r)])
   }
   KFfiFixedVal(bits, s) -> kcf_rebox_fixed_val(bits, s, r)
+  KFfiSize(_) -> kc_call("kaix_int", [cat2("(int64_t)", r)])
   _ -> "kaix_unit()"
 }
 
@@ -78,6 +81,25 @@ fn kcf_is_unknown(k: KFfiKind) : Bool = match k {
 fn kcf_is_struct(k: KFfiKind) : Bool = match k {
   KFfiStruct(_) -> true
   _ -> false
+}
+
+fn kcf_is_out(k: KFfiKind) : Bool = match k {
+  KFfiOut(_) -> true
+  _ -> false
+}
+
+fn kcf_boxed_count(ks: [KFfiKind]) : Int = list_length(filter(ks, k => not kcf_is_out(k)))
+
+# One C parameter: its kind, its C position and the boxed param feeding it,
+# which an out-parameter has none of.
+type KcfArg = KcfArg(KFfiKind, Int, Int)
+
+fn kcf_args(ks: [KFfiKind], i: Int, b: Int) : [KcfArg] = match ks {
+  [] -> []
+  [k, ...rest] -> [
+    KcfArg(k, i, b),
+    ...kcf_args(rest, i + 1, if kcf_is_out(k) { b } else { b + 1 })
+  ]
 }
 
 #[doc("The parameter list of an FFI shim of `n` boxed params, led by the evidence frame when the shim's fn carries one.")]
@@ -197,28 +219,122 @@ fn kcf_unsupported_shim(evf: Bool, sym: String, arity: Int, why: String) : Strin
     ";\n    return kaix_unit();\n}\n"
   ])
 
-fn kcf_call_args(sym: String, ks: [KFfiKind], i: Int) : [String] = match ks {
-  [] -> []
-  [k, ...rest] ->
-    if kcf_is_unit(k) {
-      kcf_call_args(sym, rest, i + 1)
-    } else {
-      [
-        kcf_unbox_s(k, cat2("a", int_to_string(i)), kcf_param_sname(sym, i)),
-        ...kcf_call_args(sym, rest, i + 1)
-      ]
-    }
+fn kcf_slot(i: Int) : String = cat2("q", int_to_string(i))
+
+fn kcf_box(b: Int) : String = cat2("a", int_to_string(b))
+
+fn kcf_stmt(e: String) : String = concat_all(["    ", e, ";\n"])
+
+fn kcf_prepare(a: KcfArg, csym: String) : String = match a {
+  KcfArg(KFfiPtr(d), i, b) -> concat_all([
+    "    void *",
+    kcf_slot(i),
+    " = ",
+    kc_call("kaix_ffi_arg", [kc_cstr(d), kcf_box(b), kc_cstr(csym)]),
+    ";\n"
+  ])
+  KcfArg(KFfiOut(d), i, _) -> concat_all([
+    "    void *",
+    kcf_slot(i),
+    " = ",
+    kc_call("kaix_ffi_out", [kc_cstr(d)]),
+    ";\n"
+  ])
+  _ -> ""
 }
 
-fn kcf_decrefs(ks: [KFfiKind], i: Int) : [String] = match ks {
-  [] -> []
-  [k, ...rest] ->
-    if kcf_is_unit(k) {
-      kcf_decrefs(rest, i + 1)
-    } else {
-      [concat_all(["    kaix_decref(a", int_to_string(i), ");\n"]), ...kcf_decrefs(rest, i + 1)]
-    }
+fn kcf_call_arg(sym: String, a: KcfArg) : Option[String] = match a {
+  KcfArg(KFfiUnit, _, _) -> None
+  KcfArg(KFfiPtr(_), i, _) -> Some(kcf_slot(i))
+  KcfArg(KFfiOut(_), i, _) -> Some(kcf_slot(i))
+  KcfArg(k, i, b) -> Some(kcf_unbox_s(k, kcf_box(b), kcf_param_sname(sym, i)))
 }
+
+fn kcf_call_args(sym: String, args: [KcfArg]) : [String] = flat_map(
+  args,
+  a => match kcf_call_arg(sym, a) {
+    Some(e) -> [e]
+    None -> []
+  }
+)
+
+# The value of a returned `r`; a String is checked for NULL here.
+fn kcf_ret_value(rk: KFfiKind, csym: String) : String = match rk {
+  KFfiString -> kcf_checked_ret("t", "r", csym)
+  KFfiPtr(d) -> kcf_checked_ret(d, "r", csym)
+  _ -> kcf_rebox_s(rk, "r")
+}
+
+fn kcf_checked_ret(d: String, r: String, csym: String) : String =
+  kc_call("kaix_ffi_ret", [kc_cstr(d), cat2("(void *)", r), kc_cstr(csym)])
+
+fn kcf_out_value(a: KcfArg, csym: String) : Option[String] = match a {
+  KcfArg(KFfiOut(d), i, _) ->
+    Some(kc_call("kaix_ffi_out_load", [kc_cstr(d), kcf_slot(i), kc_cstr(csym)]))
+  _ -> None
+}
+
+fn kcf_release(a: KcfArg) : String = match a {
+  KcfArg(KFfiOut(_), i, _) -> kcf_stmt(kc_call("kaix_ffi_out_done", [kcf_slot(i)]))
+  KcfArg(KFfiPtr(d), i, _) ->
+    kcf_stmt(kc_call("kaix_ffi_arg_done", [kc_cstr(d), kcf_slot(i)]))
+  _ -> ""
+}
+
+fn kcf_decref(a: KcfArg) : String = match a {
+  KcfArg(KFfiUnit, _, _) -> ""
+  KcfArg(KFfiOut(_), _, _) -> ""
+  KcfArg(_, _, b) -> kcf_stmt(kc_call("kaix_decref", [kcf_box(b)]))
+}
+
+# Every value is copied out of C memory before the slots and the inputs it may
+# point into are released.
+fn kcf_body(sym: String, csym: String, alias: String, args: [KcfArg], rk: KFfiKind) : String {
+  let call = kc_call(alias, kcf_call_args(sym, args))
+  let ran = if kcf_is_unit(rk) {
+    kcf_stmt(call)
+  } else {
+    concat_all(["    ", kcf_tyname(rk, kcf_sname(sym, "r")), " r = ", call, ";\n"])
+  }
+  let returned = if kcf_is_unit(rk) { [] } else { [kcf_ret_value(rk, csym)] }
+  let outs = flat_map(
+    args,
+    a => match kcf_out_value(a, csym) {
+      Some(e) -> [e]
+      None -> []
+    }
+  )
+  let values = list_append(returned, outs)
+  concat_all([
+    concat_all(map(args, a => kcf_prepare(a, csym))),
+    ran,
+    concat_all(map_indexed(values, (n, v) => kcf_value_decl(n, v))),
+    concat_all(map(args, kcf_release)),
+    concat_all(map(args, kcf_decref)),
+    kcf_return(list_length(values), not list_is_empty(outs))
+  ])
+}
+
+fn kcf_value_decl(n: Int, v: String) : String =
+  concat_all(["    KaiValue *x", int_to_string(n), " = ", v, ";\n"])
+
+fn kcf_return(n: Int, has_outs: Bool) : String =
+  if n == 0 {
+    "    return kaix_unit();\n"
+  } else if has_outs {
+    let xs = kcf_value_names(0, n)
+    kcf_stmt(
+      cat2(
+        "return ",
+        kc_call("kaix_ffi_results", [int_to_string(n), kc_arr("KaiValue *", xs)])
+      )
+    )
+  } else {
+    "    return x0;\n"
+  }
+
+fn kcf_value_names(i: Int, n: Int) : [String] =
+  if i >= n { [] } else { [cat2("x", int_to_string(i)), ...kcf_value_names(i + 1, n)] }
 
 fn kcf_boxed_arg_names(i: Int, n: Int) : [String] =
   if i >= n { [] } else { [cat2("a", int_to_string(i)), ...kcf_boxed_arg_names(i + 1, n)] }
@@ -267,7 +383,7 @@ fn kcf_shim(
 ) : String {
   let alias = cat2("kc_ffi_", kc_mangle(sym))
   let rname = kcf_sname(sym, "r")
-  let call = kc_call(alias, kcf_call_args(sym, pks, 0))
+  let boxed = kcf_boxed_count(pks)
   let inner = if ns { cat2("kc_ns_", kc_mangle(sym)) } else { sym }
   concat_all([
     concat_all(kcf_param_defs(sym, pks, 0)),
@@ -285,18 +401,11 @@ fn kcf_shim(
     "KaiValue *",
     inner,
     "(",
-    kcf_boxed_params(evf, list_length(pks)),
+    kcf_boxed_params(evf, boxed),
     ") {\n",
-    if kcf_is_unit(rk) {
-      concat_all(["    ", call, ";\n"])
-    } else {
-      concat_all(["    ", kcf_tyname(rk, rname), " r = ", call, ";\n"])
-    },
-    concat_all(kcf_decrefs(pks, 0)),
-    "    return ",
-    if kcf_is_unit(rk) { "kaix_unit()" } else { kcf_rebox_s(rk, "r") },
-    ";\n}\n",
-    if ns { kcf_native_stack_entry(evf, sym, inner, list_length(pks)) } else { "" }
+    kcf_body(sym, csym, alias, kcf_args(pks, 0, 0), rk),
+    "}\n",
+    if ns { kcf_native_stack_entry(evf, sym, inner, boxed) } else { "" }
   ])
 }
 
@@ -359,7 +468,7 @@ fn kcf_js_shim(evf: Bool, sym: String, csym: String, pks: [KFfiKind], rk: KFfiKi
     } else {
       concat_all(["    ", rty, " r = ", call, ";\n"])
     },
-    concat_all(kcf_decrefs(pks, 0)),
+    concat_all(map(kcf_args(pks, 0, 0), kcf_decref)),
     "    return ",
     kcf_js_rebox(rk),
     ";\n}\n",
@@ -399,9 +508,17 @@ fn kcf_export_params(ks: [KFfiKind], i: Int) : [String] = match ks {
     }
 }
 
-fn kcf_export_boxes(ks: [KFfiKind], i: Int) : [String] = match ks {
+fn kcf_export_box(k: KFfiKind, p: String, csym: String) : String = match k {
+  KFfiString -> kcf_checked_ret("t", p, csym)
+  _ -> kcf_rebox(k, p)
+}
+
+fn kcf_export_boxes(ks: [KFfiKind], i: Int, csym: String) : [String] = match ks {
   [] -> []
-  [k, ...rest] -> [kcf_rebox(k, cat2("p", int_to_string(i))), ...kcf_export_boxes(rest, i + 1)]
+  [k, ...rest] -> [
+    kcf_export_box(k, cat2("p", int_to_string(i)), csym),
+    ...kcf_export_boxes(rest, i + 1, csym)
+  ]
 }
 
 fn kcf_export_head(e: KExport) : String {
@@ -446,7 +563,7 @@ fn kcf_export(e: KExport, thunk: String) : String {
         "    KaiValue *args[",
         int_to_string(n),
         "] = { ",
-        string_join(kcf_export_boxes(e.params, 0), ", "),
+        string_join(kcf_export_boxes(e.params, 0, e.csym), ", "),
         " };\n"
       ])
     },

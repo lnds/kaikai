@@ -142,6 +142,7 @@ KaiValue *kaix_core_bytes_put_string(KaiValue *d, KaiValue *o, KaiValue *s);
 KaiValue *kaix_core_char_at(KaiValue *s, KaiValue *i);
 KaiValue *kaix_core_char_to_int(KaiValue *c);
 KaiValue *kaix_core_char_to_string(KaiValue *c);
+static inline KaiValue *kaix_core_copy_bytes(KaiValue *b, KaiValue *n);
 KaiValue *kaix_core_core_program_name(void);
 static inline KaiValue *kaix_core_defer(KaiValue *thunk);
 KaiValue *kaix_core_dir_create_dir(KaiValue *p);
@@ -401,6 +402,13 @@ void kaix_evidence_run_cleanup(KaiEvidence *node);
 void kaix_evidence_set_cleanup(KaiEvidence *node, void *fn, void *env);
 KaiValue *kaix_exit_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_export_call(const char *name, KaiFn thunk, KaiValue **args, int n);
+static inline void *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym);
+static inline void kaix_ffi_arg_done(const char *d, void *p);
+static inline void *kaix_ffi_out(const char *d);
+static inline void kaix_ffi_out_done(void *cell);
+static inline KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym);
+static inline KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs);
+static inline KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym);
 static inline KaiValue **kaix_field_addr(KaiValue *node, int32_t holeslot);
 static inline KaiValue *kaix_field_at(KaiValue *rec, int32_t i);
 static inline KaiValue *kaix_field_borrow_at(KaiValue *rec, int32_t i);
@@ -857,6 +865,7 @@ static inline KaiValue *kaix_core_bit_test(KaiValue *a, KaiValue *b) {KaiValue *
 static inline KaiValue *kaix_core_bit_toggle(KaiValue *a, KaiValue *b) {KaiValue *r = kai_int(kai_intf(a) ^ (int64_t)((uint64_t)1 << (kai_intf(b) & 63))); kai_decref(a); kai_decref(b); return r; }
 static inline KaiValue *kaix_core_bit_ushr(KaiValue *a, KaiValue *b) {KaiValue *r = kai_int((int64_t)(((uint64_t) kai_intf(a)) >> (kai_intf(b) & 63))); kai_decref(a); kai_decref(b); return r; }
 static inline KaiValue *kaix_core_bit_xor(KaiValue *a, KaiValue *b) {KaiValue *r = kai_int(kai_intf(a) ^ kai_intf(b)); kai_decref(a); kai_decref(b); return r; }
+static inline KaiValue *kaix_core_copy_bytes(KaiValue *b, KaiValue *n) {return kai_ffi_copy_bytes(b, n); }
 static inline KaiValue *kaix_core_defer(KaiValue *thunk) {return kai_seq_defer(thunk); }
 static inline KaiValue *kaix_core_filter_cell(KaiValue *s, KaiValue *p) {return kai_seq_filter(s, p); }
 static inline KaiValue *kaix_core_force(KaiValue *s) {return kai_seq_force(s); }
@@ -891,6 +900,13 @@ static inline void *kaix_evidence_node_handler(void *node_v) {
     KaiEvidence *node = (KaiEvidence *) node_v;
     return node == NULL ? NULL : node->handler;
 }
+static inline void *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym) {return kai_ffi_arg(d, v, sym); }
+static inline void kaix_ffi_arg_done(const char *d, void *p) {kai_ffi_arg_done(d, p); }
+static inline void *kaix_ffi_out(const char *d) {return kai_ffi_out(d); }
+static inline void kaix_ffi_out_done(void *cell) {kai_ffi_out_done(cell); }
+static inline KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym) {return kai_ffi_out_load(d, cell, sym); }
+static inline KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs) {return kai_ffi_results(n, xs); }
+static inline KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym) {return kai_ffi_ret(d, raw, sym); }
 static inline KaiValue **kaix_field_addr(KaiValue *node, int32_t holeslot) {
     return &kai_var_slots(node)[holeslot].ptr;
 }

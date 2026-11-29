@@ -14,6 +14,7 @@ wrote it, with the resolver the typer types the signature with: a plain
 type spelled like another module's extern type is not that type.
 """)]
 
+import compiler.scalar_ty
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
@@ -21,15 +22,14 @@ import compiler.diag
 import compiler.diag_file
 import compiler.emit_shared_proto
 import compiler.emit_shared_rows
+import compiler.extern_type_reg
+import compiler.ffi_shape
 import compiler.fnreg
 import compiler.symtab
 import compiler.infer_state
 import compiler.home_dup
-import compiler.scalar_ty
 import compiler.scope_view
-import compiler.spec_names
 import compiler.type_home
-import compiler.type_text
 import compiler.util
 import compiler.written
 
@@ -44,57 +44,69 @@ fn xs_homes(decls: [Decl], x: ExternScope) : TyHomes = match x {
   ExternScope(tab, views, target, roots) -> tsh_homes(decls, tab, views, target, roots)
 }
 
-#[doc("Every extern struct's field types settled to the declarations they name from the struct's own module. A program declaring no extern struct is returned as it is.")]
-pub(pkg) fn settle_extern_structs(decls: [Decl], x: ExternScope) : [Decl] =
-  if any(decls, declares_extern_struct) {
+#[doc("Every type written in an extern struct field or an imported `extern \"C\" fn` signature settled to the declarations it names from its own module. A program declaring neither is returned as it is.")]
+pub(pkg) fn settle_extern_types(decls: [Decl], x: ExternScope) : [Decl] =
+  if any(decls, declares_foreign_signature) {
     let homes = xs_homes(decls, x)
-    map(decls, d => settle_struct_decl(d, homes))
+    map(decls, d => settle_decl(d, homes))
   } else {
     decls
   }
 
-fn declares_extern_struct(d: Decl) : Bool = match d {
+fn declares_foreign_signature(d: Decl) : Bool = match d {
   DExternType(_, _, ETStruct(_), _, _, _) -> true
-  DDoc(_, _, inner, _, _) -> declares_extern_struct(inner)
-  DAttr(_, inner, _, _) -> declares_extern_struct(inner)
+  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> body_is_ffi_extern(body)
+  DDoc(_, _, inner, _, _) -> declares_foreign_signature(inner)
+  DAttr(_, inner, _, _) -> declares_foreign_signature(inner)
   _ -> false
 }
 
-fn settle_struct_decl(d: Decl, homes: TyHomes) : Decl = match d {
+fn settle_decl(d: Decl, homes: TyHomes) : Decl = match d {
   DExternType(pb, n, ETStruct(fs), l, c, mo) -> {
     let v = tsh_view(homes, mo)
     DExternType(pb, n, ETStruct(map(fs, f => settle_field(f, v))), l, c, mo)
   }
-  DDoc(a, b, inner, l, c) -> DDoc(a, b, settle_struct_decl(inner, homes), l, c)
-  DAttr(a, inner, l, c) -> DAttr(a, settle_struct_decl(inner, homes), l, c)
+  DFn(pb, fid, tps, params, ret, row, body, l, c, a, b, mo) ->
+    if body_is_ffi_extern(body) {
+      let v = tsh_view(homes, mo)
+      let ps = map(params, p => settle_param(p, v))
+      DFn(pb, fid, tps, ps, settle_ret(ret, v), row, body, l, c, a, b, mo)
+    } else {
+      d
+    }
+  DDoc(a, b, inner, l, c) -> DDoc(a, b, settle_decl(inner, homes), l, c)
+  DAttr(a, inner, l, c) -> DAttr(a, settle_decl(inner, homes), l, c)
   _ -> d
 }
 
 fn settle_field(f: FieldDecl, v: TyHomeView) : FieldDecl = match f {
-  FD(is_pub, n, t, attrs, nl, nc) -> match t.tkind {
-    TyName(r, []) -> match ref_decl(v, r) {
-      Some(s) -> FD(
-        is_pub,
-        n,
-        TypeExpr { tkind: TyName(DrSym(s), []), line: t.line, col: t.col },
-        attrs,
-        nl,
-        nc
-      )
-      None -> f
+  FD(is_pub, n, t, attrs, nl, nc) -> FD(is_pub, n, settle_type(t, v), attrs, nl, nc)
+}
+
+fn settle_param(p: Param, v: TyHomeView) : Param = match p.ptype {
+  Some(t) -> Param { ...p, ptype: Some(settle_type(t, v)) }
+  None -> p
+}
+
+fn settle_ret(ret: Option[TypeExpr], v: TyHomeView) : Option[TypeExpr] =
+  map(ret, t => settle_type(t, v))
+
+fn settle_type(t: TypeExpr, v: TyHomeView) : TypeExpr = match t.tkind {
+  TyName(r, args) -> {
+    let settled = match tsh_declared_sym(v, r) {
+      Some(s) -> DrSym(s)
+      None -> r
     }
-    _ -> f
+    TypeExpr {
+      tkind: TyName(settled, map(args, a => settle_type(a, v))),
+      line: t.line,
+      col: t.col
+    }
   }
+  _ -> t
 }
 
-# The declaration a type reference names from the view's module; a
-# scalar or a width annotation names none.
-fn ref_decl(v: TyHomeView, r: DeclRef) : Option[SymId] = match tsh_tycon_at(v, r, []) {
-  TyCon(s, _) -> if sym_raw(s) >= 0 { Some(s) } else { None }
-  _ -> None
-}
-
-#[doc("Reject an `extern \"C\" fn` whose parameter or return type, or an `extern \"C\" type` whose field type, is not a scalar, a fixed-width annotation, or a declared `extern \"C\" type`/`opaque`.")]
+#[doc("Reject an `extern \"C\" fn` parameter or return type, or an `extern \"C\" type` field type, with no C layout in the position it is written in.")]
 pub(pkg) fn validate_extern_fn_types(
   decls: [Decl],
   x: ExternScope,
@@ -115,12 +127,7 @@ pub(pkg) fn validate_extern_fn_types(
 type XtCx = { tab: SymTab, homes: TyHomes, reg: [ExternTypeReg], df: DiagFiles }
 
 fn crosses_boundary(d: Decl, tab: SymTab) : Bool = match d {
-  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> match body.kind {
-    EExternBody(AbiC, _) -> true
-    EExternBody(AbiCNative, _) -> true
-    EExternBody(AbiJs, _) -> true
-    _ -> fn_exports(tab, fid)
-  }
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> body_is_ffi_extern(body) or fn_exports(tab, fid)
   DExternType(_, _, ETStruct(_), _, _, _) -> true
   DDoc(_, _, inner, _, _) -> crosses_boundary(inner, tab)
   DAttr(_, inner, _, _) -> crosses_boundary(inner, tab)
@@ -137,18 +144,23 @@ fn extern_types_loop(decls: [Decl], cx: XtCx, errs: [Diagnostic]) : [Diagnostic]
 
 fn check_extern_decl(d: Decl, cx: XtCx, errs: [Diagnostic]) : [Diagnostic] / Console + File =
   match d {
-    DFn(_, fid, _, params, ret, _, body, l, c, _, _, mo) -> match body.kind {
-      EExternBody(AbiC, _) ->
-        check_fn_signature(d, fid, params, ret, "C", false, l, c, mo, cx, errs)
-      EExternBody(AbiCNative, _) ->
-        check_fn_signature(d, fid, params, ret, "C", false, l, c, mo, cx, errs)
-      EExternBody(AbiJs, _) ->
-        check_fn_signature(d, fid, params, ret, "js", false, l, c, mo, cx, errs)
-      _ -> if fn_exports(cx.tab, fid) {
-        check_fn_signature(d, fid, params, ret, "C", true, l, c, mo, cx, errs)
-      } else {
-        errs
+    DFn(_, fid, _, params, ret, _, body, l, c, _, _, mo) -> match fn_site(body, fid, cx) {
+      Some(site) -> {
+        let at = XtAt {
+          d: d,
+          what: concat_all([site_word(site), written_text(sym_name(cx.tab, fnid_sym(fid))), "`"]),
+          line: l,
+          col: c,
+          view: tsh_view(cx.homes, mo),
+          site: site
+        }
+        let checked = check_params(params, at, cx, errs)
+        match ret {
+          Some(t) -> check_return(t, list_length(body_out_positions(body)), at, cx, checked)
+          None -> checked
+        }
       }
+      None -> errs
     }
     DExternType(_, name, ETStruct(fs), l, c, mo) ->
       check_fields(
@@ -159,7 +171,7 @@ fn check_extern_decl(d: Decl, cx: XtCx, errs: [Diagnostic]) : [Diagnostic] / Con
           line: l,
           col: c,
           view: tsh_view(cx.homes, mo),
-          exported: false
+          site: XsField
         },
         cx,
         errs
@@ -169,59 +181,27 @@ fn check_extern_decl(d: Decl, cx: XtCx, errs: [Diagnostic]) : [Diagnostic] / Con
     _ -> errs
   }
 
-fn check_fn_signature(
-  d: Decl,
-  fid: FnId,
-  params: [Param],
-  ret: Option[TypeExpr],
-  abi: String,
-  exported: Bool,
-  l: Int,
-  c: Int,
-  mo: Option[String],
-  cx: XtCx,
-  errs: [Diagnostic]
-) : [Diagnostic] / Console + File {
-  let at = XtAt {
-    d: d,
-    what: concat_all([
-      if exported { "exported `extern \"" } else { "`extern \"" },
-      abi,
-      "\" fn ",
-      written_text(sym_name(cx.tab, fnid_sym(fid))),
-      "`"
-    ]),
-    line: l,
-    col: c,
-    view: tsh_view(cx.homes, mo),
-    exported: exported
-  }
-  let n = check_params(params, at, cx, errs)
-  match ret {
-    Some(t) ->
-      if boundary_ok(t, true, at.view, cx)
-        and (not (exported and (returns_string(t, cx) or is_struct_type(t, cx)))) {
-        n
-      } else {
-        [report_foreign_type(cx, at, "return type", t), ...n]
-      }
-    None -> n
-  }
+# Where a boundary type is written, which decides what may be written there.
+type XtSite = XsImport | XsExport | XsJs | XsField
+
+fn fn_site(body: Expr, fid: FnId, cx: XtCx) : Option[XtSite] = match body.kind {
+  EExternBody(AbiKai, _) -> None
+  EExternBody(AbiJs, _) -> Some(XsJs)
+  EExternBody(_, _) -> Some(XsImport)
+  _ -> if fn_exports(cx.tab, fid) { Some(XsExport) } else { None }
 }
 
-fn is_struct_type(t: TypeExpr, cx: XtCx) : Bool = match ffi_kind_of_ty_reg(t, cx.reg, cx.tab) {
-  FfiRetStruct(_) -> true
-  _ -> false
-}
-
-fn returns_string(t: TypeExpr, cx: XtCx) : Bool = match ffi_kind_of_ty(t, cx.tab) {
-  FfiRetString -> true
-  _ -> false
+fn site_word(s: XtSite) : String = match s {
+  XsExport -> "exported `extern \"C\" fn "
+  XsJs -> "`extern \"js\" fn "
+  _ -> "`extern \"C\" fn "
 }
 
 # The declaration a diagnostic is about, how it names it, and the view
 # its written type names are read from.
-type XtAt = { d: Decl, what: String, line: Int, col: Int, view: TyHomeView, exported: Bool }
+type XtAt = { d: Decl, what: String, line: Int, col: Int, view: TyHomeView, site: XtSite }
+
+fn names_at(at: XtAt, cx: XtCx) : FfiNames = FfiNames(cx.reg, cx.tab, Some(at.view))
 
 fn check_params(
   params: [Param],
@@ -233,7 +213,7 @@ fn check_params(
   [p, ...rest] -> match p.ptype {
     None -> check_params(rest, at, cx, errs)
     Some(t) ->
-      if boundary_ok(t, false, at.view, cx) and (not (at.exported and is_struct_type(t, cx))) {
+      if value_ok(t, false, at, cx) {
         check_params(rest, at, cx, errs)
       } else {
         let e = report_foreign_type(
@@ -247,6 +227,56 @@ fn check_params(
   }
 }
 
+# With `out` params the return type lists the C return, if any, then each out.
+fn check_return(
+  t: TypeExpr,
+  outs: Int,
+  at: XtAt,
+  cx: XtCx,
+  errs: [Diagnostic]
+) : [Diagnostic] / Console + File =
+  if outs == 0 {
+    if value_ok(t, true, at, cx) {
+      errs
+    } else {
+      [report_foreign_type(cx, at, "return type", t), ...errs]
+    }
+  } else {
+    let comps = ffi_return_components(names_at(at, cx), t)
+    let n = list_length(comps)
+    match comps {
+      [first, ...rest] ->
+        if n == outs + 1 {
+          let head = if value_ok(first, false, at, cx) {
+            errs
+          } else {
+            [report_foreign_type(cx, at, "C return value", first), ...errs]
+          }
+          check_outs(rest, at, cx, head)
+        } else if n == outs {
+          check_outs(comps, at, cx, errs)
+        } else {
+          [report_foreign_type(cx, at, "return type", t), ...errs]
+        }
+      [] -> errs
+    }
+  }
+
+fn check_outs(
+  ts: [TypeExpr],
+  at: XtAt,
+  cx: XtCx,
+  errs: [Diagnostic]
+) : [Diagnostic] / Console + File = match ts {
+  [] -> errs
+  [t, ...rest] -> if is_some(ffi_out_desc(names_at(at, cx), t)) {
+    check_outs(rest, at, cx, errs)
+  } else {
+    let e = report_foreign_type(cx, at, "`out` value", t)
+    check_outs(rest, at, cx, [e, ...errs])
+  }
+}
+
 # A field's type was settled when its struct was, so it is read by id.
 fn check_fields(
   fs: [FieldDecl],
@@ -255,20 +285,58 @@ fn check_fields(
   errs: [Diagnostic]
 ) : [Diagnostic] / Console + File = match fs {
   [] -> errs
-  [fd, ...rest] ->
-    if extern_field_has_layout(fd, cx.reg) {
+  [FD(_, fname, t, _, _, _), ...rest] ->
+    if is_some(ffi_field_desc(names_at(at, cx), t, [])) {
       check_fields(rest, at, cx, errs)
     } else {
-      match fd {
-        FD(_, fname, t, _, _, _) -> {
-          let e = report_foreign_type(cx, at, concat_all(["field `", fname, "`"]), t)
-          check_fields(rest, at, cx, [e, ...errs])
-        }
-      }
+      let e = report_foreign_type(cx, at, concat_all(["field `", fname, "`"]), t)
+      check_fields(rest, at, cx, [e, ...errs])
     }
 }
 
-fn boundary_ok(t: TypeExpr, is_return: Bool, v: TyHomeView, cx: XtCx) : Bool = match t.tkind {
+# A value passed or returned: a scalar or handle, a struct by value, or,
+# for an imported C function, a nullable or struct pointer.
+fn value_ok(t: TypeExpr, is_return: Bool, at: XtAt, cx: XtCx) : Bool = match at.site {
+  XsImport -> if is_some(ffi_pointer_desc(names_at(at, cx), t)) {
+    true
+  } else {
+    scalar_or_foreign(t, is_return, at.view, cx) and (not by_pointer_only(t, at, cx))
+  }
+  XsExport ->
+    scalar_or_foreign(t, is_return, at.view, cx)
+      and (not (is_struct_type(t, at, cx) or (is_return and returns_string(t, cx))))
+  _ -> scalar_or_foreign(t, is_return, at.view, cx)
+    and (not (by_pointer_only(t, at, cx) or is_size_type(t, cx)))
+}
+
+# JavaScript has no pointer-width integer.
+fn is_size_type(t: TypeExpr, cx: XtCx) : Bool = match ffi_kind_of_ty(t, cx.tab) {
+  FfiRetFixed(FxUSize) -> true
+  FfiRetFixed(FxISize) -> true
+  _ -> false
+}
+
+fn struct_fields_of(t: TypeExpr, at: XtAt, cx: XtCx) : Option[[FieldDecl]] = match t.tkind {
+  TyName(r, []) -> match ffi_foreign(names_at(at, cx), r) {
+    Some(ExtStruct(_, fields)) -> Some(fields)
+    _ -> None
+  }
+  _ -> None
+}
+
+fn is_struct_type(t: TypeExpr, at: XtAt, cx: XtCx) : Bool = is_some(struct_fields_of(t, at, cx))
+
+fn by_pointer_only(t: TypeExpr, at: XtAt, cx: XtCx) : Bool = match struct_fields_of(t, at, cx) {
+  Some(fields) -> not ffi_by_value_ok(names_at(at, cx), fields, [])
+  None -> false
+}
+
+fn returns_string(t: TypeExpr, cx: XtCx) : Bool = match ffi_kind_of_ty(t, cx.tab) {
+  FfiRetString -> true
+  _ -> false
+}
+
+fn scalar_or_foreign(t: TypeExpr, is_return: Bool, v: TyHomeView, cx: XtCx) : Bool = match t.tkind {
   TyName(r, []) -> match ffi_kind_of_ty(t, cx.tab) {
     FfiRetUnit -> is_return
     FfiRetInt -> true
@@ -285,7 +353,11 @@ fn boundary_ok(t: TypeExpr, is_return: Bool, v: TyHomeView, cx: XtCx) : Bool = m
   _ -> false
 }
 
-fn names_foreign(reg: [ExternTypeReg], v: TyHomeView, r: DeclRef) : Bool = match ref_decl(v, r) {
+fn names_foreign(
+  reg: [ExternTypeReg],
+  v: TyHomeView,
+  r: DeclRef
+) : Bool = match tsh_declared_sym(v, r) {
   Some(s) -> match extern_type_of(reg, s) {
     Some(_) -> true
     None -> false
@@ -300,11 +372,6 @@ fn report_foreign_type(
   t: TypeExpr
 ) : Diagnostic / Console + File {
   let file = decl_diag_file(at.d, cx.df)
-  let help = if at.exported {
-    "an exported function takes Int, Real, Bool, Char, fixed-width U8..F32, Int32, UInt32, UInt64 or an `extern \"C\" opaque` handle, plus String as a parameter, and returns Unit or one of those but String"
-  } else {
-    "allowed: Int, Real, Bool, Char, String, Unit (return only), fixed-width U8..F32, Int32, UInt32, UInt64, or a declared `extern \"C\" type` / `extern \"C\" opaque`"
-  }
   let msg = concat_all([
     at.what,
     " ",
@@ -313,9 +380,22 @@ fn report_foreign_type(
     ffi_ty_display(cx.tab, t),
     "`, which has no C layout"
   ])
+  let help = boundary_help(t, at, cx)
   let diag = mk_diag(SevError, file, at.line, at.col, msg, [ri_help(file, at.line, at.col, help)])
   render_diag(diag)
   diag
+}
+
+fn boundary_help(t: TypeExpr, at: XtAt, cx: XtCx) : String = match at.site {
+  XsExport ->
+    "an exported function takes Int, Real, Bool, Char, fixed-width U8..F32, USize, ISize, Int32, UInt32, UInt64 or an `extern \"C\" opaque` handle, plus String as a parameter, and returns Unit or one of those but String"
+  XsField ->
+    "a field is a fixed width U8..F32, USize, ISize, a nested `extern \"C\" type`, String, Option[String], Option[H] of an opaque H, CPtr[S], Option[CPtr[S]] or [U8; N]; a struct cannot contain itself"
+  _ -> if by_pointer_only(t, at, cx) {
+    "a struct holding a String, Option, CPtr or array field crosses by pointer only: write `CPtr[S]`"
+  } else {
+    "allowed: Int, Real, Bool, Char, String, Unit (return only), fixed-width U8..F32, USize, ISize, Int32, UInt32, UInt64, a declared `extern \"C\" type` / `extern \"C\" opaque`, and for an imported C function Option[String], Option[H] and [Option] CPtr[S]"
+  }
 }
 
 # A declared extern fn: its rendered signature plus a homed declaration
@@ -398,7 +478,7 @@ fn decl_extern_fn(d: Decl, tab: SymTab) : Option[ExternFn] = match d {
     EExternBody(_, _) -> if body_is_ffi_extern(body) {
       Some(
         EF(
-          extern_sig_display(tab, params, ret),
+          extern_sig_display(tab, params, ret) ++ out_sig_display(body_out_positions(body)),
           HD(mo, ffi_extern_symbol_of(body, written_text(sym_name(tab, fnid_sym(fid)))), l, c)
         )
       )
@@ -423,6 +503,13 @@ fn extern_sig_display(tab: SymTab, params: [Param], ret: Option[TypeExpr]) : Str
     opt_ty_display(tab, ret)
   ])
 
+fn out_sig_display(outs: [Int]) : String =
+  if list_is_empty(outs) {
+    ""
+  } else {
+    concat_all([" with out parameters at ", string_join(map(outs, int_to_string), ", ")])
+  }
+
 fn opt_ty_display(tab: SymTab, t: Option[TypeExpr]) : String = match t {
   None -> "_"
   Some(x) -> ffi_ty_display(tab, x)
@@ -434,12 +521,10 @@ fn opt_ty_display(tab: SymTab, t: Option[TypeExpr]) : String = match t {
 fn ffi_ty_display(tab: SymTab, t: TypeExpr) : String = match t.tkind {
   TyName(r, []) -> ffi_ref_display(tab, r)
   TyName(r, targs) ->
-    concat_all([
+    applied_type_text(
       ffi_ref_display(tab, r),
-      "[",
-      join_with(map(targs, a => ffi_ty_display(tab, a)), ", "),
-      "]"
-    ])
+      join_with(map(targs, a => ffi_ty_display(tab, a)), ", ")
+    )
   TyList(inner) -> concat_all(["[", ffi_ty_display(tab, inner), "]"])
   TyFn(_, _, _) -> "fn(...)"
   _ -> "?"
@@ -456,122 +541,3 @@ fn ffi_ref_display(tab: SymTab, r: DeclRef) : String = match r {
       written_text(decl_name(tab, s))
     }
 }
-
-#[doc("A declared foreign type by its id: an extern struct with its fields, or an opaque handle.")]
-pub(pkg) type ExternTypeReg = ExtStruct(SymId, [FieldDecl]) | ExtOpaque(SymId)
-
-#[doc("Every `extern \"C\" type` and lowered `extern \"C\" opaque` of the decl stream; `tab` holds their declarations.")]
-pub(pkg) fn collect_extern_types(ds: [Decl], tab: SymTab) : [ExternTypeReg] =
-  collect_extern_types_loop(ds, tab, [])
-
-#[doc("The phantom field name marking the record an `extern \"C\" opaque` lowers to.")]
-fn ffi_opaque_phantom_field() : String = "__ffi_handle"
-
-fn collect_extern_types_loop(ds: [Decl], tab: SymTab, acc: [ExternTypeReg]) : [ExternTypeReg] =
-  match ds {
-    [] -> list_reverse(acc)
-    [d, ...rest] -> match d {
-      DExternType(_, name, ETStruct(fields), _, _, mo) -> match extern_struct_sym(tab, name, mo) {
-        Some(s) -> collect_extern_types_loop(rest, tab, [ExtStruct(s, fields), ...acc])
-        None -> collect_extern_types_loop(rest, tab, acc)
-      }
-      DType(_, s, _, TBRecord(fields), _, _, _, _, _, _) ->
-        if is_opaque_phantom_record(fields) {
-          collect_extern_types_loop(rest, tab, [ExtOpaque(s), ...acc])
-        } else {
-          collect_extern_types_loop(rest, tab, acc)
-        }
-      DDoc(_, _, inner, _, _) -> collect_extern_types_loop([inner, ...rest], tab, acc)
-      DAttr(_, inner, _, _) -> collect_extern_types_loop([inner, ...rest], tab, acc)
-      _ -> collect_extern_types_loop(rest, tab, acc)
-    }
-  }
-
-fn is_opaque_phantom_record(fields: [FieldDecl]) : Bool = match fields {
-  [FD(_, fname, _, _, _, _)] -> fname == ffi_opaque_phantom_field()
-  _ -> false
-}
-
-#[doc("The registry entry of the declaration `s`; None when `s` is no declared foreign type.")]
-fn extern_type_of(reg: [ExternTypeReg], s: SymId) : Option[ExternTypeReg] =
-  if sym_raw(s) < 0 { None } else { find(reg, e => sym_same(extern_type_sym(e), s)) }
-
-#[doc("The declaration a registry entry is.")]
-fn extern_type_sym(e: ExternTypeReg) : SymId = match e {
-  ExtStruct(s, _) -> s
-  ExtOpaque(s) -> s
-}
-
-#[doc("The registry entry a type reference names: a settled reference by its declaration; a written one names none.")]
-fn extern_type_ref(reg: [ExternTypeReg], r: DeclRef) : Option[ExternTypeReg] = match r {
-  DrSym(s) -> extern_type_of(reg, s)
-  DrWritten(_, _) -> None
-}
-
-#[doc("Classify a boundary type: a declared struct or opaque by the declaration its reference names, anything else as `ffi_kind_of_ty` does. `tab` names an unsupported type for the `#error` that reports it.")]
-pub(pkg) fn ffi_kind_of_ty_reg(t: TypeExpr, reg: [ExternTypeReg], tab: SymTab) : FfiRetKind =
-  match t.tkind {
-    TyName(r, args) -> match extern_type_ref(reg, r) {
-      Some(ExtStruct(s, _)) ->
-        if list_is_empty(args) { FfiRetStruct(s) } else { FfiRetUnknown(ref_decl_name(tab, r)) }
-      Some(ExtOpaque(s)) -> FfiRetForeign(s)
-      None -> if list_is_empty(args) {
-        ffi_kind_of_ty(t, tab)
-      } else {
-        FfiRetUnknown(ref_decl_name(tab, r))
-      }
-    }
-    _ -> ffi_kind_of_ty(t, tab)
-  }
-
-#[doc("FFI v2 ret kind of an optional return type, registry-aware (None = Unit/void).")]
-pub(pkg) fn ffi_ret_kind_of_reg(
-  opt: Option[TypeExpr],
-  reg: [ExternTypeReg],
-  tab: SymTab
-) : FfiRetKind = match opt {
-  None -> FfiRetUnit
-  Some(t) -> ffi_kind_of_ty_reg(t, reg, tab)
-}
-
-#[doc("The C struct fields of the extern struct `s` (empty when `s` is no registered struct).")]
-pub(pkg) fn extern_struct_fields(reg: [ExternTypeReg], s: SymId) : [FieldDecl] =
-  match extern_type_of(reg, s) {
-    Some(ExtStruct(_, fields)) -> fields
-    _ -> []
-  }
-
-#[doc("True when a struct field's type has a C layout: a fixed-width annotation, or a declared extern struct.")]
-fn extern_field_has_layout(fd: FieldDecl, reg: [ExternTypeReg]) : Bool = match fd {
-  FD(_, _, fty, _, _, _) -> match fty.tkind {
-    TyName(r, []) -> match extern_type_ref(reg, r) {
-      Some(ExtStruct(_, _)) -> true
-      Some(ExtOpaque(_)) -> false
-      None -> match ffi_fixed_of_name(ref_spelled(r)) {
-        Some(_) -> true
-        None -> false
-      }
-    }
-    _ -> false
-  }
-}
-
-# A field the front end let through with no C layout yields a
-# placeholder the C compiler reports.
-#[doc("The C type of one extern-struct field: its fixed width, or the nested struct's tag.")]
-pub(pkg) fn extern_field_c_type(fd: FieldDecl, reg: [ExternTypeReg], tab: SymTab) : String =
-  match fd {
-    FD(_, _, fty, _, _, _) -> match fty.tkind {
-      TyName(r, _) -> match extern_type_ref(reg, r) {
-        Some(ExtStruct(s, _)) -> extern_struct_c_tag(tab, s)
-        _ -> match ffi_fixed_of_name(ref_spelled(r)) {
-          Some(fx) -> ffi_fixed_c_type(fx)
-          None -> concat_all(["/* unsupported FFI field type ", ref_decl_name(tab, r), " */ int"])
-        }
-      }
-      _ -> "/* unsupported FFI field type */ int"
-    }
-  }
-
-#[doc("The C type name of the extern struct `s`: the name it was declared with, a `typedef` the shared FFI header (`kai_ffi.h`) defines so a hand-written shim names the SAME type, not a layout-equivalent twin.")]
-pub(pkg) fn extern_struct_c_tag(tab: SymTab, s: SymId) : String = rt_name(tab, s)

@@ -1263,6 +1263,18 @@ test-numeric-decimal-rational: $(TARGET) build
 	|| { echo "decimal-rational $$f DIFF"; diff ../examples/numeric/$$f.out.expected build/$$f.out; exit 1; }; \
 	done
 
+# Values crossing through memory (nullable, out, struct pointers, fixed arrays) and their traps.
+test-ffi-memory: $(TARGET) build
+	@KAIC2="$(KAIC2) $(TEST_CORE_CACHE)" CC="$(CC)" LDLIBS_M="$(LDLIBS_M)" ../tools/test-ffi-memory.sh asan
+
+ifeq ($(KAI_LLVM),1)
+test-ffi-memory-native: $(TARGET) bin-kai build
+	@../tools/test-ffi-memory.sh native
+else
+test-ffi-memory-native:
+	@echo "ffi-memory-native SKIP (C-only build; native backend not compiled)"
+endif
+
 # A take or release of a released userdata handle traps, also once its slot is reused; a retain past the index range traps.
 test-ffi-userdata-traps: $(TARGET) build
 	@set -e; \

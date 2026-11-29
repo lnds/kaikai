@@ -1410,6 +1410,15 @@ KaiValue *kaix_foreign_js(void *p) { return kai_foreign_js(p); }
 void      *kaix_foreign_ptr(KaiValue *v) { return kai_foreign_ptr(v); }
 KaiValue  *kaix_foreign(void *p)         { return kai_foreign(p); }
 
+/* Pointer-mediated FFI boundary values (runtime/ffi_marshal.h). */
+void     *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym) { return kai_ffi_arg(d, v, sym); }
+void      kaix_ffi_arg_done(const char *d, void *p) { kai_ffi_arg_done(d, p); }
+KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym) { return kai_ffi_ret(d, raw, sym); }
+void     *kaix_ffi_out(const char *d) { return kai_ffi_out(d); }
+KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym) { return kai_ffi_out_load(d, cell, sym); }
+void      kaix_ffi_out_done(void *cell) { kai_ffi_out_done(cell); }
+KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs) { return kai_ffi_results(n, xs); }
+
 /* ---------- m13: bit operations (compiler intrinsics) ----------
    The C-direct oracle (emit_c.kai) lowers each `bit_*` call INLINE to
    the matching C operator. The native backend routes a core callee
@@ -1639,6 +1648,7 @@ KaiValue *kaix_core_force(KaiValue *s)                                { return k
 KaiValue *kaix_core_filter_cell(KaiValue *s, KaiValue *p)             { return kai_seq_filter(s, p); }
 KaiValue *kaix_core_once(KaiValue *init)                              { return kai_seq_once(init); }
 KaiValue *kaix_core_retain_userdata(KaiValue *v)                      { return kai_ffi_retain(v); }
+KaiValue *kaix_core_copy_bytes(KaiValue *b, KaiValue *n)             { return kai_ffi_copy_bytes(b, n); }
 KaiValue *kaix_core_take_userdata(KaiValue *u)                        { return kai_ffi_take(u); }
 KaiValue *kaix_core_release_userdata(KaiValue *u)                     { return kai_ffi_release(u); }
 /* `unit_name(x)` is a COMPILE-TIME intrinsic in the C-direct backend

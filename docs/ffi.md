@@ -142,14 +142,10 @@ Three things are happening:
    symbol. The compiler emits a forward declaration over the C ABI
    types the boundary uses (`extern <ret> name(<params>);`) on both
    backends, and the linker resolves `name` at link time. The
-   declaration IS the binding contract: when you bind a symbol a
-   system header already declares (libc), the kaikai-side type must
-   map to the C type the header uses, or `cc` rejects the
-   redeclaration. So `abs` binds as `abs(n: I32) : I32` (libc's
-   `int`), not `: Int` (`int64_t`). A symbol whose C type has no
-   exact kaikai mapping — `size_t`, a struct return — must be wrapped
-   in a small `.c` whose signature uses a width kaikai can express
-   (see *The C shim pattern*).
+   declaration IS the binding contract: the symbol is bound by name
+   without reading any C header, so the types written must be the C
+   ones. `abs` binds as `abs(n: I32) : I32` (libc's `int`), not
+   `: Int` (`int64_t`), and `strlen` returns `USize`.
 2. `extern "C"("symbol") pub fn name(args) : t / Ffi` overrides
    the C symbol when the kaikai-side identifier doesn't match
    (e.g. binding `puts` as `c_puts`, or avoiding a kaikai
@@ -224,7 +220,14 @@ the C sources on `CFLAGS` (`kai info ffi`).
 | Struct / record by value | **Shipped (v2, #417)** | both backends (native: AArch64 and x86-64 SysV) |
 | Return-by-value of structs | **Shipped (v2, #417)** | both backends (native: AArch64 and x86-64 SysV) |
 | Opaque pointers / handles | **Shipped (v2, #417)** | both backends; no-Drop ownership |
-| Out-parameters / pointer-to-T arguments | Not supported | model via opaque handle + accessor |
+| `size_t` / `ptrdiff_t` (`USize`, `ISize`) | **Shipped** | both backends |
+| Nullable pointers (`Option[String]`, `Option[H]`, `Option[CPtr[S]]`) | **Shipped** | both backends |
+| Out-parameters (`out name: T`) | **Shipped** | both backends; imports only |
+| Struct pointers (`CPtr[S]`), pointer fields | **Shipped** | both backends; copied, never aliased |
+| Inline byte arrays (`[U8; N]`, `[I8; N]`) | **Shipped** | extern struct fields |
+| Borrowed buffers (`ffi.CBuffer`, `ffi.copy_bytes`) | **Shipped** | both backends |
+| Buffers C reads or writes in kaikai memory, in/out pointers | Not supported | model via opaque handle |
+| Destructors run by the runtime | Not supported | call the library's close |
 | C unions | Not planned | — |
 | Variadic C functions (`printf` family) | Not planned | — |
 | Callbacks from C back into kaikai | **Shipped** | export a top-level function with `extern "C" fn … { }` and hand C its symbol; no closures |
@@ -311,6 +314,21 @@ The shim approach works but has real costs:
 - **The shim is a C source the build must compile.** A package
   declares it in the `[native]` table of `kai.toml`; outside a
   package it rides `CFLAGS`.
+
+## Values crossing through memory
+
+No kaikai value points into C memory, an opaque handle aside. A pointer
+form is described once by the compiler and marshalled by the runtime
+(`stage2/runtime/ffi_marshal.h`), shared by both backends: an argument
+pointer targets a copy that lives for the call, and everything C hands
+back is copied before the arguments are released.
+
+The compiler checks the types, where each form may appear and that the
+return type agrees with the `out` parameters. The runtime traps on a
+`NULL` outside an `Option` and on a fixed array of the wrong length. The
+agreement between a declaration and the C ABI is trusted, struct layout
+included: a shorter `out` struct than the C one lets C write past its
+slot. The surface is in `kai info ffi`.
 
 ## What FFI v2 adds (#417)
 
