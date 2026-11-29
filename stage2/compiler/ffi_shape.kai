@@ -1,0 +1,219 @@
+#[doc("""
+compiler.ffi_shape — which written types cross the boundary through memory,
+and the descriptor `runtime/ffi_marshal.h` reads each one with.
+
+The front end asks whether a type has a descriptor in the position it is
+written in; the lowering asks for the descriptor itself. Both get the same
+answer from here.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_types
+import compiler.emit_shared_proto
+import compiler.extern_type_reg
+import compiler.scalar_ty
+import compiler.symtab
+import compiler.type_home
+import compiler.util
+import compiler.written
+
+#[doc("What a boundary type is read with: the foreign types, the symbol table, and the view of the writing module, absent once every reference is settled.")]
+pub(pkg) type FfiNames = FfiNames([ExternTypeReg], SymTab, Option[TyHomeView])
+
+fn declared_sym(n: FfiNames, r: DeclRef) : Option[SymId] = match r {
+  DrSym(s) -> Some(s)
+  DrWritten(_, _) -> match n {
+    FfiNames(_, _, Some(v)) -> tsh_declared_sym(v, r)
+    FfiNames(_, _, None) -> None
+  }
+}
+
+#[doc("The foreign type a reference names, if it names one.")]
+pub(pkg) fn ffi_foreign(n: FfiNames, r: DeclRef) : Option[ExternTypeReg] = match n {
+  FfiNames(reg, _, _) -> and_then(declared_sym(n, r), s => extern_type_of(reg, s))
+}
+
+fn names_option(n: FfiNames, r: DeclRef) : Bool = match declared_sym(n, r) {
+  Some(s) -> sym_same(s, core_ty_sym(CtOption))
+  None -> false
+}
+
+fn names_cptr(n: FfiNames, r: DeclRef) : Bool =
+  is_cptr_name(ref_spelled(r)) and is_none(declared_sym(n, r))
+
+#[doc("The descriptor of a value passed or returned as a nullable or struct pointer (`Option[...]`, `CPtr[S]`); None for every other type.")]
+pub(pkg) fn ffi_pointer_desc(n: FfiNames, t: TypeExpr) : Option[String] = pointer_desc(n, t, [])
+
+fn pointer_desc(n: FfiNames, t: TypeExpr, seen: [SymId]) : Option[String] = match t.tkind {
+  TyName(r, [a]) ->
+    if names_option(n, r) {
+      nullable_desc(n, a, seen)
+    } else if names_cptr(n, r) {
+      cptr_desc(n, a, seen)
+    } else {
+      None
+    }
+  _ -> None
+}
+
+fn nullable_desc(n: FfiNames, t: TypeExpr, seen: [SymId]) : Option[String] = match t.tkind {
+  TyName(r, args) -> match ffi_foreign(n, r) {
+    Some(ExtOpaque(_)) -> Some("?p")
+    Some(ExtStruct(_, _)) -> None
+    None -> match args {
+      [] -> if is_string_ty(n, t) { Some("?t") } else { None }
+      [a] -> if names_cptr(n, r) { prefixed("?", cptr_desc(n, a, seen)) } else { None }
+      _ -> None
+    }
+  }
+  _ -> None
+}
+
+fn cptr_desc(n: FfiNames, t: TypeExpr, seen: [SymId]) : Option[String] = match t.tkind {
+  TyName(r, []) -> match ffi_foreign(n, r) {
+    Some(ExtStruct(s, fields)) -> prefixed("*", struct_desc(n, s, fields, seen))
+    _ -> None
+  }
+  _ -> None
+}
+
+fn prefixed(p: String, d: Option[String]) : Option[String] = map(d, x => p ++ x)
+
+fn is_string_ty(n: FfiNames, t: TypeExpr) : Bool = match n {
+  FfiNames(_, tab, _) -> match ffi_kind_of_ty(t, tab) {
+    FfiRetString -> true
+    _ -> false
+  }
+}
+
+#[doc("The descriptor of a struct field, or None when the type has no C layout there. `seen` holds the structs already being described.")]
+pub(pkg) fn ffi_field_desc(n: FfiNames, t: TypeExpr, seen: [SymId]) : Option[String] =
+  match t.tkind {
+    TyName(r, []) -> match ffi_foreign(n, r) {
+      Some(ExtStruct(s, fields)) -> struct_desc(n, s, fields, seen)
+      Some(ExtOpaque(_)) -> None
+      None -> if is_string_ty(n, t) { Some("t") } else { width_desc(r) }
+    }
+    TyName(r, [a]) ->
+      if is_array_type_name(ref_spelled(r)) {
+        array_desc(array_type_len(ref_spelled(r)), a)
+      } else {
+        pointer_desc(n, t, seen)
+      }
+    _ -> None
+  }
+
+fn width_desc(r: DeclRef) : Option[String] =
+  map(ffi_fixed_of_name(ref_spelled(r)), fixed_code)
+
+fn fixed_code(fx: FfiFixed) : String = match fx {
+  FxI8 -> "b"
+  FxU8 -> "B"
+  FxI16 -> "h"
+  FxU16 -> "H"
+  FxI32 -> "w"
+  FxU32 -> "W"
+  FxI64 -> "q"
+  FxU64 -> "Q"
+  FxF32 -> "f"
+  FxUSize -> "z"
+  FxISize -> "Z"
+}
+
+fn array_desc(len: String, elem: TypeExpr) : Option[String] = match elem.tkind {
+  TyName(r, []) -> {
+    let e = ref_spelled(r)
+    let n = unwrap_or(string_to_int(len), 0)
+    if (e == "U8" or e == "I8") and n > 0 {
+      Some(concat_all(["a", int_to_string(n), ";"]))
+    } else {
+      None
+    }
+  }
+  _ -> None
+}
+
+#[doc("The descriptor of the extern struct `s`; None when a field has no C layout or the struct contains itself.")]
+pub(pkg) fn ffi_struct_desc(n: FfiNames, s: SymId, fields: [FieldDecl]) : Option[String] =
+  struct_desc(n, s, fields, [])
+
+fn struct_desc(n: FfiNames, s: SymId, fields: [FieldDecl], seen: [SymId]) : Option[String] =
+  if any(seen, x => sym_same(x, s)) {
+    None
+  } else {
+    prefixed("{", field_descs(n, fields, [s, ...seen], []))
+  }
+
+fn field_descs(
+  n: FfiNames,
+  fields: [FieldDecl],
+  seen: [SymId],
+  acc: [String]
+) : Option[String] = match fields {
+  [] -> Some(concat_all(list_reverse(["}", ...acc])))
+  [FD(_, name, t, _, _, _), ...rest] -> match ffi_field_desc(n, t, seen) {
+    Some(d) -> field_descs(n, rest, seen, [concat_all([name, ":", d, ";"]), ...acc])
+    None -> None
+  }
+}
+
+#[doc("The descriptor of the C slot behind an `out` parameter of type `t`.")]
+pub(pkg) fn ffi_out_desc(n: FfiNames, t: TypeExpr) : Option[String] = match t.tkind {
+  TyName(r, []) -> match ffi_foreign(n, r) {
+    Some(ExtStruct(s, fields)) -> struct_desc(n, s, fields, [])
+    Some(ExtOpaque(_)) -> Some("p")
+    None -> scalar_desc(n, t)
+  }
+  TyName(r, _) -> match ffi_foreign(n, r) {
+    Some(ExtOpaque(_)) -> Some("p")
+    _ -> pointer_desc(n, t, [])
+  }
+  _ -> None
+}
+
+fn scalar_desc(n: FfiNames, t: TypeExpr) : Option[String] = match n {
+  FfiNames(_, tab, _) -> match ffi_kind_of_ty(t, tab) {
+    FfiRetInt -> Some("n")
+    FfiRetReal -> Some("r")
+    FfiRetBool -> Some("o")
+    FfiRetChar -> Some("c")
+    FfiRetString -> Some("t")
+    FfiRetFixed(fx) -> Some(fixed_code(fx))
+    FfiRetFixedVal(TyInt32) -> Some("j")
+    FfiRetFixedVal(TyUInt32) -> Some("J")
+    FfiRetFixedVal(TyUInt64) -> Some("K")
+    _ -> None
+  }
+}
+
+#[doc("Whether a struct may cross by value: only fixed widths and such structs, no pointer or array.")]
+pub(pkg) fn ffi_by_value_ok(n: FfiNames, fields: [FieldDecl], seen: [SymId]) : Bool = all(
+  fields,
+  f => match f {
+    FD(_, _, t, _, _, _) -> match t.tkind {
+      TyName(r, []) -> match ffi_foreign(n, r) {
+        Some(ExtStruct(s, inner)) ->
+          (not any(seen, x => sym_same(x, s))) and ffi_by_value_ok(n, inner, [s, ...seen])
+        Some(ExtOpaque(_)) -> false
+        None -> is_some(width_desc(r))
+      }
+      _ -> false
+    }
+  }
+)
+
+#[doc("The values an `extern \"C\" fn` with `out` parameters returns, in order: the components of a core tuple, or the type itself.")]
+pub(pkg) fn ffi_return_components(n: FfiNames, t: TypeExpr) : [TypeExpr] = match t.tkind {
+  TyName(r, targs) -> if names_tuple(n, r) { targs } else { [t] }
+  _ -> [t]
+}
+
+fn names_tuple(n: FfiNames, r: DeclRef) : Bool = match declared_sym(n, r) {
+  Some(s) -> any(
+    [RhPair, RhTriple, RhQuad],
+    h => sym_same(s, rt_head_decl_sym(h))
+  )
+  None -> false
+}

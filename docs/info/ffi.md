@@ -25,27 +25,29 @@ Scalars cross directly:
 | `Real`      | `double`     |
 | `Bool`      | `int`        |
 | `Char`      | `int32_t` (Unicode codepoint) |
-| `String`    | `const char *` (copied in on return via `kai_str`) |
+| `String`    | `const char *` (copied on return; a `NULL` return traps) |
 | `Unit`      | `void` (return only) |
 
 `Int32`, `UInt32` and `UInt64` also cross at their exact C width. Any other
 type in an `extern "C" fn` signature, parameter or return, is rejected at
-check time unless it names a declared `extern "C" type` or `opaque`.
+check time unless it names a declared `extern "C" type` or `opaque`, or is one
+of the pointer forms below.
 
-The compiler emits a forward declaration over these C types
-(`extern <ret> sym(<params>);`) on both backends, so the call links
-without an implicit declaration. The declaration IS the binding
-contract: a symbol a system header already declares (libc) must be
-bound with the C-exact type — `abs(n: I32) : I32` (libc's `int`),
-not `: Int` — or `cc` rejects the redeclaration. A symbol whose C
-type has no kaikai mapping (`size_t`, a struct return) is wrapped in
-a small `.c`.
+The declaration IS the binding contract: the compiler declares each symbol
+over the C types written and binds it by name, on both backends, without
+reading any C header. A type narrower or wider than the C one is not detected,
+so bind the C-exact width — `abs(n: I32) : I32` for libc's `int`.
+
+No kaikai value points into C memory, an opaque handle aside: a `String`, a
+struct or a byte array C hands over is copied during the call, before the
+arguments are released, so a result pointing into an argument is safe.
+The library keeps ownership of what it returned.
 
 ## Fixed-width boundary types
 
-`U8 U16 U32 U64 I8 I16 I32 I64 F32` annotate the EXACT C width at the
-boundary — `uint8_t`, `int32_t`, `float`, … They are boundary
-annotations ONLY: a value flowing through one is a plain `Int` (or
+`U8 U16 U32 U64 I8 I16 I32 I64 F32 USize ISize` annotate the EXACT C width at
+the boundary — `uint8_t`, `int32_t`, `float`, `size_t`, `ptrdiff_t`, … They are
+boundary annotations ONLY: a value flowing through one is a plain `Int` (or
 `Real` for `F32`) on the kaikai side, so it unifies with integer/real
 literals and feeds arithmetic. The shim C-casts at the call (no
 range-check — exactly C's own truncation). There is no `U8 + U8` in
@@ -53,16 +55,97 @@ kaikai-land; the wider numeric-primitive question is separate.
 
 ```kaikai-fragment
 extern "C"("SetVolume") fn set_volume(level: U8) : Unit / Ffi
+extern "C" fn strlen(s: String) : USize / Ffi
 ```
+
+`USize` and `ISize` are not available to `extern "js"`. A type the program
+declares under one of these names, or `CPtr`, wins over the annotation.
+
+## Nullable pointers
+
+`Option` of a pointer type maps `NULL` to `None`: `Option[String]`,
+`Option[H]` for an opaque `H`, and `Option[CPtr[S]]` for a struct `S`. It is
+accepted in parameters, returns, `out` parameters and struct fields.
+
+```kaikai-fragment
+extern "C" opaque Repo
+extern "C" fn getenv(name: String) : Option[String] / Ffi
+extern "C" fn repo_parent(r: Option[Repo]) : Option[Repo] / Ffi
+```
+
+A `NULL` where the declared type is a `String` or a `CPtr[S]` traps, naming
+the C symbol. A plain opaque return is not checked: `NULL` travels in the
+handle, so declare `Option[H]` where the library can return it. A scalar has no
+`NULL`, and `Option[Int]` is rejected.
+
+## Out-parameters
+
+`out name: T` in an imported function is a pointer C writes through. The
+caller does not pass it; its value comes back in the return type, which lists
+the C return, if there is one, followed by every `out` value in parameter order.
+One value is written as itself, two to four as a tuple.
+
+```kaikai-fragment
+extern "C" opaque Repo
+
+# int git_repository_open(git_repository **out, const char *path);
+extern "C" fn git_repository_open(out repo: Option[Repo], path: String) : (I32, Option[Repo]) / Ffi
+
+# void version(int *major, int *minor);
+extern "C" fn version(out major: I32, out minor: I32) : (I32, I32) / Ffi
+```
+
+- `T` is a scalar, an opaque, an `extern "C" type` struct, `String`, `CPtr[S]`,
+  or `Option` of `String`, an opaque or `CPtr[S]`.
+- Every slot is zeroed before the call. A slot C leaves `NULL` reads as `None`
+  under an `Option` and traps otherwise; an untouched scalar or struct reads as
+  zeros. Libraries that fill the slot only on success want `Option`.
+- A `String` or `CPtr[S]` slot is for a pointer C sets (`char **`); a struct
+  slot is storage C fills (`S *`).
+- An export cannot declare `out` parameters. `out` is a marker only when a name
+  follows it; `fn f(out: Int)` declares a parameter called `out`.
+
+## Struct pointers
+
+`CPtr[S]`, `S` an `extern "C" type`, is `S *` in C and plain `S` in kaikai. As
+a parameter, the call gets a pointer to a C copy of the record that lives for
+that call only. As a return, an `out` value or a field, the pointee is copied
+into a new record, following nested pointers.
+
+```kaikai-fragment
+extern "C" type Signature = { name: String, email: Option[String], time: I64 }
+extern "C" fn commit_author(id: Int) : CPtr[Signature] / Ffi
+extern "C" fn signature_check(s: CPtr[Signature]) : Int / Ffi
+```
+
+Writes C makes through a parameter pointer are discarded: take the result
+through `out`. C must not keep a parameter pointer after the call returns.
 
 ## Struct-by-value
 
-`extern "C" type Name = { field: <fixed-width>, ... }` maps a kaikai
-record to a C struct passed BY VALUE, both ways (including
-return-by-value). Each field MUST carry an exact C width (a fixed-width
-type, or a nested `extern "C" type`) — `Int`/`Real`/`String` are
-rejected as struct fields, because an `int64_t`/`double`/pointer field
-breaks the small-struct layout the C compiler lays out.
+`extern "C" type Name = { field: <C type>, ... }` maps a kaikai record to a C
+struct. A field is one of:
+
+| field | C member | kaikai value |
+|---|---|---|
+| fixed width, `USize`, `ISize` | the same width | `Int` (`Real` for `F32`) |
+| another `extern "C" type` | the nested struct | that record |
+| `String`, `Option[String]` | `const char *` | `String`, `Option[String]` |
+| `Option[H]`, `H` opaque | `void *` | `Option[H]` |
+| `CPtr[S]`, `Option[CPtr[S]]` | `S *` | `S`, `Option[S]` |
+| `[U8; N]`, `[I8; N]` | `uint8_t[N]` | `Vec[Byte]` of length `N` |
+
+`Int` and `Real` are rejected: they name no C width. A struct cannot contain
+itself, through a pointer or otherwise. A `[T; N]` field given a `Vec` of
+another length traps.
+
+A struct whose fields are fixed widths and such structs crosses BY VALUE, both
+ways (including return-by-value). One holding a pointer or an array crosses
+only through `CPtr[S]` or `out`.
+
+The layout is trusted: fields in C order, natural alignment, no packing. Declare
+every member of a struct C writes into — `out s: S` gives C a slot the size of
+the DECLARED struct, so a shorter declaration lets C write past it.
 
 ```kaikai-fragment
 extern "C" pub type Color = { r: U8, g: U8, b: U8, a: U8 }
@@ -169,6 +252,23 @@ A `char *` a C function returns while borrowing from a live handle
 (same as a returned `String`), so it never dangles when the handle is
 later destroyed.
 
+## Borrowed buffers
+
+A result carrying a pointer and a length comes back as `ffi.CBuffer`, an opaque
+handle, and `ffi.copy_bytes` copies it into a `Vec[Byte]`:
+
+```kaikai-fragment
+import ffi
+
+extern "C" fn blob_content(id: Int) : CBuffer / Ffi
+extern "C" fn blob_size(id: Int) : USize / Ffi
+
+fn content(id: Int) : Vec[Byte] / Ffi = copy_bytes(blob_content(id), blob_size(id))
+```
+
+The length is trusted. A negative one, or a `NULL` buffer with a positive one,
+traps.
+
 ## Exporting kaikai functions to C
 
 `extern "C" fn` WITH a body exports a top-level kaikai function under the
@@ -191,11 +291,10 @@ Rules, all checked at compile time:
   with no `handle` on the stack, so `State`, a user effect or an
   open row is an error at the declaration naming the effect. `Ffi` is
   not required: the body is kaikai code, and it may list `Ffi` when it calls `take_userdata`.
-- Boundary types are the import ones minus two: a `String` is accepted
-  as a PARAMETER only (copied in from the C string, which the caller keeps),
-  and a struct by value is not supported. Scalars, fixed-width types and
-  `extern "C" opaque` handles cross as they do for imports; a
-  function-typed parameter is still rejected.
+- Scalars, fixed-width types and `extern "C" opaque` handles cross as they do
+  for imports. A `String` is accepted as a PARAMETER only (copied in from the C
+  string, which the caller keeps; `NULL` traps). Structs, `Option`, `CPtr`,
+  `out` and function-typed parameters are rejected.
 
 **Where the call runs.** The adapter picks per call:
 
@@ -347,8 +446,8 @@ These are out of scope and rejected at compile time:
 - A function-typed extern parameter: a kaikai closure is a heap box with
   captures, not a bare C function pointer. Export a top-level function
   instead and hand C its symbol.
-- A struct field that is not a fixed-width type or a nested
-  `extern "C" type`.
+- A struct field outside the table above, and a recursive struct.
+- Destructors run by the runtime: close a handle with the library's own call.
 
 ## See also
 
