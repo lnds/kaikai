@@ -31,6 +31,8 @@
 #   # fixture: target=<name>  compile for that target (`--target=<name>`)
 #   # fixture: threads=<n>    run with KAI_THREADS=<n> (output that depends on one scheduler thread)
 #
+# `KAI_TIME_SCALE=<n>` in `<name>.env` builds and runs the fixture under that factor.
+#
 # A positive fixture may carry `<name>.warn.expected` (C) or `<name>.warn-native.expected` (native):
 # every line of it must appear in the compiler's stderr, so a warning is pinned like an output.
 #
@@ -108,6 +110,7 @@ run_one() {
   tflag=$(sed -n 's/^# fixture: target=\(.*\)$/--target=\1/p' "$f")
   threads=$(sed -n 's/^# fixture: threads=\(.*\)$/\1/p' "$f")
   [ -z "$threads" ] || export KAI_THREADS="$threads"
+  if scale=$(sh "$ROOT/tools/fixture-meta.sh" KAI_TIME_SCALE "$f"); then export KAI_TIME_SCALE="$scale"; fi
   manifest "$dir" backends | tr ' ' '\n' | grep -qx "$BACKEND" \
     || { echo "fixture-dir: $dir/FIXTURES: does not declare 'backends: $BACKEND'" >&2; exit 2; }
   case $(manifest "$dir" diagnostics) in

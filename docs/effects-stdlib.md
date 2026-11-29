@@ -763,6 +763,33 @@ Runtime-installed around `main` when `Clock` is in the row.
 
 The handler never short-circuits; clock ops always resume.
 
+### Time scale
+
+`KAI_TIME_SCALE=<n>`, read when the process starts, makes the program's
+time run `n` times faster than real time (`n` a decimal in
+`[0.001, 10000]`; another value is reported on stderr and ignored):
+
+- the default `monotonic_now` advances `n` times faster from the
+  process start;
+- `sleep_ns`, `Actor.receive_timeout`, `NetTcp.recv_timeout` /
+  `recv_bytes_timeout` and `NetUnix.recv_timeout` wait their budget
+  divided by `n`;
+- `wall_now`, the runtime's internal pauses and waits made by C code
+  reached through `Ffi` are not scaled.
+
+It speeds time up without simulating it, so event order still depends on
+real execution.
+
+### User handlers
+
+A `Clock` handler replaces the ops performed under it in the fiber that
+installs it. A spawned fiber uses the default handler
+(`docs/structured-concurrency.md` §*The spawn boundary*), and runtime
+deadlines are armed on the runtime's clock without performing any
+`Clock` op. To change the pace of a whole program, set
+`KAI_TIME_SCALE`; to give a child a handler, install it inside the
+spawned body.
+
 ### Error model
 
 `clock_gettime` is infallible on supported platforms (Linux,

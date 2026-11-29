@@ -132,7 +132,9 @@ mailbox.
 The handler does not reach into `spawn_actor`: the spawned fiber gets
 its own real mailbox, and the compiler does not warn. Run the actor's
 body function (`gather` above) directly under the scripted handler
-instead of spawning it.
+instead of spawning it. To test the spawned actors themselves without
+waiting their deadlines out, run the test binary under
+`KAI_TIME_SCALE` (`kai info fibers`).
 
 ## Parallelism
 

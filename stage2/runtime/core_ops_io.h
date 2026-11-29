@@ -669,8 +669,8 @@ KAI_SCHED_FN KaiValue *kai_core_mailbox_recv_timeout(KaiValue *pid, KaiValue *ti
     }
     int64_t ns = kai_intf(timeout_nanos);
     kai_decref(timeout_nanos);
-    KaiValue *msg = kai_mailbox_pop_timeout(pid->as.mb,
-                                            ns < 0 ? 0 : (uint64_t) ns);
+    KaiValue *msg = kai_mailbox_pop_timeout(
+        pid->as.mb, kai_time_real_wait_ns(ns < 0 ? 0 : (uint64_t) ns));
     kai_decref(pid);
     if (msg) {
         return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = msg}});

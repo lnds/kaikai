@@ -63,6 +63,7 @@
 #include "runtime/record_layout.h"
 #include "runtime/rc_trace.h"
 #include "runtime/heap.h"
+#include "runtime/time_scale.h"
 #include "runtime/alloc.h"
 #include "runtime/mn_infra.h"
 #include "runtime/ctors.h"
