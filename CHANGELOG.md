@@ -84,6 +84,24 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.202.0 (2026-11-29)
+
+### BREAKING CHANGE
+
+- a NULL `char *` returned by C as `String`, or passed by C to an exported `String` parameter, now traps instead of reading as "". To migrate an import, declare the return type `Option[String]` and handle `None` (`unwrap_or(f(), "")` keeps the old reading). An exported function takes no `Option`, so its C caller must pass "" instead of NULL.
+
+### Added
+
+- **ffi**: pass values through memory across extern "C" (#3602)
+- **runtime**: scale program time with KAI_TIME_SCALE (#3599)
+
+### Fixed
+
+- **fmt**: format a broken ?? default in one pass (#3604)
+- **fmt**: keep a comment above the sequence item it documents (#3605)
+- **mono**: specialise functions that forward an effect instance
+- **typer**: name rigid type variables in diagnostics
+
 ## v0.201.5 (2026-11-27)
 
 ### Fixed
