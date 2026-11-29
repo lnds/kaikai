@@ -108,7 +108,9 @@ expression, so the parser would end the statement). Operands are
 parenthesised only where the precedence ladder requires it: `a * b +
 c` prints without parentheses, `(a + b) * c` keeps them, and the two
 associativity exceptions (`++` and `^` are right-associative,
-comparisons do not chain) are honoured.
+comparisons do not chain) are honoured. `??` is not a break point:
+its operands are joined, unless a comment written between them keeps
+`??` on a continuation line below it.
 
 ```kaikai-fragment
 fn pipeline(xs: [Int]) : [Int] =
