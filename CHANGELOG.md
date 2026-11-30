@@ -84,6 +84,13 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.205.0 (2026-11-30)
+
+### Added
+
+- **stdlib**: add Array[Byte] send and receive ops to NetUnix (#3617)
+- **stdlib**: sha256 and sha512 over String and Array[Byte] (#3616)
+
 ## v0.204.0 (2026-11-30)
 
 ### BREAKING CHANGE
