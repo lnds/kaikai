@@ -84,6 +84,19 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.204.0 (2026-11-30)
+
+### BREAKING CHANGE
+
+- a name reached only because another module shared a
+plain import's last segment is no longer in scope bare, and a pick binds
+to the module its path names, which may differ from the one that
+answered before.
+
+### Fixed
+
+- **typer**: bind a selective import to the module its path names (#3612)
+
 ## v0.203.0 (2026-11-30)
 
 ### BREAKING CHANGE
