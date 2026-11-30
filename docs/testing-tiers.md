@@ -542,6 +542,27 @@ stops failing while still listed fails the run as a stale exception —
 that is what forces the list to empty instead of rot. **The lists must
 reach zero**, exactly like the skip-list in `tests/fmt_selfhost.sh`.
 
+## Tier 1 on `main` — every 4 hours
+
+A PR need not be up to date with `main` to merge, so a run on `main` is the
+only check of merged PRs combined. It runs on a timer, not per merge:
+
+| Event | `tier1.yml` and `tier1-native.yml` run |
+|---|---|
+| `pull_request`, `merge_group` | the PR gate |
+| push to `main` | only the builds whose caches PRs restore from `main`; the required-check jobs are skipped |
+| schedule (every 4 hours) | the whole suite, or nothing when `main` differs only in docs from the last green scheduled or dispatched run |
+| `workflow_dispatch` | the whole suite |
+
+`tools/ci-run-scope.sh` takes that decision in each workflow's `changes`
+job. A scheduled run that fails or times out opens or updates a
+`daily-failure` issue (`main-full-notify.yml`). A commit on `main` is
+therefore untested as a combination until the next scheduled run; dispatch
+both workflows to check one at once, such as before a release.
+
+The c-modular self-host cache PRs restore from `main` is saved by the full
+runs, not by pushes.
+
 ## Tier 2 — `make daily` (end of day / cron)
 
 Runs once a day on `main` HEAD, not on each PR. Its shards run with
@@ -618,6 +639,7 @@ stays balanced.
 |---|---|---|---|
 | 0 | Before a commit, locally; on every PR in CI | The committing agent / human | Local feedback; red in CI blocks the merge |
 | 1 | Every PR, in CI | The lane that owns the PR | Merge blocked |
+| 1 on `main` | Every 4 hours when `main` moved, in CI | The maintainer | Issue opened |
 | 2 | Daily cron on `main` | The maintainer | Diagnostic opens a lane next AM |
 | (Pre-release) | Before tag bump to a *.0 | Release captain | Release blocked |
 
