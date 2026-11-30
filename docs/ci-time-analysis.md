@@ -170,10 +170,11 @@ per-phase numbers describe the layout of their time.
 >
 > Fixed: the cache fixtures are their own job, `native-cache-fixtures`, on
 > the one-hop artifact (they pass on it); `test-symid-pipeline` runs in
-> `tier0 (b)`; `test-perceus-asan` runs in `tier1-asan (b)`; the three kai
+> `tier0 (b)` and the demos baseline in `(a)`; `test-perceus-asan` runs in `tier1-asan (b)`; the three kai
 > CLI scripts that rebuild a program many times (`test-kai-cli-rebuilds`,
-> ~5 min) run on shard 2; and the cost table was refreshed from five runs,
-> after which the planner puts every slice at ~600 s on a compiler PR.
+> ~5 min) run on shard 2; and the cost table was refreshed from six runs,
+> after which the planner puts every shard at ~610 s on a compiler PR. The
+> release build compiles its scratch hop one translation unit per module.
 >
 > The path-gated wasm, WASI and web jobs keep starting right after the build.
 > Delaying them was measured and rejected: they are not required, auto-merge
@@ -182,6 +183,28 @@ per-phase numbers describe the layout of their time.
 > the required checks, but level with them or later in two runs. A start late
 > enough to clear the required fan-out would let PRs merge without their
 > result.
+>
+> Minutes before (median) and after (one compiler-change run that fired every
+> path gate; runner speed alone moves a job ~1.5x). That run had `tier0` split
+> as `(b)` = symid + demos, and the cost table of five runs.
+>
+> | | before | after |
+> |---|---|---|
+> | `tier1` finished at | 26.8 | 22.4 |
+> | `tier1-native` finished at | 29.7 | 22.9 |
+> | `tier1-mn-corpus` finished at | 21.8 | 26.7 |
+> | last required check finished at | 30.7 | 26.7 |
+> | `native-selfhost-gate` | 17.1 | 11.1 |
+> | `native-cache-fixtures` | - | 7.4 |
+> | `tier0` (a) / (b) | 13.5 / 4.3 | 5.4 / 12.3 |
+> | `tier1-asan` (a) / (b) | 14.2 / 11.2 | 11.0 / 12.2 |
+> | `tier1-shard-9` / `tier1-shard-2` | 15.0 / 8.4 | 15.8 / 13.6 |
+> | release `tarball` (aarch64, median of 19) | 37.3 | 35.5 |
+>
+> `tier1-mn-corpus` ended last because its longest shard (15.7 min of work)
+> waited 6.8 min for a runner. In the tarball, `cc` on the scratch hop fell
+> from 285 s to 99 s, and the emit and final `cc` that follow went from 684 s
+> to 727 s (one run against one run).
 
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
@@ -231,7 +254,7 @@ parallelism.
 - **`tier0`** (`make kaic2-gates`, `KAIC2_GATES`) — the gates that need the
   built kaic2: the compiled half of the symid names gate, builtin tables,
   kaic1 rejections, then the slow cache/demos gates. CI runs them as
-  two matrix groups (`kaic2-gates-rest`, and `-demos` with `-symid`); the
+  two matrix groups (`kaic2-gates-rest` with `-demos`, and `-symid`); the
   group that measures the compiler itself (`kaic2-gates-subject`) rides
   `tier1-shard-1`.
   The fmt-corpus classification has no gate of its own: the fmt-property
