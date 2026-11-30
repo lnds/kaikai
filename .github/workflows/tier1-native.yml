@@ -28,22 +28,25 @@ on:
   merge_group:
   push:
     branches: [main]
-    # Doc-only pushes and `cz bump` release commits change nothing this
-    # gate tests (no status is required on main pushes); the PR side uses
-    # the `changes` job instead because the required check must always
-    # report a status.
+    # A push only builds what feeds main's caches. Doc-only pushes and `cz
+    # bump` release commits change nothing built (no status is required on
+    # main pushes); the PR side uses the `changes` job instead because the
+    # required check must always report a status.
     paths-ignore:
       - 'docs/**'
       - '*.md'
       - 'LICENSE'
       - 'VERSION'
       - '.cz.toml'
+  # The whole suite on main: `changes` skips it when main has nothing new.
+  schedule:
+    - cron: '47 */4 * * *'
+  workflow_dispatch:
 
-# Cancel a superseded PR run; never cancel a main run — on main
-# `github.ref` is constant, so superseding would kill the previous
-# commit's verification, its only record of being tested (see tier1.yml).
+# Cancel a superseded PR run; never cancel a main run, and keep full runs
+# of main in a group of their own (see tier1.yml).
 concurrency:
-  group: tier1-native-${{ github.ref }}
+  group: tier1-native-${{ github.ref }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '-full' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -61,7 +64,11 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      scope: ${{ steps.scope.outputs.scope }}
       doc-only: ${{ steps.doc-only.outputs.skip }}
       nscol: ${{ steps.nscol.outputs.run }}
       rcdet: ${{ steps.rcdet.outputs.run }}
@@ -71,6 +78,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # `full`, `caches` (a push to main) or `none` (see the script).
+      - name: What does this event run?
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scope="$(tools/ci-run-scope.sh tier1-native.yml)"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "scope: $scope"
       - name: Detect doc-only diff
         id: doc-only
         run: |
@@ -171,7 +187,7 @@ jobs:
   # libLLVM kaic2 is ABI-compatible across them.
   build-native:
     needs: changes
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     # A release boot compiles the whole compiler twice; keep equal to
     # tier1-mn-corpus's scheduled build-native.
@@ -279,7 +295,7 @@ jobs:
     needs: changes
     env:
       KAIC_BOOT_HOPS: 2
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     # A release boot compiles the whole compiler twice; keep equal to
     # tier1-mn-corpus's scheduled build-native.
@@ -393,7 +409,7 @@ jobs:
   # backend before self-compiling.
   native-selfhost-gate:
     needs: [changes, bootstrap-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
       KAIC_BOOT_HOPS: 2
@@ -437,7 +453,7 @@ jobs:
   # (BACKEND_PARITY_SHARD=I/3): disjoint parts whose union is the corpus.
   native-parity:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -477,7 +493,7 @@ jobs:
   # fixtures ride the self-host gate.
   native-shard-1:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
       KAI_NATIVE_OPT: "0"
@@ -514,7 +530,7 @@ jobs:
   # native-rc-leak-gate.
   native-shard-1b:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
       KAI_NATIVE_OPT: "0"
@@ -559,7 +575,7 @@ jobs:
   # native-gates-2 rows of stage2/test-registry.txt) and the ASAN fixtures.
   native-shard-2:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
       KAI_NATIVE_OPT: "0"
@@ -625,7 +641,7 @@ jobs:
   # called workflow's jobs report under a `caller / job` name.
   mn-corpus:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     uses: ./.github/workflows/tier1-mn-corpus.yml
     with:
       artifact: kaic2-native
@@ -634,7 +650,7 @@ jobs:
   # doc-only PR reports SUCCESS without running them.
   tier1-mn-corpus:
     needs: [changes, mn-corpus]
-    if: always()
+    if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -657,7 +673,7 @@ jobs:
   # from the ratchet dirs): the ledger alone leaves most of a runner idle.
   native-rc-leak-gate:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -701,7 +717,7 @@ jobs:
   # lives in rc-detector.yml.
   rc-detector:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.rcdet == 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.rcdet == 'true' && needs.changes.outputs.scope == 'full'
     uses: ./.github/workflows/rc-detector.yml
     with:
       artifact: kaic2-native
@@ -884,7 +900,7 @@ jobs:
   # reaches its paths, the RC detector and pkg-cost-ab pass.
   tier1-native:
     needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-selfhost-gate, native-rc-leak-gate, rc-detector, pkg-cost-ab]
-    if: always()
+    if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -923,7 +939,7 @@ jobs:
   # "skipped" when this kaic2 has no WebAssembly target. Not a required check.
   native-wasm:
     needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.wasm == 'true'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.wasm == 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:

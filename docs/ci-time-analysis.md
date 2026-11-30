@@ -150,6 +150,17 @@ per-phase numbers describe the layout of their time.
 > count over the whole axis, so two halves on two runners could not share
 > that budget soundly.
 
+> **Addendum (2026-11-30).** The full re-run on every push to `main`
+> competed with PR runs for about 40 concurrent runners. A push now only
+> builds what feeds `main`'s caches, and the suite runs on `main` every 4
+> hours when it moved (`docs/testing-tiers.md`). Over 12 green push
+> runs of each workflow, a full push run summed a mean 278 (`tier1`) and 213
+> (`tier1-native`) job-minutes; the jobs a push keeps summed 8.2 and 14.9
+> (medians 5.4 and 12.0). From 17 to 30 November, 69 code pushes fell in 26
+> four-hour windows, which projects to about 58% fewer runner minutes on
+> `main`; from 26 to 30 November, 16 pushes in 9 windows, about 39%. A red
+> scheduled run repeats every 4 hours until `main` is green.
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no
