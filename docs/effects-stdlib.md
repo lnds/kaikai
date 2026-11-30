@@ -772,8 +772,8 @@ time run `n` times faster than real time (`n` a decimal in
 - the default `monotonic_now` advances `n` times faster from the
   process start;
 - `sleep_ns`, `Actor.receive_timeout`, `NetTcp.recv_timeout` /
-  `recv_bytes_timeout` and `NetUnix.recv_timeout` wait their budget
-  divided by `n`;
+  `recv_bytes_timeout` and `NetUnix.recv_timeout` /
+  `recv_bytes_timeout` wait their budget divided by `n`;
 - `wall_now`, the runtime's internal pauses and waits made by C code
   reached through `Ffi` are not scaled.
 
@@ -1113,6 +1113,9 @@ effect NetUnix {
   send(c: Conn, data: [Int])                    : Result[Int, String]
   recv(c: Conn, max: Int)                       : Result[[Int], String]
   recv_timeout(c: Conn, max: Int, nanos: Int)   : Option[Result[[Int], String]]
+  send_bytes(c: Conn, data: Array[Byte])        : Result[Int, String]
+  recv_bytes(c: Conn, max: Int)                 : Result[Array[Byte], String]
+  recv_bytes_timeout(c: Conn, max: Int, nanos: Int) : Option[Result[Array[Byte], String]]
   peer_uid(c: Conn)                             : Result[Int, String]
   close(c: Conn)                                : Unit
   close_listener(l: Listener)                   : Unit
@@ -1124,7 +1127,10 @@ fn main() : Int = 0
 Unix-domain stream sockets, declared with their `Conn` / `Listener`
 handles in `stdlib/net/unix.kai` (`import net.unix`). The op set is
 `NetTcp`'s with a path in place of host and port, so code written
-against one moves to the other almost unchanged. It is a capability
+against one moves to the other almost unchanged. `send_bytes`,
+`recv_bytes` and `recv_bytes_timeout` move an `Array[Byte]` instead
+of a cons per byte; an empty array from `recv_bytes` is a clean peer
+close. It is a capability
 of its own: a local daemon carries `/ NetUnix` and is statically
 unable to open an IP socket.
 
@@ -1167,8 +1173,8 @@ limit therefore returns `Err` even though `path` itself would fit.
 ### Default handler
 
 Runtime-installed around `main` when `NetUnix` is in the row.
-`accept`, `send`, `recv`, `recv_timeout` and `close` bridge to the
-`NetTcp` handlers — past `listen` / `connect` they only see a
+`accept`, `send`, `recv`, `recv_timeout`, their `_bytes` counterparts
+and `close` bridge to the `NetTcp` handlers — past `listen` / `connect` they only see a
 non-blocking fd — so they park the fiber on the reactor exactly as
 TCP does, and several fibers can accept on one listener. `connect`
 parks on a short timer while a full backlog answers `EAGAIN`.
