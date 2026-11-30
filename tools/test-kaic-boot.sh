@@ -163,6 +163,17 @@ boot release emit "$out" 2>/dev/null
   || fail "an emit without the knob still asked for c-modular: $(head -n 1 "$out")"
 ok "KAIC_BOOT_MODULAR=1 asks both hops for c-modular; the knob shapes an emit, never freshness"
 
+(KAIC_BOOT_MODULAR=hop-a; export KAIC_BOOT_MODULAR; boot release emit "$out" 2>/dev/null) || fail "hop-a modular emit failed"
+[ "$(head -n 1 "$hop_a")" = "/* release stdlib=$root/stdlib args=--emit=c-modular --edition hanga-roa main.kai */" ] \
+  || fail "KAIC_BOOT_MODULAR=hop-a did not ask the boot for c-modular: $(head -n 1 "$hop_a")"
+[ "$(head -n 1 "$out")" = "/* hop-a stdlib=$root/stdlib args=--edition hanga-roa main.kai */" ] \
+  || fail "KAIC_BOOT_MODULAR=hop-a asked kaic2-a for c-modular: $(head -n 1 "$out")"
+(KAIC_BOOT_MODULAR=hop-a; KAIC_BOOT_HOPS=1; export KAIC_BOOT_MODULAR KAIC_BOOT_HOPS; boot release emit "$out" 2>/dev/null) || fail "one-hop emit under hop-a failed"
+[ "$(head -n 1 "$out")" = "/* release stdlib=$root/stdlib args=--edition hanga-roa main.kai */" ] \
+  || fail "KAIC_BOOT_MODULAR=hop-a shaped a one-hop emit: $(head -n 1 "$out")"
+boot release emit "$out" 2>/dev/null
+ok "KAIC_BOOT_MODULAR=hop-a asks the scratch hop alone for c-modular"
+
 cp "$out.id" "$work/rec"
 sed '/^hops=/d' "$work/rec" > "$out.id"
 is_stale release "kaic2-class record without a hop count"

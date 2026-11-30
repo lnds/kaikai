@@ -117,7 +117,7 @@ echo "==> building the frozen chain kaic0 → kaic1"
 make -C stage0 kaic0 >&2
 make -C stage1 kaic1 >&2
 echo "==> booting kaic2 from the bootstrap seed (KAI_LLVM=1, static libLLVM)"
-make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
+KAIC_BOOT_MODULAR=hop-a make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
 
 # Verify byte-identical selfhost before packaging — mandatory per CLAUDE.md.
 # selfhost goes through the C path (the bootstrap oracle), so it is

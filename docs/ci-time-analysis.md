@@ -161,6 +161,28 @@ per-phase numbers describe the layout of their time.
 > `main`; from 26 to 30 November, 16 pushes in 9 windows, about 39%. A red
 > scheduled run repeats every 4 hours until `main` is green.
 
+> **Addendum (2026-11-30).** Medians over the green first-attempt PR runs of
+> 24-30 November (32 `tier1`, 33 `tier1-native`): `native-selfhost-gate`
+> 17.1 min and last to finish in most native runs, running the self-host gate
+> (8.3 min) and the cache fixtures (8.0 min) in series; `tier1-shard-9` 15.0
+> min, `tier1-asan (a)` 14.2 against 11.2 for `(b)`, `tier0 (a)` 13.5 against
+> 4.3 for `(b)`.
+>
+> Fixed: the cache fixtures are their own job, `native-cache-fixtures`, on
+> the one-hop artifact (they pass on it); `test-symid-pipeline` runs in
+> `tier0 (b)`; `test-perceus-asan` runs in `tier1-asan (b)`; the three kai
+> CLI scripts that rebuild a program many times (`test-kai-cli-rebuilds`,
+> ~5 min) run on shard 2; and the cost table was refreshed from five runs,
+> after which the planner puts every slice at ~600 s on a compiler PR.
+>
+> The path-gated wasm, WASI and web jobs keep starting right after the build.
+> Delaying them was measured and rejected: they are not required, auto-merge
+> does not wait for them, and replaying the 18 runs where they ran against an
+> estimate of the new layout, the last one finishes a median of 4.6 min before
+> the required checks, but level with them or later in two runs. A start late
+> enough to clear the required fan-out would let PRs merge without their
+> result.
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no
@@ -209,7 +231,7 @@ parallelism.
 - **`tier0`** (`make kaic2-gates`, `KAIC2_GATES`) — the gates that need the
   built kaic2: the compiled half of the symid names gate, builtin tables,
   kaic1 rejections, then the slow cache/demos gates. CI runs them as
-  two matrix groups (`kaic2-gates-symid` with `-rest`, and `-demos`); the
+  two matrix groups (`kaic2-gates-rest`, and `-demos` with `-symid`); the
   group that measures the compiler itself (`kaic2-gates-subject`) rides
   `tier1-shard-1`.
   The fmt-corpus classification has no gate of its own: the fmt-property

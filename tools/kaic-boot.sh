@@ -32,8 +32,9 @@
 #
 # KAIC_BOOT_MODULAR=1 makes a kaic2-class boot emit both hops as a
 # `--emit=c-modular` stream, one translation unit per module, which
-# tools/kaic-link.sh compiles in parallel. It shapes a new emit only: a C
-# file is reused in whichever form it has.
+# tools/kaic-link.sh compiles in parallel; KAIC_BOOT_MODULAR=hop-a does that
+# to the scratch hop only, so <out.c> stays one translation unit. It shapes a
+# new emit only: a C file is reused in whichever form it has.
 #
 # <out.c>.id records the boot, the hop count and the content hash of every
 # input the boot read. A C file is reused only on an exact match — mtimes
@@ -47,6 +48,7 @@ BOOT_DIR="$STAGE2/build/boot"
 RELEASE_URL="${KAIC_BOOT_URL:-https://github.com/kaikailang-org/kaikai/releases/download}"
 LATEST_URL="${KAIC_BOOT_LATEST_URL:-https://github.com/kaikailang-org/kaikai/releases/latest/download/latest.json}"
 MODE="${KAIC_BOOT:-release}"
+HOP=out
 LC_ALL=C
 export LC_ALL
 
@@ -273,7 +275,7 @@ resolve() {
 run_boot() {
   if [ "$BOOT_CLASS" = kaic2 ]; then
     form=""
-    [ "${KAIC_BOOT_MODULAR:-}" != 1 ] || form=--emit=c-modular
+    case "${KAIC_BOOT_MODULAR:-}:$HOP" in 1:*|hop-a:a) form=--emit=c-modular ;; esac
     (cd "$STAGE2" && KAIKAI_STDLIB_PATH="$ROOT/stdlib" "$BOOT_BIN" $form --edition "$(edition)" main.kai)
   else
     (cd "$STAGE2" && "$BOOT_BIN" main.kai)
@@ -307,7 +309,9 @@ emit_to() {
 hop_a() {
   dir="$(cd "$(dirname "$1")" && pwd)"
   say "boot $BOOT_ID -> $dir/stage2-a.c"
+  HOP=a
   emit_to "$dir/stage2-a.c"
+  HOP=out
   say "cc $dir/stage2-a.c -> $dir/kaic2-a"
   compat=""
   ! boot_needs_compat "$BOOT_ID" || compat="$COMPAT_DEF"
