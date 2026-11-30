@@ -41,8 +41,13 @@ Generalised over every class of name, with the module dimension included:
 2. **Explicit qualification** — `m.f`, `m.T`, `m.Ctor`, `Currency.USD`.
 3. **Explicit opening** — `use E`, `use kind Currency`; and the current
    module's own declarations.
-4. **Unique symbol** — exactly one candidate across the file's imports.
-5. **Otherwise: a compile error demanding disambiguation.**
+4. **Selective import** — `import m.{x}` picks `x`, which outranks a
+   plain import that also exports it, whichever is written first.
+5. **Unique symbol** — exactly one candidate across the file's imports.
+6. **Otherwise: a compile error demanding disambiguation.**
+
+A constructor is asked of the expected sum first: `let y : b.Beta =
+Gone` reaches `Beta.Gone` even where the file picks another `Gone`.
 
 Imports are per file; declarations are per unit. `import m` opens `m`'s
 public names in the file that writes it, `import m.{x}` brings `x` alone
