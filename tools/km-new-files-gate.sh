@@ -20,7 +20,7 @@
 set -eu
 
 # Keep in step with the pin in .github/workflows/tier1.yml.
-KIMUN_VERSION=0.45.0
+KIMUN_VERSION=0.53.0
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
