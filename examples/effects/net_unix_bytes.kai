@@ -1,0 +1,161 @@
+# send_bytes / recv_bytes over a Unix socket: a buffer holding every
+# byte value, larger than the socket buffer so the sender parks while a
+# sibling fiber drains it, plus the recv_bytes_timeout outcomes (data,
+# idle timeout, clean close).
+
+import bin
+import net.unix
+import spawn
+
+fn fill(buf: Array[Byte], i: Int, n: Int) : Array[Byte] / Mutable =
+  if i >= n {
+    buf
+  } else {
+    buf[i] := bin.byte(i % 256)
+    fill(buf, i + 1, n)
+  }
+
+fn payload(n: Int) : Array[Byte] = fill(array_make(n, 0u8), 0, n)
+
+fn chunk_matches(chunk: Array[Byte], offset: Int, i: Int, n: Int) : Bool =
+  if i >= n {
+    true
+  } else if byte_to_int(chunk[i]) != (offset + i) % 256 {
+    false
+  } else {
+    chunk_matches(chunk, offset, i + 1, n)
+  }
+
+fn recv_verify(c: Conn, have: Int, want: Int) : Result[Int, String] / NetUnix =
+  if have >= want {
+    Ok(have)
+  } else {
+    match NetUnix.recv_bytes(c, want - have) {
+      Err(e) -> Err(e)
+      Ok(chunk) -> {
+        let n = array_length(chunk)
+        if n == 0 {
+          Err("peer closed early")
+        } else if chunk_matches(chunk, have, 0, n) {
+          recv_verify(c, have + n, want)
+        } else {
+          Err("bytes differ")
+        }
+      }
+    }
+  }
+
+fn send_all(c: Conn, n: Int) : Bool / NetUnix =
+  NetUnix.send_bytes(c, payload(n)) == Ok(n)
+
+fn case_round_trip(client: Conn, server: Conn) : Int / NetUnix + Spawn + Stdout {
+  let want = 1048576
+  let (sent, got) = nursery { n ->
+    let reader = n.spawn(() => recv_verify(server, 0, want))
+    let writer = n.spawn(() => send_all(client, want))
+    (n.await(writer), n.await(reader))
+  }
+  match (sent, got) {
+    (true, Ok(_)) -> {
+      Stdout.print("round trip ok")
+      0
+    }
+    (_, Err(e)) -> {
+      Stdout.print("recv FAIL: #{e}")
+      1
+    }
+    _ -> {
+      Stdout.print("send FAIL")
+      1
+    }
+  }
+}
+
+fn budget_ns() : Int = 20000000
+
+fn case_timeout_data(client: Conn, server: Conn) : Int / NetUnix + Stdout =
+  if not send_all(client, 4) {
+    Stdout.print("data FAIL: send")
+    1
+  } else {
+    match NetUnix.recv_bytes_timeout(server, 64, budget_ns()) {
+      Some(Ok(b)) if array_length(b) == 4 and chunk_matches(b, 0, 0, 4) -> {
+        Stdout.print("data ok")
+        0
+      }
+      _ -> {
+        Stdout.print("data FAIL")
+        1
+      }
+    }
+  }
+
+fn case_timeout(server: Conn) : Int / NetUnix + Stdout =
+  match NetUnix.recv_bytes_timeout(server, 64, budget_ns()) {
+    None -> {
+      Stdout.print("timeout ok")
+      0
+    }
+    _ -> {
+      Stdout.print("timeout FAIL")
+      1
+    }
+  }
+
+fn case_close(client: Conn, server: Conn) : Int / NetUnix + Stdout {
+  NetUnix.close(client)
+  let timed = match NetUnix.recv_bytes_timeout(server, 64, budget_ns()) {
+    Some(Ok(b)) -> array_length(b) == 0
+    _ -> false
+  }
+  let plain = match NetUnix.recv_bytes(server, 64) {
+    Ok(b) -> array_length(b) == 0
+    Err(_) -> false
+  }
+  if timed and plain {
+    Stdout.print("clean close ok")
+    0
+  } else {
+    Stdout.print("clean close FAIL")
+    1
+  }
+}
+
+fn run_session(l: Listener, path: String) : Int / NetUnix + Spawn + Stdout =
+  match NetUnix.connect(path) {
+    Err(e) -> {
+      Stdout.print("connect FAIL: #{e}")
+      1
+    }
+    Ok(client) ->
+      match NetUnix.accept(l) {
+        Err(e) -> {
+          NetUnix.close(client)
+          Stdout.print("accept FAIL: #{e}")
+          1
+        }
+        Ok(server) -> {
+          let r1 = case_round_trip(client, server)
+          let r2 = case_timeout_data(client, server)
+          let r3 = case_timeout(server)
+          let r4 = case_close(client, server)
+          NetUnix.close(server)
+          r1 + r2 + r3 + r4
+        }
+      }
+  }
+
+fn main() : Int / NetUnix + Spawn + Random + Stdout {
+  let path = "/tmp/kai-unix-bytes-#{Random.int_range(0, 1000000000)}.sock"
+  match listen(path, OWNER_ONLY) {
+    Err(e) -> {
+      Stdout.print("listen FAIL: #{e}")
+      1
+    }
+    Ok(l) -> {
+      let rc = run_session(l, path)
+      NetUnix.close_listener(l)
+      rc
+    }
+  }
+}

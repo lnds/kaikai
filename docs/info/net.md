@@ -17,9 +17,9 @@ the IP stack.
 | `net.unix` | `NetUnix` | `listen(path, mode)`, `connect(path)`, then the TCP ops, plus `peer_uid` and `close_listener` |
 
 Bytes are `[Int]` (each in `0..255`) or, through `send_bytes` /
-`recv_bytes` / `recv_bytes_timeout` on `net.tcp`, an `Array[Byte]` that
-costs one allocation instead of a cons per byte. Results are Ok-first, and the
-blocking stream ops park the fiber, not the OS thread — several
+`recv_bytes` / `recv_bytes_timeout` on `net.tcp` and `net.unix`, an
+`Array[Byte]` that costs one allocation instead of a cons per byte.
+Results are Ok-first, and the blocking stream ops park the fiber, not the OS thread — several
 fibers can `accept` on one listener. `recv` returning `Ok([])` means
 the peer closed (`recv_bytes`: an empty array); `recv_timeout` returns `None` when the deadline
 passes first.
