@@ -164,7 +164,8 @@ run_check_script() {
   abs="$PKG_DIR/$rel"
   [ -x "$abs" ] || { skip "$name" "no check.sh"; return; }
   issue=$(xfail_issue "$name") || issue=""
-  if "$abs" >/dev/null 2>&1; then
+  log=$(mktemp)
+  if "$abs" >"$log" 2>&1; then
     if [ -n "$issue" ]; then
       err "$name"
       printf '    XPASS: passes on %s; drop it from tools/test-packages-xfail.txt (%s)\n' "$RUN_BACKEND" "$issue" >&2
@@ -176,8 +177,9 @@ run_check_script() {
     SKIP=$((SKIP + 1))
   else
     err "$name"
-    "$abs" 2>&1 | sed 's/^/    /' >&2 || true
+    sed 's/^/    /' "$log" >&2
   fi
+  rm -f "$log"
 }
 
 printf '== package-mode harness (issue #569) ==\n'
