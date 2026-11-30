@@ -54,7 +54,7 @@ pub type ResolveState = {
   rev_segs: [ImportSeg],
   rev_modules: [ModuleEntry],
   scopes: [ModScope],
-  rev_sels: [SelImport],
+  rev_ats: [ImportAt],
   errs: Int,
   diags: [Diagnostic],
   imports: ImportLedger,
@@ -164,7 +164,7 @@ pub fn rs_push_in_progress(rs: ResolveState, p: String) : ResolveState =
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs,
     diags: rs.diags,
     imports: rs.imports,
@@ -187,7 +187,7 @@ pub fn rs_pop_in_progress(rs: ResolveState) : ResolveState = match rs.in_progres
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs,
     diags: rs.diags,
     imports: rs.imports,
@@ -218,7 +218,7 @@ pub fn rs_mark(rs: ResolveState, p: String) : ResolveState =
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs,
     diags: rs.diags,
     imports: rs.imports,
@@ -251,7 +251,7 @@ pub fn rs_add_module(rs: ResolveState, entry: ModuleEntry) : ResolveState =
     rev_segs: rs.rev_segs,
     rev_modules: [entry, ...rs.rev_modules],
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs,
     diags: rs.diags,
     imports: rs.imports,
@@ -277,7 +277,7 @@ pub fn rs_bind_in(rs: ResolveState, owner: String, entry: ModuleEntry) : Resolve
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: scopes_bind(rs.scopes, owner, entry),
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs,
     diags: rs.diags,
     imports: rs.imports,
@@ -300,21 +300,44 @@ fn scopes_bind(scopes: [ModScope], owner: String, entry: ModuleEntry) : [ModScop
     }
 }
 
-#[doc("""
-Record that the file `owner` opens the module it binds as `written`:
-a plain `import m` makes the module's names visible bare in that file.
-""")]
-pub fn rs_open_in(rs: ResolveState, owner: String, written: String) : ResolveState =
-  ResolveState { ...rs, scopes: scopes_open(rs.scopes, owner, written) }
-
-fn scopes_open(scopes: [ModScope], owner: String, written: String) : [ModScope] = match scopes {
-  [] -> [MScope(owner, [], [written])]
+fn scopes_open(scopes: [ModScope], owner: String, origin: String) : [ModScope] = match scopes {
+  [] -> [MScope(owner, [], [origin])]
   [MScope(m, mt, opens), ...rest] ->
     if m == owner {
-      [MScope(m, mt, [written, ...opens]), ...rest]
+      [MScope(m, mt, [origin, ...opens]), ...rest]
     } else {
-      [MScope(m, mt, opens), ...scopes_open(rest, owner, written)]
+      [MScope(m, mt, opens), ...scopes_open(rest, owner, origin)]
     }
+}
+
+#[doc("What an `import` line gives its file beyond the qualifier it binds: nothing, every name of the module bare, or the names it picks.")]
+pub type ImportIntro = IntroName | IntroOpen | IntroPicks([String])
+
+#[doc("One import a file wrote, resolved: the importing file, the file it names, the picked names of a selective one, line and column.")]
+pub type ImportAt = ImportAt(String, String, Option[[String]], Int, Int)
+
+#[doc("Record that the file `owner` imports the file at `origin`.")]
+pub fn rs_note_import(
+  rs: ResolveState,
+  owner: String,
+  origin: String,
+  intro: ImportIntro,
+  line: Int,
+  col: Int
+) : ResolveState {
+  let picks = match intro {
+    IntroPicks(names) -> Some(names)
+    _ -> None
+  }
+  let scopes = match intro {
+    IntroOpen -> scopes_open(rs.scopes, owner, origin)
+    _ -> rs.scopes
+  }
+  ResolveState {
+    ...rs,
+    scopes: scopes,
+    rev_ats: [ImportAt(owner, origin, picks, line, col), ...rs.rev_ats]
+  }
 }
 
 fn rs_prepend_rev(xs: [Decl], rev: [Decl]) : [Decl] = match xs {
@@ -334,8 +357,40 @@ pub fn rs_segs(rs: ResolveState) : [ImportSeg] = list_reverse(rs.rev_segs)
 #[doc("The loaded modules, in load order.")]
 pub fn rs_modules(rs: ResolveState) : [ModuleEntry] = list_reverse(rs.rev_modules)
 
-#[doc("The selective imports, in load order.")]
-pub fn rs_sels(rs: ResolveState) : [SelImport] = list_reverse(rs.rev_sels)
+#[doc("The selective imports, in load order, each naming the module its path resolved to; one whose module never loaded is left out.")]
+pub fn rs_sels(rs: ResolveState, cores: [ModuleEntry]) : [SelImport] =
+  rs_sels_loop(rs, cores, rs.rev_ats, [])
+
+fn rs_sels_loop(
+  rs: ResolveState,
+  cores: [ModuleEntry],
+  rev: [ImportAt],
+  acc: [SelImport]
+) : [SelImport] = match rev {
+  [] -> acc
+  [ImportAt(owner, origin, Some(names), line, col), ...rest] ->
+    match rs_lookup_origin(rs, cores, origin) {
+      Some(ME(home, _, _, _, _)) ->
+        rs_sels_loop(rs, cores, rest, [
+          SelImport(owner, picks_of(names, st_module_id(home)), line, col),
+          ...acc
+        ])
+      None -> rs_sels_loop(rs, cores, rest, acc)
+    }
+  [_, ...rest] -> rs_sels_loop(rs, cores, rest, acc)
+}
+
+fn picks_of(names: [String], m: SymId) : [SvPick] = map(names, n => SvPick(n, m))
+
+fn rs_targets(rev: [ImportAt], owner: String, acc: [ImportTarget]) : [ImportTarget] = match rev {
+  [] -> acc
+  [ImportAt(o, origin, _, line, col), ...rest] ->
+    if o == owner {
+      rs_targets(rest, owner, [ITarget(line, col, origin), ...acc])
+    } else {
+      rs_targets(rest, owner, acc)
+    }
+}
 
 #[doc("The table rows of every loaded declaration, in load order.")]
 pub fn rs_rows(rs: ResolveState) : [NEnt] = rows_in_load_order(rs.rev_rows, [])
@@ -362,38 +417,6 @@ pub fn rs_lookup_origin(
   }
 
 #[doc("""
-Record one file's `import m.{A, B}`: the named list also decides which
-contested type a bare `A` means in that file.
-""")]
-pub fn rs_add_sel(
-  rs: ResolveState,
-  owner: String,
-  written: String,
-  names: [String],
-  line: Int,
-  col: Int
-) : ResolveState =
-  ResolveState {
-    visited: rs.visited,
-    in_progress: rs.in_progress,
-    rev_decls: rs.rev_decls,
-    rev_segs: rs.rev_segs,
-    rev_modules: rs.rev_modules,
-    scopes: rs.scopes,
-    rev_sels: [SelImport(owner, written, names, line, col), ...rs.rev_sels],
-    errs: rs.errs,
-    diags: rs.diags,
-    imports: rs.imports,
-    rev_rows: rs.rev_rows,
-    rev_tried: rs.rev_tried,
-    back: rs.back,
-    rev_edges: rs.rev_edges,
-    looped: rs.looped,
-    plan: rs.plan,
-    legacy: rs.legacy
-  }
-
-#[doc("""
 Increment the error counter when an import fails to resolve.
 Callers fold this count into the compile-source exit-code
 aggregator so a missing module fails the build even when no
@@ -407,7 +430,7 @@ pub fn rs_bump_errs(rs: ResolveState) : ResolveState =
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs + 1,
     diags: rs.diags,
     imports: rs.imports,
@@ -437,7 +460,7 @@ pub fn rs_bump_errs_by(rs: ResolveState, n: Int) : ResolveState =
     rev_segs: rs.rev_segs,
     rev_modules: rs.rev_modules,
     scopes: rs.scopes,
-    rev_sels: rs.rev_sels,
+    rev_ats: rs.rev_ats,
     errs: rs.errs + n,
     diags: rs.diags,
     imports: rs.imports,
@@ -486,7 +509,8 @@ pub fn rs_scan_imports(
       src,
       tokens,
       decls,
-      ms_scope_table(rs.scopes, owner, [])
+      ms_scope_table(rs.scopes, owner, []),
+      rs_targets(rs.rev_ats, owner, [])
     )
   }
 

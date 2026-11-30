@@ -39,8 +39,11 @@ pub(pkg) type FileImports = {
   marks: [ImportMarks]
 }
 
-#[doc("The names that mark an import used: `IMarks(written_name, names)`.")]
-pub(pkg) type ImportMarks = IMarks(String, [String])
+#[doc("The names that mark an import used: `IMarks(line, col, names)`.")]
+pub(pkg) type ImportMarks = IMarks(Int, Int, [String])
+
+#[doc("The file an import line named: `ITarget(line, col, origin)`.")]
+pub(pkg) type ImportTarget = ITarget(Int, Int, String)
 
 #[doc("What a file can refer to a loaded module by: `MNames(origin, names, silent)` — the exports plus protocol operation names; `silent` when loading the module is its use (it declares impls, or nothing).")]
 pub(pkg) type ModNames = MNames(String, [String], Bool)
@@ -121,9 +124,10 @@ pub(pkg) fn file_imports_cached(
   tokens: [Token],
   decls: [Decl],
   bindings: [ModuleEntry],
+  targets: [ImportTarget],
   table: ModNamesIndex
 ) : Pair[FileImports, ScanKind] / Console + File {
-  let cands = iu_cands(decls, bindings, table, [])
+  let cands = iu_cands(decls, targets, bindings, table, [])
   let pending = iu_cand_pending(cands, [])
   let cx = iu_cx(src, iu_import_lines(decls, []), iu_module_names(bindings, []), pending)
   let blob = if cache_dir == "" or list_is_empty(pending) {
@@ -242,9 +246,9 @@ pub(pkg) fn file_also_mentions(f: FileImports, names: [String]) : FileImports {
 fn iu_marks(cs: [ImportCand], unused: [UnusedImport], acc: [ImportMarks]) : [ImportMarks] =
   match cs {
     [] -> acc
-    [ICand(UImp(w, _, _, _), ns), ...rest] ->
-      iu_marks(rest, unused, if iu_unused_has(unused, w) {
-        [IMarks(w, [w, ...ns]), ...acc]
+    [ICand(UImp(w, _, l, c), ns), ...rest] ->
+      iu_marks(rest, unused, if iu_unused_at(unused, l, c) {
+        [IMarks(l, c, [w, ...ns]), ...acc]
       } else {
         acc
       })
@@ -252,8 +256,9 @@ fn iu_marks(cs: [ImportCand], unused: [UnusedImport], acc: [ImportMarks]) : [Imp
 
 fn iu_marked(ms: [ImportMarks], u: UnusedImport, names: [String]) : Bool = match ms {
   [] -> false
-  [IMarks(w, ns), ...rest] -> match u {
-    UImp(uw, _, _, _) -> (w == uw and iu_any_in(names, ns)) or iu_marked(rest, u, names)
+  [IMarks(l, c, ns), ...rest] -> match u {
+    UImp(_, _, ul, uc) ->
+      (l == ul and c == uc and iu_any_in(names, ns)) or iu_marked(rest, u, names)
   }
 }
 
@@ -266,8 +271,8 @@ fn iu_any_in(names: [String], ns: [String]) : Bool = match names {
 fn iu_now_used(unused: [UnusedImport], still: [UnusedImport], edges: [String]) : [String] =
   match unused {
     [] -> edges
-    [UImp(w, o, _, _), ...rest] ->
-      iu_now_used(rest, still, if iu_unused_has(still, w) { edges } else { [o, ...edges] })
+    [UImp(_, o, l, c), ...rest] ->
+      iu_now_used(rest, still, if iu_unused_at(still, l, c) { edges } else { [o, ...edges] })
   }
 
 #[doc("The modules a scan for mentions looks for, prepared once for every file.")]
@@ -343,36 +348,59 @@ fn iu_import_lines(ds: [Decl], acc: [Int]) : [Int] = match ds {
   [_, ...rest] -> iu_import_lines(rest, acc)
 }
 
-# An import whose module failed to load has no binding and was already
-# reported; it is no candidate. A binding without names (not loaded this
-# run) falls back to its export list.
+# An import whose module failed to load, or whose binding still waits on
+# a cycle, has no binding and is no candidate. A binding without names
+# (not loaded this run) falls back to its export list.
 fn iu_cands(
   ds: [Decl],
+  targets: [ImportTarget],
   bindings: [ModuleEntry],
   table: ModNamesIndex,
   acc: [ImportCand]
 ) : [ImportCand] = match ds {
   [] -> list_reverse(acc)
-  [DImport(ik, l, c), ...rest] -> if is_fmt_lib_import(ik) {
-    iu_cands(rest, bindings, table, acc)
-  } else {
-    match iu_written(ik) {
-      None -> iu_cands(rest, bindings, table, acc)
-      Some(w) -> match mt_lookup(bindings, w) {
-        Some(ME(_, exports, origin, _, _)) -> {
-          let left = mt_drop_first(bindings, w)
-          match mod_names_find(table, origin) {
-            Some(MNames(_, _, true)) -> iu_cands(rest, left, table, acc)
-            Some(MNames(_, names, false)) ->
-              iu_cands(rest, left, table, [ICand(UImp(w, origin, l, c), names), ...acc])
-            None -> iu_cands(rest, left, table, [ICand(UImp(w, origin, l, c), exports), ...acc])
-          }
-        }
-        None -> iu_cands(rest, bindings, table, acc)
+  [DImport(ik, l, c), ...rest] -> {
+    let found = if is_fmt_lib_import(ik) {
+      acc
+    } else {
+      match (iu_written(ik), iu_target(targets, l, c)) {
+        (Some(w), Some(o)) -> iu_cand(UImp(w, o, l, c), bindings, table, acc)
+        _ -> acc
       }
     }
+    iu_cands(rest, targets, bindings, table, found)
   }
-  [_, ...rest] -> iu_cands(rest, bindings, table, acc)
+  [_, ...rest] -> iu_cands(rest, targets, bindings, table, acc)
+}
+
+fn iu_target(ts: [ImportTarget], line: Int, col: Int) : Option[String] = match ts {
+  [] -> None
+  [ITarget(l, c, o), ...rest] ->
+    if l == line and c == col { Some(o) } else { iu_target(rest, line, col) }
+}
+
+fn iu_cand(
+  u: UnusedImport,
+  bindings: [ModuleEntry],
+  table: ModNamesIndex,
+  acc: [ImportCand]
+) : [ImportCand] = match u {
+  UImp(w, origin, _, _) -> match iu_binding(bindings, w, origin) {
+    None -> acc
+    Some(ME(_, exports, _, _, _)) -> match mod_names_find(table, origin) {
+      Some(MNames(_, _, true)) -> acc
+      Some(MNames(_, names, false)) -> [ICand(u, names), ...acc]
+      None -> [ICand(u, exports), ...acc]
+    }
+  }
+}
+
+fn iu_binding(mes: [ModuleEntry], w: String, origin: String) : Option[ModuleEntry] = match mes {
+  [] -> None
+  [me, ...rest] -> match me {
+    ME(n, _, o, _, _) ->
+      if n == w and o == origin { Some(me) } else { iu_binding(rest, w, origin) }
+  }
 }
 
 fn iu_written(ik: ImportKind) : Option[String] = match ik {
@@ -382,16 +410,20 @@ fn iu_written(ik: ImportKind) : Option[String] = match ik {
   IkHole(_) -> None
 }
 
-# A candidate is keyed by its written name, which is also a mention of it.
+# A candidate is keyed by its import line, since two imports may bind one
+# name. Its written name is also a mention of it.
 fn iu_cand_pending(cs: [ImportCand], acc: [Pending]) : [Pending] = match cs {
   [] -> list_reverse(acc)
-  [ICand(UImp(w, _, _, _), ns), ...rest] -> iu_cand_pending(rest, [Pend(w, [w, ...ns]), ...acc])
+  [ICand(UImp(w, _, l, c), ns), ...rest] ->
+    iu_cand_pending(rest, [Pend(iu_key(l, c), [w, ...ns]), ...acc])
 }
+
+fn iu_key(line: Int, col: Int) : String = "#{line}:#{col}"
 
 fn iu_unused(cs: [ImportCand], left: [Pending], acc: [UnusedImport]) : [UnusedImport] = match cs {
   [] -> list_reverse(acc)
   [ICand(UImp(w, o, l, c), _), ...rest] ->
-    if iu_pending_has(left, w) {
+    if iu_pending_has(left, iu_key(l, c)) {
       iu_unused(rest, left, [UImp(w, o, l, c), ...acc])
     } else {
       iu_unused(rest, left, acc)
@@ -402,16 +434,20 @@ fn iu_edges(bindings: [ModuleEntry], unused: [UnusedImport], acc: [String]) : [S
   match bindings {
     [] -> list_reverse(acc)
     [ME(w, _, origin, _, _), ...rest] ->
-      if iu_unused_has(unused, w) {
+      if any(unused, u => iu_unused_binds(u, w, origin)) {
         iu_edges(rest, unused, acc)
       } else {
         iu_edges(rest, unused, [origin, ...acc])
       }
   }
 
-fn iu_unused_has(us: [UnusedImport], w: String) : Bool = match us {
+fn iu_unused_binds(u: UnusedImport, w: String, origin: String) : Bool = match u {
+  UImp(uw, o, _, _) -> uw == w and o == origin
+}
+
+fn iu_unused_at(us: [UnusedImport], line: Int, col: Int) : Bool = match us {
   [] -> false
-  [UImp(u, _, _, _), ...rest] -> u == w or iu_unused_has(rest, w)
+  [UImp(_, _, l, c), ...rest] -> (l == line and c == col) or iu_unused_at(rest, line, col)
 }
 
 fn iu_mod_pending(ms: [ModNames], acc: [Pending]) : [Pending] = match ms {

@@ -13,14 +13,18 @@ import compiler.import_uses
 import compiler.import_unit
 import compiler.scope_view
 import compiler.symtab
+import compiler.ast_ids
 
 type PickCx = {
   scopes: [ModScope],
   global: [ModuleEntry],
+  homes: [PickHome],
   names: ModNamesIndex,
   derived: [NEnt],
   root: String
 }
+
+type PickHome = PickHome(SymId, ModuleEntry)
 
 #[doc("One diagnostic per name an `import m.{…}` picks that `m` does not export; `rows` are the declarations lowering minted and `root` the root file's path.")]
 pub fn unexported_picks(
@@ -36,6 +40,7 @@ pub fn unexported_picks(
     let cx = PickCx {
       scopes: scopes,
       global: global,
+      homes: map(global, pick_home),
       names: ledger.names_ix,
       derived: filter(rows, is_derived),
       root: root
@@ -44,45 +49,65 @@ pub fn unexported_picks(
   }
 }
 
+fn pick_home(me: ModuleEntry) : PickHome = match me {
+  ME(home, _, _, _, _) -> PickHome(st_module_id(home), me)
+}
+
+fn pick_module(homes: [PickHome], m: SymId) : Option[ModuleEntry] = match homes {
+  [] -> None
+  [PickHome(id, me), ...rest] -> if sym_same(id, m) { Some(me) } else { pick_module(rest, m) }
+}
+
 fn is_derived(e: NEnt) : Bool = match e {
   NEnt(_, _, _, _, NmDerived) -> true
   _ -> false
 }
 
-# A module that failed to load has no entry or no names, and is already reported.
 fn sel_unexported(s: SelImport, cx: PickCx) : [Diagnostic] = match s {
-  SelImport(owner, written, picked, line, col) -> {
-    let table = ms_scope_table(cx.scopes, owner, cx.global)
-    match mt_lookup(table, written) {
+  SelImport(owner, picks, line, col) ->
+    flat_map(picks, p => pick_unexported(p, owner, line, col, cx))
+}
+
+# A module that failed to load has no names, and is already reported.
+fn pick_unexported(
+  p: SvPick,
+  owner: String,
+  line: Int,
+  col: Int,
+  cx: PickCx
+) : [Diagnostic] = match p {
+  SvPick(n, m) -> match pick_module(cx.homes, m) {
+    None -> []
+    Some(ME(home, _, origin, _, _)) -> match mod_names_find(cx.names, origin) {
       None -> []
-      Some(me) -> match me {
-        ME(_, _, origin, _, _) -> match mod_names_find(cx.names, origin) {
-          None -> []
-          Some(MNames(_, known, _)) -> {
-            let home = mt_tagged_name(table, written)
-            map(
-              filter(
-                picked,
-                n => not (list_has(known, n) or any(cx.derived, e => row_is(e, n, home)))
-              ),
-              n => mk_diag(
-                SevError,
-                owner_file(owner, cx),
-                line,
-                col,
-                missing_export_msg(written, n, me_exports(me)),
-                []
-              )
+      Some(MNames(_, known, _)) ->
+        if list_has(known, n) or any(cx.derived, e => row_is(e, n, m)) {
+          []
+        } else {
+          [
+            mk_diag(
+              SevError,
+              owner_file(owner, cx),
+              line,
+              col,
+              missing_export_msg(mt_spell_home([], home), n, importer_exports(owner, origin, cx)),
+              []
             )
-          }
+          ]
         }
-      }
     }
   }
 }
 
-fn row_is(e: NEnt, name: String, home: String) : Bool = match e {
-  NEnt(_, n, h, _, _) -> n == name and h == home
+# The exports the importing file's own binding of the module shows it.
+fn importer_exports(owner: String, origin: String, cx: PickCx) : [String] =
+  match mt_lookup_origin(ms_scope_table(cx.scopes, owner, cx.global), origin) {
+    Some(me) -> me_exports(me)
+    None -> []
+  }
+
+fn row_is(e: NEnt, name: String, m: SymId) : Bool = match e {
+  NEnt(_, n, h, _, _) -> n == name and sym_same(st_module_id(h), m)
 }
 
 fn owner_file(owner: String, cx: PickCx) : String =

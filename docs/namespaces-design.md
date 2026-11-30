@@ -56,6 +56,10 @@ the qualifier and opens nothing. Loading stays unit-wide, but a name some
 other file's import loaded is not in scope here: a bare use of it is
 reported as not imported, never resolved.
 
+`import m.{x}` and `import m` name their module by its whole path: the
+picks and the opened names are those of that file alone, whatever other
+module shares its last segment. Only the qualifier is the last segment.
+
 The auto-loaded core modules sit on a rung of their own, below what the
 file imports: a bare name an import declares settles to the import in
 that file only, and the core declaration stays reachable qualified
