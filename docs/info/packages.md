@@ -191,6 +191,13 @@ this file ``) whose help names the import to add. A module's names
 shadow a core name of the same spelling only in the files that import
 it.
 
+A bare name is answered by the nearest of: the file's own
+declarations, its selective imports, its plain imports, the core. So
+when `import m.{x}` and `import n` both export `x`, `x` is `m`'s,
+whichever line comes first; two imports of the same kind that both
+export it are an ambiguity to qualify. A constructor whose expected
+type is known is looked up in that sum first.
+
 Imports are RESOLVED through `kai.toml` — the name on the right of
 `import` must be a module of the package, a dep, or a stdlib name.
 
