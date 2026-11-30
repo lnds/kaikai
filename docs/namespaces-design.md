@@ -667,11 +667,9 @@ forms are migrated. Homing must be complete before any tag is assigned.
    - **`use kind`.** Habitants opened per module, keyed globally.
 
 8. Module identity from path, and the removal of the last-loaded-alias
-   mapping described in §6. Two defects belong here rather than to the
+   mapping described in §6. One defect belongs here rather than to the
    resolver: an alias that shadows an imported module emits a duplicate
-   C symbol (`redefinition of kaiu_<mod>__<fn>`), and a selective import
-   naming a symbol the module does not export compiles in silence, so a
-   typo in an import list is never reported.
+   C symbol (`redefinition of kaiu_<mod>__<fn>`).
 9. The unified resolver: opened names, ambiguity as a use-site error.
 10. Qualified surface for the classes that lack it, with `kai info`
     updated in the same change — the qualified forms are surface, and
