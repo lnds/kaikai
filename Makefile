@@ -839,8 +839,6 @@ test-upgrade-resolver: bin/kai
 test-cli-flags: kaic2
 	@tools/test-cli-flags.sh
 
-# The kai binary (tools/kai): `kai env`, dispatch of an unknown verb to a
-# `kai-<verb>` plugin on PATH, and prefix resolution in the installed layout.
 # The kai CLI scripts that rebuild one program many times over, apart so CI
 # runs them on another shard.
 test-kai-cli-rebuilds: kaic2
@@ -848,6 +846,8 @@ test-kai-cli-rebuilds: kaic2
 	@tests/run_memo.sh
 	@tests/c_opt.sh
 
+# The kai binary (tools/kai): `kai env`, dispatch of an unknown verb to a
+# `kai-<verb>` plugin on PATH, and prefix resolution in the installed layout.
 test-kai-cli: kaic2
 	@tools/test-kai-cli.sh
 	@tests/kai_test_jobs.sh
