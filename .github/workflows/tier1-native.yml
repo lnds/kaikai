@@ -431,9 +431,6 @@ jobs:
         run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-selfhost-gate.sh
       # A job killed for memory keeps no log, so the sample series the gate
       # writes is the only record of how the self-compile died.
-      - name: "tier1-native #1341 user + core cache fixtures engage on the native driver paths (KAI_CACHE=1 writes blobs)"
-        if: ${{ !cancelled() }}
-        run: KAI_EXPECT_LTO=1 make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-user-cache test-core-cache
       - name: Memory samples
         if: always()
         uses: actions/upload-artifact@v4
@@ -447,6 +444,33 @@ jobs:
           rm -f selfhost-memory-samples.txt
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::working tree dirty after native-selfhost-gate"; git status; exit 1
+          fi
+
+  # The user and core cache fixtures on the native driver paths.
+  native-cache-fixtures:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "User + core cache fixtures engage on the native driver paths (KAI_CACHE=1 writes blobs)"
+        run: KAI_EXPECT_LTO=1 make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-user-cache test-core-cache
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-cache-fixtures"; git status; exit 1
           fi
 
   # The native-vs-C parity ratchet over the whole corpus, sharded by file
@@ -489,8 +513,7 @@ jobs:
           fi
 
   # Shard 1 — M:N soundness and the targets that drive bin/kai with
-  # KAI_BACKEND=native. Its single-fixture gates ride shard 1b and the cache
-  # fixtures ride the self-host gate.
+  # KAI_BACKEND=native. Its single-fixture gates ride shard 1b.
   native-shard-1:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -771,15 +794,15 @@ jobs:
             stage0/runtime_llvm.bc
             stage0/runtime_llvm.bc.stamp
             stage0/runtime_inline.bc
-          key: kaic2-native-${{ steps.cc-fp.outputs.id }}-${{ steps.boot.outputs.id }}-${{ hashFiles('Makefile', 'EDITION', 'stage0/**', 'stage1/**', 'stage2/**', 'stdlib/**', 'tools/ci-touch-build.sh', 'tools/kaic-boot.sh', 'tools/kaic-link.sh', 'tools/assert-runtime-bc.sh', 'tools/gen-runtime-bc.sh') }}
+          key: kaic2-native-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.boot.outputs.id }}-${{ hashFiles('Makefile', 'EDITION', 'stage0/**', 'stage1/**', 'stage2/**', 'stdlib/**', 'tools/ci-touch-build.sh', 'tools/kaic-boot.sh', 'tools/kaic-link.sh', 'tools/assert-runtime-bc.sh', 'tools/gen-runtime-bc.sh') }}
       - name: Restore boot objects
         if: steps.base-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: stage2/build/obj-cache
-          key: kaic2-native-obj-${{ steps.cc-fp.outputs.id }}-${{ steps.base-sha.outputs.sha }}
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.base-sha.outputs.sha }}
           restore-keys: |
-            kaic2-native-obj-${{ steps.cc-fp.outputs.id }}-
+            kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-
       - name: Build the base compiler
         if: steps.base-cache.outputs.cache-hit != 'true'
         env:
@@ -899,7 +922,7 @@ jobs:
   # shards, the self-host gate, the native RC leak ledger and, when the diff
   # reaches its paths, the RC detector and pkg-cost-ab pass.
   tier1-native:
-    needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-selfhost-gate, native-rc-leak-gate, rc-detector, pkg-cost-ab]
+    needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-selfhost-gate, native-cache-fixtures, native-rc-leak-gate, rc-detector, pkg-cost-ab]
     if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -916,15 +939,16 @@ jobs:
           r2='${{ needs.native-shard-2.result }}'
           r3='${{ needs.native-selfhost-gate.result }}'
           r4='${{ needs.native-rc-leak-gate.result }}'
+          rc='${{ needs.native-cache-fixtures.result }}'
           r5='${{ needs.rc-detector.result }}'
           rcdet='${{ needs.changes.outputs.rcdet }}'
           r6='${{ needs.pkg-cost-ab.result }}'
           pkgcost='${{ needs.changes.outputs.pkgcost }}'
-          echo "native results: bootstrap=$rb parity=$rp shard1=$r1 shard1b=$r1b shard2=$r2 selfhost-gate=$r3 rc-leak-gate=$r4 rc-detector=$r5 (in scope: $rcdet) pkg-cost-ab=$r6 (in scope: $pkgcost)"
-          if [ "$rb" = "success" ] && [ "$rp" = "success" ] && [ "$r1" = "success" ] && [ "$r1b" = "success" ] && [ "$r2" = "success" ] && [ "$r3" = "success" ] && [ "$r4" = "success" ]; then
+          echo "native results: bootstrap=$rb parity=$rp shard1=$r1 shard1b=$r1b shard2=$r2 selfhost-gate=$r3 cache-fixtures=$rc rc-leak-gate=$r4 rc-detector=$r5 (in scope: $rcdet) pkg-cost-ab=$r6 (in scope: $pkgcost)"
+          if [ "$rb" = "success" ] && [ "$rp" = "success" ] && [ "$r1" = "success" ] && [ "$r1b" = "success" ] && [ "$r2" = "success" ] && [ "$r3" = "success" ] && [ "$rc" = "success" ] && [ "$r4" = "success" ]; then
             :
           else
-            echo "::error::tier1-native FAIL — the two-hop bootstrap, a shard, the parity ratchet, the self-host gate or the native RC leak ledger did not succeed"; exit 1
+            echo "::error::tier1-native FAIL — the two-hop bootstrap, a shard, the parity ratchet, the self-host gate, the cache fixtures or the native RC leak ledger did not succeed"; exit 1
           fi
           if [ "$rcdet" = "true" ] && [ "$r5" != "success" ]; then
             echo "::error::tier1-native FAIL — the RC detector did not succeed"; exit 1
@@ -932,7 +956,7 @@ jobs:
           if [ "$pkgcost" = "true" ] && [ "$r6" != "success" ]; then
             echo "::error::tier1-native FAIL — the package build cost gate (pkg-cost-ab) did not succeed"; exit 1
           fi
-          echo "tier1-native OK — all three shards + self-host gate + native RC leak ledger (+ RC detector and pkg-cost-ab when in scope) green"
+          echo "tier1-native OK — all three shards + self-host gate + cache fixtures + native RC leak ledger (+ RC detector and pkg-cost-ab when in scope) green"
 
   # The parity corpus built natively for the WebAssembly targets, against the C
   # oracle, as ratchets (tools/{wasi,wasm}-native-parity-baseline.txt). Reports
