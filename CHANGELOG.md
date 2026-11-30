@@ -84,6 +84,21 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.203.0 (2026-11-30)
+
+### BREAKING CHANGE
+
+- `import m.{x}` where `m` does not export `x` is a compile
+error, including a pick of a global builtin such as
+`math.real.{real_sqrt}`. Drop the name from the list.
+- where `import m.{x}` and `import n` both export `x`, a
+bare `x` is now `m`'s; it silently was `n`'s.
+
+### Fixed
+
+- **typer**: reject unexported picks and let an imported module take `bit` (#3608)
+- **typer**: resolve bare value names by the scope ladder alone (#3607)
+
 ## v0.202.0 (2026-11-29)
 
 ### BREAKING CHANGE
