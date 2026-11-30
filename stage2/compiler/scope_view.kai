@@ -449,9 +449,7 @@ the modules it opens, the names it picks, and the cores every file
 sees without importing them.
 
 `root` is the target module's name — the home of every untagged
-declaration, and the owner an import table spells `""`. A pick names its
-module as its file wrote it, which `scopes` over `global` turns into the
-home the module's declarations carry.
+declaration, and the owner an import table spells `""`.
 """)]
 pub(pkg) fn fv_build(
   imports: [ModImports],
@@ -467,7 +465,7 @@ pub(pkg) fn fv_build(
     map(
       fv_entries(
         imports,
-        fv_tag_sels(sels, scopes, global),
+        sels,
         scopes,
         fv_origins(global, idx_empty()),
         core_ids,
@@ -489,8 +487,6 @@ type. `decls` is the stream the picked modules' declarations are in, and
 """)]
 pub(pkg) fn sel_with_ctors(
   sels: [SelImport],
-  scopes: [ModScope],
-  global: [ModuleEntry],
   decls: [Decl],
   tab: SymTab,
   root: String
@@ -501,16 +497,10 @@ pub(pkg) fn sel_with_ctors(
     map(
       sels,
       s => match s {
-        SelImport(o, written, names, line, col) ->
+        SelImport(o, picks, line, col) ->
           SelImport(
             o,
-            written,
-            fv_with_ctors(
-              names,
-              sums,
-              mt_tagged_name(ms_scope_table(scopes, o, global), written),
-              names
-            ),
+            list_append(picks, flat_map(picks, p => fv_ctor_picks(sums, p))),
             line,
             col
           )
@@ -534,15 +524,6 @@ fn fv_find(vs: [ScopeView], home: SymId) : Option[ScopeView] = match vs {
   [] -> None
   [sv, ...rest] -> if sym_raw(sv.home) == sym_raw(home) { Some(sv) } else { fv_find(rest, home) }
 }
-
-fn fv_tag_sels(sels: [SelImport], scopes: [ModScope], global: [ModuleEntry]) : [SelImport] =
-  map(
-    sels,
-    s => match s {
-      SelImport(o, written, names, line, col) ->
-        SelImport(o, mt_tagged_name(ms_scope_table(scopes, o, global), written), names, line, col)
-    }
-  )
 
 # A file the loader spells `""` is the root file, whose declarations are
 # homed in the target module.
@@ -645,14 +626,14 @@ fn fv_variant_names(vs: [Variant], tab: SymTab) : [String] =
     }
   )
 
-fn fv_with_ctors(ns: [String], sums: [FvSum], home: String, acc: [String]) : [String] = match ns {
-  [] -> acc
-  [n, ...rest] -> fv_with_ctors(rest, sums, home, list_append(acc, fv_ctors_of(sums, n, home)))
+fn fv_ctor_picks(sums: [FvSum], p: SvPick) : [SvPick] = match p {
+  SvPick(n, m) -> map(fv_ctors_of(sums, n, m), c => SvPick(c, m))
 }
 
-fn fv_ctors_of(sums: [FvSum], n: String, home: String) : [String] = match sums {
+fn fv_ctors_of(sums: [FvSum], n: String, m: SymId) : [String] = match sums {
   [] -> []
-  [FvSum(t, h, cs), ...rest] -> if t == n and h == home { cs } else { fv_ctors_of(rest, n, home) }
+  [FvSum(t, h, cs), ...rest] ->
+    if t == n and sym_same(st_module_id(h), m) { cs } else { fv_ctors_of(rest, n, m) }
 }
 
 fn fv_bare(core_ids: [SymId], root: String) : ScopeView =
@@ -668,19 +649,18 @@ fn fv_picks(
   acc: [SvPick]
 ) : [SvPick] = match sels {
   [] -> list_reverse(acc)
-  [SelImport(owner, picked, names, _, _), ...rest] ->
+  [SelImport(owner, picks, _, _), ...rest] ->
     if fv_owner(owner, root) == home {
-      fv_picks(rest, home, root, fv_pick_loop(names, st_module_id(picked), acc))
+      fv_picks(rest, home, root, fv_pick_loop(picks, acc))
     } else {
       fv_picks(rest, home, root, acc)
     }
 }
 
-fn fv_pick_loop(names: [String], m: SymId, acc: [SvPick]) : [SvPick] =
-  match names {
-    [] -> acc
-    [n, ...rest] -> fv_pick_loop(rest, m, [SvPick(n, m), ...acc])
-  }
+fn fv_pick_loop(picks: [SvPick], acc: [SvPick]) : [SvPick] = match picks {
+  [] -> acc
+  [p, ...rest] -> fv_pick_loop(rest, [p, ...acc])
+}
 
 fn fv_ids(names: [String], acc: [SymId]) : [SymId] = match names {
   [] -> list_reverse(acc)
@@ -1067,51 +1047,22 @@ pub(pkg) fn nt_declares(t: [NEnt], cls: NCls, name: String, home: String) : Bool
       }
   }
 
-#[doc("One name a selective import picks, bound to the module it names: `NPick(name, home)`.")]
-pub(pkg) type NPick = NPick(String, String)
+#[doc("One `import m.{A, B}` a file wrote: `SelImport(importing file, picks, line, col)`, importer `\"\"` for the root file; each pick is bound to the module the path names.")]
+pub(pkg) type SelImport = SelImport(String, [SvPick], Int, Int)
 
-#[doc("One `import m.{A, B}` a file wrote: `SelImport(importing file, written module name, picked names, line, col)`, importer `\"\"` for the root file.")]
-pub(pkg) type SelImport = SelImport(String, String, [String], Int, Int)
-
-#[doc("The names one file's selective imports pick, tagged with the home each names. `owner` is the importing file, empty for the root.")]
-pub(pkg) fn nt_picks_of(sels: [SelImport], owner: String, mt: [ModuleEntry]) : [NPick] =
-  nt_picks_loop(sels, owner, mt, [])
-
-fn nt_picks_loop(
-  sels: [SelImport],
-  owner: String,
-  mt: [ModuleEntry],
-  acc: [NPick]
-) : [NPick] = match sels {
-  [] -> list_reverse(acc)
-  [SelImport(o, written, names, _, _), ...rest] ->
-    if o == owner {
-      nt_picks_loop(rest, owner, mt, nt_pick_names(names, mt_tagged_name(mt, written), acc))
-    } else {
-      nt_picks_loop(rest, owner, mt, acc)
+#[doc("The names one file's selective imports pick. `owner` is the importing file, empty for the root.")]
+pub(pkg) fn nt_picks_of(sels: [SelImport], owner: String) : [SvPick] =
+  flat_map(
+    sels,
+    s => match s {
+      SelImport(o, picks, _, _) -> if o == owner { picks } else { [] }
     }
-}
-
-fn nt_pick_names(names: [String], home: String, acc: [NPick]) : [NPick] = match names {
-  [] -> acc
-  [n, ...rest] -> nt_pick_names(rest, home, [NPick(n, home), ...acc])
-}
-
-#[doc("The homes a selective import picks `name` from, deduplicated.")]
-pub(pkg) fn nt_pick_homes(picks: [NPick], name: String, acc: [String]) : [String] = match picks {
-  [] -> acc
-  [NPick(n, h), ...rest] ->
-    if n == name and (not list_has(acc, h)) {
-      nt_pick_homes(rest, name, [h, ...acc])
-    } else {
-      nt_pick_homes(rest, name, acc)
-    }
-}
+  )
 
 #[doc("The candidate homes a bare use of `name` must choose between, or `[]` when the ladder already resolves it: the reader's own declaration wins, a selective import naming it decides next (`import m.{T}` says which `T` the file means), the non-core homes outrank the cores, cores that restate one name settle by the core set's order, and a single candidate on a rung needs no qualifier.")]
 pub(pkg) fn nt_contested_in(
   t: [NEnt],
-  picks: [NPick],
+  picks: [SvPick],
   cls: NCls,
   name: String,
   reader: String,
@@ -1137,7 +1088,7 @@ pub(pkg) fn nt_contested_in(
 # them the way the declarations arrived.
 fn nt_on_picks(
   homes: [String],
-  picks: [NPick],
+  picks: [SvPick],
   name: String,
   acc: [String]
 ) : [String] = match homes {
@@ -1156,10 +1107,15 @@ fn nt_core_default(rung: [String], name: String, core: [String]) : Bool =
     and core_bare_default_named(name)
     and list_has(rung, core_module_name(CmList))
 
-fn nt_picked(picks: [NPick], name: String, home: String) : Bool = match picks {
+#[doc("Whether a pick takes `name` from the module homed at `home`.")]
+pub(pkg) fn nt_picked(picks: [SvPick], name: String, home: String) : Bool = match picks {
   [] -> false
-  [NPick(n, h), ...rest] ->
-    if n == name and h == home { true } else { nt_picked(rest, name, home) }
+  [SvPick(n, m), ...rest] ->
+    if n == name and sym_same(st_module_id(home), m) {
+      true
+    } else {
+      nt_picked(rest, name, home)
+    }
 }
 
 fn nt_drop_cores(homes: [String], core: [String]) : [String] = match homes {
