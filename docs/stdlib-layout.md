@@ -660,7 +660,7 @@ LLVM backends.
 
 ### crypto (pure, stage 2 — shipped via PR #146)
 
-- `crypto.hash` — `sha256`, `sha512` *(shipped)*. `blake3` is not shipped (see the crypto items in `docs/stdlib-roadmap.md`).
+- `crypto.hash` — `sha256`, `sha512` over a `[Int]` list; `sha256_bytes`, `sha512_bytes` over `Array[Byte]` and `sha256_string`, `sha512_string` over `String`, which hash the input without copying it *(shipped)*. `blake3` is not shipped (see the crypto items in `docs/stdlib-roadmap.md`).
 - `crypto.legacy` — `sha1`, `md5` *(shipped)*. Broken for security; a separate module so the import flags legacy use (WebSocket handshake, git object ids, UUID v3/v5, ETags).
 - `crypto.mac` — `hmac_sha256`, `hmac_sha512` *(shipped)*
 

@@ -16,12 +16,14 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 
 fail() { echo "parallel_test_builds: FAIL — $1" >&2; exit 1; }
 
-# Run `kai test <args>` in package $1 at -j 1 and -j 4; both must agree byte for byte.
+# Run `kai test <args>` in package $1 at -j 1 and -j 4; both must agree byte for
+# byte, except the measured `duration_ms` of the JSON report.
 same() {
   pkg="$1"; shift
   for j in 1 4; do
     rc=0
-    (cd "$TMP/$pkg" && "$KAI" test -j "$j" "$@" > "$TMP/out.$j" 2> "$TMP/err.$j") || rc=$?
+    (cd "$TMP/$pkg" && "$KAI" test -j "$j" "$@" > "$TMP/raw.$j" 2> "$TMP/err.$j") || rc=$?
+    sed 's/"duration_ms":[0-9]*/"duration_ms":0/g' "$TMP/raw.$j" > "$TMP/out.$j"
     echo "$rc" > "$TMP/rc.$j"
   done
   cmp -s "$TMP/rc.1" "$TMP/rc.4" || fail "$pkg $*: exit $(cat "$TMP/rc.1") at -j 1, $(cat "$TMP/rc.4") at -j 4"
