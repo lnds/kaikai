@@ -61,39 +61,43 @@ list:
 	@echo "discovered demos:"
 	@for d in $(DEMOS); do echo "  $$d"; done
 
-verify:
+VERIFY_RUNS := $(addprefix verify-run-,$(DEMOS))
+.PHONY: $(VERIFY_RUNS)
+
+$(VERIFY_RUNS): verify-run-%:
 	@mkdir -p $(BUILD)
-	@for d in $(DEMOS); do \
-	  rm -f $(BUILD)/$$d.status $(BUILD)/$$d.err $(BUILD)/$$d.out $(BUILD)/$$d.c $(BUILD)/$$d-bin; \
-	  if ! $(KAIC2) $(EDITION) $(PRELUDES) --path $(STDLIB) $$d/main.kai > $(BUILD)/$$d.c 2> $(BUILD)/$$d.err; then \
-	    err=$$(head -1 $(BUILD)/$$d.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
+	@rm -f $(BUILD)/$*.status $(BUILD)/$*.err $(BUILD)/$*.out $(BUILD)/$*.c $(BUILD)/$*-bin; \
+	  if ! $(KAIC2) $(EDITION) $(PRELUDES) --path $(STDLIB) $*/main.kai > $(BUILD)/$*.c 2> $(BUILD)/$*.err; then \
+	    err=$$(head -1 $(BUILD)/$*.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
 	    [ -z "$$err" ] && err="kaikai compile error"; \
-	    echo "FAIL kaikai: $$err" > $(BUILD)/$$d.status; \
-	    continue; \
+	    echo "FAIL kaikai: $$err" > $(BUILD)/$*.status; \
+	    exit 0; \
 	  fi; \
-	  if ! $(CC) $(CFLAGS) $(RT_INC) $(BUILD)/$$d.c -o $(BUILD)/$$d-bin $(LDLIBS_M) 2>> $(BUILD)/$$d.err; then \
-	    echo "FAIL cc: see $(BUILD)/$$d.err" > $(BUILD)/$$d.status; \
-	    continue; \
+	  if ! $(CC) $(CFLAGS) $(RT_INC) $(BUILD)/$*.c -o $(BUILD)/$*-bin $(LDLIBS_M) 2>> $(BUILD)/$*.err; then \
+	    echo "FAIL cc: see $(BUILD)/$*.err" > $(BUILD)/$*.status; \
+	    exit 0; \
 	  fi; \
 	  runenv=""; \
-	  if [ -f $$d/main.env ]; then runenv="env $$(tr '\n' ' ' < $$d/main.env)"; fi; \
-	  if ! $$runenv $(BOUNDED) $(BUILD)/$$d-bin < /dev/null > $(BUILD)/$$d.out 2>> $(BUILD)/$$d.err; then \
-	    err=$$(tail -1 $(BUILD)/$$d.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
+	  if [ -f $*/main.env ]; then runenv="env $$(tr '\n' ' ' < $*/main.env)"; fi; \
+	  if ! $$runenv $(BOUNDED) $(BUILD)/$*-bin < /dev/null > $(BUILD)/$*.out 2>> $(BUILD)/$*.err; then \
+	    err=$$(tail -1 $(BUILD)/$*.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
 	    [ -z "$$err" ] && err="runtime error"; \
-	    echo "FAIL runtime: $$err" > $(BUILD)/$$d.status; \
-	    case "$$err" in TIMEOUT*) sed "s/^/$$d: /" $(BUILD)/$$d.err >&2;; esac; \
-	    continue; \
+	    echo "FAIL runtime: $$err" > $(BUILD)/$*.status; \
+	    case "$$err" in TIMEOUT*) sed "s/^/$*: /" $(BUILD)/$*.err >&2;; esac; \
+	    exit 0; \
 	  fi; \
-	  if [ -f $$d/main.out.expected ]; then \
-	    if diff -q $$d/main.out.expected $(BUILD)/$$d.out > /dev/null 2>&1; then \
-	      echo "OK" > $(BUILD)/$$d.status; \
+	  if [ -f $*/main.out.expected ]; then \
+	    if diff -q $*/main.out.expected $(BUILD)/$*.out > /dev/null 2>&1; then \
+	      echo "OK" > $(BUILD)/$*.status; \
 	    else \
-	      echo "DIFF" > $(BUILD)/$$d.status; \
+	      echo "DIFF" > $(BUILD)/$*.status; \
 	    fi; \
 	  else \
-	    echo "PASS (no golden)" > $(BUILD)/$$d.status; \
+	    echo "PASS (no golden)" > $(BUILD)/$*.status; \
 	  fi; \
-	done
+
+# One target per demo, so `make -j` runs them side by side.
+verify: $(VERIFY_RUNS)
 	@echo ""
 	@printf "  %-20s %s\n" "DEMO" "STATUS"
 	@printf "  %-20s %s\n" "----" "------"

@@ -1264,8 +1264,17 @@ test-numeric-decimal-rational: $(TARGET) build
 	done
 
 # Values crossing through memory (nullable, out, struct pointers, fixed arrays) and their traps.
-test-ffi-memory: $(TARGET) build
-	@KAIC2="$(KAIC2) $(TEST_CORE_CACHE)" CC="$(CC)" LDLIBS_M="$(LDLIBS_M)" ../tools/test-ffi-memory.sh asan
+# One target per fixture, so a `make -j` slice spreads them over its cores.
+FFI_MEMORY_FIXTURES := $(basename $(notdir $(wildcard ../examples/ffi_memory/*.kai)))
+FFI_MEMORY_UNITS    := $(addprefix test-ffi-memory-fixture-,$(FFI_MEMORY_FIXTURES))
+.PHONY: $(FFI_MEMORY_UNITS)
+
+test-ffi-memory: $(FFI_MEMORY_UNITS)
+	@[ -n "$(FFI_MEMORY_FIXTURES)" ] || { echo "ffi-memory FAIL: no fixtures"; exit 1; }
+	@echo "ffi-memory (asan) OK ($(words $(FFI_MEMORY_FIXTURES)) fixtures)"
+
+$(FFI_MEMORY_UNITS): test-ffi-memory-fixture-%: $(TARGET) build
+	@KAIC2="$(KAIC2) $(TEST_CORE_CACHE)" CC="$(CC)" LDLIBS_M="$(LDLIBS_M)" ../tools/test-ffi-memory.sh asan ../examples/ffi_memory/$*.kai
 
 ifeq ($(KAI_LLVM),1)
 test-ffi-memory-native: $(TARGET) bin-kai build
@@ -11370,10 +11379,19 @@ test-pub-pkg: $(TARGET) bin-kai
 TEST_NATIVE_WRAPPER_TARGETS := $(call registry_pool,native-wrapper) $(FIXTURE_NATIVE_UNITS)
 .PHONY: $(TEST_LIGHT_TARGETS) $(TEST_NATIVE_WRAPPER_TARGETS)
 
+# CI runs slice NATIVE_WRAPPER_SHARD of NATIVE_WRAPPER_SHARDS, one per runner:
+# every N-th target, so the slices partition the list.
+NATIVE_WRAPPER_SHARD  ?= 1
+NATIVE_WRAPPER_SHARDS ?= 1
+native_wrapper_slice = $(shell printf '%s\n' $(TEST_NATIVE_WRAPPER_TARGETS) | awk 'NR % $(NATIVE_WRAPPER_SHARDS) == $(1) % $(NATIVE_WRAPPER_SHARDS)')
+
+print-native-wrapper-slice:
+	@printf '%s\n' $(call native_wrapper_slice,$(NATIVE_WRAPPER_SHARD))
+
 test-native-wrapper: $(TARGET) build
 	@../tools/kaic2-native-capable.sh $(TARGET) \
 	  || { echo "test-native-wrapper FAIL: $(TARGET) has no native backend (build with KAI_LLVM=1)"; exit 1; }
-	@$(MAKE) -j$(TEST_JOBS) $(TEST_NATIVE_WRAPPER_TARGETS)
+	@$(MAKE) -j$(TEST_JOBS) $(call native_wrapper_slice,$(NATIVE_WRAPPER_SHARD))
 
 # Single-fixture native gates, one list per tier1-native shard. They write
 # disjoint build/ files, so a shard runs its list under one `make -j`.

@@ -3,7 +3,7 @@
 # with the directory's C shim, under ASAN+UBSan on the C backend or built on
 # the native one.
 #
-#   test-ffi-memory.sh <asan|native>
+#   test-ffi-memory.sh <asan|native> [fixture.kai ...]   (default: all)
 #
 # Run from stage2/. A fixture listed in TRAPS must fail, print its golden
 # up to the trap and report the named message; every other one runs clean.
@@ -12,7 +12,9 @@
 set -eu
 
 mode=${1:?usage: test-ffi-memory.sh <asan|native>}
+shift
 dir=../examples/ffi_memory
+[ $# -gt 0 ] || set -- "$dir"/*.kai
 label="ffi-memory ($mode)"
 
 TRAPS="null_string_return=FFI~\`fm_name\`:~C~returned~NULL
@@ -41,7 +43,7 @@ build() {
 }
 
 n=0
-for src in "$dir"/*.kai; do
+for src in "$@"; do
   name=$(basename "$src" .kai)
   b="build/ffi-memory-$mode-$name"
   build "$src" "$b" 2> "$b.err" || { echo "$label BUILD FAIL $name"; cat "$b.err"; exit 1; }

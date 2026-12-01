@@ -637,15 +637,15 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 # finishes; tools/tier1-light-costs-refresh.sh reads the bases back from
 # those lines, so moving a phase between shards needs one refresh.
 #
-#  shard 1 — the 4 GB self-compiles + stateful caches (memory-bound), and
-#            the second half of the Perceus RC leak ledger.
+#  shard 1 — the 4 GB self-compiles + stateful caches (memory-bound).
 #  shard 2 — the C axes of the namespace-collision corpus, and the kai CLI
 #            rebuild scripts (`test-kai-cli-rebuilds`).
 #  shard 3 — partition + BinSerialize linearity, core text, HTTP redirects,
 #            fmt meaning-preservation corpus part 1/3.
 #  shard 4 — the whole-compiler modular self-host, and the first half of
 #            the Perceus RC leak ledger.
-#  shard 5 — fmt fixtures + fmt self-hosting, packages, editions, kai info.
+#  shard 5 — fmt fixtures + fmt self-hosting, packages, editions, kai info,
+#            and the second half of the Perceus RC leak ledger.
 #  shard 6 — the modular-escape gate, fmt meaning-preservation part 2/3.
 #  shard 7 — the CLI/tooling tail and the two C-modular axes of the namespace-collision corpus.
 #  shard 8 — fmt meaning-preservation part 3/3.
@@ -653,7 +653,7 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 #  shard 10 — the self-compile cache identity gate.
 #
 # The Perceus RC leak ledger is split in two (KAI_LEAK_SHARD): shard 4 runs
-# the first half, shard 1 the second. The demos baseline is a tier0 gate, so
+# the first half, shard 5 the second. The demos baseline is a tier0 gate, so
 # no shard repeats it; `tier1-unsharded` carries it for the daily run.
 #
 # The two modular self-hosts (shards 4 and 6) only detect regressions in the
@@ -711,9 +711,7 @@ tier1-shard-1: kaic2
 	$(MAKE) kaic2-gates-subject
 	$(MAKE) -C stage2 test-user-cache
 	$(MAKE) -C stage2 test-core-cache
-	KAI_LEAK_SHARD=2/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,1)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=1/8
 	$(call tier1-shard-wall,1)
 	@echo "tier1-shard-1 OK — costly self-compiles + caches + the gates that measure the compiler + light slice 1/$(TIER1_LIGHT_SLICES)"
 
@@ -737,7 +735,6 @@ tier1-shard-3: kaic2
 	$(call tier1-light-slice,3)
 	$(MAKE) test-partition-linearity test-binserialize-linearity test-core-text test-http-redirects test-net-url test-fs-time
 	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=1/3
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=3/8
 	$(call tier1-shard-wall,3)
 	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + core text contracts + fmt meaning-preservation (corpus part 1/3)"
 
@@ -751,6 +748,7 @@ ifneq ($(TIER1_SELFHOSTS),0)
 endif
 	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,4)
+	$(MAKE) test-field-types FIELD_TYPES_SHARD=1/8
 	$(MAKE) test-field-types FIELD_TYPES_SHARD=4/8
 	$(call tier1-shard-wall,4)
 	@echo "tier1-shard-4 OK — whole-compiler c-modular link (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + Perceus RC leak ledger (first half) + light slice 4/$(TIER1_LIGHT_SLICES)"
@@ -758,10 +756,11 @@ endif
 tier1-shard-5: kaic2
 	$(tier1-shard-start)
 	$(MAKE) test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-independence-oracle test-packages test-editions test-info
+	KAI_LEAK_SHARD=2/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,5)
 	$(MAKE) test-field-types FIELD_TYPES_SHARD=5/8
 	$(call tier1-shard-wall,5)
-	@echo "tier1-shard-5 OK — fmt fixtures + fmt self-hosting + packages + editions + kai info + light slice 5/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-5 OK — fmt fixtures + fmt self-hosting + packages + editions + kai info + Perceus RC leak ledger (second half) + light slice 5/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-6: kaic2
 	$(tier1-shard-start)
@@ -770,7 +769,6 @@ ifneq ($(TIER1_SELFHOSTS),0)
 endif
 	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=2/3
 	$(call tier1-light-slice,6)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=6/8
 	$(call tier1-shard-wall,6)
 	@echo "tier1-shard-6 OK — modular-escape gate (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + fmt meaning-preservation (corpus part 2/3) + light slice 6/$(TIER1_LIGHT_SLICES)"
 
@@ -779,6 +777,8 @@ tier1-shard-7: kaic2
 	$(MAKE) $(TIER1_CLI_TAIL)
 	$(MAKE) -C stage2 test-namespace-collisions-modular-axes LIGHT_OPT=$(TIER1_LIGHT_OPT)
 	$(call tier1-light-slice,7)
+	$(MAKE) test-field-types FIELD_TYPES_SHARD=3/8
+	$(MAKE) test-field-types FIELD_TYPES_SHARD=6/8
 	$(MAKE) test-field-types FIELD_TYPES_SHARD=7/8
 	$(call tier1-shard-wall,7)
 	@echo "tier1-shard-7 OK — CLI/tooling tail + light slice 7/$(TIER1_LIGHT_SLICES)"
@@ -1562,7 +1562,7 @@ tier1-asan: tier1-asan-a tier1-asan-b
 tier1-asan-a: kaic2 test-arena
 	@ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" \
 	 UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-	 $(MAKE) -C demos verify \
+	 $(MAKE) -C demos -j$(TIER1_ASAN_JOBS) verify \
 	    CFLAGS="-std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-unused-function -Wno-unused-variable" \
 	    > /tmp/kaikai-tier1-asan.log 2>&1; \
 	hits=$$(grep -lE 'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:' demos/build/*.err 2>/dev/null | wc -l | tr -d ' '); \
