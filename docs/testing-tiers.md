@@ -181,8 +181,8 @@ for the package shape. Library files are never compiled standalone
 — they would always C-FAIL at link time (no `kai_main` symbol) and
 that's not a backend-parity concern.
 
-In CI the harness runs on every PR in the `tier1-native` corpus shards
-(`native-shard-1`, `-1b`, `-2`, with `NATIVE_PARITY_RATCHET=1`), and
+In CI the harness runs on every PR in the three `native-parity` jobs of
+`tier1-native` (with `NATIVE_PARITY_RATCHET=1`), and
 for the wasm/WASI targets in path-gated jobs. Locally it runs as
 `tools/test-backend-parity.sh` from the repo root after `make all`.
 

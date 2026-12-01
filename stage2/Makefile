@@ -11350,8 +11350,17 @@ test-tail-call-matrix: $(TARGET) bin-kai
 # A build that reuses cached partition objects gives what a build with no
 # cache gives, and a package's block runs hold its own blocks: the scripts
 # run the default backend, which is native only on a kaic2 with libLLVM.
-test-native-cache-edits-native: $(TARGET) bin-kai
-	@../tests/native_cache_edits.sh
+# One target per sequence, so a `make -j` shard spreads them over its cores.
+NATIVE_CACHE_EDITS      := $(shell ../tests/native_cache_edits.sh --list)
+NATIVE_CACHE_EDIT_UNITS := $(addprefix test-native-cache-edits-native-,$(NATIVE_CACHE_EDITS))
+.PHONY: $(NATIVE_CACHE_EDIT_UNITS)
+
+test-native-cache-edits-native: bin-kai $(NATIVE_CACHE_EDIT_UNITS)
+	@[ -n "$(NATIVE_CACHE_EDITS)" ] || { echo "native-cache-edits FAIL: no sequences"; exit 1; }
+	@echo "native-cache-edits OK ($(words $(NATIVE_CACHE_EDITS)) sequences)"
+
+$(NATIVE_CACHE_EDIT_UNITS): test-native-cache-edits-native-%: $(TARGET) bin-kai
+	@../tests/native_cache_edits.sh $*
 
 test-own-blocks-native: $(TARGET) bin-kai
 	@../tests/own_blocks.sh
@@ -11393,8 +11402,8 @@ test-native-wrapper: $(TARGET) build
 	  || { echo "test-native-wrapper FAIL: $(TARGET) has no native backend (build with KAI_LLVM=1)"; exit 1; }
 	@$(MAKE) -j$(TEST_JOBS) $(call native_wrapper_slice,$(NATIVE_WRAPPER_SHARD))
 
-# Single-fixture native gates, one list per tier1-native shard. They write
-# disjoint build/ files, so a shard runs its list under one `make -j`.
+# Single-fixture native gates, one `make -j` per list. They write
+# disjoint build/ files, so each list runs its targets side by side.
 TEST_NATIVE_GATES_1 := $(call registry_pool,native-gates-1)
 TEST_NATIVE_GATES_2 := $(call registry_pool,native-gates-2)
 NATIVE_GATE_JOBS ?= 4

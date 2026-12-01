@@ -492,8 +492,7 @@ jobs:
           fi
 
   # Shard 1 — the targets that drive bin/kai with KAI_BACKEND=native, in two
-  # slices, and the M:N soundness gates on the first. Its single-fixture gates
-  # ride shard 1b.
+  # slices, and the M:N soundness gates on the first.
   native-shard-1:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -536,10 +535,9 @@ jobs:
             echo "::error::working tree dirty after native-shard-1"; git status; exit 1
           fi
 
-  # Shard 1b — the single-fixture native gates, the second half of the native
-  # leak ledger, and the native and neg-native axes of the namespace-collision
-  # corpus (fanned out over the runner's cores). The native-modular axis rides
-  # native-rc-leak-gate.
+  # Shard 1b — the second half of the native leak ledger and the native axis of
+  # the namespace-collision corpus (fanned out over the runner's cores). The
+  # other axes ride native-rc-leak-gate.
   native-shard-1b:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -563,9 +561,6 @@ jobs:
       - name: "tier1-native namespace-collision corpus, native axis (ratchet: tools/baselines/nscol/)"
         if: needs.changes.outputs.nscol == 'true'
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-native
-      - name: "tier1-native namespace-collision corpus, neg-native axis (ratchet: tools/baselines/nscol/)"
-        if: ${{ !cancelled() && needs.changes.outputs.nscol == 'true' }}
-        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-neg-native
       # The second half of the native leak ledger; native-rc-leak-gate runs
       # the first. Both halves run wherever this workflow runs.
       - name: "Perceus RC leak ledger, native column, second half (tools/baselines/rc-leak/)"
@@ -574,17 +569,16 @@ jobs:
           command -v "$LLVM_CONFIG" >/dev/null || { echo "::error::LLVM_CONFIG does not resolve; the native leak gate would skip"; exit 1; }
           KAI_LEAK_SHARD=2/2 ./tools/ci-bounded-step.sh 1800 "rc-leak-gate (native)" make -C stage2 CC=clang KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" rc-leak-gate-native 2>&1 | tee "$RUNNER_TEMP/rc-leak-native.log"
           grep -q '^rc-leak-gate: PASS — [1-9]' "$RUNNER_TEMP/rc-leak-native.log" || { echo "::error::the native leak gate reported no PASS; nothing was measured"; exit 1; }
-      - name: "Single-fixture native gates (the native-gates-1 rows of stage2/test-registry.txt, under make -j)"
-        if: ${{ !cancelled() }}
-        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-gates-1
+      - name: "tier1-native trap landing pads release each frame's references (ASAN + LeakSanitizer)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-trap-pads-asan-native
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::working tree dirty after native-shard-1b"; git status; exit 1
           fi
 
-  # Shard 2 — the single-fixture native gates (one `make -j` over the
-  # native-gates-2 rows of stage2/test-registry.txt) and the ASAN fixtures.
+  # Shard 2 — the single-fixture native gates (one `make -j` per native-gates
+  # list of stage2/test-registry.txt) and ASAN fixtures.
   native-shard-2:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -623,12 +617,17 @@ jobs:
         run: tests/broken_import_paths.sh
       - name: "Single-fixture native gates (the native-gates-2 rows of stage2/test-registry.txt, under make -j)"
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-gates-2
+      - name: "Single-fixture native gates (the native-gates-1 rows of stage2/test-registry.txt, under make -j)"
+        if: ${{ !cancelled() }}
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-gates-1
       # These hide the runtime bitcode in stage0/ while they run, so they
       # stay out of the parallel gate list.
       - name: "tier1-native #1641 core-object key folds the runtime-bitcode state (warm cache + hidden bitcodes still links)"
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-core-obj-bc-state
       - name: "tier1-native #747 variant Real-slot UAF (ASAN clean + parity)"
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-747-native-real-slot-uaf
+      - name: "tier1-native monitor ref owns its pid reference (ASAN + no cell pool, clean + parity)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-monitor-ref-asan-native
       - name: "tier1-native declared core builtins own their args and result (ASAN + LeakSanitizer)"
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-kai-builtins-asan-native
       - name: "tier1-native reference-count budget (native counts; seeds its baseline when absent)"
@@ -673,8 +672,8 @@ jobs:
 
   # The Perceus leak ledger's native column, on the shared native build.
   # tier1 checks the C column; this job is the only one that reads the other.
-  # It also carries the effects goldens and two ASAN fixtures: the ledger alone
-  # leaves most of a runner idle.
+  # It also carries the effects goldens, two namespace-collision axes and an
+  # ASAN fixture: the ledger alone leaves most of a runner idle.
   native-rc-leak-gate:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -708,14 +707,15 @@ jobs:
       - name: "tier1-native namespace-collision corpus, native-modular axis (ratchet: tools/baselines/nscol/)"
         if: ${{ !cancelled() && needs.changes.outputs.nscol == 'true' }}
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-native-modular
-      - name: "tier1-native monitor ref owns its pid reference (ASAN + no cell pool, clean + parity)"
+      - name: "tier1-native namespace-collision corpus, neg-native axis (ratchet: tools/baselines/nscol/)"
+        if: ${{ !cancelled() && needs.changes.outputs.nscol == 'true' }}
         env:
           KAI_NATIVE_OPT: "0"
-        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-monitor-ref-asan-native
-      - name: "tier1-native trap landing pads release each frame's references (ASAN + LeakSanitizer)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-neg-native
+      - name: "tier1-native #1636 nested-rotation reuse (ASAN + no cell pool, clean + parity)"
         env:
           KAI_NATIVE_OPT: "0"
-        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-trap-pads-asan-native
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-nested-reuse-asan-native
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -723,7 +723,7 @@ jobs:
           fi
 
   # The curated smoke (examples/native, a separate corpus from the ratchet
-  # dirs) and the longest ASAN fixtures.
+  # dirs) and the use-after-free ASAN fixtures.
   native-smoke-asan:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -744,10 +744,6 @@ jobs:
           ./tools/ci-touch-build.sh
       - name: "Smoke: every examples/native fixture (emit -> link -> run -> diff)"
         run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-parity.sh
-      - name: "tier1-native #1636 nested-rotation reuse (ASAN + no cell pool, clean + parity)"
-        env:
-          KAI_NATIVE_OPT: "0"
-        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-nested-reuse-asan-native
       - name: "tier1-native Perceus use-after-free fixtures (ASAN + no cell pool)"
         env:
           KAI_NATIVE_OPT: "0"
