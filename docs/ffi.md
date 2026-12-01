@@ -325,10 +325,21 @@ back is copied before the arguments are released.
 
 The compiler checks the types, where each form may appear and that the
 return type agrees with the `out` parameters. The runtime traps on a
-`NULL` outside an `Option` and on a fixed array of the wrong length. The
-agreement between a declaration and the C ABI is trusted, struct layout
-included: a shorter `out` struct than the C one lets C write past its
-slot. The surface is in `kai info ffi`.
+`NULL` outside an `Option` and on a fixed array of the wrong length.
+
+Every block handed to C (an `out` slot, the copy behind a `CPtr[S]`
+parameter and its nested copies) ends in 64 guard bytes, checked right
+after the call. A C write into them, which is what a declaration shorter
+than the C type causes, aborts the process naming the symbol and the
+struct. It aborts instead of panicking because memory past the guard may
+be damaged too.
+
+The rest of the agreement between a declaration and the C ABI is trusted:
+a write that skips the guard or leaves its bytes unchanged, structs
+crossing by value, reads of a C object shorter than its declaration, and
+field order and widths within the declared size. A shim can assert the
+layout against the real header at build time. The surface, the limits and
+that recipe are in `kai info ffi`.
 
 ## What FFI v2 adds (#417)
 
