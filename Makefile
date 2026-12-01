@@ -1,4 +1,4 @@
-.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget test-issue-779-asan demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean warm-core tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming
+.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget test-issue-779-asan demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean warm-core tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-asan-c tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming
 
 # A bare kaic2 with no `--edition` runs the OLDEST edition (tongariki),
 # so a recipe driving the binary directly would test the previous
@@ -1469,11 +1469,11 @@ test-editions: kaic2
 # runner; if a leak ratchet ever becomes useful, gate it separately
 # on Linux.
 #
-# CI runs the two shards as parallel jobs (the tier1-asan job in
+# CI runs the three shards as parallel jobs (the tier1-asan job in
 # tier1.yml) on the shared kaic2 build, so the split point balances the
 # legs around the demos block. Each shard's legs run under `make -j`:
 # every leg writes its own build/ files, and the core cache is warmed
-# before the fan-out. Locally `make tier1-asan` runs both shards in
+# before the fan-out. Locally `make tier1-asan` runs the shards in
 # sequence.
 TIER1_ASAN_JOBS ?= 4
 TIER1_ASAN_LEGS_A := \
@@ -1534,7 +1534,8 @@ TIER1_ASAN_LEGS_B := \
 	test-perceus-1758-cond-exit-drop-asan \
 	test-perceus-1765-binop-base-tail-asan \
 	test-perceus-1768-move-gate-positions-asan \
-	test-perceus-1770-arm-birth-leak-asan \
+	test-perceus-1770-arm-birth-leak-asan
+TIER1_ASAN_LEGS_C := \
 	test-perceus-1784-variant-rebuild-asan \
 	test-perceus-1786-record-rebuild-asan \
 	test-perceus-1791-arm-use-scope-asan \
@@ -1563,7 +1564,7 @@ TIER1_ASAN_LEGS_B := \
 	test-trmc-slot-forms-asan \
 	test-kai-builtins-asan
 
-tier1-asan: tier1-asan-a tier1-asan-b
+tier1-asan: tier1-asan-a tier1-asan-b tier1-asan-c
 
 tier1-asan-a: kaic2 test-arena
 	@ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" \
@@ -1594,6 +1595,11 @@ tier1-asan-b: kaic2
 	@$(MAKE) -C stage2 core-cache-warm
 	@$(MAKE) -C stage2 -j$(TIER1_ASAN_JOBS) $(TIER1_ASAN_LEGS_B)
 	@echo "tier1-asan-b OK — $(words $(TIER1_ASAN_LEGS_B)) fixture legs pass under ASAN+UBSan"
+
+tier1-asan-c: kaic2
+	@$(MAKE) -C stage2 core-cache-warm
+	@$(MAKE) -C stage2 -j$(TIER1_ASAN_JOBS) $(TIER1_ASAN_LEGS_C)
+	@echo "tier1-asan-c OK — $(words $(TIER1_ASAN_LEGS_C)) fixture legs pass under ASAN+UBSan"
 
 # Backend-parity: build every entry-point fixture under the documented
 # example dirs + demos with the native backend AND the C-direct oracle,
