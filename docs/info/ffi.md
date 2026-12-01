@@ -36,7 +36,8 @@ of the pointer forms below.
 The declaration IS the binding contract: the compiler declares each symbol
 over the C types written and binds it by name, on both backends, without
 reading any C header. A type narrower or wider than the C one is not detected,
-so bind the C-exact width — `abs(n: I32) : I32` for libc's `int`.
+so bind the C-exact width — `abs(n: I32) : I32` for libc's `int`. Writes past an
+`out` slot are the exception (*A C struct longer than the declaration*, below).
 
 No kaikai value points into C memory, an opaque handle aside: a `String`, a
 struct or a byte array C hands over is copied during the call, before the
@@ -144,8 +145,8 @@ ways (including return-by-value). One holding a pointer or an array crosses
 only through `CPtr[S]` or `out`.
 
 The layout is trusted: fields in C order, natural alignment, no packing. Declare
-every member of a struct C writes into — `out s: S` gives C a slot the size of
-the DECLARED struct, so a shorter declaration lets C write past it.
+every member of a struct C writes into (*A C struct longer than the declaration*,
+below).
 
 ```kaikai-fragment
 extern "C" pub type Color = { r: U8, g: U8, b: U8, a: U8 }
@@ -212,6 +213,44 @@ the program, so a struct that changes rebuilds the shim against it.
 > AAPCS64) and x86-64 SysV are marshalled; a target the classifier does
 > not model falls back to an actionable `--backend=c` diagnostic naming
 > the function.
+
+### A C struct longer than the declaration
+
+`out s: S` and a `CPtr[S]` parameter hand C memory the size of the DECLARED
+struct, nested `CPtr` copies included. 64 guard bytes follow each such block and
+are checked as soon as C returns, on both backends. A write into them aborts the
+process, naming the C symbol and the struct:
+
+```text
+panic: FFI `make_pair`: C wrote past the end of `Pair1` (declared 8 bytes) in an `out` slot; declare every member of the C struct
+```
+
+A scalar `out` slot is guarded the same way, so `out n: I32` where C writes an
+`int64_t` aborts too. It is an abort, not a panic a fiber contains: the memory
+beyond the guard may be damaged as well.
+
+Still trusted, and not detected:
+
+- a write that lands only past the 64 bytes, or leaves the guard bytes unchanged;
+- a struct crossing by value, as a parameter or a return;
+- a declaration longer than the C object behind a `CPtr[S]` return, `out` value
+  or field, which reads past it;
+- field order, and field widths that stay within the declared size.
+
+A shim can have the C compiler check a declaration at build time, on both
+backends, where it sees the real C type:
+
+```c
+#include <stddef.h>
+#include <pair.h>           /* declares struct pair */
+#include "kai_ffi.h"        /* declares Pair1 */
+
+_Static_assert(sizeof(Pair1) == sizeof(struct pair), "Pair1 vs struct pair: size");
+_Static_assert(offsetof(Pair1, a) == offsetof(struct pair, a), "Pair1 vs struct pair: a");
+```
+
+`kai_ffi.h` defines each struct under its kaikai name, so that name must differ
+from any `typedef` the library's header declares.
 
 ## Opaque handles
 

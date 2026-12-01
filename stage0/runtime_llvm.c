@@ -1412,9 +1412,11 @@ KaiValue  *kaix_foreign(void *p)         { return kai_foreign(p); }
 
 /* Pointer-mediated FFI boundary values (runtime/ffi_marshal.h). */
 void     *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym) { return kai_ffi_arg(d, v, sym); }
+void      kaix_ffi_arg_check(const char *d, void *p, const char *sym) { kai_ffi_arg_check(d, p, sym); }
 void      kaix_ffi_arg_done(const char *d, void *p) { kai_ffi_arg_done(d, p); }
 KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym) { return kai_ffi_ret(d, raw, sym); }
 void     *kaix_ffi_out(const char *d) { return kai_ffi_out(d); }
+void      kaix_ffi_out_check(void *cell, const char *sym) { kai_ffi_out_check(cell, sym); }
 KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym) { return kai_ffi_out_load(d, cell, sym); }
 void      kaix_ffi_out_done(void *cell) { kai_ffi_out_done(cell); }
 KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs) { return kai_ffi_results(n, xs); }

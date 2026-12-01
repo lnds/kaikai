@@ -11,15 +11,27 @@
  *   ?T                nullable T (Option), T one of t, p, *S
  *   *S                pointer to struct S
  *   aN;               N bytes inline (Vec[Byte])
- *   {name:T;...}      struct, naturally aligned
+ *   {S|name:T;...}    struct S, naturally aligned
+ *
+ * Every block C is handed ends in guard bytes, checked right after the call:
+ * the declared layout is trusted, so a longer C struct writes there.
  * ================================================================== */
 
 #if !KAI_SCHED_DECL_ONLY
+#define KAI_FFI_GUARD 64
+
 typedef union KaiFfiBlock {
-    union KaiFfiBlock *next;
-    long double        align_ld;
-    long long          align_ll;
+    struct {
+        union KaiFfiBlock *next;
+        size_t             size;
+        const char        *desc;
+    } h;
+    long double align_ld;
+    long long   align_ll;
 } KaiFfiBlock;
+
+/* Never zero, ASCII or 0xFF: the bytes an overrun most likely writes. */
+static unsigned char kai_ffi_guard_byte(size_t i) { return (unsigned char) (0xA5 ^ i); }
 
 static void kai_ffi_trap(const char *sym, const char *what) {
     char msg[256];
@@ -27,18 +39,22 @@ static void kai_ffi_trap(const char *sym, const char *what) {
     kai_core_panic(kai_str(msg));
 }
 
-/* Zeroed cell of `n` bytes, owned by `root` when there is one. */
-static void *kai_ffi_block(KaiFfiBlock *root, size_t n) {
-    KaiFfiBlock *b = (KaiFfiBlock *) calloc(1, sizeof(KaiFfiBlock) + (n ? n : 1));
+/* Zeroed cell for the `n` bytes `desc` describes, owned by `root` when there is one. */
+static void *kai_ffi_block(KaiFfiBlock *root, const char *desc, size_t n) {
+    KaiFfiBlock *b = (KaiFfiBlock *) calloc(1, sizeof(KaiFfiBlock) + n + KAI_FFI_GUARD);
     if (!b) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
-    if (root) { b->next = root->next; root->next = b; }
+    b->h.size = n;
+    b->h.desc = desc;
+    unsigned char *guard = (unsigned char *) (b + 1) + n;
+    for (size_t i = 0; i < KAI_FFI_GUARD; i++) guard[i] = kai_ffi_guard_byte(i);
+    if (root) { b->h.next = root->h.next; root->h.next = b; }
     return b + 1;
 }
 
 static void kai_ffi_block_free(void *data) {
     KaiFfiBlock *b = (KaiFfiBlock *) data - 1;
     while (b) {
-        KaiFfiBlock *next = b->next;
+        KaiFfiBlock *next = b->h.next;
         free(b);
         b = next;
     }
@@ -56,6 +72,33 @@ static size_t kai_ffi_scalar_size(char c) {
 }
 
 static size_t kai_ffi_align_up(size_t x, size_t a) { return (x + a - 1) / a * a; }
+
+/* The first field of the struct descriptor `d`. */
+static const char *kai_ffi_fields(const char *d) { return strchr(d, '|') + 1; }
+
+/* Aborts rather than panics: memory past the guard may be damaged too, so no
+ * fiber can be trusted to carry on. */
+static void kai_ffi_overrun(const KaiFfiBlock *b, const char *sym, const char *where) {
+    const char *d = b->h.desc;
+    fflush(stdout);
+    if (*d == '{') {
+        kai_eprintf("panic: FFI `%s`: C wrote past the end of `%.*s` (declared %zu bytes) in %s; "
+                    "declare every member of the C struct\n",
+                    sym, (int) strcspn(d + 1, "|"), d + 1, b->h.size, where);
+    } else {
+        kai_eprintf("panic: FFI `%s`: C wrote past the end of %s (declared %zu bytes); "
+                    "declare the C type's width\n", sym, where, b->h.size);
+    }
+    abort();
+}
+
+static void kai_ffi_check_blocks(const void *cell, const char *sym, const char *where) {
+    for (const KaiFfiBlock *b = (const KaiFfiBlock *) cell - 1; b; b = b->h.next) {
+        const unsigned char *guard = (const unsigned char *) (b + 1) + b->h.size;
+        for (size_t i = 0; i < KAI_FFI_GUARD; i++)
+            if (guard[i] != kai_ffi_guard_byte(i)) kai_ffi_overrun(b, sym, where);
+    }
+}
 
 /* Size and alignment of the slot `d` describes; returns the end of `d`. */
 static const char *kai_ffi_layout(const char *d, size_t *size, size_t *align) {
@@ -76,7 +119,7 @@ static const char *kai_ffi_layout(const char *d, size_t *size, size_t *align) {
         }
         case '{': {
             size_t off = 0, max = 1;
-            const char *p = d + 1;
+            const char *p = kai_ffi_fields(d);
             while (*p != '}') {
                 size_t fs, fa;
                 p = kai_ffi_layout(strchr(p, ':') + 1, &fs, &fa) + 1;
@@ -127,7 +170,7 @@ static KaiValue *kai_ffi_load_struct(const char *d, const char *base, const char
     const char *names[KAI_REC_MAX_FIELDS];
     int n = 0;
     size_t off = 0;
-    for (const char *p = d + 1; *p != '}'; n++) {
+    for (const char *p = kai_ffi_fields(d); *p != '}'; n++) {
         const char *colon = strchr(p, ':');
         size_t fs, fa;
         const char *end = kai_ffi_layout(colon + 1, &fs, &fa);
@@ -193,7 +236,7 @@ static void kai_ffi_store_struct(const char *d, char *base, KaiValue *v, KaiFfiB
                                  const char *sym) {
     size_t off = 0;
     int i = 0;
-    for (const char *p = d + 1; *p != '}'; i++) {
+    for (const char *p = kai_ffi_fields(d); *p != '}'; i++) {
         const char *colon = strchr(p, ':');
         size_t fs, fa;
         const char *end = kai_ffi_layout(colon + 1, &fs, &fa);
@@ -228,7 +271,7 @@ static void *kai_ffi_pointer(const char *d, KaiValue *v, KaiFfiBlock *root, cons
     if (*d == 'p') return kai_foreign_ptr(v);
     size_t size, align;
     kai_ffi_layout(d + 1, &size, &align);
-    void *cell = kai_ffi_block(root, size);
+    void *cell = kai_ffi_block(root, d + 1, size);
     kai_ffi_store(d + 1, cell, v, root ? root : (KaiFfiBlock *) cell - 1, sym);
     return cell;
 }
@@ -270,6 +313,17 @@ KAI_SCHED_FN void *kai_ffi_arg(const char *d, KaiValue *v, const char *sym)
 }
 #endif
 
+/* Traps if C wrote past a struct copy behind the argument `p`. */
+KAI_SCHED_FN void kai_ffi_arg_check(const char *d, const void *p, const char *sym)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    if (*d == '?') d++;
+    if (*d == '*' && p) kai_ffi_check_blocks(p, sym, "a `CPtr` argument");
+}
+#endif
+
 KAI_SCHED_FN void kai_ffi_arg_done(const char *d, void *p)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -298,7 +352,17 @@ KAI_SCHED_FN void *kai_ffi_out(const char *d)
 {
     size_t size, align;
     kai_ffi_layout(d, &size, &align);
-    return kai_ffi_block(NULL, size);
+    return kai_ffi_block(NULL, d, size);
+}
+#endif
+
+/* Traps if C wrote past the out slot. */
+KAI_SCHED_FN void kai_ffi_out_check(const void *cell, const char *sym)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    kai_ffi_check_blocks(cell, sym, "an `out` slot");
 }
 #endif
 

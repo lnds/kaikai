@@ -20,7 +20,11 @@ null_string_field=FFI~\`fm_nameless_sig\`:~C~returned~NULL
 null_out=FFI~\`fm_no_out\`:~C~returned~NULL
 null_export_param=FFI~\`kai_fm_greet\`:~C~returned~NULL
 fixed_array_length=FFI~\`fm_oid_sum\`:~a~[U8;~4]~field~holds~2~bytes
-copy_bytes_null=FFI~\`copy_bytes\`:~NULL~buffer"
+copy_bytes_null=FFI~\`copy_bytes\`:~NULL~buffer
+short_out_struct=FFI~\`fm_wide_fill\`:~C~wrote~past~the~end~of~\`Narrow\`~(declared~16~bytes)~in~an~\`out\`~slot
+short_cptr_arg=FFI~\`fm_wide_fill_arg\`:~C~wrote~past~the~end~of~\`Narrow\`~(declared~16~bytes)~in~a~\`CPtr\`~argument
+short_cptr_field=FFI~\`fm_wide_fill_nested\`:~C~wrote~past~the~end~of~\`Narrow\`~(declared~16~bytes)~in~a~\`CPtr\`~argument
+short_out_scalar=FFI~\`fm_int64\`:~C~wrote~past~the~end~of~an~\`out\`~slot~(declared~4~bytes)"
 
 trap_message() {
   printf '%s\n' "$TRAPS" | sed -n "s/^$1=//p" | tr '~' ' '
