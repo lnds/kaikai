@@ -11,7 +11,16 @@
 # Each sequence also names how many objects its edit emits. More means the
 # cache rebuilt a module the edit did not reach. The count is of the native
 # backend's objects, so it is asserted only where this kaic2 has that backend.
+#
+#   native_cache_edits.sh [name ...]   the named sequences (default: all)
+#   native_cache_edits.sh --list       their names
 set -eu
+if [ "${1:-}" = "--list" ]; then
+  sed -n 's/^sequence \([a-z-]*\) .*/\1/p' "$0"
+  exit 0
+fi
+only="$*"
+ran=0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 WORK="$(mktemp -d)"
@@ -56,6 +65,8 @@ objects() { find "$WORK/cache-$1/kai/nmodular" -name '*.o' 2> /dev/null | wc -l 
 # the package; the edit emits `emitted` objects.
 sequence() {
   name="$1"; verb="$2"; before="$3"; after="$4"; emitted="$5"
+  case " ${only:-$name} " in *" $name "*) ;; *) return 0 ;; esac
+  ran=$((ran + 1))
   mkdir -p "$WORK/$name"
   (cd "$WORK/$name" && "$before")
   built "$name" "$name" "$verb" > /dev/null
@@ -182,5 +193,8 @@ sequence rename-test  test  renamed_test_before  renamed_test_after  1
 sequence rename-bench bench renamed_bench_before renamed_bench_after 1
 sequence rename-check check renamed_check_before renamed_check_after 1
 sequence twin      test  twin_before      twin_after      1
-[ "$fail" = 0 ] && echo "native-cache-edits OK"
+if [ -n "$only" ] && [ "$ran" -ne "$#" ]; then
+  echo "native-cache-edits FAIL: ran $ran of the $# sequences named: $only"; fail=1
+fi
+[ "$fail" = 0 ] && echo "native-cache-edits OK${only:+ ($only)}"
 exit "$fail"
