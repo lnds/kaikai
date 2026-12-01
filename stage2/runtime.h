@@ -1,5 +1,4 @@
 /*
- * temporary: CI qualifying run 1
  * The stage 2 runtime: included by the C the compiler emits and by the
  * native backend's runtime (stage0/runtime_llvm.c).
  *
