@@ -21,6 +21,7 @@
 #
 # A shard's fixed work depends on TIER1_SELFHOSTS: with it 0, a `base0`
 # line replaces that shard's `base`. Every shard must see the same value.
+# A `lag` line adds the seconds a shard's job starts after the others.
 #
 # Every shard computes the whole plan and keeps its own slice, so the
 # slices partition the pool by construction; --check re-derives all of
@@ -74,6 +75,7 @@ echo "$*" | awk -v mode="$mode" -v want="$shard" -v n="$shards" -v selfhosts="${
     if ($0 ~ /^[ \t]*(#|$)/) next
     if ($1 == "base") { if (!($2 in base)) base[$2] = $3 }
     else if ($1 == "base0") { if (selfhosts == 0) base[$2] = $3 }
+    else if ($1 == "lag") lag[$2] = $3
     else if ($1 == "default") dflt = $2
     else if ($1 == "parallelism") par = $2
     else if ($1 == "elastic") el[$2] = 1
@@ -87,6 +89,7 @@ echo "$*" | awk -v mode="$mode" -v want="$shard" -v n="$shards" -v selfhosts="${
       if (seen[t[i]]++) { print "tier1-light-plan FAIL: " t[i] " listed twice" > "/dev/stderr"; exit 1 }
       for (j = i; j > 1 && before(t[j], t[j - 1]); j--) { x = t[j]; t[j] = t[j - 1]; t[j - 1] = x }
     }
+    for (k in lag) base[k] += lag[k]
     for (i = 1; i <= m; i++) place(t[i])
     if (mode == "slice") { sub(/^ /, "", slice[want]); print slice[want]; exit 0 }
     for (k = 1; k <= n; k++) {
