@@ -61,6 +61,12 @@ link -DKAI_TEST_FLAG=1; built 3 "flag added"
 [ "$(cached)" = 3 ] || fail "the cache holds $(cached) objects after three links of three TUs"
 ok "a flag change rebuilds everything; objects no link used are pruned"
 
+cp -R "$work/obj-cache" "$work/handed"
+rm -rf "$work/obj-cache" "$work/tus"
+cp -R "$work/handed" "$work/obj-cache"
+link -DKAI_TEST_FLAG=1; built 0 "objects handed to a fresh tree"
+ok "a copied cache is reused: the key holds what cc reads, not when it was written"
+
 for obj in "$work/obj-cache/prog"/*.o; do : > "$obj.part"; mv "$obj.part" "$obj"; done
 stream 2 2
 if CC="${CC:-cc}" LDLIBS=-lm "$LINK_SH" "$work/prog.c" "$work/prog" -std=c99 -DKAI_PROGRAM_PROVIDES_MAIN=1 -I "$ROOT/stage2" -I "$ROOT/stage0" \
