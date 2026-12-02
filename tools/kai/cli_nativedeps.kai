@@ -2,7 +2,7 @@
 
 import path
 import cli_caches
-import cli_gc
+import cli_cdeps
 import cli_err
 import cli_ffi_header
 import cli_fs
@@ -232,21 +232,29 @@ fn headers_below(dir: String) : [String] / File + Ffi =
 #[doc("Whether any declared native C source joins the build.")]
 pub fn has_sources(info: [Native]) : Bool = not list.is_empty(sources(info))
 
-#[doc("The content key of every declared native source: what a build's binary depends on besides the program.")]
+#[doc("The key of every declared native source over what is known before it compiles; the files its compile reads are listed by `inputs`.")]
 pub fn source_keys(t: Toolchain, info: [Native]) : [String] / File + Ffi =
   sources(info) | (n => object_key(t, info, n, ""))
+
+fn include_dirs(info: [Native], n: Native) : [String] / Ffi =
+  of_kind(info, n, "inc") | (d => cli_fs.absolute(d))
 
 # The generated header's bytes join the key, so an object never outlives the struct it was built against.
 fn object_key(t: Toolchain, info: [Native], n: Native, ffi: String) : String / File + Ffi {
   let head = cli_hash.lines([
     t.cc,
     string.join(t.cflags_compile ++ pc_cflags(info, n), " "),
-    cli_toolchain.host(t)
+    cli_toolchain.host(t),
+    cli_fs.absolute(n.value),
+    ...include_dirs(info, n)
   ])
   let headers = of_kind(info, n, "inc") || headers_below | (h => cli_hash.Bytes(h))
   let generated = if ffi == "" { [] } else { [cli_hash.Bytes(cli_ffi_header.path_in(ffi))] }
   cli_hash.digest([head, cli_hash.Bytes(n.value), ...headers, ...generated])
 }
+
+fn compile_failed[a](n: Native, why: String) : Result[a, Int] / Stderr =
+  cli_err.fail("#{why} native source #{n.value} (#{declarer(n)})", 1)
 
 fn compile_one(
   t: Toolchain,
@@ -254,40 +262,51 @@ fn compile_one(
   n: Native,
   ffi: String,
   obj: String
-) : Bool / Env + File + Ffi {
+) : Result[Compiled, Int] / Stderr + Env + File + Ffi {
   let incs = (of_kind(info, n, "inc") || (d => ["-I", d]))
     ++ (if ffi == "" { [] } else { ["-I", ffi] })
+  let depfile = "#{obj}.d"
   let argv = cli_proc.words(t.cc)
     ++ t.cflags_compile
     ++ incs
     ++ pc_cflags(info, n)
+    ++ cli_cdeps.flags(depfile)
     ++ ["-c", n.value, "-o", obj]
-  cli_budget.run(argv, cli_proc.inherit()) == 0
+  if cli_budget.run(argv, cli_proc.inherit()) != 0 {
+    compile_failed(n, "failed to compile")
+  } else {
+    let generated = if ffi == "" { "" } else { cli_ffi_header.path_in(ffi) }
+    match cli_cdeps.read(depfile, generated) {
+      Some(deps) -> Ok(Compiled { obj, deps })
+      None -> compile_failed(n, "the C compiler wrote no dependency list (-MD) for")
+    }
+  }
 }
 
-fn compile_failed(n: Native) : Result[String, Int] / Stderr =
-  cli_err.fail("failed to compile native source #{n.value} (#{declarer(n)})", 1)
-
-fn cached_object(
+# Without a usable cache the object stays in the build's scratch dir.
+fn object(
   t: Toolchain,
   info: [Native],
   n: Native,
   ffi: String,
-  cache: String
-) : Result[String, Int] / Stderr + Env + File + Ffi {
-  let obj = "#{cache}/#{object_key(t, info, n, ffi)}.o"
-  let part = "#{obj}.#{cli_sys.getpid()}"
-  if cli_gc.refresh(obj) {
-    Ok(obj)
-  } else if compile_one(t, info, n, ffi, part) and (file.rename(part, obj) |> is_ok()) {
-    Ok(obj)
+  cache: String,
+  obj: String
+) : Result[Compiled, Int] / Stderr + Env + File + Ffi =
+  if cache == "" {
+    compile_one(t, info, n, ffi, obj)
   } else {
-    let _ = file.delete(part)
-    compile_failed(n)
+    let key = object_key(t, info, n, ffi)
+    match cli_cdeps.kept(cache, key) {
+      Some(hit) -> Ok(hit)
+      None -> {
+        let mark = "#{obj}.start"
+        let _ = file.write(mark, "")
+        let built = compile_one(t, info, n, ffi, obj)!
+        Ok(cli_cdeps.keep(cache, key, built, mark))
+      }
+    }
   }
-}
 
-# Without a usable cache the objects land in the build's scratch dir, numbered.
 fn build_objects(
   t: Toolchain,
   info: [Native],
@@ -295,24 +314,22 @@ fn build_objects(
   ffi: String,
   cache: String,
   tmp: String
-) : Result[[String], Int] / Stderr + Env + File + Ffi =
+) : Result[[Compiled], Int] / Stderr + Env + File + Ffi =
   match srcs {
     [] -> Ok([])
     [p, ...rest] -> {
-      let obj = "#{tmp}/nativedep-#{p.fst + 1}.o"
-      let o = if cache != "" {
-        cached_object(t, info, p.snd, ffi, cache)!
-      } else if compile_one(t, info, p.snd, ffi, obj) {
-        obj
-      } else {
-        compile_failed(p.snd)!
-      }
+      let o = object(t, info, p.snd, ffi, cache, "#{tmp}/nativedep-#{p.fst + 1}.o")!
       let os = build_objects(t, info, rest, ffi, cache, tmp)!
       Ok([o, ...os])
     }
   }
 
-#[doc("Compile every declared native source to an object — cached by content across projects — and return the object paths. `ffi` is the directory of the generated `kai_ffi.h`, or empty.")]
+fn inputs_path(tmp: String) : String = "#{tmp}/nativedep.inputs"
+
+#[doc("The files the compiles of the last `objects` into `tmp` read, one per line; empty when none ran.")]
+pub fn inputs(tmp: String) : String / File = cli_fs.read_or_empty(inputs_path(tmp))
+
+#[doc("Compile every declared native source to an object — cached across projects by what its compile reads — and return the object paths. `ffi` is the directory of the generated `kai_ffi.h`, or empty.")]
 pub fn objects(
   t: Toolchain,
   info: [Native],
@@ -321,7 +338,11 @@ pub fn objects(
 ) : Result[[String], Int] / Stderr + Env + File + Ffi {
   let dir = cli_caches.root("KAI_NATIVE_DEP_CACHE_DIR", "nativedep", t.os)
   let cache = if cli_fs.mkdir_p(dir) { dir } else { "" }
-  build_objects(t, info, list.enumerate(sources(info)), ffi, cache, tmp)
+  let built = build_objects(t, info, list.enumerate(sources(info)), ffi, cache, tmp)!
+  match file.write(inputs_path(tmp), string.join(built || (b => b.deps), "\n")) {
+    Ok(_) -> Ok(built | (b => b.obj))
+    Err(_) -> cli_err.fail("cannot write #{inputs_path(tmp)}", 1)
+  }
 }
 
 #[doc("The link flags: `-L<dir>` per declared `libdirs`, each pkg-config `--libs` answer, `-l<lib>` per system library — once each.")]

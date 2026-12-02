@@ -127,10 +127,13 @@ table nested below `[native.db]`, not a module, and fails the build
 naming the quoted form. Failures name the table: `failed to compile
 native source c/postgres_shim.c (package 'kohau' [native."db.pg"])`.
 
-**One compile per shim.** Sources compile to objects cached by content
-(compiler, flags, target arch, source text, and the headers under the
-declaring package's `include` dirs). Two consumers with the same
-toolchain share one compile; a toolchain or header change re-keys. The
+**One compile per shim.** Sources compile to objects cached by content:
+compiler, flags, target arch, source path and text, the headers under the
+declaring package's `include` dirs, and every file the C compiler lists
+as read (`-MD`), system headers and `#include`d `.c` files alike. The
+binary memo keys on the same list. Two consumers with the same
+toolchain share one compile of a fetched dependency; a change to the
+toolchain or to a file read re-keys. The
 cache extends the *build* cache (`nativedep/` beside the modular object
 caches), not the sha-keyed package cache — the object depends on the
 consumer's toolchain, which the package cache must not.

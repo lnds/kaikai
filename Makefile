@@ -870,6 +870,7 @@ test-kai-cli: kaic2
 	@tests/src_entry.sh
 	@tests/build_memo.sh
 	@tests/ffi_header.sh
+	@tests/native_includes.sh
 	@tests/path_specs.sh
 	@tests/no_llvm_probe.sh
 

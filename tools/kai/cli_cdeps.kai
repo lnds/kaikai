@@ -1,0 +1,95 @@
+#[doc("""
+C objects cached by what their compile read.
+
+Which files a translation unit reads is the C compiler's to say, and it
+says so while it compiles (`-MD`). A cache entry is a list of those
+files, kept under a key over everything known before the compile, and an
+object kept under that key and the content of each file listed. A lookup
+digests the listed files again: any edit to one names another object.
+""")]
+
+import cli_file_digest
+import cli_fs
+import cli_gc
+import cli_hash
+import cli_sys
+import fs.file
+
+#[doc("A compiled object and the files its compile read, as absolute paths.")]
+pub type Compiled = { obj: String, deps: [String] }
+
+# A target with no character the depfile syntax escapes.
+const TARGET : String = "kai"
+
+#[doc("The C compiler flags that write what a compile reads to `depfile`.")]
+pub fn flags(depfile: String) : [String] = ["-MD", "-MF", depfile, "-MT", TARGET]
+
+#[doc("The files `depfile` lists, absolute, leaving out `generated`; none when it holds no list.")]
+pub fn read(depfile: String, generated: String) : Option[[String]] / File + Ffi {
+  let skip = if generated == "" { "" } else { resolved(generated) }
+  string.drop_prefix(cli_fs.read_or_empty(depfile), "#{TARGET}:")
+    | (rule => (words(rule) | (w => resolved(w)) |? (d => d != skip)))
+}
+
+# Make syntax: a backslash ends a continued line or escapes a space or `#`; `$$` is `$`.
+fn words(rule: String) : [String] {
+  let held = string.replace(string.replace(rule, "\\\n", " "), "\\ ", "\t")
+  string.split(string.replace(held, "\n", " "), " ")
+    |? (w => w != "")
+    | (w => string.replace(string.replace(string.replace(w, "\t", " "), "\\#", "#"), "$$", "$"))
+}
+
+# A `..` after a symlink only resolves on disk; any other path keeps its links,
+# so retargeting one is seen.
+fn resolved(p: String) : String / Ffi =
+  if string_contains(p, "/../") or string.starts_with(p, "../") {
+    abspath(p)
+  } else {
+    cli_fs.absolute(p)
+  }
+
+fn list_path(cache: String, key: String) : String = "#{cache}/#{key}.deps"
+
+fn object_path(cache: String, key: String, deps: [String]) : String / File + Ffi {
+  let digests = cli_file_digest.of(cache, deps)
+  let read = list.zip(deps, digests) | (d => "#{d.fst}\t#{d.snd}")
+  "#{cache}/#{cli_hash.digest([cli_hash.lines([key, ...read])])}.o"
+}
+
+#[doc("The object kept under `key` whose listed files are unchanged on disk.")]
+pub fn kept(cache: String, key: String) : Option[Compiled] / File + Ffi {
+  let listing = list_path(cache, key)
+  if not cli_gc.refresh(listing) {
+    None
+  } else {
+    let deps = string.split(cli_fs.read_or_empty(listing), "\n") |? (l => l != "")
+    let obj = object_path(cache, key, deps)
+    if cli_gc.refresh(obj) { Some(Compiled { obj, deps }) } else { None }
+  }
+}
+
+#[doc("""
+Publish `built` under `key` and return the kept object. A file written
+since the file `mark` was is not what the object was built from, so such
+a compile is returned as it is and not kept.
+""")]
+pub fn keep(cache: String, key: String, built: Compiled, mark: String) : Compiled / File + Ffi {
+  let obj = object_path(cache, key, built.deps)
+  let stable = built.deps |> list.all(d => cli_sys.is_file(d) and cli_sys.before(d, mark))
+  if stable and cli_sys.copy_file(built.obj, obj) and listed(cache, key, built.deps) {
+    Compiled { ...built, obj: obj }
+  } else {
+    built
+  }
+}
+
+fn listed(cache: String, key: String, deps: [String]) : Bool / File + Ffi {
+  let listing = list_path(cache, key)
+  let part = "#{listing}.#{cli_sys.getpid()}"
+  let done = (file.write(part, string.join(deps, "\n")) |> is_ok())
+    and (file.rename(part, listing) |> is_ok())
+  if not done {
+    let _ = file.delete(part)
+  }
+  done
+}

@@ -105,7 +105,8 @@ else `~/.cache/kai`) — `cmodular`, `lto`, `nmodular`, `nativedep`, `core`, `pk
 cache:
 
 - **A hit refreshes its entry's mtime** (a `utimensat`, skipped when the
-  mtime is under an hour old): a c-modular or nativedep object on a hit,
+  mtime is under an hour old): a c-modular object, or a nativedep object
+  and its dependency list, on a hit,
   the objects a native-modular link uses, the `core/<toolchain id>`
   directory on every compile verb, and the checkout of each fetched
   dependency a build resolves.
