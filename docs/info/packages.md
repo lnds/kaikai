@@ -87,7 +87,9 @@ absolute allowed) or `pkg-config`, queried at build time for each
 name; a missing `pkg-config` (or `$PKG_CONFIG`) or an unknown name
 fails the build naming the package and the `.pc`. Declarative only —
 no build scripts, no free-form flags. `CFLAGS` keeps precedence as the
-escape hatch; `KAI_NATIVE_DEPS=0` disables the channel.
+escape hatch; `KAI_NATIVE_DEPS=0` disables the channel. A source is
+recompiled when any file its compile read changes, so a unity build
+(`#include "other.c"`) is safe; `$CC` must accept `-MD -MF`.
 
 A package binding several libraries keys a table by module instead,
 so a consumer needs only the libraries of the modules it imports:
