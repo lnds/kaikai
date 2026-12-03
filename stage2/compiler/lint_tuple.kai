@@ -1,0 +1,172 @@
+#[doc("Lints for tuples: a tuple type spelled by its record name, and positional access stacked on positional access.")]
+
+import compiler.ast
+import compiler.ast_binders
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.desugar_record_lit
+import compiler.diag_file
+import compiler.diag_type_text
+import compiler.lint_idiom
+import compiler.parse_extern
+import compiler.parse_type_decls
+import compiler.parse_types
+import compiler.scope_view
+import compiler.symtab
+import compiler.written
+
+#[doc("The tuple_record_literal and tuple_record_type findings of one declaration as the source spells it, each paired with the file declaring it.")]
+pub(pkg) fn tuple_spelling_findings(d: Decl, tin: TyperIn, root_mod: String) : [FileFinding] {
+  let sc = dsg_scope_of(d, tin.tab, tin.views, root_mod)
+  let file = decl_diag_file(d, tin.df)
+  let found = flat_map(decl_facts(d, tin.tab), f => spelling_finding(f, sc))
+  map(sort_by(found, source_order), x => FF(file, x))
+}
+
+fn source_order(a: LintFinding, b: LintFinding) : Int = match a {
+  LF(_, al, ac, _) -> match b {
+    LF(_, bl, bc, _) -> if al != bl { al - bl } else { ac - bc }
+  }
+}
+
+fn spelling_finding(f: AstFact, sc: DsgScope) : [LintFinding] = match f {
+  FTupleHead(r, site, line, col) -> match core_tuple_name(r, sc) {
+    Some(name) -> site_finding(name, site, line, col)
+    None -> []
+  }
+  FBind(_, _, _, _) -> []
+  FTParam(_, _, _, _, _, _) -> []
+  FTyUse(_, _, _) -> []
+  FUnitUse(_, _, _) -> []
+}
+
+# A declaration of the user's own may take a tuple's name; only the core one has a tuple form.
+fn core_tuple_name(r: DeclRef, sc: DsgScope) : Option[String] =
+  tuple_name_spelled(r) |? (name => is_core_tuple(spelled_sym(r, name, sc), name))
+
+fn spelled_sym(r: DeclRef, name: String, sc: DsgScope) : SymId = match r {
+  DrWritten(Some(q), _) -> match sv_qualified_type(sc.tab, written_text(q), name) {
+    SvSym(s) -> s
+    _ -> sym_none()
+  }
+  _ -> dsg_type_sym(sc, r)
+}
+
+fn is_core_tuple(s: SymId, name: String) : Bool = sym_same(s, ref_sym(tuple_type_ref(name)))
+
+fn site_finding(name: String, site: TupleSite, line: Int, col: Int) : [LintFinding] {
+  let n = tuple_arity(name)
+  match site {
+    SiteLit(fields) ->
+      if lit_has_tuple_form(fields, n) {
+        [
+          LF(
+            "tuple_record_literal",
+            line,
+            col,
+            "`#{name} { ... }` spells a tuple; write `#{tuple_form(n)}`"
+          )
+        ]
+      } else {
+        []
+      }
+    SitePat -> [
+      LF(
+        "tuple_record_literal",
+        line,
+        col,
+        "`#{name} { ... }` pattern spells a tuple; write `#{tuple_form(n)}`, with `_` for a field it leaves out"
+      )
+    ]
+    SiteType(given) ->
+      if given == n {
+        [
+          LF(
+            "tuple_record_type",
+            line,
+            col,
+            "`#{name}[...]` spells a tuple type; write `#{tuple_form(n)}`"
+          )
+        ]
+      } else {
+        []
+      }
+  }
+}
+
+fn tuple_arity(name: String) : Int =
+  if tuple_type_for_arity(2) == Some(name) {
+    2
+  } else if tuple_type_for_arity(3) == Some(name) {
+    3
+  } else {
+    4
+  }
+
+fn tuple_form(n: Int) : String =
+  if n == 2 { "(a, b)" } else if n == 3 { "(a, b, c)" } else { "(a, b, c, d)" }
+
+# A tuple evaluates its elements by position, so fields written out of order
+# have a tuple form only when reordering their values cannot be observed.
+fn lit_has_tuple_form(fields: [FieldInit], n: Int) : Bool {
+  let names = map(fields, fi => field_name(fi))
+  let order =
+    map(build_tuple_field_inits(map(fields, fi => field_value(fi)), 0, []), fi => field_name(fi))
+  list_length(fields) == n
+    and (all(fields, fi => field_is_pos(field_value(fi)))
+      or names == order
+      or (all(order, o => any(names, x => x == o))
+        and all(fields, fi => is_atom(field_value(fi)))))
+}
+
+fn field_name(fi: FieldInit) : String = match fi {
+  FI(name, _) -> name
+}
+
+fn field_value(fi: FieldInit) : Expr = match fi {
+  FI(_, v) -> v
+}
+
+fn is_atom(e: Expr) : Bool = match e.kind {
+  EInt(_, _) -> true
+  EReal(_, _) -> true
+  EBool(_) -> true
+  EChar(_) -> true
+  EUnit -> true
+  EName(_) -> true
+  ESurface(SfFieldPun(_)) -> true
+  _ -> false
+}
+
+# ---- nested_tuple_access ---------------------------------------------
+
+#[doc("The nested_tuple_access finding rooted at this node of a typed body; a chain reports once, at its first two steps.")]
+pub(pkg) fn tuple_access_findings(e: Expr) : [LintFinding] = match e.kind {
+  EField(base, outer) -> match base.kind {
+    EField(root, inner) ->
+      if is_positional(e) and is_positional(base) and (not is_positional(root)) {
+        [
+          LF(
+            "nested_tuple_access",
+            e.line,
+            e.col,
+            "`.#{inner}.#{outer}` reads a tuple inside a tuple; destructure it with a pattern, or declare a record that names the fields"
+          )
+        ]
+      } else {
+        []
+      }
+    _ -> []
+  }
+  _ -> []
+}
+
+fn is_positional(e: Expr) : Bool = match e.kind {
+  EField(obj, _) -> match obj.ty {
+    Some(TyCon(s, _)) ->
+      is_core_tuple(s, "Pair") or is_core_tuple(s, "Triple") or is_core_tuple(s, "Quad")
+    _ -> false
+  }
+  _ -> false
+}

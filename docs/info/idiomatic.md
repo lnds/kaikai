@@ -249,7 +249,9 @@ Two forms, each with a clear use:
 - **Positional n-tuples** — `(a, b)`, `(a, b, c)`, `(a, b, c, d)`.
   They desugar to `Pair` / `Triple` / `Quad` records; fields are
   `.fst`, `.snd`, `.trd`, `.frt`. Use them for a small ad-hoc grouping
-  with no good field names (a min/max pair, a key/value).
+  with no good field names (a min/max pair, a key/value). Write the
+  positional form: `kai lint` reports a `Pair { ... }` literal or a
+  `Pair[a, b]` type (`kai info lint` §tuple_record_literal).
 - **Records** — `type Point = { x: Int, y: Int }`. Use a named record
   when the fields deserve names or the shape recurs. The type prefix
   (`Point { ... }`) is required in expression position.

@@ -9,17 +9,22 @@ import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.expr_positions
+import compiler.parse_extern
 import compiler.parse_naming
 import compiler.symtab
 import compiler.util.{list_is_empty}
 import compiler.written
 
-#[doc("What the walk finds: a name with the kind of binder it is and where it stands, a type parameter where it is declared, and a use bound to one.")]
+#[doc("The spelling a tuple type's name heads: a record literal with its fields, a record pattern, or a type applied to that many arguments.")]
+pub(pkg) type TupleSite = SiteLit([FieldInit]) | SitePat | SiteType(Int)
+
+#[doc("What the walk finds: a name with the kind of binder it is and where it stands, a type parameter where it is declared, a use bound to one, and a reference spelled with the name of a tuple type.")]
 pub(pkg) type AstFact
   = FBind(NameKind, String, Int, Int)
   | FTParam(TLocalId, String, Bool, Int, Int, [String])
   | FTyUse(TLocalId, Int, Int)
   | FUnitUse(TLocalId, Int, Int)
+  | FTupleHead(DeclRef, TupleSite, Int, Int)
 
 #[doc("A name spelled against the convention of its kind: where, and the diagnostic.")]
 pub(pkg) type Violation = Violation(Int, Int, String)
@@ -51,6 +56,7 @@ fn fact_violation(legacy: Bool, f: AstFact) : Option[Violation] = match f {
   FTParam(_, _, _, _, _, _) -> None
   FTyUse(_, _, _) -> None
   FUnitUse(_, _, _) -> None
+  FTupleHead(_, _, _, _) -> None
 }
 
 fn earliest(a: Option[Violation], b: Option[Violation]) : Option[Violation] = match a {
@@ -219,7 +225,11 @@ fn opt_ty_facts(t: Option[TypeExpr]) : [AstFact] = match t {
 }
 
 fn ty_facts(t: TypeExpr) : [AstFact] = match t.tkind {
-  TyName(_, args) -> flat_map(args, ty_facts)
+  TyName(r, args) ->
+    list_append(
+      tuple_head(r, SiteType(list_length(args)), t.line, t.col),
+      flat_map(args, ty_facts)
+    )
   TyList(inner) -> ty_facts(inner)
   TyFn(ps, r, row) -> cat([flat_map(ps, ty_facts), ty_facts(r), row_facts(row)])
   TyDim(base, u) -> list_append(ty_facts(base), unit_facts(u, base.line, base.col))
@@ -268,7 +278,8 @@ fn pat_facts(p: Pattern) : [AstFact] = match p.pkind {
   PBind(b) -> bind_fact(b, NkPatBinder, p.line, p.col)
   PList(ps, rest) -> list_append(flat_map(ps, pat_facts), rest_fact(rest, p))
   PVariant(_, ps) -> flat_map(ps, pat_facts)
-  PVariantRecord(_, fs) -> flat_map(fs, pfield_facts)
+  PVariantRecord(r, fs) ->
+    list_append(tuple_head(r, SitePat, p.line, p.col), flat_map(fs, pfield_facts))
   PRecord(_, fs) -> flat_map(fs, pfield_facts)
   PAs(b, sub) -> list_append(bind_fact(b, NkPatBinder, p.line, p.col), pat_facts(sub))
   PSurface(sp) -> pat_surface_facts(sp, p)
@@ -286,11 +297,27 @@ fn pfield_facts(f: PField) : [AstFact] = match f {
 
 fn pat_surface_facts(sp: PatSurface, p: Pattern) : [AstFact] = match sp {
   PsTuple(ps) -> flat_map(ps, pat_facts)
-  PsQualified(_, sub) -> pat_facts(sub)
+  PsQualified(q, sub) -> qualified_facts(q, sub, p)
   PsAs(n, sub) -> [FBind(NkPatBinder, n, p.line, p.col), ...pat_facts(sub)]
   PsRefine(n, ty) -> [FBind(NkPatBinder, n, p.line, p.col), ...ty_facts(ty)]
   PsAnonRest(ps, _) -> flat_map(ps, pat_facts)
 }
+
+# The qualifier sits outside the pattern it qualifies, so a tuple head is read with it.
+fn qualified_facts(q: String, sub: Pattern, p: Pattern) : [AstFact] = match sub.pkind {
+  PVariantRecord(DrWritten(_, n), fs) ->
+    list_append(
+      tuple_head(DrWritten(Some(written(q)), n), SitePat, p.line, p.col),
+      flat_map(fs, pfield_facts)
+    )
+  _ -> pat_facts(sub)
+}
+
+fn tuple_head(r: DeclRef, site: TupleSite, l: Int, c: Int) : [AstFact] =
+  match tuple_name_spelled(r) {
+    Some(_) -> [FTupleHead(r, site, l, c)]
+    None -> []
+  }
 
 fn stmt_facts(s: Stmt) : [AstFact] = match s {
   SLet(pat, ty, _) -> list_append(pat_facts(pat), opt_ty_facts(ty))
@@ -344,7 +371,7 @@ fn expr_own(e: Expr) : [AstFact] = match e.kind {
   EIf(_, _, _) -> []
   EMatch(_, arms) -> flat_map(arms, arm_facts)
   ELambda(ps, _) -> flat_map(ps, param_facts)
-  ERecordLit(_, _) -> []
+  ERecordLit(r, fs) -> tuple_head(r, SiteLit(fs), e.line, e.col)
   EList(_) -> []
   ERange(_, _, _) -> []
   EBlock(ss, _) -> flat_map(ss, stmt_facts)
