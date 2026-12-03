@@ -84,6 +84,13 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.205.1 (2026-12-02)
+
+### Fixed
+
+- **cli**: rebuild native objects when an included file changes
+- **ffi**: abort when C writes past an out slot or CPtr argument (#3621)
+
 ## v0.205.0 (2026-11-30)
 
 ### Added
