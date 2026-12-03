@@ -10,6 +10,8 @@
 # A runner image that already carries clang skips apt for the C-only case;
 # every apt call is bounded and retried, so a wedged mirror fails this step
 # by name in minutes instead of burning the job ceiling as `cancelled`.
+# Translation indices are never fetched: no install reads them, and a mirror
+# serving a stale one fails the whole update.
 set -eu
 
 mode="${1:-}"
@@ -18,7 +20,8 @@ major="$(sed -n 's/^LLVM_VERSION ?= *\([0-9]*\)\..*/\1/p' "$ROOT/mk/llvm.mk")"
 
 apt_retry() {
   for attempt in 1 2 3; do
-    if sudo timeout 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 "$@"; then
+    if sudo timeout 180 apt-get -o Acquire::Languages=none \
+        -o Acquire::Retries=3 -o Acquire::http::Timeout=30 "$@"; then
       return 0
     fi
     echo "apt-get $1: attempt $attempt failed" >&2
