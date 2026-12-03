@@ -249,6 +249,55 @@ is for. Two literal-adjacent shapes are also deliberately out:
 - `xs ++ [y]` (an append) — no spelling avoids copying `xs`, so the
   lint has no better form to point at.
 
+### tuple_record_literal
+
+A tuple type spelled by its record name — `Pair`, `Triple`, `Quad` — has
+a positional form, in expressions and in patterns:
+
+```kaikai
+fn bounds() : (Int, Int) = Pair { fst: 1, snd: 2 }   # tuple_record_literal: write (a, b)
+
+fn low(b: (Int, Int)) : Int = match b {
+  Pair { fst } -> fst                                # tuple_record_literal: write (a, _)
+}
+
+fn main() : Int = low(bounds())
+```
+
+Named and positional literals (`Pair { 1, 2 }`) are both reported, and so
+is a pattern that names only some fields, whose tuple form has `_` in the
+others. Two literals have no equivalent tuple and are left alone: a spread
+update (`Pair { ...p, snd: 3 }`), and fields written out of order whose
+values are more than literals and names, since a tuple would evaluate
+them in another order. A `Pair` the program declares itself is not the
+tuple type and is never reported.
+
+### tuple_record_type
+
+The same names written as a type, with their arguments, are the tuple
+types `(a, b)`, `(a, b, c)` and `(a, b, c, d)`:
+
+```kaikai
+fn swap(p: Pair[Int, Int]) : (Int, Int) = (p.snd, p.fst)   # tuple_record_type: write (a, b)
+
+fn main() : Int = swap((1, 2)).fst
+```
+
+### nested_tuple_access
+
+Positional access on a tuple held in a tuple says nothing about what is
+being read:
+
+```kaikai
+fn width(box: ((Int, Int), String)) : Int = box.fst.snd   # nested_tuple_access
+
+fn main() : Int = width(((1, 2), "a"))
+```
+
+Destructure with a pattern that names the parts, or declare a record whose
+fields do. A chain is reported once. One positional step, and a chain
+through a record of the program's own, are left alone.
+
 ### non_tail_list_recursion
 
 A function that calls itself on the tail of a list parameter it
@@ -390,5 +439,6 @@ Today's rules: `discard_pure_value`, `point_free_nudge`,
 `and_then_to_map_nudge`, `match_option_to_combinator`, `redundant_if_bool`,
 `redundant_match_catchall`, `list_concat_literal_to_spread`,
 `non_tail_list_recursion`, `dead_code_unused_priv`, `effect_over_declared`,
-`effect_ffi_without_extern`. More land over time as new equivalences
+`effect_ffi_without_extern`, `tuple_record_literal`, `tuple_record_type`,
+`nested_tuple_access`. More land over time as new equivalences
 earn their place.
