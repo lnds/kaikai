@@ -1208,7 +1208,13 @@ effect Process {
   effect (kaikai fibers); see §*Why `Process` and not `Spawn`*.
   Standard fds (stdin/stdout/stderr) inherit from the parent
   unless the child is started via `start_piped`, which attaches a
-  pipe to any of the child's stdin, stdout and stderr.
+  pipe to any of the child's stdin, stdout and stderr. No other
+  descriptor reaches the child, however it was opened: sockets, files
+  and pipes of the program, and any it inherited itself, are closed
+  at the exec. Every socket of `NetTcp`, `NetUdp` and `NetUnix` is
+  also close-on-exec, so a child started through `Ffi` keeps none;
+  without `SOCK_CLOEXEC` (macOS) that second guarantee does not cover
+  a fork racing the socket's creation on another thread.
 - `start_piped` is the popen-shaped redirection family.
   `write_stdin` writes every byte or reports the OS error — a
   reader that already died surfaces as `Err("Broken pipe")`, never

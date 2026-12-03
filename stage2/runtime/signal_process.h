@@ -669,8 +669,8 @@ static KaiValue *kai_default_process_exit(void *self, KaiValue *code, KaiCont *k
  * popen-shaped: attach a pipe to any of the child's stdin, stdout and
  * stderr; the rest inherit. Unlike `start`, primitive failure surfaces
  * as Err — a missing binary is an ordinary outcome when shelling out.
- * Parent ends are FD_CLOEXEC so a later fork cannot hold a stray
- * write end open and starve a sibling reader of EOF. */
+ * Parent ends are FD_CLOEXEC so a fork outside `Process` cannot hold a
+ * stray write end open past its exec and starve a reader of EOF. */
 static int _kai_proc_pipe_open(int want, int p[2]) {
     if (!want || pipe(p) == 0) return 0;
     int e = kai_errno();
@@ -762,8 +762,11 @@ static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
         _kai_proc_pipe_child_dup(in_p, 0, 0);
         _kai_proc_pipe_child_dup(out_p, 1, 1);
         _kai_proc_pipe_child_dup(err_p, 1, 2);
-        execvp(cmd_cstr, argv);
-        int xe = kai_errno();
+        int xe = _kai_child_drop_fds(ex_p[1]);
+        if (xe == 0) {
+            execvp(cmd_cstr, argv);
+            xe = kai_errno();
+        }
         ssize_t w = write(ex_p[1], &xe, sizeof xe); (void) w;
         _exit(127);
     }

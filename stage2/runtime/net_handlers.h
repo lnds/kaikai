@@ -143,7 +143,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, Ka
     int fd = -1;
     int saved_errno = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        fd = _kai_socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) { saved_errno = kai_errno(); continue; }
         kai_socket_set_nonblock(fd);
         int crc = connect(fd, p->ai_addr, p->ai_addrlen);
@@ -204,7 +204,7 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
 
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = _kai_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return _kai_net_err(k, who, kai_errno());
 
     /* SO_REUSEADDR mirrors the convention every server example sets
@@ -269,12 +269,9 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
  * Issue #630 — Phase R2: non-blocking accept. The listener fd was
  * flipped to O_NONBLOCK in listen(); accept() now returns -1 +
  * EAGAIN/EWOULDBLOCK when no peer is queued. The fiber parks on
- * read-readiness of the listener fd and retries on wake. The
- * connection fd inherits non-blocking on Linux when SOCK_NONBLOCK
- * is passed to accept4(); for portability (macOS lacks accept4)
- * we set it explicitly via kai_socket_set_nonblock on the returned
- * fd so subsequent send/recv on the Conn also park rather than
- * blocking. */
+ * read-readiness of the listener fd and retries on wake. The returned
+ * fd is made non-blocking too, so send/recv on the Conn park rather
+ * than block. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -291,7 +288,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCon
     for (;;) {
         struct sockaddr_in peer;
         socklen_t plen = sizeof(peer);
-        int cfd = accept(lfd, (struct sockaddr *) &peer, &plen);
+        int cfd = _kai_accept(lfd, (struct sockaddr *) &peer, &plen);
         if (cfd >= 0) {
             kai_socket_set_nonblock(cfd);
             KaiValue *conn = _kai_net_make_conn(cfd);
@@ -691,7 +688,7 @@ static int _kai_unix_same_node(const char *path, int64_t dev, int64_t ino) {
 static int _kai_unix_is_stale(const char *path) {
     struct sockaddr_un sa;
     if (_kai_unix_addr(&sa, path) < 0) return 0;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = _kai_socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return 0;
     kai_socket_set_nonblock(fd);
     int rc = connect(fd, (struct sockaddr *) &sa, sizeof(sa));
@@ -706,7 +703,7 @@ static int _kai_unix_is_stale(const char *path) {
 static int _kai_unix_bind_private(const char *tmp, mode_t mode, int *out_fd, struct stat *st) {
     struct sockaddr_un sa;
     if (_kai_unix_addr(&sa, tmp) < 0) return ENAMETOOLONG;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = _kai_socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return kai_errno();
     if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0 || chmod(tmp, mode) < 0
         || listen(fd, KAI_LISTEN_BACKLOG) < 0 || lstat(tmp, st) < 0) {
@@ -803,7 +800,7 @@ KAI_SCHED_FN KaiValue *kai_default_netunix_connect(void *self, KaiValue *path, K
     struct sockaddr_un sa;
     if (_kai_unix_cstr(path, p, sizeof(p)) < 0) return _kai_net_err_msg(k, "connect: bad arguments");
     if (_kai_unix_addr(&sa, p) < 0) return _kai_net_err_msg(k, "connect: path too long for a Unix socket");
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = _kai_socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return _kai_net_err(k, p, kai_errno());
     kai_reactor_init();
     kai_socket_set_nonblock(fd);
@@ -996,7 +993,7 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
 
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = _kai_socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return _kai_net_err(k, who, kai_errno());
 
     int yes = 1;

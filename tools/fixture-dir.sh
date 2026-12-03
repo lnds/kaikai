@@ -32,6 +32,7 @@
 #   # fixture: threads=<n>    run with KAI_THREADS=<n> (output that depends on one scheduler thread)
 #
 # `KAI_TIME_SCALE=<n>` in `<name>.env` builds and runs the fixture under that factor.
+# `CFLAGS=<path>...` there links root-relative C shims into it.
 #
 # A positive fixture may carry `<name>.warn.expected` (C) or `<name>.warn-native.expected` (native):
 # every line of it must appear in the compiler's stderr, so a warning is pinned like an output.
@@ -123,6 +124,10 @@ run_one() {
     CFLAGS="${CFLAGS:-} -O0"
     export KAI_NATIVE_OPT=0
     stackcap=1
+  fi
+
+  if shims=$(sh "$ROOT/tools/fixture-meta.sh" CFLAGS "$f"); then
+    export CFLAGS="${CFLAGS:-} $shims"
   fi
 
   if [ "$BACKEND" = native ]; then

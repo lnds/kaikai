@@ -83,6 +83,7 @@
 #include "runtime/harness_extra.h"
 #endif
 #include "runtime/effects.h"
+#include "runtime/descriptors.h"
 #include "runtime/net_handlers.h"
 #include "runtime/signal_process.h"
 #include "runtime/sched_base.h"
