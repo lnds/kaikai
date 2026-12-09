@@ -618,9 +618,10 @@ static KaiExitFibers kai_rc_settle_exit_fibers(void) {
  * marks the fiber CANCELLED instead of DONE. cancel_pad_set is the
  * gate the hook reads before attempting the longjmp.
  *
- * RC contract: f->thunk is owned by f for f's entire lifetime and the
- * trampoline only borrows it. kai_free_value's KAI_FIBER branch decrefs
- * both thunk and result when f's RC drops. */
+ * RC contract: f->thunk is owned by f and the body only borrows it. The
+ * trampoline releases it before the terminal state store, so an awaiter
+ * never sees a finished fiber still holding its captures; a fiber that
+ * never ran leaves it to kai_free_value's KAI_FIBER branch. */
 #if KAI_HOST_FIBERS
 static void kai_fiber_uc_link_landing(void) {
     KaiWorker *w = kai_worker_here();
@@ -650,6 +651,12 @@ static ucontext_t *kai_uc_link_target(void) {
 static void kai_nursery_abandon(KaiFiber *f);
 static void kai_root_nursery_join(KaiNursery *scope, int mode);
 
+static void kai_fiber_thunk_drop(KaiFiber *f) {
+    KaiValue *t = f->thunk;
+    f->thunk = NULL;
+    kai_decref(t);
+}
+
 static void kai_fiber_trampoline(void) {
     KaiWorker *w = kai_worker_here();
     KAI_ASAN_IN(w, NULL);
@@ -674,6 +681,7 @@ static void kai_fiber_trampoline(void) {
         /* Before the terminal state: once it is stored another thread
          * may read the result, which can share cells with a constant. */
         kai_fiber_consts_drop(self);
+        kai_fiber_thunk_drop(self);
         self->state  = KAI_FIBER_DONE;
     } else {
         /* Cancel or trap landing: the yield-point hook, the default
@@ -685,6 +693,7 @@ static void kai_fiber_trampoline(void) {
          * finish its drain, and free the scope. */
         self->cancel_pad_set = 0;
         kai_fiber_consts_drop(self);
+        kai_fiber_thunk_drop(self);
         kai_nursery_abandon(self);
         kai_nursery_propagate_failure(self);
         self->state = KAI_FIBER_CANCELLED;
