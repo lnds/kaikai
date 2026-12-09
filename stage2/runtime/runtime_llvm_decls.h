@@ -405,10 +405,12 @@ KaiValue *kaix_export_call(const char *name, KaiFn thunk, KaiValue **args, int n
 static inline void *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym);
 static inline void kaix_ffi_arg_check(const char *d, void *p, const char *sym);
 static inline void kaix_ffi_arg_done(const char *d, void *p);
+static inline void *kaix_ffi_callback(KaiValue *fn, void *const *pairs, int32_t n, const char *sym);
 static inline void *kaix_ffi_out(const char *d);
 static inline void kaix_ffi_out_check(void *cell, const char *sym);
 static inline void kaix_ffi_out_done(void *cell);
 static inline KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym);
+static inline void kaix_ffi_own(KaiValue *v, void (*drop)(void *));
 static inline KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs);
 static inline KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym);
 static inline KaiValue **kaix_field_addr(KaiValue *node, int32_t holeslot);
@@ -905,10 +907,12 @@ static inline void *kaix_evidence_node_handler(void *node_v) {
 static inline void *kaix_ffi_arg(const char *d, KaiValue *v, const char *sym) {return kai_ffi_arg(d, v, sym); }
 static inline void kaix_ffi_arg_check(const char *d, void *p, const char *sym) {kai_ffi_arg_check(d, p, sym); }
 static inline void kaix_ffi_arg_done(const char *d, void *p) {kai_ffi_arg_done(d, p); }
+static inline void *kaix_ffi_callback(KaiValue *fn, void *const *pairs, int32_t n, const char *sym) {return kai_ffi_callback(fn, pairs, n, sym); }
 static inline void *kaix_ffi_out(const char *d) {return kai_ffi_out(d); }
 static inline void kaix_ffi_out_check(void *cell, const char *sym) {kai_ffi_out_check(cell, sym); }
 static inline void kaix_ffi_out_done(void *cell) {kai_ffi_out_done(cell); }
 static inline KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym) {return kai_ffi_out_load(d, cell, sym); }
+static inline void kaix_ffi_own(KaiValue *v, void (*drop)(void *)) {kai_ffi_own(v, drop); }
 static inline KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs) {return kai_ffi_results(n, xs); }
 static inline KaiValue *kaix_ffi_ret(const char *d, void *raw, const char *sym) {return kai_ffi_ret(d, raw, sym); }
 static inline KaiValue **kaix_field_addr(KaiValue *node, int32_t holeslot) {

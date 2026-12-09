@@ -266,11 +266,12 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
             kai_drop_child(v->as.seq.slot, depth, st);
             kai_drop_child(v->as.seq.pred, depth, st);
             break;
-#if KAI_HOST_JS
         case KAI_FOREIGN:
-            if (v->variant_tag == 1) kai_js_release((uint32_t) (uintptr_t) v->as.foreign_ptr);
-            break;
+#if KAI_HOST_JS
+            if (v->variant_tag == 1) kai_js_release((uint32_t) (uintptr_t) v->as.foreign.ptr);
 #endif
+            if (v->as.foreign.drop && v->as.foreign.ptr) v->as.foreign.drop(v->as.foreign.ptr);
+            break;
         case KAI_BYTE:
             /* Unreachable: every Byte is an immortal kai_byte_cache cell. */
             break;
@@ -568,12 +569,12 @@ static char *kai_i128_to_decimal(__int128 v, char *buf, size_t buflen) {
     return p;
 }
 
-/* FFI v2 (#417): box an opaque C handle. `p` is borrowed external
- * memory — RC frees only this box, never `p` (see kai_free_value's
- * default arm: no payload free for KAI_FOREIGN). */
+/* Box an opaque C handle. `p` is borrowed external memory: RC frees only
+ * this box, never `p`, until `kai_ffi_own` gives the box a destructor. */
 static KAI_RC_NOINLINE KaiValue *kai_foreign(void *p) {
     KaiValue *v = kai_alloc(KAI_FOREIGN);
-    v->as.foreign_ptr = p;
+    v->as.foreign.ptr = p;
+    v->as.foreign.drop = NULL;
     v->variant_tag = 0;
     return v;
 }
@@ -583,7 +584,7 @@ static KAI_RC_NOINLINE KaiValue *kai_foreign(void *p) {
  * keeps owning the cell; the pointer stays valid until the C resource
  * is destroyed by the driver). */
 static inline void *kai_foreign_ptr(KaiValue *v) {
-    return (v && v->tag == KAI_FOREIGN) ? v->as.foreign_ptr : NULL;
+    return (v && v->tag == KAI_FOREIGN) ? v->as.foreign.ptr : NULL;
 }
 
 static KAI_RC_NOINLINE KaiValue *kai_char(uint32_t c) {

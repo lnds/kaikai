@@ -13,7 +13,7 @@ import compiler.fnreg
 import compiler.kir
 import compiler.util
 
-#[doc("The shim of the `extern` fn declared with `params` and `ret_ty`: its C parameters in C order, each `out` one taken from the return type.")]
+#[doc("The shim of the `extern` fn declared with `params` and `ret_ty`: its C parameters in C order, each `out` one taken from the return type, and the owned handles among the values it yields.")]
 pub(pkg) fn ffi_fn_kind(
   c_symbol: String,
   params: [Param],
@@ -22,24 +22,77 @@ pub(pkg) fn ffi_fn_kind(
   n: FfiNames
 ) : KFnKind {
   let outs = body_out_positions(body)
-  let ns = body_is_native_stack(body)
   let visible = ffi_param_kinds(params, n)
-  match ret_ty {
-    Some(t) -> if list_is_empty(outs) {
-      KFnFfi(c_symbol, visible, kffi_kind_of_ret(ret_ty, n), ns)
-    } else {
-      let comps = ffi_return_components(n, t)
-      if list_length(comps) > list_length(outs) {
-        match comps {
-          [c_ret, ...rest] ->
-            KFnFfi(c_symbol, with_outs(visible, outs, rest, 0, n), kind_of(c_ret, n), ns)
-          [] -> KFnFfi(c_symbol, visible, KFfiUnknown("missing"), ns)
-        }
-      } else {
-        KFnFfi(c_symbol, with_outs(visible, outs, comps, 0, n), KFfiUnit, ns)
-      }
+  let yielded = yielded_types(ret_ty, list_length(outs), n)
+  let c_ret = match yielded.c_ret {
+    Some(t) -> kind_of(t, n)
+    None -> if yielded.missing { KFfiUnknown("missing") } else { KFfiUnit }
+  }
+  let values = list_append(
+    match yielded.c_ret {
+      Some(t) -> if is_unit_kind(c_ret) { [] } else { [t] }
+      None -> []
+    },
+    yielded.outs
+  )
+  KFnFfi(
+    KFfiShim {
+      csym: c_symbol,
+      params: with_outs(visible, outs, yielded.outs, 0, n),
+      ret: c_ret,
+      native_stack: body_is_native_stack(body),
+      drops: owned_drops(values, 0, n)
     }
-    None -> KFnFfi(c_symbol, visible, KFfiUnit, ns)
+  )
+}
+
+#[doc("`fns` with the callback parameters of each FFI shim given the exports an argument may name.")]
+pub(pkg) fn ffi_fill_callbacks(fns: [KFn], exports: [KExport]) : [KFn] =
+  if list_is_empty(exports) { fns } else { map(fns, f => fill_callbacks(f, exports)) }
+
+fn fill_callbacks(f: KFn, es: [KExport]) : KFn = match f.kind {
+  KFnFfi(sh) -> KFn {
+    ...f,
+    kind: KFnFfi(KFfiShim { ...sh, params: map(sh.params, k => with_targets(k, es)) })
+  }
+  _ -> f
+}
+
+fn with_targets(k: KFfiKind, es: [KExport]) : KFfiKind = match k {
+  KFfiCallback(_) -> KFfiCallback(es)
+  _ -> k
+}
+
+# The C return, if there is one, and the out values a return type lists.
+type Yielded = { c_ret: Option[TypeExpr], outs: [TypeExpr], missing: Bool }
+
+fn yielded_types(ret_ty: Option[TypeExpr], n_outs: Int, n: FfiNames) : Yielded = match ret_ty {
+  None -> Yielded { c_ret: None, outs: [], missing: false }
+  Some(t) -> if n_outs == 0 {
+    Yielded { c_ret: Some(t), outs: [], missing: false }
+  } else {
+    let comps = ffi_return_components(n, t)
+    if list_length(comps) > n_outs {
+      match comps {
+        [first, ...rest] -> Yielded { c_ret: Some(first), outs: rest, missing: false }
+        [] -> Yielded { c_ret: None, outs: [], missing: true }
+      }
+    } else {
+      Yielded { c_ret: None, outs: comps, missing: false }
+    }
+  }
+}
+
+fn is_unit_kind(k: KFfiKind) : Bool = match k {
+  KFfiUnit -> true
+  _ -> false
+}
+
+fn owned_drops(ts: [TypeExpr], i: Int, n: FfiNames) : [KFfiDrop] = match ts {
+  [] -> []
+  [t, ...rest] -> match ffi_owned_drop(n, t) {
+    Some(sym) -> [KFfiDrop(i, sym), ...owned_drops(rest, i + 1, n)]
+    None -> owned_drops(rest, i + 1, n)
   }
 }
 
@@ -85,10 +138,13 @@ pub(pkg) fn kffi_kind_of_ret(ret_ty: Option[TypeExpr], n: FfiNames) : KFfiKind =
   Some(t) -> kind_of(t, n)
 }
 
-fn kind_of(t: TypeExpr, n: FfiNames) : KFfiKind = match ffi_pointer_desc(n, t) {
-  Some(d) -> KFfiPtr(d)
-  None -> match n {
-    FfiNames(reg, tab, _) -> of_ret_kind(ffi_kind_of_ty_reg(t, reg, tab), n)
+fn kind_of(t: TypeExpr, n: FfiNames) : KFfiKind = match t.tkind {
+  TyFn(_, _, _) -> KFfiCallback([])
+  _ -> match ffi_pointer_desc(n, t) {
+    Some(d) -> KFfiPtr(d)
+    None -> match n {
+      FfiNames(reg, tab, _) -> of_ret_kind(ffi_kind_of_ty_reg(t, reg, tab), n)
+    }
   }
 }
 

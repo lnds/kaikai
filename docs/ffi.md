@@ -219,7 +219,8 @@ the C sources on `CFLAGS` (`kai info ffi`).
 | Fixed-width types (`U8`..`F32`) | **Shipped (v2, #417)** | both backends |
 | Struct / record by value | **Shipped (v2, #417)** | both backends (native: AArch64 and x86-64 SysV) |
 | Return-by-value of structs | **Shipped (v2, #417)** | both backends (native: AArch64 and x86-64 SysV) |
-| Opaque pointers / handles | **Shipped (v2, #417)** | both backends; no-Drop ownership |
+| Opaque pointers / handles | **Shipped (v2, #417)** | both backends |
+| Destructors run by the runtime (`extern "C" opaque H drop sym`) | **Shipped** | both backends; freed at the last reference |
 | `size_t` / `ptrdiff_t` (`USize`, `ISize`) | **Shipped** | both backends |
 | Nullable pointers (`Option[String]`, `Option[H]`, `Option[CPtr[S]]`) | **Shipped** | both backends |
 | Out-parameters (`out name: T`) | **Shipped** | both backends; imports only |
@@ -227,10 +228,9 @@ the C sources on `CFLAGS` (`kai info ffi`).
 | Inline byte arrays (`[U8; N]`, `[I8; N]`) | **Shipped** | extern struct fields |
 | Borrowed buffers (`ffi.CBuffer`, `ffi.copy_bytes`) | **Shipped** | both backends |
 | Buffers C reads or writes in kaikai memory, in/out pointers | Not supported | model via opaque handle |
-| Destructors run by the runtime | Not supported | call the library's close |
 | C unions | Not planned | — |
 | Variadic C functions (`printf` family) | Not planned | — |
-| Callbacks from C back into kaikai | **Shipped** | export a top-level function with `extern "C" fn … { }` and hand C its symbol; no closures |
+| Callbacks from C back into kaikai | **Shipped** | export a top-level function with `extern "C" fn … { }` and pass it to a function-typed parameter of an import, or hand C its symbol; no closures |
 | Bitfields | Not planned | — |
 
 The C shim pattern below remains valid for what stays out of scope
@@ -382,9 +382,10 @@ authoritative surface reference is `kai info ffi`.
 3. **Opaque handles** — `extern "C" opaque Name`, for types the kaikai
    side threads through but never inspects (libpq `PGconn *`,
    `PGresult *`). Backed by a reference-counted box parking the C
-   `void *`. **Ownership rule: no Drop integration** — kaikai RC frees
-   the box but NEVER the C resource; the driver calls the C destructor
-   explicitly. A handle threaded through many calls is never
+   `void *`. Without `drop`, kaikai RC frees the box but NEVER the C
+   resource, and the driver calls the C destructor explicitly; with
+   `extern "C" opaque Name drop sym` the last reference to a handle
+   calls `sym` on it. A handle threaded through many calls is never
    double-freed.
 
 > **Backend status.** Fixed-width, struct-by-value, and opaque handles

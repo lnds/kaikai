@@ -32,11 +32,11 @@ typedef enum {
     KAI_UINT32,       /* numeric lane A: unsigned 32-bit, nominal */
     KAI_UINT64,       /* numeric lane A: unsigned 64-bit, nominal */
     KAI_INT128,       /* numeric lane A: signed 128-bit, nominal */
-    KAI_FOREIGN,      /* FFI v2 (#417): opaque C handle (extern "C" opaque T).
-                       * Parks a raw `void *` the kaikai side threads through
-                       * but never inspects. RC manages the box; the parked
-                       * pointer is NEVER freed (no Drop integration — the
-                       * driver owns that lifetime). Identity-compared. */
+    KAI_FOREIGN,      /* Opaque C handle (extern "C" opaque T): a raw `void *`
+                       * the kaikai side threads through but never inspects.
+                       * Identity-compared. A box with a `drop` owns the
+                       * pointer: its last reference calls the C destructor,
+                       * and its rc is atomic, so it crosses threads shared. */
     KAI_VEC,          /* Vec[T]: pure value vector over one flat growable
                        * buffer. One RC header for the whole vector; elements
                        * stored unboxed (raw scalars / inline records) when
@@ -474,10 +474,12 @@ struct KaiValue {
             struct KaiMailbox   *mb;
             struct KaiFiberExit *owner;
         } pid;
-        /* FFI v2 (#417): opaque C handle. The parked pointer is borrowed
-         * external memory — the box's RC frees only the KaiValue, never
-         * `foreign_ptr` (the driver calls the C destructor itself). */
-        void *foreign_ptr;
+        /* KAI_FOREIGN: the parked pointer and the C destructor the last
+         * reference runs on it; without one the box never frees `ptr`. */
+        struct {
+            void *ptr;
+            void (*drop)(void *);
+        } foreign;
         /* KAI_CONT: the suspended segment, NULL once resumed or discontinued. */
         KaiSegment *seg;
         /* KAI_SEQ: the thunk or the step, by the state in `variant_tag`. */

@@ -23,13 +23,11 @@ Struct-by-value crosses with the classification of `emit_native_abi`
 import compiler.emit_native_abi
 import compiler.emit_native_ffi_ptr
 import compiler.emit_native_fn
-import compiler.emit_native_ops_calls.{nemit_ptr_array}
+import compiler.emit_native_ops_calls.{nemit_declare_thunk, nemit_ptr_array}
 import compiler.emit_native_struct
+import compiler.emit_shared_syms
 import compiler.kir
 import compiler.util
-
-#[doc("The C type a boundary kind crosses as.")]
-pub fn ffi_raw_type(ctx: Handle, k: KFfiKind) : Handle = ffi_scalar_type(ctx, k)
 
 #[doc("The box of a raw C value of kind `k` received by `c_symbol`.")]
 pub fn ffi_box_raw(ctx: Handle, k: KFfiKind, raw: Handle, c_symbol: String) : Handle / Console =
@@ -47,36 +45,34 @@ fn ffi_ret_value(ctx: Handle, k: KFfiKind, raw: Handle, c_symbol: String) : Hand
 pub fn ffi_unbox_raw(ctx: Handle, k: KFfiKind, boxed: Handle) : Handle / Console =
   ffi_unbox_one(ctx, k, boxed)
 
-# Synthesise the whole `kai_<name>` wrapper for an `extern "C" fn`.
-pub fn nemit_ffi_fn(
-  ctx: Handle,
-  sym: String,
-  f: KFn,
-  c_symbol: String,
-  param_kinds: [KFfiKind],
-  ret_kind: KFfiKind,
-  native_stack: Bool
-) : Unit / Console {
+#[doc("Synthesise the whole `kai_<name>` wrapper for an `extern \"C\" fn`.")]
+pub fn nemit_ffi_fn(ctx: Handle, sym: String, f: KFn, sh: KFfiShim) : Unit / Console {
   let arity = list_length(f.params)
   let fnty = llvm_fn_type_boxed(native_ctx_ptrt(ctx), arity)
   let wrapper = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, fnty)
-  if native_stack {
+  if sh.native_stack {
     let inner = llvm_get_or_declare_fn(native_ctx_m(ctx), cat2(sym, "$ns"), fnty)
     let _il = llvm_set_internal_linkage(inner)
-    nemit_ffi_define(ctx, inner, c_symbol, param_kinds, ret_kind)
+    nemit_ffi_define(ctx, inner, sh)
     nemit_native_stack_forward(ctx, sym, wrapper, inner, fnty, arity)
   } else {
-    nemit_ffi_define(ctx, wrapper, c_symbol, param_kinds, ret_kind)
+    nemit_ffi_define(ctx, wrapper, sh)
   }
 }
 
-fn nemit_ffi_define(
-  ctx: Handle,
-  wrapper: Handle,
-  c_symbol: String,
-  param_kinds: [KFfiKind],
-  ret_kind: KFfiKind
-) : Unit / Console {
+#[doc("The C entry of the export `e`, declared under its C symbol with its raw C type.")]
+pub fn nffi_export_entry(ctx: Handle, e: KExport) : Handle {
+  let ptb = llvm_buf_new()
+  each(e.params, k => llvm_buf_push(ptb, ffi_scalar_type(ctx, k)))
+  let fnty = llvm_fn_type_n(ffi_scalar_type(ctx, e.ret), ptb)
+  llvm_buf_free(ptb)
+  llvm_get_or_declare_fn(native_ctx_m(ctx), e.csym, fnty)
+}
+
+fn nemit_ffi_define(ctx: Handle, wrapper: Handle, sh: KFfiShim) : Unit / Console {
+  let c_symbol = sh.csym
+  let param_kinds = sh.params
+  let ret_kind = sh.ret
   let saved_fnval = native_ctx_fnval(ctx)
   native_ctx_set_fnval(ctx, wrapper)
   let entry = llvm_append_block(native_ctx_m(ctx), wrapper, "entry")
@@ -94,7 +90,7 @@ fn nemit_ffi_define(
   } else if ffi_is_js(c_symbol) {
     ffi_emit_js_shim(ctx, wrapper, c_symbol, param_kinds, ret_kind)
   } else {
-    ffi_emit_shim(ctx, wrapper, c_symbol, param_kinds, ret_kind, plat)
+    ffi_emit_shim(ctx, wrapper, sh, plat)
     ()
   }
   native_ctx_set_fnval(ctx, saved_fnval)
@@ -269,14 +265,10 @@ fn ffi_emit_js_shim(
 
 # The shim body. A struct return is already a record when `ffi_build_call`
 # hands it over.
-fn ffi_emit_shim(
-  ctx: Handle,
-  wrapper: Handle,
-  c_symbol: String,
-  param_kinds: [KFfiKind],
-  ret_kind: KFfiKind,
-  plat: AbiPlat
-) : Unit / Console {
+fn ffi_emit_shim(ctx: Handle, wrapper: Handle, sh: KFfiShim, plat: AbiPlat) : Unit / Console {
+  let c_symbol = sh.csym
+  let param_kinds = sh.params
+  let ret_kind = sh.ret
   let boxbuf = llvm_buf_new()
   let slots = llvm_buf_new()
   let values = llvm_buf_new()
@@ -286,6 +278,7 @@ fn ffi_emit_shim(
     _ -> llvm_buf_push(values, ffi_ret_value(ctx, ret_kind, raw, c_symbol))
   }
   nffi_load_outs(ctx, param_kinds, c_symbol, slots, 0, values)
+  each(sh.drops, d => ffi_own(ctx, d, values))
   nffi_release(ctx, param_kinds, slots, 0)
   ffi_decref_inputs(ctx, boxbuf, 0)
   llvm_buf_free(boxbuf)
@@ -294,6 +287,38 @@ fn ffi_emit_shim(
   llvm_buf_free(values)
   llvm_build_ret(native_ctx_b(ctx), result)
   ()
+}
+
+# The handle `values[i]` owns is dropped with the C destructor `sym`.
+fn ffi_own(ctx: Handle, d: KFfiDrop, values: Handle) : Unit / Console = match d {
+  KFfiDrop(i, sym) -> {
+    let p = native_ctx_ptrt(ctx)
+    let tb = llvm_buf_new()
+    llvm_buf_push(tb, p)
+    let dropty = llvm_fn_type_n(native_ctx_voidt(ctx), tb)
+    llvm_buf_free(tb)
+    let drop = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, dropty)
+    let _r = ncall_sig2(ctx, "kaix_ffi_own", native_ctx_voidt(ctx), p, p, llvm_buf_get(values, i), drop)
+    ()
+  }
+}
+
+# The C entry of the export the boxed function value is, found by its thunk.
+fn ffi_callback_arg(ctx: Handle, es: [KExport], boxed: Handle, c_symbol: String) : Handle / Console {
+  let p = native_ctx_ptrt(ctx)
+  let pairs = llvm_buf_new()
+  each(
+    es,
+    e => {
+      llvm_buf_push(pairs, nemit_declare_thunk(ctx, c_user_thunk_sym(e.sym)))
+      llvm_buf_push(pairs, nffi_export_entry(ctx, e))
+    }
+  )
+  let arr = nemit_ptr_array(ctx, pairs)
+  llvm_buf_free(pairs)
+  let n = llvm_const_i32(native_ctx_i32t(ctx), list_length(es))
+  let sym = llvm_build_global_string(native_ctx_b(ctx), c_symbol)
+  ncall_sig4(ctx, "kaix_ffi_callback", p, p, p, native_ctx_i32t(ctx), p, boxed, arr, n, sym)
 }
 
 fn ffi_is_out(k: KFfiKind) : Bool = match k {
@@ -416,6 +441,7 @@ fn ffi_marshal_params(
             llvm_buf_push(slots, slot)
             ffi_push_pointer(ctx, slot, ptb, ab)
           }
+          KFfiCallback(es) -> ffi_push_pointer(ctx, ffi_callback_arg(ctx, es, boxed, c_symbol), ptb, ab)
           _ -> {
             llvm_buf_push(ab, ffi_unbox_one(ctx, k, boxed))
             llvm_buf_push(ptb, ffi_scalar_type(ctx, k))
@@ -600,6 +626,7 @@ fn ffi_unbox_one(ctx: Handle, k: KFfiKind, boxed: Handle) : Handle / Console = m
   KFfiStruct(_) -> ffi_unsupported("a struct argument outside a struct-capable boundary")
   KFfiPtr(_) -> ffi_unsupported("a pointer argument outside an imported function")
   KFfiOut(_) -> ffi_unsupported("an out-parameter outside an imported function")
+  KFfiCallback(_) -> ffi_unsupported("a callback outside an imported function")
   KFfiUnknown(t) -> ffi_unsupported(t)
 }
 
@@ -637,6 +664,7 @@ fn ffi_scalar_type(ctx: Handle, k: KFfiKind) : Handle = match k {
   KFfiSize(_) -> native_ctx_i64t(ctx)
   KFfiPtr(_) -> native_ctx_ptrt(ctx)
   KFfiOut(_) -> native_ctx_ptrt(ctx)
+  KFfiCallback(_) -> native_ctx_ptrt(ctx)
   KFfiUnknown(t) -> ffi_unsupported(t)
 }
 
@@ -657,6 +685,7 @@ fn ffi_rebox_ret(ctx: Handle, k: KFfiKind, raw: Handle) : Handle / Console =
     KFfiSize(_) -> ffi_rebox_ret(ctx, KFfiInt, raw)
     KFfiPtr(_) -> ffi_unsupported("an unchecked pointer return")
     KFfiOut(_) -> ffi_unsupported("an out-parameter as a return")
+    KFfiCallback(_) -> ffi_unsupported("a callback as a return")
     KFfiUnknown(t) -> ffi_unsupported(t)
   }
 
