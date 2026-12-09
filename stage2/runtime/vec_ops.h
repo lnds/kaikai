@@ -771,7 +771,7 @@ KAI_RT_SHARED int kai_op_eq(KaiValue *a, KaiValue *b) {
         case KAI_REF:     return 0;      /* refs are identity-compared; a==b handled above */
         case KAI_FIBER:   return a->as.fib == b->as.fib;  /* identity */
         case KAI_PID:     return a->as.mb  == b->as.mb;   /* identity */
-        case KAI_FOREIGN: return a->as.foreign_ptr == b->as.foreign_ptr; /* identity (#417) */
+        case KAI_FOREIGN: return a->as.foreign.ptr == b->as.foreign.ptr; /* identity */
         case KAI_CONT:    return a == b;
         case KAI_SEQ:     return a == b;
         case KAI_BYTE:      return a->as.byte_val == b->as.byte_val;    /* Lane 4 (#473) */

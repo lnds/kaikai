@@ -2,6 +2,7 @@
 
 import compiler.emit_native_ffi
 import compiler.emit_shared_proto.{ffi_fixed_c_type_of}
+import compiler.emit_shared_syms.{c_user_thunk_sym}
 import compiler.emit_native_fn
 import compiler.kir
 import compiler.kir_c_core
@@ -243,16 +244,17 @@ fn kcf_prepare(a: KcfArg, csym: String) : String = match a {
   _ -> ""
 }
 
-fn kcf_call_arg(sym: String, a: KcfArg) : Option[String] = match a {
+fn kcf_call_arg(sym: String, a: KcfArg, csym: String) : Option[String] = match a {
   KcfArg(KFfiUnit, _, _) -> None
+  KcfArg(KFfiCallback(es), _, b) -> Some(kcf_callback_arg(es, kcf_box(b), csym))
   KcfArg(KFfiPtr(_), i, _) -> Some(kcf_slot(i))
   KcfArg(KFfiOut(_), i, _) -> Some(kcf_slot(i))
   KcfArg(k, i, b) -> Some(kcf_unbox_s(k, kcf_box(b), kcf_param_sname(sym, i)))
 }
 
-fn kcf_call_args(sym: String, args: [KcfArg]) : [String] = flat_map(
+fn kcf_call_args(sym: String, args: [KcfArg], csym: String) : [String] = flat_map(
   args,
-  a => match kcf_call_arg(sym, a) {
+  a => match kcf_call_arg(sym, a, csym) {
     Some(e) -> [e]
     None -> []
   }
@@ -295,10 +297,57 @@ fn kcf_decref(a: KcfArg) : String = match a {
   KcfArg(_, _, b) -> kcf_stmt(kc_call("kaix_decref", [kcf_box(b)]))
 }
 
+# The C entry of the export the function value `a` is, found by its thunk.
+fn kcf_callback_arg(es: [KExport], a: String, csym: String) : String =
+  kc_call("kaix_ffi_callback", [
+    a,
+    kc_arr("void *", flat_map(es, e => [cat2("(void *)", c_user_thunk_sym(e.sym)), cat2("(void *)&", kcf_export_name(e))])),
+    int_to_string(list_length(es)),
+    kc_cstr(csym)
+  ])
+
+fn kcf_callback_decls(k: KFfiKind) : String = match k {
+  KFfiCallback(es) -> concat_all(
+    map(
+      es,
+      e => concat_all([
+        "KaiValue *",
+        c_user_thunk_sym(e.sym),
+        "(KaiValue *p_self, KaiValue **p_args, int p_n);\n",
+        kcf_export_proto(e)
+      ])
+    )
+  )
+  _ -> ""
+}
+
+fn kcf_drop_fn(sym: String) : String = cat2("kc_drop_", kc_mangle(sym))
+
+fn kcf_drop_decl(d: KFfiDrop) : String = match d {
+  KFfiDrop(_, sym) -> concat_all([
+    "extern void ",
+    kcf_drop_fn(sym),
+    "(void *) __asm__(KC_ASM(",
+    kc_cstr(sym),
+    "));\n"
+  ])
+}
+
+fn kcf_own(d: KFfiDrop) : String = match d {
+  KFfiDrop(i, sym) -> kcf_stmt(kc_call("kaix_ffi_own", [cat2("x", int_to_string(i)), kcf_drop_fn(sym)]))
+}
+
 # Every value is copied out of C memory before the slots and the inputs it may
 # point into are released.
-fn kcf_body(sym: String, csym: String, alias: String, args: [KcfArg], rk: KFfiKind) : String {
-  let call = kc_call(alias, kcf_call_args(sym, args))
+fn kcf_body(
+  sym: String,
+  csym: String,
+  alias: String,
+  args: [KcfArg],
+  rk: KFfiKind,
+  drops: [KFfiDrop]
+) : String {
+  let call = kc_call(alias, kcf_call_args(sym, args, csym))
   let ran = if kcf_is_unit(rk) {
     kcf_stmt(call)
   } else {
@@ -318,6 +367,7 @@ fn kcf_body(sym: String, csym: String, alias: String, args: [KcfArg], rk: KFfiKi
     ran,
     concat_all(map(args, a => kcf_check(a, csym))),
     concat_all(map_indexed(values, (n, v) => kcf_value_decl(n, v))),
+    concat_all(map(drops, kcf_own)),
     concat_all(map(args, kcf_release)),
     concat_all(map(args, kcf_decref)),
     kcf_return(list_length(values), not list_is_empty(outs))
@@ -382,14 +432,10 @@ fn kcf_native_stack_entry(evf: Bool, sym: String, inner: String, n: Int) : Strin
   ])
 }
 
-fn kcf_shim(
-  evf: Bool,
-  sym: String,
-  csym: String,
-  pks: [KFfiKind],
-  rk: KFfiKind,
-  ns: Bool
-) : String {
+fn kcf_shim(evf: Bool, sym: String, sh: KFfiShim) : String {
+  let pks = sh.params
+  let rk = sh.ret
+  let ns = sh.native_stack
   let alias = cat2("kc_ffi_", kc_mangle(sym))
   let rname = kcf_sname(sym, "r")
   let boxed = kcf_boxed_count(pks)
@@ -397,6 +443,8 @@ fn kcf_shim(
   concat_all([
     concat_all(kcf_param_defs(sym, pks, 0)),
     kcf_struct_defs(rk, rname),
+    concat_all(map(sh.drops, kcf_drop_decl)),
+    concat_all(map(pks, kcf_callback_decls)),
     "extern ",
     kcf_tyname(rk, rname),
     " ",
@@ -404,7 +452,7 @@ fn kcf_shim(
     "(",
     kcf_c_param_list(sym, pks),
     ") __asm__(KC_ASM(",
-    kc_cstr(csym),
+    kc_cstr(sh.csym),
     "));\n",
     if ns { "static " } else { "" },
     "KaiValue *",
@@ -412,7 +460,7 @@ fn kcf_shim(
     "(",
     kcf_boxed_params(evf, boxed),
     ") {\n",
-    kcf_body(sym, csym, alias, kcf_args(pks, 0, 0), rk),
+    kcf_body(sym, sh.csym, alias, kcf_args(pks, 0, 0), rk, sh.drops),
     "}\n",
     if ns { kcf_native_stack_entry(evf, sym, inner, boxed) } else { "" }
   ])
@@ -489,9 +537,12 @@ fn kcf_js_shim(evf: Bool, sym: String, csym: String, pks: [KFfiKind], rk: KFfiKi
   ])
 }
 
-#[doc("The definition of the `extern \"C\"` shim `cx.cur`: it unboxes each argument, calls `csym`, drops the boxed inputs after the call and boxes the result; under `ns` the shim body runs on the OS stack of the running thread. A struct by value, an unknown boundary type and a `kai_js:` import print a body that aborts at run time.")]
-pub fn kc_ffi_fn(cx: KcCx, f: KFn, csym: String, pks: [KFfiKind], rk: KFfiKind, ns: Bool) : String {
+#[doc("The definition of the `extern \"C\"` shim `cx.cur`: it unboxes each argument, calls the C symbol, drops the boxed inputs after the call and boxes the result; under `native_stack` the shim body runs on the OS stack of the running thread. A struct by value, an unknown boundary type and a `kai_js:` import print a body that aborts at run time.")]
+pub fn kc_ffi_fn(cx: KcCx, f: KFn, sh: KFfiShim) : String {
   let sym = cx.cur
+  let csym = sh.csym
+  let pks = sh.params
+  let rk = sh.ret
   let arity = list_length(f.params)
   let evf = not list_is_empty(nfnx_frame_keys(cx.fx, f))
   if any(pks, kcf_is_unknown) or kcf_is_unknown(rk) {
@@ -501,7 +552,7 @@ pub fn kc_ffi_fn(cx: KcCx, f: KFn, csym: String, pks: [KFfiKind], rk: KFfiKind, 
   } else if ffi_is_js(csym) {
     kcf_js_shim(evf, sym, csym, pks, rk)
   } else {
-    kcf_shim(evf, sym, csym, pks, rk, ns)
+    kcf_shim(evf, sym, sh)
   }
 }
 
@@ -530,12 +581,17 @@ fn kcf_export_boxes(ks: [KFfiKind], i: Int, csym: String) : [String] = match ks 
   ]
 }
 
+fn kcf_export_name(e: KExport) : String = cat2("kc_exp_", kc_mangle(e.csym))
+
+fn kcf_export_proto(e: KExport) : String =
+  concat_all([kcf_export_head(e), " __asm__(KC_ASM(", kc_cstr(e.csym), "));\n"])
+
 fn kcf_export_head(e: KExport) : String {
   let ps = kcf_export_params(e.params, 0)
   concat_all([
     kcf_ctype(e.ret),
-    " kc_exp_",
-    kc_mangle(e.csym),
+    " ",
+    kcf_export_name(e),
     "(",
     if ps == [] { "void" } else { string_join(ps, ", ") },
     ")"
@@ -559,10 +615,7 @@ fn kcf_export(e: KExport, thunk: String) : String {
   let n = list_length(e.params)
   let head = kcf_export_head(e)
   concat_all([
-    head,
-    " __asm__(KC_ASM(",
-    kc_cstr(e.csym),
-    "));\n",
+    kcf_export_proto(e),
     head,
     " {\n",
     if n == 0 {

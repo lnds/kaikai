@@ -885,12 +885,12 @@ static KaiValue *kai_deep_copy(KaiValue *v, KaiCopyMode mode) {
         case KAI_INT128:
             return mode == KAI_COPY_REGION ? kai_incref(v) : kai_int128(kai_i128_load(v));
 
-        /* The box has an ordinary non-atomic rc, so the thread border needs a
-         * fresh one. The parked `void *` is borrowed external memory the FFI
-         * driver owns and RC never frees, so both boxes may name it. */
+        /* A borrowed pointer RC never frees may sit in two boxes, so a plain
+         * box gets a fresh one at the thread border. An owning box is shared:
+         * its rc is atomic, and two boxes would run its destructor twice. */
         case KAI_FOREIGN:
-            return mode == KAI_COPY_REGION ? kai_incref(v)
-                                           : kai_foreign(v->as.foreign_ptr);
+            return mode == KAI_COPY_REGION || v->as.foreign.drop ? kai_incref(v)
+                                                                 : kai_foreign(v->as.foreign.ptr);
 
         /* A continuation is a stack of the fiber that captured it. */
         case KAI_CONT:

@@ -132,7 +132,7 @@ struct. A field is one of:
 | fixed width, `USize`, `ISize` | the same width | `Int` (`Real` for `F32`) |
 | another `extern "C" type` | the nested struct | that record |
 | `String`, `Option[String]` | `const char *` | `String`, `Option[String]` |
-| `Option[H]`, `H` opaque | `void *` | `Option[H]` |
+| `Option[H]`, `H` opaque without `drop` | `void *` | `Option[H]` |
 | `CPtr[S]`, `Option[CPtr[S]]` | `S *` | `S`, `Option[S]` |
 | `[U8; N]`, `[I8; N]` | `uint8_t[N]` | `Vec[Byte]` of length `N` |
 
@@ -267,12 +267,39 @@ extern "C"("PQexec")      fn exec(c: Conn, q: String) : Int / Ffi
 extern "C"("PQfinish")    fn finish(c: Conn) : Unit / Ffi
 ```
 
-**Ownership rule (no Drop integration).** kaikai's reference counting
-manages the handle BOX (it is dup'd before each use and freed at the
-handle's last use), but it NEVER frees the parked C resource. The
-driver author calls the C destructor explicitly (`PQfinish` above). A
-handle may be threaded through any number of calls; passing it to two
-calls does not double-free it. Opaque handles work on BOTH backends.
+**Ownership.** kaikai's reference counting manages the handle BOX (it is
+dup'd before each use and freed at the handle's last use). Without `drop`
+it NEVER frees the parked C resource: the driver author calls the C
+destructor explicitly (`PQfinish` above). A handle may be threaded through
+any number of calls; passing it to two calls does not double-free it.
+Opaque handles work on BOTH backends.
+
+### Handles freed by the runtime — `drop`
+
+`drop sym` names the C destructor of the handle, `void sym(void *)`. The
+last reference to a handle calls it, so a binding cannot leak one:
+
+```kaikai-fragment
+extern "C" type Oid = { id: [U8; 20] }
+extern "C" opaque Repo drop git_repository_free
+extern "C" opaque Commit drop git_commit_free
+
+extern "C" fn git_repository_open(out r: Option[Repo], path: String) : (I32, Option[Repo]) / Ffi
+extern "C" fn git_commit_lookup(out c: Option[Commit], r: Repo, id: CPtr[Oid]) : (I32, Option[Commit]) / Ffi
+```
+
+- Every value of the type owns its pointer: a return, an `out` value, and
+  either of them under `Option`. A `NULL` handle is never passed to `sym`.
+- A pointer the library keeps owning (`git_commit_owner`) is another type:
+  bind it as an opaque without `drop`.
+- `sym` is the runtime's to call: an `extern "C" fn` binding it is an
+  error, and so is a struct field or an exported function's parameter or
+  return of the type, since C keeps those pointers.
+- The destructor runs on the thread that drops the last reference. A handle
+  sent to another fiber is shared, not copied, and freed once.
+- The order two handles are freed in is not specified. When a C object must
+  outlive another one (a repository its commits), keep it reachable from
+  the dependent value, for instance a record holding both.
 
 An opaque may take phantom type parameters, `extern "C" opaque Conn[t]`. The
 parameter tags the handle on the kaikai side only: the typer keeps `Conn[Db]`
@@ -330,10 +357,10 @@ Rules, all checked at compile time:
   with no `handle` on the stack, so `State`, a user effect or an
   open row is an error at the declaration naming the effect. `Ffi` is
   not required: the body is kaikai code, and it may list `Ffi` when it calls `take_userdata`.
-- Scalars, fixed-width types and `extern "C" opaque` handles cross as they do
-  for imports. A `String` is accepted as a PARAMETER only (copied in from the C
-  string, which the caller keeps; `NULL` traps). Structs, `Option`, `CPtr`,
-  `out` and function-typed parameters are rejected.
+- Scalars, fixed-width types and `extern "C" opaque` handles declared without
+  `drop` cross as they do for imports. A `String` is accepted as a PARAMETER
+  only (copied in from the C string, which the caller keeps; `NULL` traps).
+  Structs, `Option`, `CPtr`, `out` and function-typed parameters are rejected.
 
 **Where the call runs.** The adapter picks per call:
 
@@ -350,6 +377,32 @@ Rules, all checked at compile time:
 **Panics stop at the boundary.** A panic, trap or cancellation inside the
 body never unwinds through C frames: the process prints
 `kai: panic in exported function <name>` and aborts.
+
+**Callbacks.** An imported function takes a C function pointer as a parameter
+of function type, spelled with the C types an export takes and returns. Its
+argument is an exported function, named at the call; C receives that
+export's C entry, which stays valid after the call returns:
+
+```kaikai-fragment
+# int64_t fold(int32_t n, int64_t (*cb)(int32_t, int64_t), int64_t k)
+extern "C" fn fold(n: I32, cb: (I32, Int) -> Int / Stdout, k: Int) : Int / Ffi
+
+extern "C" fn scaled(i: I32, k: Int) : Int / Stdout {
+  Stdout.print("visiting #{i}")
+  i * k
+}
+
+fn total() : Int / Ffi = fold(3, scaled, 10)
+```
+
+A context the callback needs travels as a `Userdata[t]` argument beside it,
+as C's `void *payload` does.
+
+Checked at compile time: the argument names an `extern "C" fn` with a body
+(not a lambda, a parameter or a plain function) whose parameter and return
+types cross as the same C types; and an import that takes a callback is only
+called, never used as a value. The function type's row is the export's, as
+for any function value.
 
 **Context as a value.** A C API with a `void *userdata` carries a kaikai
 value through `ffi.retain_userdata`, which parks a private copy of it behind a
@@ -482,11 +535,10 @@ normally stays contained, but inside a native call it cannot be.
 These are out of scope and rejected at compile time:
 
 - C unions, bitfields, variadic functions.
-- A function-typed extern parameter: a kaikai closure is a heap box with
-  captures, not a bare C function pointer. Export a top-level function
-  instead and hand C its symbol.
+- A lambda, a closure or any function value but an export named at the call
+  as a callback argument: a closure is a heap box with captures, not a bare C
+  function pointer.
 - A struct field outside the table above, and a recursive struct.
-- Destructors run by the runtime: close a handle with the library's own call.
 
 ## See also
 

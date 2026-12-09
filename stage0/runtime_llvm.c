@@ -1402,11 +1402,10 @@ KaiValue *kaix_js_take_str(uint32_t n) { return kai_js_take_str(n); }
 KaiValue *kaix_foreign_js(void *p) { return kai_foreign_js(p); }
 #endif
 
-/* FFI v2 (#417): opaque-handle marshalling for the native backend.
-   `kaix_foreign_ptr` is the box→raw BORROW (read the parked `void *`);
-   `kaix_foreign` re-boxes a returned `void *` into a fresh KAI_FOREIGN
-   value. RC frees only the box, never the parked pointer — the driver
-   owns the C resource. */
+/* Opaque-handle marshalling for the native backend. `kaix_foreign_ptr` is
+   the box→raw BORROW (read the parked `void *`); `kaix_foreign` re-boxes a
+   returned `void *` into a fresh KAI_FOREIGN value, which frees the parked
+   pointer only once `kaix_ffi_own` gives it a destructor. */
 void      *kaix_foreign_ptr(KaiValue *v) { return kai_foreign_ptr(v); }
 KaiValue  *kaix_foreign(void *p)         { return kai_foreign(p); }
 
@@ -1420,6 +1419,8 @@ void      kaix_ffi_out_check(void *cell, const char *sym) { kai_ffi_out_check(ce
 KaiValue *kaix_ffi_out_load(const char *d, void *cell, const char *sym) { return kai_ffi_out_load(d, cell, sym); }
 void      kaix_ffi_out_done(void *cell) { kai_ffi_out_done(cell); }
 KaiValue *kaix_ffi_results(int32_t n, KaiValue **xs) { return kai_ffi_results(n, xs); }
+void      kaix_ffi_own(KaiValue *v, void (*drop)(void *)) { kai_ffi_own(v, drop); }
+void     *kaix_ffi_callback(KaiValue *fn, void *const *pairs, int32_t n, const char *sym) { return kai_ffi_callback(fn, pairs, n, sym); }
 
 /* ---------- m13: bit operations (compiler intrinsics) ----------
    The C-direct oracle (emit_c.kai) lowers each `bit_*` call INLINE to

@@ -405,6 +405,37 @@ KAI_SCHED_FN KaiValue *kai_ffi_copy_bytes(KaiValue *buf, KaiValue *len)
 }
 #endif
 
+/* Gives the handle `v` is, or holds under `Some`, the C destructor its last
+ * reference runs. The box is fresh, so its count is still one. */
+KAI_SCHED_FN void kai_ffi_own(KaiValue *v, void (*drop)(void *))
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    if (v->tag != KAI_FOREIGN) {
+        if (v->variant_tag != 0) return;
+        v = kai_var_slots(v)[0].ptr;
+    }
+    v->as.foreign.drop = drop;
+    kai_rc_make_atomic(v);
+}
+#endif
+
+/* The C entry of the exported function the closure `fn` is; `pairs` holds a
+ * thunk and its C entry for each export the argument may name. */
+KAI_SCHED_FN void *kai_ffi_callback(KaiValue *fn, void *const *pairs, int32_t n, const char *sym)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    if (fn->tag == KAI_CLOSURE)
+        for (int32_t i = 0; i < n; i++)
+            if ((void *) fn->as.clo.fn == pairs[2 * i]) return pairs[2 * i + 1];
+    kai_ffi_trap(sym, "a callback is not an exported `extern \"C\" fn`");
+    return NULL;
+}
+#endif
+
 /* The C return and out values of one call: alone, or as a tuple of 2..4. */
 KAI_SCHED_FN KaiValue *kai_ffi_results(int n, KaiValue **xs)
 #if KAI_SCHED_DECL_ONLY
