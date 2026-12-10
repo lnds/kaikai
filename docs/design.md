@@ -221,7 +221,7 @@ arguments:
   - **Stage 2** (in full kaikai): the definitive compiler — direct LLVM and C backends, Perceus, fiber scheduler. Self-hosted, and built by the previous release (`KAIC_BOOT`, default `release`); from a bare `cc`, `make kaic2 KAIC_BOOT=seed` boots from the frozen C seed a release pins. See `docs/build-system.md`.
   - **Verification**: stage 2 compiled by itself must be deterministic — `make selfhost` compiles the compiler with `kaic2` (`kaic2b.c`), builds `kaic2b` from that C, and requires `kaic2b` to emit the same C again (`kaic2b.c == kaic2c.c`). `make kaic-boot-verify` checks that different boots converge on the same C.
   - **Final format**: single static binary with embedded runtime.
-  - **MVP targets**: Linux x86_64, macOS arm64. Linux arm64, macOS x86_64, Windows post-MVP.
+  - **MVP targets**: Linux x86_64, macOS arm64. Linux arm64 also ships. Windows 11 and later (x86_64, ARM64) is planned as a native port on llvm-mingw (#3633). macOS x86_64 is post-MVP.
 - **Tests as first-class**: **builtin** syntax, recognized by the compiler.
   - MVP: `test "description" { ... }` + `assert cond, "msg"?` + `kai test [pattern]` runner.
   - Tests are automatically excluded from production builds.
@@ -290,7 +290,7 @@ It does not need to compile 100% of full kaikai — what matters is that it comp
 - Tooling: `kai fmt`, `kai lsp`. (`kai repl` is permanently out of scope per #406 and `docs/decisions/repl-removal-2026-05-09.md`.)
 - Property testing, benchmarks, snapshots.
 - FFI binding generator.
-- More targets (Linux arm64, macOS x86_64, Windows).
+- More targets (Windows 11+ on x86_64 and ARM64, #3633; macOS x86_64).
 - Package manager (`kai new`, `kai add`).
 
 ## Repository layout
@@ -380,7 +380,7 @@ was first pinned; many items below have since shipped — see
 - `kai fmt` (shipped v0.24.0), `kai lsp` (shipped v0.75.0 → v0.79.0, issue #447). `kai repl` removed permanently per #406 / `docs/decisions/repl-removal-2026-05-09.md`.
 - Property testing (`check`), benchmarks (`bench`), snapshots.
 - FFI binding generator.
-- More targets (Linux arm64, macOS x86_64, Windows).
+- More targets (Windows 11+ on x86_64 and ARM64, #3633; macOS x86_64).
 - Package manager (`kai new`, `kai add`).
 - Final syntax consolidation.
 
