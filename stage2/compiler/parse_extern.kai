@@ -297,41 +297,60 @@ fn row_labels_surface(ls: [RowLabel]) : String =
 fn type_args_surface(ts: [TypeExpr]) : String = string_join(map(ts, type_surface), ", ")
 
 #[doc("""
-Rejects an `extern "C" type` struct with a field that has no C struct layout; the
-nested-struct existence check is the resolver's.
+Rejects an `extern "C" type` struct with a field that has no C struct layout,
+or a `#[c(member = ...)]` that names no C identifier or sits in a struct that
+names no C type; the nested-struct existence check is the resolver's.
 """)]
 pub fn validate_extern_struct_decl(
   name: String,
   fields: [FieldDecl],
+  cref: Option[CTypeRef],
   p: Parser,
   t: Token,
   is_pub: Bool
 ) : PDecl / Console =
-  match find(
-    fields,
-    fd => match fd {
-      FD(_, _, fty, _, _, _) -> not is_c_field_type(fty)
-    }
-  ) {
-    Some(FD(_, fname, fty, _, _, _)) -> err_d(
-      p_error(
-        p,
-        t,
-        concat_all([
-          "`extern \"C\" type ",
-          name,
-          "` field `",
-          fname,
-          "` has type `",
-          type_surface(fty),
-          "` which has no C struct layout — fields must be fixed-width (U8 U16 U32 U64 I8 I16 I32 I64 USize ISize F32), String, an Option, a CPtr[...], [U8; N] or another `extern \"C\" type`"
-        ])
-      )
-    )
-    None -> ok_dn(p, DExternType(is_pub, name, ETStruct(fields), t.line, t.col, None), [
+  match find(fields, fd => is_some(field_problem(name, fd, cref))) {
+    Some(fd) -> err_d(p_error(p, t, field_problem(name, fd, cref) ?? ""))
+    None -> ok_dn(p, DExternType(is_pub, name, ETStruct(fields, cref), t.line, t.col, None), [
       p_ent(p, NCExternType, name, is_pub)
     ])
   }
+
+fn field_problem(name: String, fd: FieldDecl, cref: Option[CTypeRef]) : Option[String] =
+  match fd {
+    FD(_, fname, fty, attrs, _, _) -> {
+      let head = concat_all(["`extern \"C\" type ", name, "` field `", fname, "`"])
+      if not is_c_field_type(fty) {
+        Some(
+          concat_all([
+            head,
+            " has type `",
+            type_surface(fty),
+            "` which has no C struct layout — fields must be fixed-width (U8 U16 U32 U64 I8 I16 I32 I64 USize ISize F32), String, an Option, a CPtr[...], [U8; N] or another `extern \"C\" type`"
+          ])
+        )
+      } else {
+        member_problem(head, field_attr_c_member(attrs), cref)
+      }
+    }
+  }
+
+fn member_problem(head: String, member: Option[String], cref: Option[CTypeRef]) : Option[String] =
+  and_then(
+    member,
+    m => if is_none(cref) {
+      Some(
+        concat_all([
+          head,
+          " names a C member, but the struct names no C type to check it against — declare it `extern \"C\"(\"<C type>\", \"<header>\") type`"
+        ])
+      )
+    } else if not is_valid_c_identifier(m) {
+      Some(concat_all([head, " names the C member \"", m, "\", which is not a C identifier"]))
+    } else {
+      None
+    }
+  )
 
 #[doc("""
 Turns a parsed `extern "C" fn` into an error at the `extern` token unless its row

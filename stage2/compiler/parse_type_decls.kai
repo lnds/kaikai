@@ -10,6 +10,7 @@ import compiler.parse_state
 import compiler.parse_types
 import compiler.parse_fns
 import compiler.parse_extern
+import compiler.parse_c_type_ref
 import compiler.util
 import compiler.written
 
@@ -89,7 +90,7 @@ type TypeHead = {
   slots: [String],
   t: Token,
   id: Token,
-  snake_fields: Bool
+  extern_c: Bool
 }
 
 fn type_ok(p: Parser, h: TypeHead, body: TypeBody, ctors: [NEnt]) : PDecl =
@@ -133,7 +134,7 @@ pub fn parse_type_decl(p: Parser, is_pub: Bool, t: Token) : PDecl / Console {
         slots: [],
         t: t,
         id: id,
-        snake_fields: true
+        extern_c: false
       })
     }
   }
@@ -280,7 +281,7 @@ pub fn parse_record_body(
     slots: slots,
     t: t,
     id: id,
-    snake_fields: false
+    extern_c: true
   })
 
 fn record_fields(p: Parser, acc: [FieldDecl], h: TypeHead) : PDecl / Console {
@@ -313,6 +314,16 @@ fn record_field(p: Parser, attrs: [FieldAttr], acc: [FieldDecl], h: TypeHead) : 
     let pc = p_eat(p_advance(pn), TkColon, "expected `:` after field name")
     if p_failed(pc) {
       err_d(pc)
+    } else if (not h.extern_c) and is_some(field_attr_c_member(attrs)) {
+      fail_d_at(
+        pn,
+        ft,
+        concat_all([
+          "field `",
+          tok_source(pn.src, ft),
+          "` carries `#[c(member = ...)]`, which applies only to a field of an `extern \"C\" type`"
+        ])
+      )
     } else {
       record_field_ty(parse_type(pc), not is_priv, ft, tok_source(pn.src, ft), attrs, acc, h)
     }
@@ -463,9 +474,11 @@ fn extern_c_decl(p: Parser, t: Token) : PDecl / Console {
   let p1 = if pubbed { p_advance_nl(p) } else { p }
   let head = p_peek(p1)
   if tk_is(head.kind, TkType) {
-    extern_struct_decl(p_advance(p1), t, pubbed)
+    extern_struct_decl(p_advance(p1), t, pubbed, None)
   } else if tk_is(head.kind, TkIdent) and tok_source(p1.src, head) == "opaque" {
     extern_opaque_decl(p_advance(p1), t, pubbed, false)
+  } else if at_c_type_ref(p) {
+    extern_checked_struct(parse_c_type_ref(p), t)
   } else {
     let over = parse_optional_c_override(p)
     match over.r {
@@ -611,7 +624,29 @@ fn c_symbol_override(p: Parser, tok: Token) : PStr / Console {
   }
 }
 
-fn extern_struct_decl(p: Parser, t: Token, is_pub: Bool) : PDecl / Console {
+fn extern_checked_struct(cr: PCTypeRef, t: Token) : PDecl / Console = match cr.r {
+  None -> err_d(cr.p)
+  Some(cref) -> {
+    let p0 = p_skip_newlines(cr.p)
+    let pubbed = p_at(p0, TkPub)
+    let p1 = if pubbed { p_advance_nl(p0) } else { p0 }
+    if p_at(p1, TkType) {
+      extern_struct_decl(p_advance(p1), t, pubbed, Some(cref))
+    } else {
+      fail_d(
+        p1,
+        "a C type and its header name the C struct of an `extern \"C\" type`: `extern \"C\"(\"struct pair\", \"pair.h\") type Pair = { ... }`"
+      )
+    }
+  }
+}
+
+fn extern_struct_decl(
+  p: Parser,
+  t: Token,
+  is_pub: Bool,
+  cref: Option[CTypeRef]
+) : PDecl / Console {
   let id = p_peek(p)
   if not at_upper_ident(p, id) {
     fail_d_at(p, id, "expected an uppercase type name after `extern \"C\" type`")
@@ -620,7 +655,7 @@ fn extern_struct_decl(p: Parser, t: Token, is_pub: Bool) : PDecl / Console {
     if p_failed(p1) {
       err_d(p1)
     } else {
-      extern_struct_body(p_skip_newlines(p1), tok_source(p.src, id), t, id, is_pub)
+      extern_struct_body(p_skip_newlines(p1), tok_source(p.src, id), t, id, is_pub, cref)
     }
   }
 }
@@ -630,7 +665,8 @@ fn extern_struct_body(
   name: String,
   t: Token,
   id: Token,
-  is_pub: Bool
+  is_pub: Bool,
+  cref: Option[CTypeRef]
 ) : PDecl / Console {
   let p1 = p_eat(
     p,
@@ -644,7 +680,7 @@ fn extern_struct_body(
     match body.r {
       None -> body
       Some(DType(_, _, _, TBRecord(fields), _, _, _, _, _, _)) ->
-        validate_extern_struct_decl(name, fields, body.p, t, is_pub)
+        validate_extern_struct_decl(name, fields, cref, body.p, t, is_pub)
       Some(_) -> fail_d_at(body.p, t, "internal: extern struct body did not parse as a record")
     }
   }
