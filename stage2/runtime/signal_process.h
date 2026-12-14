@@ -223,46 +223,18 @@ KAI_SCHED_FN KaiValue *kai_default_signal_await(void *self, KaiCont *k)
 #endif
 
 /* =================================================================
- * Process effect — issue #126. POSIX subprocess primitives.
+ * Process effect — POSIX subprocess primitives.
  *
- * Shape (v1):
- *   start(cmd, args)  : Child                       -- fork + execvp
- *   wait(c)           : Result[Exit, String]        -- waitpid blocking
- *   kill(c, sig: Int) : Result[Unit, String]        -- kill(2)
- *   exit(code)        : Nothing                     -- _exit(2)
+ *   start*(cmd, args, ...) : Result[Child, String]  -- posix_spawnp
+ *   wait(c)                : Result[Exit, String]   -- parks on SIGCHLD
+ *   kill(c, sig: Int)      : Result[Unit, String]   -- kill(2)
+ *   exit(code)             : Nothing                -- _exit(2)
  *
- * `Child = { pid: Int }` and `Exit = Exited(Int) | Signaled(Int)`
- * are declared by the compiler's `builtin_child_decl` /
- * `builtin_exit_decl` (stage2/compiler.kai) and minted here by
- * name, same convention as Conn / Listener for NetTcp.
- *
- * Divergences from docs/effects-stdlib.md §Process pinned in the
- * compiler's `builtin_process_decl` comment:
- *   1. start returns Child, not Result[Child, String]. fork/exec
- *      failure surfaces through `kai_panic`, matching the
- *      "primitive failure" convention used elsewhere in the runtime.
- *   2. kill takes a raw signo Int rather than the issue #107 Sig
- *      sum type — kill needs the full POSIX signal set including
- *      SIGKILL, which Sig deliberately excludes.
- *
- * v1 limitations (mirrored in docs/effects-stdlib.md §Process
- * *What's not in v1*):
- *   - POSIX only. Windows / WASM out of scope.
- *   - All ops are blocking: `Process.wait` parks the OS thread
- *     inside `waitpid` rather than the calling fiber. The m8.x
- *     cooperative scheduler (landed v0.4.0) provides the suspend /
- *     resume primitives, but reactor-driven cancellation-aware
- *     waiting (`wait_or_kill`) still needs a SIGCHLD-aware reactor
- *     plug that registers the pid and wakes the fiber when the
- *     child terminates. Tier 2 follow-up tracked in
- *     docs/fibers-honesty-targets.md §Reactor.
- *   - Stdio plumbing is popen-shaped: `start_piped` attaches pipes
- *     to any of the child's stdin/stdout/stderr; `write_stdin` /
- *     `read_stdout` / `read_stderr` / `close_stdin` drive them; `wait`
- *     closes whatever is still open before reaping (pclose semantics).
- *   - SIGCHLD handling is implicit through blocking waitpid; the
- *     Signal effect intentionally omits SIGCHLD per its catalog
- *     comment so the two effects don't fight over the disposition.
+ * `Child = { pid: Int }` and `Exit = Exited(Int) | Signaled(Int)` are
+ * declared by the compiler and minted here by name. `kill` takes a raw
+ * signo, since it needs signals such as SIGKILL that `Sig` excludes.
+ * The Signal effect omits SIGCHLD so the two effects never fight over
+ * its disposition.
  */
 
 #if KAI_HOST_PROCESS
@@ -363,24 +335,6 @@ static void _kai_process_free_argv(char **argv, int n) {
     if (!argv) return;
     for (int i = 0; i < n; ++i) free(argv[i]);
     free(argv);
-}
-
-/* Child-side, between fork and exec: reset the signal mask and the
- * SIGPIPE disposition. Both survive execvp, and the runtime's own
- * mask manipulation must not leak into the exec'd image — a child
- * pipeline whose SIGPIPE is blocked reports EPIPE noise on stderr
- * instead of dying silently when its reader closes (GNU `yes`
- * observably differs between Linux CI and macOS without this).
- * Async-signal-safe callees only. */
-static void _kai_process_child_reset_signals(void) {
-    sigset_t empty;
-    sigemptyset(&empty);
-    sigprocmask(SIG_SETMASK, &empty, NULL);
-    struct sigaction dfl;
-    memset(&dfl, 0, sizeof(dfl));
-    dfl.sa_handler = SIG_DFL;
-    sigemptyset(&dfl.sa_mask);
-    sigaction(SIGPIPE, &dfl, NULL);
 }
 
 /* Parent-side pipe ends of a piped child, keyed by pid. `start_piped`
@@ -664,41 +618,8 @@ static KaiValue *kai_default_process_exit(void *self, KaiValue *code, KaiCont *k
 }
 
 #if KAI_HOST_PROCESS
-/* start_piped(cmd, args, pipe_stdin, pipe_stdout, pipe_stderr)
- *   -> Result[Child, String].
- * popen-shaped: attach a pipe to any of the child's stdin, stdout and
- * stderr; the rest inherit. Unlike `start`, primitive failure surfaces
- * as Err — a missing binary is an ordinary outcome when shelling out.
- * Parent ends are FD_CLOEXEC so a fork outside `Process` cannot hold a
- * stray write end open past its exec and starve a reader of EOF. */
-static int _kai_proc_pipe_open(int want, int p[2]) {
-    if (!want || pipe(p) == 0) return 0;
-    int e = kai_errno();
-    p[0] = p[1] = -1;
-    return e;
-}
-
-static void _kai_proc_pipe_close_pair(int p[2]) {
-    if (p[0] >= 0) close(p[0]);
-    if (p[1] >= 0) close(p[1]);
-}
-
-/* Child side, between fork and exec: async-signal-safe calls only. */
-static void _kai_proc_pipe_child_dup(int p[2], int child_end, int target) {
-    if (p[child_end] < 0) return;
-    if (p[child_end] != target) { dup2(p[child_end], target); close(p[child_end]); }
-    close(p[1 - child_end]);
-}
-
-static int _kai_proc_pipe_parent_read_end(int p[2]) {
-    if (p[0] < 0) return -1;
-    close(p[1]);
-    fcntl(p[0], F_SETFD, FD_CLOEXEC);
-    fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
-    return p[0];
-}
-
-/* Pipe whose ends close on exec; the child writes its errno here when exec fails. */
+/* Every pipe end is close-on-exec, so no other child can hold a stray
+ * write end open past its exec and starve a reader of EOF. */
 static int _kai_proc_cloexec_pipe(int p[2]) {
 #if defined(__linux__)
     return pipe2(p, O_CLOEXEC);
@@ -710,8 +631,80 @@ static int _kai_proc_cloexec_pipe(int p[2]) {
 #endif
 }
 
+static void _kai_proc_pipe_close_pair(int p[2]) {
+    if (p[0] >= 0) close(p[0]);
+    if (p[1] >= 0) close(p[1]);
+}
+
+/* Both ends sit above stderr: an end on a standard descriptor would be
+ * overwritten by the child's own stdio file actions. */
+static int _kai_proc_pipe_open(int want, int p[2]) {
+    if (!want) return 0;
+    if (_kai_proc_cloexec_pipe(p) != 0) return kai_errno();
+    for (int i = 0; i < 2; i++) {
+        if (p[i] > 2) continue;
+        int up = fcntl(p[i], F_DUPFD_CLOEXEC, 3);
+        int e = kai_errno();
+        close(p[i]);
+        p[i] = up;
+        if (up < 0) {
+            _kai_proc_pipe_close_pair(p);
+            p[0] = p[1] = -1;
+            return e;
+        }
+    }
+    return 0;
+}
+
+static int _kai_proc_pipe_parent_read_end(int p[2]) {
+    if (p[0] < 0) return -1;
+    close(p[1]);
+    fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+    return p[0];
+}
+
 static int _kai_proc_want(KaiValue *flag) {
     return flag && flag->tag == KAI_BOOL && flag->as.b;
+}
+
+static int _kai_spawn_stdio(posix_spawn_file_actions_t *fa, int p[2], int child_end, int target) {
+    if (p[child_end] < 0) return _kai_spawn_keep_stdio(fa, target);
+    return posix_spawn_file_actions_adddup2(fa, p[child_end], target);
+}
+
+/* posix_spawn runs no fork handlers, so a spawn never takes the allocator's
+ * locks from the threads that keep allocating. The signal mask and the
+ * SIGPIPE disposition survive exec: both are reset, or a pipeline child
+ * whose reader closes reports EPIPE instead of dying silently. */
+static int _kai_spawn_child(pid_t *pid, const char *cmd, char **argv, int in_p[2],
+                            int out_p[2], int err_p[2], int own_group) {
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    int e = posix_spawn_file_actions_init(&fa);
+    if (e) return e;
+    e = posix_spawnattr_init(&attr);
+    if (e) {
+        posix_spawn_file_actions_destroy(&fa);
+        return e;
+    }
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    if (own_group) flags |= POSIX_SPAWN_SETPGROUP;
+    sigset_t none, pipe_sig;
+    sigemptyset(&none);
+    sigemptyset(&pipe_sig);
+    sigaddset(&pipe_sig, SIGPIPE);
+    e = _kai_spawn_stdio(&fa, in_p, 0, 0);
+    if (!e) e = _kai_spawn_stdio(&fa, out_p, 1, 1);
+    if (!e) e = _kai_spawn_stdio(&fa, err_p, 1, 2);
+    if (!e) e = _kai_spawn_seal_fds(&fa, &flags);
+    if (!e) e = posix_spawnattr_setsigmask(&attr, &none);
+    if (!e) e = posix_spawnattr_setsigdefault(&attr, &pipe_sig);
+    if (!e) e = posix_spawnattr_setpgroup(&attr, 0);
+    if (!e) e = posix_spawnattr_setflags(&attr, flags);
+    if (!e) e = posix_spawnp(pid, cmd, &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    return e;
 }
 
 static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
@@ -720,80 +713,34 @@ static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
     if (!cmd || cmd->tag != KAI_STR) {
         return _kai_process_err_msg(k, "start: cmd must be a String");
     }
+    const char *cmd_cstr = cmd->as.s.bytes ? cmd->as.s.bytes : "";
     int in_p[2]  = { -1, -1 };
     int out_p[2] = { -1, -1 };
     int err_p[2] = { -1, -1 };
     int e = _kai_proc_pipe_open(pipe_in, in_p);
     if (!e) e = _kai_proc_pipe_open(pipe_out, out_p);
     if (!e) e = _kai_proc_pipe_open(pipe_err, err_p);
+    pid_t pid = -1;
+    if (!e) {
+        int argc = 0;
+        char **argv = _kai_process_build_argv(cmd_cstr, args, &argc);
+        if (!argv) { kai_eputs("kai: out of memory\n"); kai_exit(1); }
+        kai_reactor_init();
+        uint64_t mark = kai_reactor_exit_mark();
+        e = _kai_spawn_child(&pid, cmd_cstr, argv, in_p, out_p, err_p, own_group);
+        _kai_process_free_argv(argv, argc);
+        if (!e) kai_reactor_drop_stale_exits((int) pid, mark);
+    }
     if (e) {
         _kai_proc_pipe_close_pair(in_p);
         _kai_proc_pipe_close_pair(out_p);
         _kai_proc_pipe_close_pair(err_p);
-        return _kai_process_err(k, cmd->as.s.bytes ? cmd->as.s.bytes : "", e);
-    }
-    const char *cmd_cstr = cmd->as.s.bytes ? cmd->as.s.bytes : "";
-    int argc = 0;
-    char **argv = _kai_process_build_argv(cmd_cstr, args, &argc);
-    if (!argv) { kai_eputs("kai: out of memory\n"); kai_exit(1); }
-    kai_reactor_init();
-    int ex_p[2];
-    if (_kai_proc_cloexec_pipe(ex_p) != 0) {
-        e = kai_errno();
-        _kai_process_free_argv(argv, argc);
-        _kai_proc_pipe_close_pair(in_p);
-        _kai_proc_pipe_close_pair(out_p);
-        _kai_proc_pipe_close_pair(err_p);
         return _kai_process_err(k, cmd_cstr, e);
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        e = kai_errno();
-        _kai_process_free_argv(argv, argc);
-        _kai_proc_pipe_close_pair(in_p);
-        _kai_proc_pipe_close_pair(out_p);
-        _kai_proc_pipe_close_pair(err_p);
-        _kai_proc_pipe_close_pair(ex_p);
-        return _kai_process_err(k, cmd_cstr, e);
-    }
-    if (pid == 0) {
-        if (own_group) setpgid(0, 0);
-        _kai_process_child_reset_signals();
-        _kai_proc_pipe_child_dup(in_p, 0, 0);
-        _kai_proc_pipe_child_dup(out_p, 1, 1);
-        _kai_proc_pipe_child_dup(err_p, 1, 2);
-        int xe = _kai_child_drop_fds(ex_p[1]);
-        if (xe == 0) {
-            execvp(cmd_cstr, argv);
-            xe = kai_errno();
-        }
-        ssize_t w = write(ex_p[1], &xe, sizeof xe); (void) w;
-        _exit(127);
-    }
-    _kai_process_free_argv(argv, argc);
-    close(ex_p[1]);
-    int xe = 0;
-    ssize_t xn;
-    do { xn = read(ex_p[0], &xe, sizeof xe); } while (xn < 0 && kai_errno() == EINTR);
-    close(ex_p[0]);
-    if (xn == (ssize_t) sizeof xe) {
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && kai_errno() == EINTR) {}
-        kai_reactor_take_child_exit((int) pid, &st);
-        _kai_proc_pipe_close_pair(in_p);
-        _kai_proc_pipe_close_pair(out_p);
-        _kai_proc_pipe_close_pair(err_p);
-        return _kai_process_err(k, cmd_cstr, xe);
-    }
-    /* Also set from the parent: a `kill_group` issued before the child
-     * runs its own setpgid must still find the group. EACCES after the
-     * child's exec is harmless — the child already did it. */
-    if (own_group) setpgid(pid, pid);
     int wr = -1;
     if (in_p[1] >= 0) {
         close(in_p[0]);
         wr = in_p[1];
-        fcntl(wr, F_SETFD, FD_CLOEXEC);
         fcntl(wr, F_SETFL, fcntl(wr, F_GETFL) | O_NONBLOCK);
 #if defined(F_SETNOSIGPIPE)
         fcntl(wr, F_SETNOSIGPIPE, 1);
@@ -804,6 +751,10 @@ static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
     return _kai_process_ok(k, _kai_process_make_child((int) pid));
 }
 
+/* start_piped(cmd, args, pipe_stdin, pipe_stdout, pipe_stderr)
+ *   -> Result[Child, String].
+ * popen-shaped: attach a pipe to any of the child's stdin, stdout and
+ * stderr; the rest inherit. */
 static KaiValue *kai_default_process_start_piped(void *self, KaiValue *cmd, KaiValue *args,
                                                  KaiValue *pipe_in_v, KaiValue *pipe_out_v,
                                                  KaiValue *pipe_err_v, KaiCont *k) {
@@ -951,6 +902,10 @@ KAI_SCHED_FN KaiValue *kai_default_process_read_stderr(void *self, KaiValue *chi
 }
 #endif
 #else
+/* start_piped(cmd, args, pipe_stdin, pipe_stdout, pipe_stderr)
+ *   -> Result[Child, String].
+ * popen-shaped: attach a pipe to any of the child's stdin, stdout and
+ * stderr; the rest inherit. */
 static KaiValue *kai_default_process_start_piped(void *self, KaiValue *cmd, KaiValue *args, KaiValue *pipe_in_v, KaiValue *pipe_out_v, KaiValue *pipe_err_v, KaiCont *k) { kai_host_absent("processes"); }
 static KaiValue *kai_default_process_start_group(void *self, KaiValue *cmd, KaiValue *args, KaiValue *pipe_in_v, KaiValue *pipe_out_v, KaiValue *pipe_err_v, KaiCont *k) { kai_host_absent("processes"); }
 KAI_SCHED_FN KaiValue *kai_default_process_write_stdin(void *self, KaiValue *child, KaiValue *data, KaiCont *k)

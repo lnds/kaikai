@@ -24,29 +24,39 @@ static int _kai_accept(int lfd, struct sockaddr *addr, socklen_t *len) {
 }
 #endif
 
-/* `_kai_child_drop_fds(keep)` runs between fork and exec, so it makes
- * async-signal-safe calls only. It leaves no descriptor above stderr to
- * survive the exec; `keep` must already be close-on-exec. Returns 0 or an
- * errno. The open descriptors are enumerated rather than counted up to the
- * descriptor limit, which may be huge, or lower than a descriptor already
- * open. */
+/* `_kai_spawn_seal_fds` leaves a spawned child no descriptor above stderr,
+ * whoever opened it and whatever the descriptor limit. It runs after the
+ * stdio file actions, whose targets it keeps. Returns 0 or an errno. */
 #if KAI_HOST_PROCESS
 #if defined(__APPLE__)
-static int _kai_child_drop_fds(int keep) {
-    struct proc_fdinfo open_fds[64];
-    int closed;
-    do {
-        int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, open_fds, (int) sizeof open_fds);
-        if (n <= 0) return kai_errno();
-        closed = 0;
-        for (int i = 0; i < n / (int) sizeof open_fds[0]; i++) {
-            int fd = open_fds[i].proc_fd;
-            if (fd > 2 && fd != keep && close(fd) == 0) closed++;
-        }
-    } while (closed > 0);
+/* Under POSIX_SPAWN_CLOEXEC_DEFAULT a standard descriptor no file action
+ * names is closed too, so the inherited ones are named explicitly. */
+static int _kai_spawn_keep_stdio(posix_spawn_file_actions_t *fa, int fd) {
+    if (fcntl(fd, F_GETFD) < 0) return 0;
+    return posix_spawn_file_actions_addinherit_np(fa, fd);
+}
+
+static int _kai_spawn_seal_fds(posix_spawn_file_actions_t *fa, short *flags) {
+    (void) fa;
+    *flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
     return 0;
 }
-#elif defined(__linux__)
+#else
+static int _kai_spawn_keep_stdio(posix_spawn_file_actions_t *fa, int fd) {
+    (void) fa;
+    (void) fd;
+    return 0;
+}
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+static int _kai_spawn_seal_fds(posix_spawn_file_actions_t *fa, short *flags) {
+    (void) flags;
+    return posix_spawn_file_actions_addclosefrom_np(fa, 3);
+}
+#else
+/* Without a close-from file action the parent marks its own descriptors
+ * close-on-exec, which also reaches children forked outside `Process`. */
+#if defined(__linux__)
 struct _kai_dirent64 {
     uint64_t d_ino;
     int64_t d_off;
@@ -61,7 +71,7 @@ static int _kai_fd_of_name(const char *s) {
     return *s ? -1 : fd;
 }
 
-static int _kai_child_seal_listed_fds(void) {
+static int _kai_seal_listed_fds(void) {
     int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return kai_errno();
     union { uint64_t align; char bytes[512]; } buf;
@@ -80,19 +90,25 @@ static int _kai_child_seal_listed_fds(void) {
 }
 
 /* Kernels without CLOSE_RANGE_CLOEXEC refuse the call; /proc covers them. */
-static int _kai_child_drop_fds(int keep) {
-    (void) keep;
+static int _kai_seal_fds(void) {
 #if defined(SYS_close_range)
     if (syscall(SYS_close_range, 3u, ~0u, 1u << 2 /* CLOSE_RANGE_CLOEXEC */) == 0) return 0;
 #endif
-    return _kai_child_seal_listed_fds();
+    return _kai_seal_listed_fds();
 }
 #else
-static int _kai_child_drop_fds(int keep) {
-    (void) keep;
+static int _kai_seal_fds(void) {
     long limit = sysconf(_SC_OPEN_MAX);
     for (int fd = 3; fd < limit; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
     return 0;
 }
+#endif
+
+static int _kai_spawn_seal_fds(posix_spawn_file_actions_t *fa, short *flags) {
+    (void) fa;
+    (void) flags;
+    return _kai_seal_fds();
+}
+#endif
 #endif
 #endif

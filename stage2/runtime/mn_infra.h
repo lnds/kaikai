@@ -473,6 +473,8 @@ static void     kai_reactor_park_timer(KaiFiber *f, uint64_t deadline_ns);
 static void     kai_reactor_park_timer_linked(KaiFiber *f, uint64_t deadline_ns);
 static void     kai_reactor_park_pid(KaiFiber *f, int pid);
 static int      kai_reactor_take_child_exit(int pid, int *status);
+static uint64_t kai_reactor_exit_mark(void);
+static void     kai_reactor_drop_stale_exits(int pid, uint64_t mark);
 static KaiValue *kai_reactor_run_in_pool(KaiValue *(*work)(void *), void *arg);
 static uint64_t kai_reactor_now_ns(void);
 /* Timeout-receive dual-park: arm a deadline alongside the mailbox park

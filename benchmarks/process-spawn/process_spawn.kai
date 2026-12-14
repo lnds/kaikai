@@ -1,0 +1,87 @@
+# Spawn latency under allocation pressure.
+#
+# `workers` fibers allocate and drop short lists until the deadline while
+# one fiber starts `/usr/bin/true` every `interval_ms` and waits for it.
+# Each line reports how long `process.start` held the spawning fiber and
+# how many allocation rounds the workers completed in the same window.
+#
+# Usage: process_spawn [workers] [spawns] [interval_ms]
+
+import spawn
+import time
+import os.args
+import os.process
+
+type Params = { workers: Int, spawns: Int, interval_ms: Int }
+
+type Stats = { count: Int, total_ns: Int, max_ns: Int, failed: Int }
+
+fn churn(deadline: Instant, rounds: Int) : Int / Clock =
+  if instant_lt(deadline, monotonic()) {
+    rounds
+  } else {
+    let total = [1..2000] | (. * 3) |> sum()
+    churn(deadline, rounds + (if total > 0 { 1 } else { 0 }))
+  }
+
+fn timed_spawn() : (Int, Bool) / Clock + Process {
+  let t0 = instant_to_nanos(monotonic())
+  let started = process.start("/usr/bin/true", [])
+  let dt = instant_to_nanos(monotonic()) - t0
+  match started {
+    Err(_) -> (dt, false)
+    Ok(c) -> match process.wait(c) {
+      Ok(Exited(0)) -> (dt, true)
+      _ -> (dt, false)
+    }
+  }
+}
+
+fn spawn_loop(left: Int, interval_ms: Int, s: Stats) : Stats / Clock + Process =
+  if left <= 0 {
+    s
+  } else {
+    let (dt, ok) = timed_spawn()
+    sleep(millis(interval_ms))
+    spawn_loop(left - 1, interval_ms, Stats {
+      count: s.count + 1,
+      total_ns: s.total_ns + dt,
+      max_ns: max(s.max_ns, dt),
+      failed: s.failed + (if ok { 0 } else { 1 })
+    })
+  }
+
+fn positive_or(raw: String, fallback: Int) : Int = match string.to_int(raw) {
+  Some(n) -> if n > 0 { n } else { fallback }
+  None -> fallback
+}
+
+fn parse_params(av: [String]) : Params = match av {
+  [w, n, i, ..._] -> Params {
+    workers: positive_or(w, 8),
+    spawns: positive_or(n, 200),
+    interval_ms: positive_or(i, 5)
+  }
+  [w, n] -> Params { workers: positive_or(w, 8), spawns: positive_or(n, 200), interval_ms: 5 }
+  [w] -> Params { workers: positive_or(w, 8), spawns: 200, interval_ms: 5 }
+  [] -> Params { workers: 8, spawns: 200, interval_ms: 5 }
+}
+
+fn main() : Int / Spawn + Clock + Process + Stdout + Env {
+  let p = parse_params(args.argv())
+  let window = millis(p.spawns * (p.interval_ms + 2))
+  let deadline = deadline_in(window)
+  let result = nursery { n ->
+    let churners = [1..p.workers] | (_i => n.spawn(() => churn(deadline, 0)))
+    let stats =
+      spawn_loop(p.spawns, p.interval_ms, Stats { count: 0, total_ns: 0, max_ns: 0, failed: 0 })
+    let rounds = churners | (f => n.await(f)) |> sum()
+    (stats, rounds)
+  }
+  let (s, rounds) = result
+  let mean_us = s.total_ns / max(s.count, 1) / 1000
+  println(
+    "workers=#{p.workers} spawns=#{s.count} failed=#{s.failed} start_mean_us=#{mean_us} start_max_us=#{s.max_ns / 1000} alloc_rounds=#{rounds}"
+  )
+  if s.failed == 0 { 0 } else { 1 }
+}

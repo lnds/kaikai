@@ -394,6 +394,7 @@ static int kai_reactor_sigchld_drain(void) {
         if (!pe) continue;  /* status lost only under OOM */
         pe->pid    = (int) pid;
         pe->status = status;
+        pe->seq    = atomic_fetch_add(&kai_reactor_exits_buffered, 1);
         pe->next   = kai_reactor_pending_exits;
         kai_reactor_pending_exits = pe;
     }
@@ -434,6 +435,29 @@ static int kai_reactor_take_child_exit(int pid, int *status) {
     }
     kai_reactor_unlock();
     return found;
+}
+
+/* An exit buffered before `mark` was read belongs to a child reaped before
+ * a spawn that started then; a pid that spawn returns is a reuse, and the
+ * old status must not reach its `wait`. */
+static uint64_t kai_reactor_exit_mark(void) {
+    return atomic_load(&kai_reactor_exits_buffered);
+}
+
+static void kai_reactor_drop_stale_exits(int pid, uint64_t mark) {
+    if (mark == 0) return;
+    kai_reactor_lock();
+    KaiPendingExit **pp = &kai_reactor_pending_exits;
+    while (*pp) {
+        if ((*pp)->pid == pid && (*pp)->seq < mark) {
+            KaiPendingExit *dead = *pp;
+            *pp = dead->next;
+            free(dead);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    kai_reactor_unlock();
 }
 
 /* Drain the file-pool completion pipe and promote every fiber whose
