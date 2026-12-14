@@ -84,6 +84,16 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.207.0 (2026-12-13)
+
+### Added
+
+- **ffi**: free opaque handles with their C destructor and pass exports as callbacks
+
+### Fixed
+
+- **runtime**: release a finished fiber's closure before waking its awaiters
+
 ## v0.206.0 (2026-12-03)
 
 ### Added
