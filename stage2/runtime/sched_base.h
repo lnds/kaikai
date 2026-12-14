@@ -776,16 +776,20 @@ static KaiFiber *kai_reactor_filepool_waiters = NULL;
 typedef struct KaiPendingExit {
     int pid;
     int status;
+    uint64_t seq;  /* buffering order, from kai_reactor_exits_buffered */
     struct KaiPendingExit *next;
 } KaiPendingExit;
 
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiPendingExit *kai_reactor_pending_exits;
+extern _Atomic uint64_t kai_reactor_exits_buffered;
 #  if defined(KAI_RUNTIME_OWNER)
 KaiPendingExit *kai_reactor_pending_exits = NULL;
+_Atomic uint64_t kai_reactor_exits_buffered = 0;
 #  endif
 #else
 static KaiPendingExit *kai_reactor_pending_exits = NULL;
+static _Atomic uint64_t kai_reactor_exits_buffered = 0;
 #endif
 
 /* Issue #620 — Phase R3 reactor: stdin slot. Singleton because

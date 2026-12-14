@@ -1203,7 +1203,7 @@ effect Process {
 }
 ```
 
-- `start` launches a child process and returns a handle, or `Err("<cmd>: <reason> (os error N)")` when the fork or exec fails.
+- `start` launches a child process and returns a handle, or `Err("<cmd>: <reason> (os error N)")` when the child cannot be started.
   Deliberately not named `spawn` to avoid clash with the `Spawn`
   effect (kaikai fibers); see §*Why `Process` and not `Spawn`*.
   Standard fds (stdin/stdout/stderr) inherit from the parent
@@ -1291,10 +1291,9 @@ this: `Process.start` rather than `Process.spawn` so the word
 
 `wait`, `kill` and the piped ops return `Result[_, String]`. Common
 faults a caller might branch on: "child already reaped" (wait), "no
-such process" (kill). `start` returns the `Child` directly: a binary
-that cannot run makes the child exit with status 127, which `wait`
-reports as `Exited(127)`. The payload is a raw `String`, same as
-`File` and the network effects.
+such process" (kill). `start` returns `Err` when the child cannot be
+started, a binary that is missing or not executable included. The
+payload is a raw `String`, same as `File` and the network effects.
 
 `exit` does not have an error model — it does not resume.
 
@@ -1302,10 +1301,13 @@ reports as `Exited(127)`. The payload is a raw `String`, same as
 
 Runtime-installed around `main` when `Process` is in the row.
 
-- `start` on POSIX is `fork(2)` + `execvp(3)`.
-- `start_piped` adds `pipe(2)` + `dup2(2)` around the same fork.
-  Parent-side ends are `FD_CLOEXEC` so a sibling fork cannot hold a
-  stray write end open and starve a reader of EOF. SIGPIPE on
+- `start` on POSIX is `posix_spawnp(3)`, which runs no `fork`
+  handlers: a spawn never takes the allocator's locks from the threads
+  that keep allocating. The child gets an empty signal mask, the
+  default SIGPIPE disposition and no descriptor above stderr.
+- `start_piped` adds `pipe(2)` ends that the spawn `dup2`s onto the
+  child's standard streams. Every end is `FD_CLOEXEC` so another child
+  cannot hold a stray write end open and starve a reader of EOF. SIGPIPE on
   `write_stdin` is suppressed per fd where the OS allows
   (`F_SETNOSIGPIPE`) and per `write(2)` call elsewhere (mask + drain,
   never held across a park, since the fiber may resume on another OS

@@ -3092,10 +3092,9 @@ test-cancel-clause-ubsan: $(TARGET) build
 	  || { echo "cancel-clause-ubsan DIFF"; diff ../examples/effects/$$name.out.expected build/cc-$$name.out; exit 1; }
 
 # Issue #126 — ASAN+UBSan sibling for the Process default-handler
-# fixture. The handler does fork(2) + execvp(3) + waitpid(2): the
-# argv-build path malloc's per-element strdup'd C strings, and the
-# parent's recovery path frees them after the child has been
-# spawned. ASan catches a UAF / double-free in either path; UBSan
+# fixture. The handler does posix_spawnp(3) + waitpid(2): the
+# argv-build path malloc's per-element strdup'd C strings, freed
+# once the child has been spawned. ASan catches a UAF / double-free in either path; UBSan
 # catches a signed-overflow regression in the WIFEXITED /
 # WEXITSTATUS macros. The parent process is what is instrumented;
 # /bin/echo runs as a separate process and is not under ASan, so

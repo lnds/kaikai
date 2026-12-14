@@ -340,9 +340,10 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
 #if KAI_HOST_PROCESS || KAI_HOST_REACTOR
 #include <sys/wait.h>
 #endif
-#if KAI_HOST_PROCESS && defined(__APPLE__)
-#include <libproc.h>
-#elif KAI_HOST_PROCESS && defined(__linux__)
+#if KAI_HOST_PROCESS
+#include <spawn.h>
+#endif
+#if KAI_HOST_PROCESS && defined(__linux__)
 #include <sys/syscall.h>
 #endif
 #if KAI_HOST_SOCKETS && !defined(SO_PEERCRED) && defined(LOCAL_PEERCRED)
