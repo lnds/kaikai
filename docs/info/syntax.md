@@ -187,7 +187,9 @@ function under the C ABI instead of importing one; see *Exporting kaikai
 functions to C* in `kai info ffi`.
 
 FFI surface beyond `extern "C" fn` — extern structs (`extern "C" [pub]
-type Vec2 = { x: F32, y: F32 }`, usable as a record, spread included), opaque handles (`extern "C" opaque
+type Vec2 = { x: F32, y: F32 }`, usable as a record, spread included; `extern
+"C"("struct vec2", "vec2.h") type Vec2 = ...` checks the layout against the C
+type at build time, a field naming its C member with `#[c(member = "x")]`), opaque handles (`extern "C" opaque
 Conn`, optionally with phantom parameters: `Conn[t]`, and the C destructor the
 runtime frees it with: `drop conn_free`), a C-symbol override (`extern "C"("PQconnectdb") fn
 connect(...)`), and the fixed-width marshal types (`U8`–`I64`,
@@ -379,7 +381,8 @@ Six declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
 `#[must_use]` and `#[native_stack]` (before an `extern "C" fn`, see
 `kai info ffi`) —
-plus the field-level `#[json(...)]` family.
+plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
+field of an `extern "C"` struct that names its C type, see `kai info ffi`).
 Attributes come BEFORE `pub`. An unrecognised attribute parses and is
 silently discarded — `#[deprecated]` does nothing.
 

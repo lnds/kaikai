@@ -1284,6 +1284,18 @@ test-ffi-memory-native:
 	@echo "ffi-memory-native SKIP (C-only build; native backend not compiled)"
 endif
 
+# Extern structs that name their C type: a layout that differs from it fails the build.
+test-ffi-layout: $(TARGET) bin-kai build
+	@../tools/test-ffi-layout.sh c
+
+ifeq ($(KAI_LLVM),1)
+test-ffi-layout-native: $(TARGET) bin-kai build
+	@../tools/test-ffi-layout.sh native
+else
+test-ffi-layout-native:
+	@echo "ffi-layout-native SKIP (C-only build; native backend not compiled)"
+endif
+
 # A take or release of a released userdata handle traps, also once its slot is reused; a retain past the index range traps.
 test-ffi-userdata-traps: $(TARGET) build
 	@set -e; \

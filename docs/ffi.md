@@ -334,12 +334,15 @@ than the C type causes, aborts the process naming the symbol and the
 struct. It aborts instead of panicking because memory past the guard may
 be damaged too.
 
-The rest of the agreement between a declaration and the C ABI is trusted:
-a write that skips the guard or leaves its bytes unchanged, structs
-crossing by value, reads of a C object shorter than its declaration, and
-field order and widths within the declared size. A shim can assert the
-layout against the real header at build time. The surface, the limits and
-that recipe are in `kai info ffi`.
+A struct that names its C type and header, `extern "C"("struct pair",
+"pair.h") type Pair = { ... }`, has its layout checked at build time:
+`kai` compiles a generated C file that asserts the size, the alignment
+and each field's offset and width against the C type, on both backends.
+A struct that names no C type is trusted beyond the guard: a write that
+skips the guard or leaves its bytes unchanged, structs crossing by value,
+reads of a C object shorter than its declaration, and field order and
+widths within the declared size. The surface and the limits are in
+`kai info ffi`.
 
 ## What FFI v2 adds (#417)
 

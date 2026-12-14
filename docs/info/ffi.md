@@ -144,9 +144,10 @@ A struct whose fields are fixed widths and such structs crosses BY VALUE, both
 ways (including return-by-value). One holding a pointer or an array crosses
 only through `CPtr[S]` or `out`.
 
-The layout is trusted: fields in C order, natural alignment, no packing. Declare
-every member of a struct C writes into (*A C struct longer than the declaration*,
-below).
+The layout is trusted — fields in C order, natural alignment, no packing — unless
+the declaration names its C type (*Checking a struct against its C type*, below).
+Declare every member of a struct C writes into (*A C struct longer than the
+declaration*, below).
 
 ```kaikai-fragment
 extern "C" pub type Color = { r: U8, g: U8, b: U8, a: U8 }
@@ -229,7 +230,7 @@ A scalar `out` slot is guarded the same way, so `out n: I32` where C writes an
 `int64_t` aborts too. It is an abort, not a panic a fiber contains: the memory
 beyond the guard may be damaged as well.
 
-Still trusted, and not detected:
+Unless the struct names its C type (below), still trusted and not detected:
 
 - a write that lands only past the 64 bytes, or leaves the guard bytes unchanged;
 - a struct crossing by value, as a parameter or a return;
@@ -237,20 +238,43 @@ Still trusted, and not detected:
   or field, which reads past it;
 - field order, and field widths that stay within the declared size.
 
-A shim can have the C compiler check a declaration at build time, on both
-backends, where it sees the real C type:
+### Checking a struct against its C type
 
-```c
-#include <stddef.h>
-#include <pair.h>           /* declares struct pair */
-#include "kai_ffi.h"        /* declares Pair1 */
+A struct that names its C type and the header declaring it has its layout
+checked at build time, on both backends:
 
-_Static_assert(sizeof(Pair1) == sizeof(struct pair), "Pair1 vs struct pair: size");
-_Static_assert(offsetof(Pair1, a) == offsetof(struct pair, a), "Pair1 vs struct pair: a");
+```kaikai-fragment
+extern "C"("struct pair", "pair.h") type Pair = { a: I32, b: I32 }
+
+# typedef struct { uint8_t type; int64_t count; } Event;
+extern "C"("Event", "events.h") pub type Event = {
+  #[c(member = "type")] kind: U8,
+  count: I64
+}
 ```
 
-`kai_ffi.h` defines each struct under its kaikai name, so that name must differ
-from any `typedef` the library's header declares.
+The C type is `struct <name>` or a typedef name; the header is a path as
+`#include "..."` names it. `kai build`, `kai run` and `kai test` compile a
+generated C file with `$CC`, the build's `CFLAGS` and the `include` dirs and
+pkg-config flags of the `[native]` tables, asserting that the declaration and
+the C type agree in size and alignment, and that each field agrees in offset
+and width with the C member of the same name. A field named otherwise in C,
+a kaikai keyword or a name that is not `snake_case`, names its member with
+`#[c(member = "...")]`; a field C does not have is a compile error of the
+check. A mismatch fails the build, the C compiler naming the field:
+
+```text
+error: static assertion failed: "`Pair.b` and `struct pair` member `b` differ in offset"
+kai: error: the layout check of the extern "C" structs that name a C type failed; the C compiler's report above says where
+```
+
+A declaration that passes is exactly as long as the C type and agrees with it on
+every field it declares, by value and behind a pointer alike; a C member it
+omits can only hide in what the declaration leaves as padding. The check
+renames the declared structs, so a kaikai name may be the C typedef's, as
+`Event` is above. Put the header's directory on the include path:
+`CFLAGS="-I vendor/include"`, or `include` in a `[native]` table. A struct
+that names no C type is not checked, and the check costs nothing at run time.
 
 ## Opaque handles
 
