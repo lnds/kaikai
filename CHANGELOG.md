@@ -84,6 +84,21 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.208.0 (2026-12-19)
+
+### Added
+
+- **ffi**: check an extern struct against the C type it names at build time
+
+### Fixed
+
+- **runtime**: free finished fibers while their nursery is open (#3640)
+- **ffi**: give kai_ffi.h a nested extern struct's real type, declared first
+
+### Changed
+
+- **runtime**: start child processes with posix_spawn instead of fork
+
 ## v0.207.0 (2026-12-13)
 
 ### Added
