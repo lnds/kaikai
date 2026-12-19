@@ -9629,19 +9629,21 @@ define orphan_send_run
 	echo "orphan-send OK ($(1): a send to an ended mailbox does not truncate the suite)"
 endef
 
-ROOT_REAPS_FIXTURE := ../examples/runtime/root_reaps_finished_children
+ROOT_REAPS_FIXTURES := root_reaps_finished_children nursery_reaps_finished_children
 ROOT_REAPS_LIMIT_MB := 256
 
 define root_reaps_run
 	@set -e; \
-	f=$(ROOT_REAPS_FIXTURE); bin=build/root-reaps-$(1); \
+	for name in $(ROOT_REAPS_FIXTURES); do \
+	f=../examples/runtime/$$name; bin=build/$$name-$(1); \
 	$(KAI_BOUNDED) $(KAI_BUILD_RUN_BUDGET) ../bin/kai build --backend=$(1) $$f.kai -o $$bin > $$bin.build 2>&1 \
-	  || { echo "root-reaps FAIL ($(1): build)"; cat $$bin.build; exit 1; }; \
+	  || { echo "root-reaps FAIL ($$name, $(1): build)"; cat $$bin.build; exit 1; }; \
 	for n in 1 4; do \
 	  KAI_THREADS=$$n $(KAI_BOUNDED) $(KAI_BUILD_RUN_BUDGET) python3 -I ../tools/max-rss-check.py $(ROOT_REAPS_LIMIT_MB) $$bin > $$bin.$$n.out 2> $$bin.$$n.err \
-	    || { echo "root-reaps FAIL ($(1), KAI_THREADS=$$n)"; cat $$bin.$$n.out $$bin.$$n.err; exit 1; }; \
+	    || { echo "root-reaps FAIL ($$name, $(1), KAI_THREADS=$$n)"; cat $$bin.$$n.out $$bin.$$n.err; exit 1; }; \
 	  grep -v '^peak-rss' $$bin.$$n.out | diff -q $$f.out.expected - > /dev/null \
-	    || { echo "root-reaps DIFF ($(1), KAI_THREADS=$$n)"; cat $$bin.$$n.out; exit 1; }; \
+	    || { echo "root-reaps DIFF ($$name, $(1), KAI_THREADS=$$n)"; cat $$bin.$$n.out; exit 1; }; \
+	done; \
 	done; \
 	echo "root-reaps OK ($(1): finished actors and fibers do not accumulate)"
 endef
@@ -9654,7 +9656,7 @@ test-runtime-teardown: $(TARGET) build
 
 test-root-reaps-children-asan: $(TARGET) build
 	@set -e; \
-	name=root_reaps_finished_children; \
+	for name in $(ROOT_REAPS_FIXTURES); do \
 	$(KAIC2) --path ../stdlib ../examples/runtime/$$name.kai > build/$$name-asan.c; \
 	$(CC) -std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	      -Wno-unused-function -Wno-unused-variable \
@@ -9663,9 +9665,10 @@ test-root-reaps-children-asan: $(TARGET) build
 	  KAI_THREADS=$$n ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=$(SEG_RT_LEAKS):symbolize=0" \
 	  UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
 	    $(KAI_BOUNDED) 300 ./build/$$name-asan-c > build/$$name-asan.$$n.out 2> build/$$name-asan.$$n.err \
-	    || { echo "root-reaps-asan FAIL (KAI_THREADS=$$n)"; cat build/$$name-asan.$$n.err; exit 1; }; \
+	    || { echo "root-reaps-asan FAIL ($$name, KAI_THREADS=$$n)"; cat build/$$name-asan.$$n.err; exit 1; }; \
 	  diff -q ../examples/runtime/$$name.out.expected build/$$name-asan.$$n.out > /dev/null \
-	    || { echo "root-reaps-asan DIFF (KAI_THREADS=$$n)"; cat build/$$name-asan.$$n.out; exit 1; }; \
+	    || { echo "root-reaps-asan DIFF ($$name, KAI_THREADS=$$n)"; cat build/$$name-asan.$$n.out; exit 1; }; \
+	done; \
 	done; \
 	echo "root-reaps-asan OK (a reaped child under a live handle is not freed)"
 

@@ -28,7 +28,7 @@ static int kai_read_rc_runs(void) {
 }
 
 static void kai_root_nursery_join(KaiNursery *scope, int mode);
-static void kai_root_reap(KaiNursery *root);
+static void kai_nursery_reap(KaiNursery *scope);
 
 /* The scope of the main run in flight: where an actor spawned by a fiber with
  * no explicit scope lives, until main returns. */
@@ -601,8 +601,8 @@ static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_stamped(KaiValue *thunk, KaiVal
         do {
             f->scope_sibling_next = head;
         } while (!atomic_compare_exchange_weak(&scope->children_head, &head, f));
-        if (scope->root && atomic_fetch_add(&scope->registered, 1) + 1 >= atomic_load(&scope->reap_at)) {
-            kai_root_reap(scope);
+        if (atomic_fetch_add(&scope->registered, 1) + 1 >= atomic_load(&scope->reap_at)) {
+            kai_nursery_reap(scope);
         }
     }
     f->state = KAI_FIBER_READY;
@@ -923,6 +923,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_scope_enter(void *self, KaiCont *k)
     n->children_head = NULL;
     n->parent        = f->nursery_top;
     n->ev_top        = f->evidence_top;
+    n->reap_at       = KAI_ROOT_REAP_MIN;
     f->nursery_top   = n;
     return kai_cont_resume(k, kai_unit());
 }
@@ -993,7 +994,9 @@ static void kai_nursery_propagate_failure(KaiFiber *self) {
     if (!atomic_compare_exchange_strong(&scope->failed_child, &expected, self)) {
         return;
     }
+    while (atomic_exchange(&scope->reap_lock, 1)) { }
     kai_nursery_cancel_siblings(scope->children_head, self);
+    atomic_store(&scope->reap_lock, 0);
 }
 
 /* Drop the scope's refs on its terminated children and free it. The
@@ -1031,33 +1034,51 @@ static int kai_nursery_join_all(KaiFiber *head, KaiNursery *scope) {
 }
 
 /* Drop the terminated children behind the list head and release the scope's
- * own ref on each; a handle the program keeps holds its own. Pushers only CAS
- * `children_head`, so unlinking strictly after the node read as head races
- * with no one; the head itself stays. Skipped when the final join holds the
- * lock. The next pass waits until the list has doubled. */
-static void kai_root_reap(KaiNursery *root) {
-    if (atomic_exchange(&root->reap_lock, 1)) return;
+ * own ref on each; a handle the program keeps holds its own. Only the list is
+ * edited under `reap_lock`, which an eager sibling walk and the root's final
+ * join also take; the refs are released after it, because a release may run
+ * code that spawns or switches fiber. Pushers only CAS `children_head`, so
+ * unlinking strictly after the node read as head races with no one; the head
+ * itself stays. An explicit scope keeps its newest failed child: the join
+ * cancels the siblings when it reaches it. The next pass waits until the list
+ * has doubled. */
+static void kai_nursery_reap(KaiNursery *scope) {
+    if (atomic_exchange(&scope->reap_lock, 1)) return;
     long live = 0;
-    KaiFiber *head = atomic_load(&root->children_head);
+    int keep_failed = !scope->root;
+    KaiFiber *dead = NULL;
+    KaiFiber *head = atomic_load(&scope->children_head);
     if (head) {
         live = 1;
         KaiFiber *prev = head;
         for (KaiFiber *c = head->scope_sibling_next, *next; c; c = next) {
             next = c->scope_sibling_next;
-            int hl = 0, terminal;
+            int hl = 0, terminal, failed;
             if (kai_nthreads > 1) hl = kai_fiber_slot_lock(c);
             terminal = c->state == KAI_FIBER_DONE || c->state == KAI_FIBER_CANCELLED;
+            failed   = c->state == KAI_FIBER_CANCELLED && !c->cancel_requested;
             if (kai_nthreads > 1) kai_fiber_slot_unlock_at(hl);
-            if (!terminal) { prev = c; live++; continue; }
-            prev->scope_sibling_next = next;
-            c->scope_sibling_next    = NULL;
-            c->scope_nursery         = NULL;
-            if (c->value) kai_decref(c->value);
+            if (terminal && !(failed && keep_failed)) {
+                prev->scope_sibling_next = next;
+                c->scope_nursery         = NULL;
+                c->scope_sibling_next    = dead;
+                dead = c;
+                continue;
+            }
+            if (failed) keep_failed = 0;
+            prev = c;
+            live++;
         }
     }
-    atomic_store(&root->reap_at, live * 2 > KAI_ROOT_REAP_MIN ? live * 2 : KAI_ROOT_REAP_MIN);
-    atomic_store(&root->registered, live);
-    atomic_store(&root->reap_lock, 0);
+    atomic_store(&scope->reap_at, live * 2 > KAI_ROOT_REAP_MIN ? live * 2 : KAI_ROOT_REAP_MIN);
+    atomic_store(&scope->registered, live);
+    atomic_store(&scope->reap_lock, 0);
+    while (dead) {
+        KaiFiber *next = dead->scope_sibling_next;
+        dead->scope_sibling_next = NULL;
+        if (dead->value) kai_decref(dead->value);
+        dead = next;
+    }
 }
 
 /* A fiber's trap or unrequested cancel is contained at an implicit scope: the

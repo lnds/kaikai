@@ -442,9 +442,10 @@ struct KaiNursery {
     KaiEvidence        *ev_top;
     int                 root;   /* implicit scope of `main` or a fiber body: joins, never cancels siblings */
     int                 body;   /* a fiber body's scope: owns plain children only */
-    /* Root only: terminated children are dropped from the list as it grows,
-     * so a program that spawns actors for as long as it runs holds only the
-     * live ones. `reap_lock` serialises the dropping with the final join. */
+    /* Terminated children are dropped from the list as it grows, so a scope
+     * that stays open while it spawns holds only the live ones. `reap_lock`
+     * serialises the dropping with the walks of the list by other fibers and
+     * with the root's final join. */
     _Atomic int         reap_lock;
     _Atomic long        registered;
     _Atomic long        reap_at;
