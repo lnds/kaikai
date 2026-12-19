@@ -53,27 +53,57 @@ static void remove_tree(const char *path) {
     else unlink(path);
 }
 
+/* The `unit` of the core store: a directory per compiler, each holding the
+   per-project buckets under `pkg` and `loose`. */
+#define TOOLCHAINS -1
+
 static void trim_dir(const char *dir, int unit, time_t cutoff);
+
+static void trim_toolchain(const char *p, time_t cutoff) {
+    static const char *const buckets[] = { "pkg", "loose" };
+    for (int i = 0; i < 2; i++) {
+        char sub[PATH_MAX];
+        if (snprintf(sub, sizeof sub, "%s/%s", p, buckets[i]) < (int) sizeof sub)
+            trim_dir(sub, 0, cutoff);
+    }
+}
+
+/* A directory holding `meta` is one entry, as old as that file. */
+static int sealed_entry(const char *p, struct stat *meta) {
+    char m[PATH_MAX];
+    return snprintf(m, sizeof m, "%s/meta", p) < (int) sizeof m && lstat(m, meta) == 0;
+}
+
+static void trim_files(const char *p, const struct stat *st, time_t cutoff) {
+    int old = st->st_mtime < cutoff;
+    struct stat meta;
+    if (!S_ISDIR(st->st_mode)) {
+        if (old) unlink(p);
+    } else if (sealed_entry(p, &meta)) {
+        if (meta.st_mtime < cutoff) remove_tree(p);
+    } else {
+        trim_dir(p, 0, cutoff);
+        if (old) rmdir(p);
+    }
+}
 
 static void trim_entry(const char *p, int unit, time_t cutoff) {
     struct stat st;
     if (lstat(p, &st) != 0) return;
     int old = st.st_mtime < cutoff;
-    if (unit == 1) {
-        if (old) remove_tree(p);
-    } else if (S_ISDIR(st.st_mode)) {
-        trim_dir(p, unit == 0 ? 0 : unit - 1, cutoff);
-        if (unit == 0 && old) rmdir(p);
-    } else if (unit == 0 && old) {
-        unlink(p);
-    }
+    if (unit == 0) trim_files(p, &st, cutoff);
+    else if (old && (unit == 1 || unit == TOOLCHAINS)) remove_tree(p);
+    else if (unit == TOOLCHAINS) trim_toolchain(p, cutoff);
+    else if (unit > 1 && S_ISDIR(st.st_mode)) trim_dir(p, unit - 1, cutoff);
 }
 
 /* Entries are the files below `dir` when `unit` is 0, else whatever sits
-   `unit` levels down (a directory goes whole). One older than `cutoff` is
-   removed; a vanished path is someone else's doing and not an error. A
-   directory emptied this way goes only if it was already old: a fresh one
-   is a build's object dir, still waiting for its first object. */
+   `unit` levels down (a directory goes whole). Under TOOLCHAINS an unused
+   compiler's directory goes whole and a live one's buckets are trimmed file
+   by file. An entry older than `cutoff` is removed; a vanished path is
+   someone else's doing and not an error. A directory emptied this way goes
+   only if it was already old: a fresh one is a build's object dir, still
+   waiting for its first object. */
 static void trim_dir(const char *dir, int unit, time_t cutoff) {
     DIR *d = opendir(dir);
     if (!d) return;

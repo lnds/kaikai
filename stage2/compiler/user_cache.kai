@@ -141,7 +141,10 @@ pub fn uc_lookup(cache_dir: String, home: String, src: String) : UcLookup / Cons
     Ok(blob) -> match cache_deserialize_module(blob, uc_header_sha(content_hex, dep_hex)) {
       None -> UcMiss(content_hex, dep_hex)
       Some(cds) -> match cds {
-        CDs(decls, rows, _) -> UcHit(decls, rows)
+        CDs(decls, rows, _) -> {
+          cache_touch(blob_path)
+          UcHit(decls, rows)
+        }
       }
     }
   }
@@ -157,6 +160,30 @@ pub fn cache_publish(final_path: String, blob: String) : Unit / Console + File {
 pub fn cache_publish_bytes(final_path: String, blob: Array[Byte]) : Unit / Console + File {
   let tmp = cache_tmp_path(final_path, cache_fnv_bytes("", blob))
   cache_commit(__file_write_bytes(tmp, blob), tmp, final_path)
+}
+
+#[doc("Mark the blob at `path` as used by republishing it once it is an hour older than its bucket's `.used` stamp: the cache trim goes by modification time.")]
+pub fn cache_touch(path: String) : Unit / Console + File {
+  let dir = dir_of(path)
+  match (cache_mtime(path), cache_stamp(dir)) {
+    (Some(used), Some(now)) if now - used >= 3600 -> match __file_read_bytes(path) {
+      Ok(blob) -> cache_publish_bytes(path, blob)
+      Err(_) -> ()
+    }
+    _ -> ()
+  }
+}
+
+# The wrapper stamps the bucket it hands a compile, so this compiler needs no
+# clock. A blob sits in the bucket or one directory below it.
+fn cache_stamp(dir: String) : Option[Int] / File = match cache_mtime(concat_all([dir, "/.used"])) {
+  None -> cache_mtime(concat_all([dir_of(dir), "/.used"]))
+  found -> found
+}
+
+fn cache_mtime(path: String) : Option[Int] / File = match file_metadata(path) {
+  Ok([_, secs, ..._]) -> Some(secs)
+  _ -> None
 }
 
 # The temp name derives from the blob's hash: concurrent publishers of
@@ -273,8 +300,10 @@ fn uif_imports_of(w: UifWalk, src: String) : [String] / Console + File = match w
     let f = concat_all([dir, "/", ck_hex(src), "-", int_to_string(string_length(src))])
     match __file_read(f) {
       Ok(text) if string_length(text) >= 2
-        and string_slice(text, string_length(text) - 2, 2) == "\n." ->
+        and string_slice(text, string_length(text) - 2, 2) == "\n." -> {
+        cache_touch(f)
         filter(string_split(string_slice(text, 0, string_length(text) - 2), "\n"), l => l != "")
+      }
       _ -> {
         let found = uc_import_paths(src, tokenize(src))
         cache_publish(f, concat_all([string_join(found, "\n"), "\n."]))

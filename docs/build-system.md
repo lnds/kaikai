@@ -108,14 +108,20 @@ cache:
   mtime is under an hour old): a c-modular object, or a nativedep object
   and its dependency list, on a hit,
   the objects a native-modular link uses, the `core/<toolchain id>`
-  directory on every compile verb, and the checkout of each fetched
-  dependency a build resolves.
+  directory and the package's bucket on every compile verb, and the
+  checkout of each fetched dependency a build resolves. Inside a bucket
+  (`core/<toolchain id>/{pkg,loose}/<hash>`) each parsed or typed blob and
+  memo file is refreshed by the compile or check that reads it. The
+  wrapper stamps the bucket's `.used` for each compile, and `kaic2`, which
+  has no `utime`, republishes a blob it read that is an hour older than
+  the stamp.
 - **The trim runs at most once per 24 h.** The first compile-verb `kai`
   after the stamp `<cache root>/trim-stamp` ages out forks a detached,
   low-priority child once its own work is done; the child removes
   entries unused for 5 days. The unit is a file for `cmodular`,
-  `lto`, `nmodular` and `nativedep`, a toolchain directory for `core`, a
-  checkout for `pkg`. Entries are published by write-to-temp + rename
+  `lto`, `nmodular` and `nativedep`, and a checkout for `pkg`. In `core`
+  an unused toolchain directory goes whole; in one still in use the unit
+  is a file of its buckets, or a whole binary-memo entry. Entries are published by write-to-temp + rename
   and a fresh temp file is never old enough to go; a path another
   process removed first is skipped.
 - `KAI_CACHE_TRIM=0` disables the trim; `KAI_CACHE_TRIM_DAYS=<n>` changes
