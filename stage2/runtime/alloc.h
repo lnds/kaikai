@@ -427,7 +427,10 @@ KAI_SCHED_FN __attribute__((noinline)) void kai_seg_pool_drain(void);
  * trusts for failure: the eager walk sets `cancel_requested` on
  * peers, so a concurrently-failing peer can terminate flagged and
  * would otherwise read as an expected cancellation, swallowing the
- * failure. */
+ * failure.
+ *
+ * The latch is identity only: the child it names may already be freed, so
+ * it is never dereferenced. */
 #define KAI_ROOT_REAP_MIN 256
 
 /* How an implicit scope joins its children. */
