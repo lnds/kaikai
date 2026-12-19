@@ -23,6 +23,14 @@ BACKEND=c
 ok() { echo "  ok   $1"; }
 bad() { echo "  FAIL $1"; fail=$((fail + 1)); }
 
+# check <label> <command...>: ok when the command succeeds.
+check() {
+  label="$1"; shift
+  if "$@"; then ok "$label"; else bad "$label"; fi
+}
+all_gone() { for p in "$@"; do gone "$p" || return 1; done; }
+all_here() { for p in "$@"; do [ -e "$p" ] || return 1; done; }
+
 # kai <env...> -- <args>: kai against the scratch cache.
 kai() {
   (cd "$work/pkg" && env XDG_CACHE_HOME="$xdg" KAI_BACKEND="$BACKEND" KAI_MODULAR=1 "$@")
@@ -72,24 +80,63 @@ now=$(date +%s)
 for o in "$cache"/cmodular/*.o; do
   [ $((now - $(mtime "$o"))) -lt 600 ] && fresh=$((fresh + 1))
 done
-if [ "$fresh" -ge 1 ]; then ok "hit refreshes mtime"; else bad "hit left every object 9 days old"; fi
+check "hit refreshes mtime" [ "$fresh" -ge 1 ]
 
 # An entry past the window goes, a fresh one stays, the stamp is written.
 plant
 rm -f "$cache/trim-stamp"
 build
-if gone "$cache/cmodular/old.o" && gone "$cache/core/oldtid" && gone "$cache/pkg/host/sha1"; then
-  ok "aged entries trimmed (file, toolchain dir, checkout)"
-else
-  bad "aged entries survived the trim"
-fi
-if [ -e "$cache/cmodular/fresh.o" ]; then ok "fresh entry survives"; else bad "fresh entry trimmed"; fi
-if [ -f "$cache/trim-stamp" ]; then ok "stamp written"; else bad "no stamp"; fi
+check "aged entries trimmed (file, toolchain dir, checkout)" \
+  all_gone "$cache/cmodular/old.o" "$cache/core/oldtid" "$cache/pkg/host/sha1"
+check "fresh entry survives" [ -e "$cache/cmodular/fresh.o" ]
+check "stamp written" [ -f "$cache/trim-stamp" ]
 
 # A stamp under a day old holds the trim back.
 plant
 build
-if stays "$cache/cmodular/old.o"; then ok "stamp limits the trim to once a day"; else bad "trimmed twice in a day"; fi
+check "stamp limits the trim to once a day" stays "$cache/cmodular/old.o"
+
+# Inside a compiler's directory in use, a bucket is trimmed file by file and
+# a kept binary goes or stays whole.
+proj="$cache/core/livetid/pkg/proj"
+mkdir -p "$proj/bins/hot" "$proj/bins/cold" "$cache/core/livetid/loose/gone"
+for f in tm-old.kab tm-fresh.kab bins/hot/meta bins/hot/bin bins/cold/meta bins/cold/bin; do
+  : > "$proj/$f"
+done
+: > "$cache/core/livetid/loose/gone/old.kab"
+age 9 "$proj/tm-old.kab" "$proj/bins/hot/bin" "$proj/bins/cold/meta" \
+  "$cache/core/livetid/loose/gone/old.kab" "$cache/core/livetid/loose/gone"
+rm -f "$cache/trim-stamp"
+build
+check "stale blobs trimmed inside a toolchain dir in use" \
+  all_gone "$proj/tm-old.kab" "$cache/core/livetid/loose/gone" "$proj/bins/cold"
+check "fresh blob beside them survives" [ -e "$proj/tm-fresh.kab" ]
+check "a used binary entry stays whole" [ -e "$proj/bins/hot/bin" ]
+
+# A compile that reads a blob marks it used, so the edited project's live
+# blobs outlast the superseded ones.
+printf 'import util\nfn main() : Unit / Stdout = Stdout.print(util.word())\n' > "$work/pkg/two.kai"
+printf 'pub fn word() : String = "one"\n' > "$work/pkg/util.kai"
+two() { kai KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0 "$KAI" build two.kai -o "$work/two" > "$work/two.out" 2>&1; }
+# blobs <name> <find test...>: the loose bucket's blobs that pass the test.
+blobs() { n="$1"; shift; find "$cache/core" -path '*/loose/*' -name "$n" "$@"; }
+two
+printf 'pub fn word() : String = "one"\npub fn other() : Int = 2\n' > "$work/pkg/util.kai"
+two
+find "$cache/core" -path '*/loose/*' -type f -exec perl -e '$t = time - 9 * 86400; utime($t, $t, @ARGV)' {} +
+two
+unread="$(blobs 'tm-*.kab' -mmin +60)"
+typed="$(blobs 'tm-*.kab' -mmin -10)"
+parsed="$(blobs '*.kab' ! -name 'tm-*' -mmin -10)"
+rm -f "$cache/trim-stamp"
+build
+check "a cold and a warm compile leave typed and parsed blobs" \
+  [ -n "$unread" -a -n "$typed" -a -n "$parsed" ]
+check "blobs no compile reads any more are trimmed" all_gone $unread
+check "blobs a compile reads stay" all_here $typed $parsed
+rm -f "$work/pkg/two.kai" "$work/pkg/util.kai"
+plant
+build
 
 # KAI_CACHE_TRIM=0 turns it off.
 rm -f "$cache/trim-stamp"
@@ -105,10 +152,10 @@ age 3 "$cache/cmodular/fresh.o"
 build KAI_CACHE_TRIM_DAYS=20
 rm -f "$cache/trim-stamp"
 build KAI_CACHE_TRIM_DAYS=20
-if stays "$cache/cmodular/old.o"; then ok "a 20-day window spares a 9-day entry"; else bad "window ignored"; fi
+check "a 20-day window spares a 9-day entry" stays "$cache/cmodular/old.o"
 rm -f "$cache/trim-stamp"
 build KAI_CACHE_TRIM_DAYS=2
-if gone "$cache/cmodular/fresh.o"; then ok "a 2-day window trims a 3-day entry"; else bad "short window ignored"; fi
+check "a 2-day window trims a 3-day entry" gone "$cache/cmodular/fresh.o"
 
 # race <backend>: builds that reuse entries past the window while trims
 # run all succeed.
