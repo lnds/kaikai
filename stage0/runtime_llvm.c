@@ -482,6 +482,9 @@ KAIX_CORE_THUNK1(abspath)
 KAIX_FILE_THUNK1(read, kai_core_read_file)
 KAIX_FILE_THUNK2(write, kai_core_write_file)
 KAIX_FILE_THUNK2(append, kai_core_file_append)
+KAIX_FILE_THUNK2(set_mode, kai_core_file_set_mode)
+KaiValue *kaix___file_create_new_thunk(KaiValue *s, KaiValue **a, int n)
+    { (void) s; (void) n; return kai_core_file_create_new(a[0], a[1], a[2]); }
 KAIX_FILE_THUNK1(exists, kai_core_file_exists)
 KAIX_FILE_THUNK1(delete, kai_core_file_delete)
 KAIX_FILE_THUNK2(rename, kai_core_file_rename)
@@ -1467,6 +1470,8 @@ KaiValue *kaix_core_exit(KaiValue *v)                    { return kai_core_exit(
 KaiValue *kaix_core___file_read(KaiValue *p)               { return kai_core_read_file(p); }
 KaiValue *kaix_core___file_write(KaiValue *p, KaiValue *c) { return kai_core_write_file(p, c); }
 KaiValue *kaix_core___file_append(KaiValue *p, KaiValue *c){ return kai_core_file_append(p, c); }
+KaiValue *kaix_core___file_create_new(KaiValue *p, KaiValue *c, KaiValue *m) { return kai_core_file_create_new(p, c, m); }
+KaiValue *kaix_core___file_set_mode(KaiValue *p, KaiValue *m) { return kai_core_file_set_mode(p, m); }
 KaiValue *kaix_core___file_exists(KaiValue *p)             { return kai_core_file_exists(p); }
 KaiValue *kaix_core___file_delete(KaiValue *p)             { return kai_core_file_delete(p); }
 KaiValue *kaix_core___file_rename(KaiValue *f, KaiValue *t){ return kai_core_file_rename(f, t); }

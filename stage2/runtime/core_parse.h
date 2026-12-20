@@ -727,6 +727,8 @@ static KaiValue *_kai_core_read_file_thunk(KaiValue *s, KaiValue **a, int n)    
 static KaiValue *_kai_core_write_file_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_write_file(a[0], a[1]); }
 static KaiValue *_kai_core_file_append_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_append(a[0], a[1]); }
 static KaiValue *_kai_core_file_exists_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_exists(a[0]); }
+static KaiValue *_kai_core_file_create_new_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_file_create_new(a[0], a[1], a[2]); }
+static KaiValue *_kai_core_file_set_mode_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_file_set_mode(a[0], a[1]); }
 static KaiValue *_kai_core_file_delete_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_delete(a[0]); }
 static KaiValue *_kai_core_file_rename_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_rename(a[0], a[1]); }
 static KaiValue *_kai_core_file_read_bytes_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_file_read_bytes(a[0]); }

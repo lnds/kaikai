@@ -405,6 +405,9 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
  * umask-masked by the kernel). Named to document intent; value unchanged. */
 #define KAI_DIR_MODE 0755
 
+/* The permission, set-id and sticky bits of a file mode. */
+#define KAI_MODE_BITS 07777
+
 /* Apple deprecated ucontext in macOS 10.6 (POSIX-2008 obsoletion).
  * The functions still work; the deprecation attribute on the
  * prototypes triggers -Wdeprecated-declarations, which the local

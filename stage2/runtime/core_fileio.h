@@ -444,7 +444,7 @@ static KaiValue *kai_core_dir_remove_dir(KaiValue *path) {
     return r;
 }
 
-/* [size, mtime_secs, mtime_nanos, is_dir, is_file, is_symlink]; lstat when
+/* [size, mtime_secs, mtime_nanos, is_dir, is_file, is_symlink, mode]; lstat when
  * `follow` is 0, so a link reports itself and is_dir / is_file are 0. */
 static KaiValue *_kai_fs_metadata(const char *op, KaiValue *path, int follow) {
     KaiValue *r = NULL;
@@ -468,7 +468,8 @@ static KaiValue *_kai_fs_metadata(const char *op, KaiValue *path, int follow) {
             int64_t ns = (int64_t) st.st_mtim.tv_nsec;
             int64_t sec = (int64_t) st.st_mtim.tv_sec;
 #endif
-            KaiValue *l = kai_cons(kai_int(S_ISLNK(st.st_mode) ? 1 : 0), kai_nil());
+            KaiValue *l = kai_cons(kai_int((int64_t) (st.st_mode & KAI_MODE_BITS)), kai_nil());
+            l = kai_cons(kai_int(S_ISLNK(st.st_mode) ? 1 : 0), l);
             l = kai_cons(kai_int(S_ISREG(st.st_mode) ? 1 : 0), l);
             l = kai_cons(kai_int(S_ISDIR(st.st_mode) ? 1 : 0), l);
             l = kai_cons(kai_int(ns), l);
@@ -487,6 +488,83 @@ static KaiValue *kai_core_file_metadata(KaiValue *path) {
 
 static KaiValue *kai_core_file_symlink_metadata(KaiValue *path) {
     return _kai_fs_metadata("file_symlink_metadata", path, 0);
+}
+
+/* The whole path as a malloc'd C string, never truncated; NULL when it holds a
+ * NUL byte, which the OS would read as the end of another path. */
+static char *_kai_fs_exact_path(KaiValue *path) {
+    size_t n = path->as.s.len;
+    if (memchr(path->as.s.bytes, '\0', n)) return NULL;
+    char *p = (char *) malloc(n + 1);
+    if (!p) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
+    memcpy(p, path->as.s.bytes, n);
+    p[n] = '\0';
+    return p;
+}
+
+/* 0, or an errno. O_EXCL refuses any existing entry, a symlink included. The
+ * file is born with `mode` less the umask and reaches `mode` through the
+ * descriptor after the write, which would clear set-id bits; it is never more
+ * open than asked. A file that could not be completed is removed. */
+static int _kai_fs_create_new(const char *path, const char *bytes, size_t len, int mode) {
+#if defined(__wasi__)
+    (void) path; (void) bytes; (void) len; (void) mode;
+    return ENOTSUP;
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (mode_t) mode);
+    if (fd < 0) return kai_errno();
+    int err = _kai_write_all(fd, bytes, len);
+    if (!err && fchmod(fd, (mode_t) mode) != 0) err = kai_errno();
+    if (close(fd) != 0 && !err) err = kai_errno();
+    if (err) unlink(path);
+    return err;
+#endif
+}
+
+static int _kai_fs_set_mode(const char *path, int mode) {
+#if defined(__wasi__)
+    (void) path; (void) mode;
+    return ENOTSUP;
+#else
+    return chmod(path, (mode_t) mode) == 0 ? 0 : kai_errno();
+#endif
+}
+
+/* `content` is NULL to change the mode of `path`, else the file is created. */
+static KaiValue *_kai_fs_with_mode(KaiValue *path, KaiValue *content, KaiValue *mode) {
+    int64_t m = kai_is_int(mode) ? kai_intf(mode) : -1;
+    char *cpath = _kai_fs_exact_path(path);
+    int err;
+    if (!cpath || m < 0 || m > KAI_MODE_BITS) err = EINVAL;
+    else if (content) err = _kai_fs_create_new(cpath, content->as.s.bytes, content->as.s.len, (int) m);
+    else err = _kai_fs_set_mode(cpath, (int) m);
+    free(cpath);
+    if (err) return _kai_fs_err(path->as.s.bytes, path->as.s.len, err);
+    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});
+}
+
+static KaiValue *kai_core_file_create_new(KaiValue *path, KaiValue *content, KaiValue *mode) {
+    KaiValue *r;
+    if (!path || path->tag != KAI_STR) {
+        r = _kai_file_err("create_new: path is not a String");
+    } else if (!content || content->tag != KAI_STR) {
+        r = _kai_file_err("create_new: content is not a String");
+    } else {
+        r = _kai_fs_with_mode(path, content, mode);
+    }
+    if (path) kai_decref(path);
+    if (content) kai_decref(content);
+    if (kai_is_ptr(mode)) kai_decref(mode);
+    return r;
+}
+
+static KaiValue *kai_core_file_set_mode(KaiValue *path, KaiValue *mode) {
+    KaiValue *r = !path || path->tag != KAI_STR
+        ? _kai_file_err("set_mode: path is not a String")
+        : _kai_fs_with_mode(path, NULL, mode);
+    if (path) kai_decref(path);
+    if (kai_is_ptr(mode)) kai_decref(mode);
+    return r;
 }
 
 /* file_canonicalize(path) : Result[String, String] — realpath(3). */
