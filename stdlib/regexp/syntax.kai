@@ -12,10 +12,10 @@ plus a `negated` flag.
 pub type CharRange = CR(Char, Char)
 
 #[doc("""
-Anchor positions: start-of-input or end-of-input. No multiline
-mode, so ^/$ are absolute.
+Zero-width assertions: start-of-input, end-of-input (no multiline mode,
+so ^/$ are absolute), and a word boundary or its negation (\\b, \\B).
 """)]
-pub type Anchor = AnchorStart | AnchorEnd
+pub type Anchor = AnchorStart | AnchorEnd | AnchorWordB | AnchorNotWordB
 
 #[doc("""
 Pattern AST. The parser produces this; it lowers to an NFA.
@@ -417,96 +417,155 @@ fn rx_parse_class_loop(st: RxParseState, acc: [CharRange], neg: Bool) : PRx = ma
     }
   Some(_) -> {
     let r = rx_parse_class_atom(st)
-    match r.r_range {
+    match r.r_ranges {
       None -> rx_err(r.st, "malformed character class")
-      Some(rng) -> rx_parse_class_loop(r.st, [rng, ...acc], neg)
+      Some(rngs) -> rx_parse_class_loop(r.st, list_append(list_reverse(rngs), acc), neg)
     }
   }
 }
 
-type RxRangeParse = { st: RxParseState, r_range: Option[CharRange] }
+# The ranges one class member contributes, or `None` when it is malformed.
+type RxRangeParse = { st: RxParseState, r_ranges: Option[[CharRange]] }
 
 type RxCharParse = { st: RxParseState, r_char: Option[Char] }
 
-# One class member char: a literal or an escape. `None` at end of input
-# or after a dangling backslash.
+fn rx_range_one(st: RxParseState, lo: Char, hi: Char) : RxRangeParse =
+  RxRangeParse { st: st, r_ranges: Some([CR(lo, hi)]) }
+
+fn rx_range_bad(st: RxParseState) : RxRangeParse = RxRangeParse { st: st, r_ranges: None }
+
+# One class member char: a literal or an escape. `None` at end of input,
+# after a dangling backslash or after an escape that is not a single char.
 fn rx_class_char(st: RxParseState) : RxCharParse = match rx_peek(st) {
   None -> RxCharParse { st: st, r_char: None }
   Some('\\') -> rx_parse_escape_char(rx_advance(st))
   Some(c) -> RxCharParse { st: rx_advance(st), r_char: Some(c) }
 }
 
-# A class atom: a single char, or a range `a-z` (a trailing `-` before
-# `]` is a literal).
-fn rx_parse_class_atom(st: RxParseState) : RxRangeParse {
+# A class atom: a `\d`-style escape, a single char, or a range `a-z` (a
+# trailing `-` before `]` is a literal).
+fn rx_parse_class_atom(st: RxParseState) : RxRangeParse = match rx_peek(st) {
+  Some('\\') -> match rx_peek_at(st, 1) {
+    Some(c) -> match rx_escape_class(c) {
+      Some(k) -> RxRangeParse {
+        st: rx_advance_n(st, 2),
+        r_ranges: Some(if k.neg { rx_complement(k.ranges, 0) } else { k.ranges })
+      }
+      None -> rx_class_single(st)
+    }
+    None -> rx_range_bad(rx_advance(st))
+  }
+  _ -> rx_class_single(st)
+}
+
+fn rx_class_single(st: RxParseState) : RxRangeParse {
   let first = rx_class_char(st)
   match first.r_char {
-    None -> RxRangeParse { st: first.st, r_range: None }
+    None -> rx_range_bad(first.st)
     Some(lo) -> rx_class_range_tail(first.st, lo)
   }
 }
 
 fn rx_class_range_tail(st: RxParseState, lo: Char) : RxRangeParse = match rx_peek(st) {
   Some('-') -> match rx_peek_at(st, 1) {
-    Some(']') -> RxRangeParse { st: st, r_range: Some(CR(lo, lo)) }
+    Some(']') -> rx_range_one(st, lo, lo)
     Some(_) -> rx_class_range_hi(rx_advance(st), lo)
-    None -> RxRangeParse { st: st, r_range: None }
+    None -> rx_range_bad(st)
   }
-  _ -> RxRangeParse { st: st, r_range: Some(CR(lo, lo)) }
+  _ -> rx_range_one(st, lo, lo)
 }
 
 fn rx_class_range_hi(st: RxParseState, lo: Char) : RxRangeParse {
   let last = rx_class_char(st)
   match last.r_char {
-    None -> RxRangeParse { st: last.st, r_range: None }
+    None -> rx_range_bad(last.st)
     Some(hi) ->
       if char_to_int(hi) < char_to_int(lo) {
-        RxRangeParse { st: last.st, r_range: None }
+        rx_range_bad(last.st)
       } else {
-        RxRangeParse { st: last.st, r_range: Some(CR(lo, hi)) }
+        rx_range_one(last.st, lo, hi)
       }
   }
 }
 
-# `\d` `\w` `\s` desugar to classes and `\D` `\W` `\S` negate them;
-# `\n` `\t` `\r` are control chars; any other escaped char is itself.
-fn rx_escape_ast(c: Char) : RxAst = match c {
-  'd' -> RxClass([CR('0', '9')], false)
-  'D' -> RxClass([CR('0', '9')], true)
-  'w' -> RxClass(rx_word_ranges(), false)
-  'W' -> RxClass(rx_word_ranges(), true)
-  's' -> RxClass(rx_space_ranges(), false)
-  'S' -> RxClass(rx_space_ranges(), true)
-  _ -> RxChar(rx_escape_char(c))
+type RxEscClass = { ranges: [CharRange], neg: Bool }
+
+# `\d` `\w` `\s` are classes and `\D` `\W` `\S` their negations.
+fn rx_escape_class(c: Char) : Option[RxEscClass] = match c {
+  'd' -> Some(RxEscClass { ranges: [CR('0', '9')], neg: false })
+  'D' -> Some(RxEscClass { ranges: [CR('0', '9')], neg: true })
+  'w' -> Some(RxEscClass { ranges: rx_word_ranges(), neg: false })
+  'W' -> Some(RxEscClass { ranges: rx_word_ranges(), neg: true })
+  's' -> Some(RxEscClass { ranges: rx_space_ranges(), neg: false })
+  'S' -> Some(RxEscClass { ranges: rx_space_ranges(), neg: true })
+  _ -> None
 }
 
-fn rx_escape_char(c: Char) : Char = match c {
-  'n' -> '\n'
-  't' -> '\t'
-  'r' -> '\r'
-  _ -> c
+# `\n` `\t` `\r` `\f` `\v` are control chars and an escaped ASCII
+# punctuation char is itself. Any other escape (letters, digits, non-ASCII)
+# is unknown.
+fn rx_escape_char(c: Char) : Option[Char] = match c {
+  'n' -> Some('\n')
+  't' -> Some('\t')
+  'r' -> Some('\r')
+  'f' -> Some(int_to_char(12))
+  'v' -> Some(int_to_char(11))
+  _ -> if char_to_int(c) < 128 and ((not char.is_alnum(c)) or c == '_') {
+    Some(c)
+  } else {
+    None
+  }
 }
 
-# `\` already consumed.
+fn rx_escape_bad(st: RxParseState, c: Char) : PRx =
+  rx_err(st, "invalid escape sequence `\\#{c}`")
+
+# `\` already consumed. `\b` and `\B` are word-boundary assertions.
 fn rx_parse_escape(st: RxParseState) : PRx = match rx_peek(st) {
   None -> rx_err(st, "trailing backslash")
-  Some(c) -> rx_ok(rx_advance(st), rx_escape_ast(c))
+  Some('b') -> rx_ok(rx_advance(st), RxAnchor(AnchorWordB))
+  Some('B') -> rx_ok(rx_advance(st), RxAnchor(AnchorNotWordB))
+  Some(c) -> match rx_escape_class(c) {
+    Some(k) -> rx_ok(rx_advance(st), RxClass(k.ranges, k.neg))
+    None -> match rx_escape_char(c) {
+      Some(lit) -> rx_ok(rx_advance(st), RxChar(lit))
+      None -> rx_escape_bad(st, c)
+    }
+  }
 }
 
-# Word characters per Perl/POSIX ASCII: [A-Za-z0-9_].
+# Word characters per Perl/POSIX ASCII, sorted: [0-9A-Z_a-z].
 fn rx_word_ranges() : [CharRange] =
-  [CR('A', 'Z'), CR('a', 'z'), CR('0', '9'), CR('_', '_')]
+  [CR('0', '9'), CR('A', 'Z'), CR('_', '_'), CR('a', 'z')]
 
-# Whitespace: space, tab, newline, carriage-return.
+# Whitespace, sorted: tab, newline, carriage-return, space.
 fn rx_space_ranges() : [CharRange] =
-  [CR(' ', ' '), CR('\t', '\t'), CR('\n', '\n'), CR('\r', '\r')]
+  [CR('\t', '\n'), CR('\r', '\r'), CR(' ', ' ')]
 
-# Inside a class an escape resolves to a single char: `[\d]` is the
-# literal `d`; digits are written `[0-9]`.
+# Complement of sorted, disjoint `rs` over every codepoint.
+fn rx_complement(rs: [CharRange], from: Int) : [CharRange] = match rs {
+  [] -> if from > rx_max_cp() { [] } else { [CR(int_to_char(from), int_to_char(rx_max_cp()))] }
+  [CR(lo, hi), ...rest] -> {
+    let tail = rx_complement(rest, char_to_int(hi) + 1)
+    if char_to_int(lo) > from {
+      [CR(int_to_char(from), int_to_char(char_to_int(lo) - 1)), ...tail]
+    } else {
+      tail
+    }
+  }
+}
+
+# Inside a class a non-class escape resolves to a single char; `\b` and
+# `\B` are not chars there.
 fn rx_parse_escape_char(st: RxParseState) : RxCharParse = match rx_peek(st) {
   None -> RxCharParse { st: st, r_char: None }
-  Some(c) -> RxCharParse { st: rx_advance(st), r_char: Some(rx_escape_char(c)) }
+  Some(c) -> match rx_escape_char(c) {
+    Some(lit) -> RxCharParse { st: rx_advance(st), r_char: Some(lit) }
+    None -> RxCharParse { st: st, r_char: None }
+  }
 }
+
+fn rx_max_cp() : Int = 1114111
 
 # ---- AST inspection helpers (debug / dump) ----
 #
@@ -539,6 +598,8 @@ fn rx_show_loop(work: [RxShow], out: [String]) : [String] = match work {
         match an {
           AnchorStart -> "Start"
           AnchorEnd -> "End"
+          AnchorWordB -> "WordB"
+          AnchorNotWordB -> "NotWordB"
         },
         ...out
       ])

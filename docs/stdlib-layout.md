@@ -631,8 +631,11 @@ manutara's first design pass exercises them.
 - `regexp` — `compile`, `compile_or_panic`, `find`, `find_all`,
   `replace`, `split`, `matches` (top-level module). Matching is by
   codepoint with leftmost-first (Perl/RE2) captures; offsets are byte
-  offsets. Repeat counts above 1000, patterns over 1,000,000 nodes after
-  repeats, and inverted class ranges are compile errors.
+  offsets. `\b` / `\B` assert a word boundary (letters of Latin, Greek and
+  Cyrillic count as word characters; `\w` stays ASCII). `\d \w \s` and
+  their negations work inside classes. Repeat counts above 1000, patterns
+  over 1,000,000 nodes after repeats, inverted class ranges and unknown
+  escapes are compile errors.
 - `regexp.syntax` — pattern AST types, `parse_pattern`, `ast_show`
   *(shipped)*. `regexp.engine` — NFA types, `compile_nfa`, `nfa_show`
   *(shipped)*. Debug/tooling surface; `regexp` simulates the NFA
