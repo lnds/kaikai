@@ -1,0 +1,119 @@
+#[doc("""
+The records of `kai test --coverage` the wrapper writes itself: the
+coverable lines of the package's sources, from parsing alone, and the
+spelling of the files every coverage record names.
+""")]
+
+import os.env
+import cli_blocks
+import cli_compile
+import cli_fs
+import cli_sys
+import cli_test_query
+import cli_toolchain
+import fs.file
+
+#[doc("The sources a run could probe: the whole package `root` names, else what a build of each of `srcs` probes.")]
+pub fn probed_files(root: String, srcs: [String]) : [String] / File + Ffi =
+  if root != "" {
+    cli_blocks.covered_files("#{root}/kai.toml")
+  } else {
+    list.uniq(list.sort(list.concat(srcs | (s => cli_blocks.covered_files(s)))))
+  }
+
+#[doc("The groups of a `./...` walk: each package's sources.")]
+pub fn package_groups(dirs: [String]) : [[String]] / File + Ffi =
+  dirs | (d => cli_blocks.covered_files("#{d}/kai.toml"))
+
+# A site is `<line>,<line>,...:<label>`.
+fn site_lines(site: String) : [Int] =
+  string.split(list.head(string.split(site, ":")) ?? "", ",")
+    || (n => match string.to_int(n) {
+      Some(l) -> [l]
+      None -> []
+    })
+
+# `"<file>":[<line>,...]`, the lines a coverage build can report for `file`.
+fn coverable_entry(t: Toolchain, flags: [String], file: String, tmp: String) : Result[
+  String,
+  Int
+] / Stderr + Env + File + Ffi {
+  let sites = cli_test_query.run_kaic2(t, flags, file, ["--list-coverable"], tmp)!
+  let lines = list.uniq(list.sort(sites || site_lines)) | (l => int_to_string(l))
+  Ok("#{cli_test_query.quote(file)}:[#{string.join(lines, ",")}]")
+}
+
+fn coverable_entries(
+  t: Toolchain,
+  flags: [String],
+  files: [String],
+  done_rev: [String],
+  tmp: String
+) : Result[[String], Int] / Stderr + Env + File + Ffi =
+  match files {
+    [] -> Ok(list.reverse(done_rev))
+    _ if cli_sys.pending_signal() != 0 -> Err(1)
+    [f, ...rest] ->
+      coverable_entries(t, flags, rest, [coverable_entry(t, flags, f, tmp)!, ...done_rev], tmp)
+  }
+
+# Each group is one package's files, parsed under that package's flags.
+fn coverable_groups(
+  t: Toolchain,
+  groups: [[String]],
+  done_rev: [[String]],
+  tmp: String
+) : Result[[String], Int] / Stderr + Env + File + Ffi =
+  match groups {
+    [] -> Ok(list.concat(list.reverse(done_rev)))
+    [[], ...rest] -> coverable_groups(t, rest, done_rev, tmp)
+    [[f, ...fs], ...rest] -> {
+      let flags = cli_compile.front_flags(t, f, tmp)!
+      let entries = coverable_entries(t, flags, [f, ...fs], [], tmp)!
+      coverable_groups(t, rest, [entries, ...done_rev], tmp)
+    }
+  }
+
+# The one `coverable` record of a run. A file that does not parse fails it whole.
+fn append_coverable(t: Toolchain, groups: [[String]], tmp: String) : Result[
+  Unit,
+  Int
+] / Stderr + Env + File + Ffi {
+  let entries = coverable_groups(t, groups, [], tmp)!
+  cli_test_query.append_lines(["{\"type\":\"coverable\",\"lines\":{#{string.join(entries, ",")}}}"])
+  Ok(())
+}
+
+#[doc("The run's status after listing, when `on`, the coverable lines of the groups `groups_of` names, one per package.")]
+pub fn with_coverable[e](
+  t: Toolchain,
+  on: Bool,
+  groups_of: () -> [[String]] / e,
+  status: Int,
+  tmp: String
+) : Int / Stderr + Env + File + Ffi + e =
+  if not on {
+    status
+  } else {
+    match append_coverable(t, groups_of(), tmp) {
+      Ok(_) -> status
+      Err(rc) -> rc
+    }
+  }
+
+#[doc("""
+Respell from the cwd the files the coverage and coverable records of `log`
+name: a record names a file by the absolute path its build probed, and a
+block id spells its own from the cwd.
+""")]
+pub fn relative_coverage(log: String) : Unit / File + Ffi {
+  let here = string.replace(string.replace("#{cli_sys.cwd()}/", "\\", "\\\\"), "\"", "\\\"")
+  let lines = string.split(cli_fs.read_or_empty(log), "\n")
+    | (l => if string.starts_with(l, "{\"type\":\"coverage\"")
+      or string.starts_with(l, "{\"type\":\"coverable\"") {
+      string.replace(l, "\"#{here}", "\"")
+    } else {
+      l
+    })
+  let _ = file.write(log, string.join(lines, "\n"))
+}
