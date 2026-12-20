@@ -54,8 +54,8 @@ Three pieces wire a core primitive end-to-end:
 
 3. **Declaration** in a core stdlib module
    (`stdlib/math/numeric.kai` here), whose signature is the
-   builtin's type scheme. Only the core modules and `seq` may
-   declare one:
+   builtin's type scheme. Only the core modules and the stdlib
+   modules listed in `docs/build-system.md` may declare one:
 
    ```text
    extern "kai"("kai_core_real_sqrt") pub fn real_sqrt(x: Real) : Real

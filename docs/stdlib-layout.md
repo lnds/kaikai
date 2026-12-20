@@ -327,6 +327,7 @@ stdlib/
   regexp/        syntax.kai (AST + parser), engine.kai (NFA builder)
   crypto/        pure
     hash.kai     sha256, sha512
+    kdf.kai      pbkdf2_hmac_sha256, scrypt, constant_time_eq
     legacy.kai   sha1, md5 (interoperability only; broken for security)
     mac.kai      hmac_sha256, hmac_sha512
   web/           browser target only; `web.run` installs the effects
@@ -663,6 +664,7 @@ LLVM backends.
 - `crypto.hash` — `sha256`, `sha512` over a `[Int]` list; `sha256_bytes`, `sha512_bytes` over `Array[Byte]` and `sha256_string`, `sha512_string` over `String`, which hash the input without copying it *(shipped)*. `blake3` is not shipped (see the crypto items in `docs/stdlib-roadmap.md`).
 - `crypto.legacy` — `sha1`, `md5` *(shipped)*. Broken for security; a separate module so the import flags legacy use (WebSocket handshake, git object ids, UUID v3/v5, ETags).
 - `crypto.mac` — `hmac_sha256`, `hmac_sha512` *(shipped)*
+- `crypto.kdf` — `pbkdf2_hmac_sha256`, `scrypt` (password derivation, run by the runtime) and `constant_time_eq` over two byte lists *(shipped)*
 
 Symmetric and asymmetric ciphers deferred to post-MVP — the design
 surface (key management, nonces, AEAD) is deep enough to warrant its

@@ -793,6 +793,9 @@ static KaiValue *_kai_core_mailbox_free_thunk(KaiValue *s, KaiValue **a, int n) 
 #define KAI_CORE_THUNK5(nm) \
     static KaiValue *_kai_core_##nm##_thunk(KaiValue *s, KaiValue **a, int n) \
     { (void) s; (void) n; return kai_core_##nm(a[0], a[1], a[2], a[3], a[4]); }
+#define KAI_CORE_THUNK6(nm) \
+    static KaiValue *_kai_core_##nm##_thunk(KaiValue *s, KaiValue **a, int n) \
+    { (void) s; (void) n; return kai_core_##nm(a[0], a[1], a[2], a[3], a[4], a[5]); }
 
 KAI_CORE_THUNK2(to_int_radix)
 KAI_CORE_THUNK2(int_to_string_radix)
