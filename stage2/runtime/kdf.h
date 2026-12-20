@@ -278,7 +278,7 @@ static KaiValue *kai_core_pbkdf2_hmac_sha256(KaiValue *password, KaiValue *salt,
     return result;
 }
 
-/* RFC 7914 §2: `n` a power of two above 1 and below 2^(16r), `r * p` below
+/* RFC 7914: `n` a power of two above 1 and below 2^(16r), `r * p` below
  * 2^30, and every working buffer addressable. */
 static int kai_scrypt_params_ok(int64_t n, int64_t r, int64_t p) {
     const int64_t limit = (int64_t) 1 << 30;
