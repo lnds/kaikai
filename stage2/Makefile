@@ -9909,6 +9909,11 @@ define test_coverage_run
 	sed 's/"duration_ms":[0-9]*/"duration_ms":N/g' $$out.only.raw > $$out.only.json; \
 	diff -q $$f.only.expected $$out.only.json > /dev/null \
 	  || { echo "test-coverage DIFF ($(1): --only)"; diff $$f.only.expected $$out.only.json; exit 1; }; \
+	(cd $$f && ../../../bin/kai test --backend=$(1) --json --coverage ./...) > $$out.walk.raw 2> $$out.walk.err \
+	  || { echo "test-coverage FAIL ($(1): ./... run failed)"; cat $$out.walk.err; exit 1; }; \
+	grep '"coverable"' $$f.json.expected | sed "s#$$f/##g" > $$out.walk.want; \
+	grep '"coverable"' $$out.walk.raw | diff $$out.walk.want - \
+	  || { echo "test-coverage DIFF ($(1): ./...)"; exit 1; }; \
 	rc=0; ./bin/kai test --backend=$(1) --coverage $$f > /dev/null 2> $$out.nojson.err || rc=$$?; \
 	[ "$$rc" -eq 2 ] && grep -q -- '--coverage needs --json' $$out.nojson.err \
 	  || { echo "test-coverage FAIL ($(1): --coverage without --json was not refused)"; cat $$out.nojson.err; exit 1; }; \
@@ -9922,7 +9927,7 @@ define test_coverage_run
 	      || { echo "test-coverage DIFF ($(1): $$name, $$pass)"; diff $$p.json.expected $$pout; exit 1; }; \
 	  done; \
 	done; \
-	echo "test-coverage OK ($(1): per-block lines + --only + pruned library + const)"
+	echo "test-coverage OK ($(1): per-block lines + coverable + --only + ./... + pruned library + const)"
 endef
 
 test-coverage-report: $(TARGET) build

@@ -20,7 +20,7 @@ matcher DSL — `assert x == 42` is enough. `assert` belongs inside
 kai test [<spec>|./...]            # run tests
 kai test --json [<spec>|./...]     # machine-readable results
 kai test --only <id> [<spec>|./...]  # run named blocks (repeatable)
-kai test --json --coverage [<spec>]  # + the lines each block ran
+kai test --json --coverage [<spec>]  # + the lines each block ran, and could run
 kai test --json --list [<spec>]    # the blocks a run holds, nothing runs
 kai test --json --deps [<spec>]    # + the files each test file is built from
 kai test -j <n> [<spec>|./...]     # up to n builds at once
@@ -267,6 +267,18 @@ own, and a block that ran none of the package's lines reports
 `"lines":{}`. The coverage build instruments the package code, so it
 never shares a cached build with a plain run. It composes with `--only`
 and with both backends; `--coverage` without `--json` is an error.
+
+One more record per run lists the lines that could be reported, for
+every source file of the package, spelled and numbered as above:
+
+```text
+{"type":"coverable","lines":{"src/a.kai":[3,4,9,12],"src/types.kai":[]}}
+```
+
+A file no test imports is listed too. The lines of a file that are in no
+block's `coverage` record are the uncovered ones. Under `./...` the one
+record spans every package of the walk. A source file that does not parse
+fails the run, and no `coverable` record is written.
 
 ```sh
 kai test --json --coverage .

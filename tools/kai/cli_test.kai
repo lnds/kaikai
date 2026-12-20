@@ -13,6 +13,7 @@ import cli_memo_place
 import cli_prebuild
 import cli_proc
 import cli_sys
+import cli_test_coverage
 import cli_test_help
 import cli_test_query
 import cli_plan
@@ -130,8 +131,9 @@ fn recursive(
   t: Toolchain,
   o: TestOpts,
   flags: [String],
-  logs: (String, String)
-) : Int / Stdout + Stderr + File + Ffi {
+  logs: (String, String),
+  tmp: String
+) : Int / Stdout + Stderr + Env + File + Ffi {
   let here = cli_sys.cwd()
   let dirs = dir_walk(".")
     |? (p => cli_fs.basename(p) == "kai.toml")
@@ -141,22 +143,33 @@ fn recursive(
     Stderr.eprint("kai: no kai.toml found under #{here}")
     1
   } else {
-    walked(o, logs, here, dirs |> list.foldl((0, false), (acc, d) => visit(t, flags, acc, d)))
+    let ran = dirs |> list.foldl((0, false), (acc, d) => visit(t, flags, acc, d))
+    walked(t, o, logs, here, ran, dirs, tmp)
   }
 }
 
 # The walk's verdict over `(ran, failed)`: `--only` and `--json` settle here, once for every package.
 fn walked(
+  t: Toolchain,
   o: TestOpts,
   logs: (String, String),
   here: String,
-  r: (Int, Bool)
-) : Int / Stdout + Stderr + File + Ffi =
+  r: (Int, Bool),
+  dirs: [String],
+  tmp: String
+) : Int / Stdout + Stderr + Env + File + Ffi =
   if r.fst == 0 {
     Stderr.eprint("kai: no buildable packages found under #{here}")
     1
   } else {
-    let status = verdict(o, logs, if r.snd { 1 } else { 0 })
+    let listed = cli_test_coverage.with_coverable(
+      t,
+      o.coverage,
+      () => cli_test_coverage.package_groups(dirs),
+      if r.snd { 1 } else { 0 },
+      tmp
+    )
+    let status = verdict(o, logs, listed)
     if status == 0 { Stderr.eprint("kai: all package tests passed (#{r.fst} package(s))") }
     status
   }
@@ -276,10 +289,16 @@ fn run_all(t: Toolchain, b: Backend, o: TestOpts, src: String, root: String, tmp
   cli_prebuild.run(t, b, pass, jobs_of(o), steps, entry_status, tmp, src != "")
 }
 
+# What a build of each runner probes, when no package root names the sources.
+fn probed_files(o: TestOpts, src: String, root: String, tmp: String) : [String] / Env + File + Ffi {
+  let pass = cli_blocks.Pass { kind: "test", flag: "--test", extra: o.extra }
+  cli_test_coverage.probed_files(root, runner_srcs(src, runner_steps(o, pass, src, root, tmp)))
+}
+
 # A selection that matched nothing is a caller error, whatever the output format.
 fn verdict(o: TestOpts, logs: (String, String), status: Int) : Int / Stdout + Stderr + File + Ffi {
   let only = string.join(o.only, "\n") != ""
-  if logs.fst != "" and o.coverage { relative_coverage(logs.fst) }
+  if logs.fst != "" and o.coverage { cli_test_coverage.relative_coverage(logs.fst) }
   if logs.fst != "" and o.json { cli_sys.copy_to_stdout(logs.fst) }
   let json_miss = logs.fst != ""
     and only
@@ -293,19 +312,6 @@ fn verdict(o: TestOpts, logs: (String, String), status: Int) : Int / Stdout + St
   } else {
     status
   }
-}
-
-# A coverage record names a file by the absolute path its build probed;
-# spelled from the cwd as a block id spells its own, the two match.
-fn relative_coverage(log: String) : Unit / File + Ffi {
-  let here = string.replace(string.replace("#{cli_sys.cwd()}/", "\\", "\\\\"), "\"", "\\\"")
-  let lines = string.split(cli_fs.read_or_empty(log), "\n")
-    | (l => if string.starts_with(l, "{\"type\":\"coverage\"") {
-      string.replace(l, "\"#{here}", "\"")
-    } else {
-      l
-    })
-  let _ = file.write(log, string.join(lines, "\n"))
 }
 
 # `^ +(ok|FAIL) `: a per-block line of the runner.
@@ -336,7 +342,7 @@ fn run_suite(
   cli_caches.default_native_jobs(jobs_of(o))
   let rec = (if o.backend == "" { [] } else { ["--backend", o.backend] }) ++ jobs_flag(o)
   match rest {
-    [s, ..._] if s == "./..." or s == "..." -> Ok(recursive(t, o, rec ++ o.extra, logs))
+    [s, ..._] if s == "./..." or s == "..." -> Ok(recursive(t, o, rec ++ o.extra, logs, tmp))
     _ -> {
       let target = cli_blocks.target(rest, "test")!
       let status = if o.list {
@@ -344,7 +350,14 @@ fn run_suite(
       } else {
         run_all(t, b, o, target.fst, target.snd, tmp)!
       }
-      Ok(verdict(o, logs, status))
+      let listed = cli_test_coverage.with_coverable(
+        t,
+        o.coverage,
+        () => [probed_files(o, target.fst, target.snd, tmp)],
+        status,
+        tmp
+      )
+      Ok(verdict(o, logs, listed))
     }
   }
 }
