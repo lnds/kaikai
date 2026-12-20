@@ -84,6 +84,18 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.209.0 (2026-12-20)
+
+### Added
+
+- **stdlib**: add PBKDF2-HMAC-SHA-256 and scrypt password derivation
+- **test**: report the coverable lines of a package under --coverage
+- **stdlib**: create files with a given mode and read or change permissions
+
+### Fixed
+
+- **cache**: trim the core store by blob inside a compiler's directory
+
 ## v0.208.0 (2026-12-19)
 
 ### Added
