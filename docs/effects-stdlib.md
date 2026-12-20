@@ -673,8 +673,18 @@ this — doing so would shadow the consumer's skip-or-abort policy.
 `file.write(path, contents)` truncates and rewrites `path` if it
 exists, or creates it if it does not. Matches `fopen(path, "w")`
 and matches Python/JS expectations. Appending is
-`file.append(path, contents)`; "create only if missing" is not
-provided.
+`file.append(path, contents)`. "Create only if missing" is
+`file.create_new(path, contents, mode)`.
+
+### File modes
+
+`file.create_new(path, contents, mode)` opens with `O_CREAT | O_EXCL`,
+so it fails on any existing entry, and leaves the file with exactly the
+permission bits `mode`, whatever the umask; at no point does the file
+carry a bit `mode` lacks. `file.set_mode(path, mode)` is `chmod(2)`
+on a file or directory, following symlinks, and `FileMetadata.mode`
+reads the bits back (07777, without the file type). WASI has no file
+modes: both calls return `Err` there and `mode` reads 0.
 
 ### Helpers beside the ops
 

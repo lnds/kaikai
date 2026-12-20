@@ -805,6 +805,21 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
     return r;
 }
 
+/* Writes all `left` bytes to `fd`; 0, or the errno of the failing write. */
+static int _kai_write_all(int fd, const char *p, size_t left) {
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0) {
+            int err = kai_errno();
+            if (err == EINTR) continue;
+            return err;
+        }
+        p += w;
+        left -= (size_t) w;
+    }
+    return 0;
+}
+
 /* Appends `content` through one O_APPEND descriptor, so the kernel
  * places each write at the end of the file and only the new bytes are
  * written. Consumes both arguments like write_file. */
@@ -825,23 +840,9 @@ static KaiValue *kai_core_file_append(KaiValue *path, KaiValue *content) {
         if (fd < 0) {
             r = _kai_fs_err(pbuf, plen, kai_errno());
         } else {
-            const char *p = content->as.s.bytes;
-            size_t left = content->as.s.len;
-            int ok = 1;
-            int werr = 0;
-            while (left > 0) {
-                ssize_t w = write(fd, p, left);
-                if (w < 0) {
-                    if (kai_errno() == EINTR) continue;
-                    werr = kai_errno();
-                    ok = 0;
-                    break;
-                }
-                p += w;
-                left -= (size_t) w;
-            }
+            int werr = _kai_write_all(fd, content->as.s.bytes, content->as.s.len);
             close(fd);
-            if (!ok) {
+            if (werr) {
                 r = _kai_fs_err(pbuf, plen, werr);
             } else {
                 r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});

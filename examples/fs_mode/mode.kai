@@ -1,0 +1,98 @@
+import fs.dir
+import fs.file
+import os.process
+
+fn sh(script: String) : Unit / Process {
+  match process.start("sh", ["-c", script]) {
+    Err(_) -> ()
+    Ok(child) -> match process.wait(child) {
+      _ -> ()
+    }
+  }
+}
+
+fn oct(mode: Int) : String = int_to_string_radix(mode, 8) |> option.unwrap_or("?")
+
+# The reason alone: the path differs per case and the error code per host.
+fn show(label: String, r: Result[Unit, String]) : Unit / Stdout =
+  match r {
+    Ok(_) -> Stdout.print("#{label} ok")
+    Err(m) -> {
+      let reason = if string.contains(m, "File exists") {
+        "exists"
+      } else if string.contains(m, "No such file") {
+        "missing"
+      } else if string.contains(m, "Invalid argument") {
+        "invalid"
+      } else {
+        m
+      }
+      Stdout.print("#{label} err #{reason}")
+    }
+  }
+
+fn mode_of(label: String, path: String) : Unit / Stdout + File =
+  match file.metadata(path) {
+    Ok(meta) -> Stdout.print(
+      "#{label} mode=#{oct(meta.mode)} private=#{bit_and(meta.mode, 0b111_111) == 0}"
+    )
+    Err(_) -> Stdout.print("#{label} absent")
+  }
+
+fn text(label: String, path: String) : Unit / Stdout + File =
+  Stdout.print("#{label} holds [#{file.read(path) |> result.unwrap_or("?")}]")
+
+fn create(root: String) : Unit / Stdout + File {
+  let secret = "#{root}/secret"
+  show("create", file.create_new(secret, "hunter2", 0b110_000_000))
+  mode_of("secret", secret)
+  text("secret", secret)
+  show("again", file.create_new(secret, "other", 0b110_110_110))
+  mode_of("secret", secret)
+  text("secret", secret)
+  show("past umask", file.create_new("#{root}/open", "", 0b110_110_110))
+  mode_of("open", "#{root}/open")
+  show("read only", file.create_new("#{root}/frozen", "kept", 0b100_000_000))
+  mode_of("frozen", "#{root}/frozen")
+  text("frozen", "#{root}/frozen")
+}
+
+fn refuse(root: String) : Unit / Stdout + File {
+  show("dangling link", file.create_new("#{root}/dangling", "x", 0b110_000_000))
+  Stdout.print("target created #{file.exists("#{root}/nowhere")}")
+  show("over dir", file.create_new("#{root}/sub", "x", 0b110_000_000))
+  show("no parent", file.create_new("#{root}/none/f", "x", 0b110_000_000))
+  show("nul in path", file.create_new("#{root}/cut\0tail", "x", 0b110_000_000))
+  show("mode -1", file.create_new("#{root}/bad", "x", -1))
+  show("mode 4096", file.create_new("#{root}/bad", "x", 4096))
+  Stdout.print("bad or cut created #{file.exists("#{root}/bad") or file.exists("#{root}/cut")}")
+  show("set mode 4096", file.set_mode("#{root}/secret", 4096))
+  show("set missing", file.set_mode("#{root}/none", 0b110_000_000))
+}
+
+fn change(root: String) : Unit / Stdout + File {
+  let secret = "#{root}/secret"
+  show("rewrite", file.write(secret, "rotated"))
+  mode_of("after write", secret)
+  show("rewrite bytes", file.write_bytes(secret, string.to_byte_array("\0key")))
+  mode_of("after bytes", secret)
+  show("widen", file.set_mode(secret, 0b110_100_000))
+  mode_of("secret", secret)
+  show("through link", file.set_mode("#{root}/link", 0b100_000_000))
+  mode_of("secret", secret)
+  show("sticky dir", file.set_mode("#{root}/sub", 0b1_111_000_000))
+  mode_of("sub", "#{root}/sub")
+  Stdout.print("dir entries #{list_length(dir.list_dir("#{root}/sub"))}")
+}
+
+fn main() : Int / Stdout + File + Process + Random {
+  let root = "/tmp/kai-fs-mode-fixture-#{Random.int_range(0, 1_000_000_000)}"
+  sh(
+    "rm -rf #{root} && mkdir -p #{root}/sub && cd #{root} && ln -s nowhere dangling && ln -s secret link"
+  )
+  create(root)
+  refuse(root)
+  change(root)
+  sh("rm -rf #{root}")
+  0
+}
