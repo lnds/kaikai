@@ -78,6 +78,7 @@
 #include "runtime/core_ops_io.h"
 #include "runtime/core_fileio.h"
 #include "runtime/core_parse.h"
+#include "runtime/kdf.h"
 #include "runtime/harness.h"
 #ifndef KAI_NO_BENCH_CHECK
 #include "runtime/harness_extra.h"

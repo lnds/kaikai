@@ -58,7 +58,7 @@ collections/  convert.kai hashmap.kai hashset.kai map.kai queue.kai set.kai
               stack.kai vec.kai
 math/         bigint.kai (+ bigint_* helpers) bits.kai complex.kai int.kai
               linalg.kai numeric.kai real.kai
-crypto/       hash.kai legacy.kai mac.kai
+crypto/       hash.kai kdf.kai legacy.kai mac.kai
 encoding/     base64.kai hex.kai json.kai json_bind.kai json_lex.kai toml.kai
               toml_lex.kai toml_tree.kai utf8.kai
 fs/           dir.kai file.kai path.kai
@@ -89,6 +89,7 @@ What landed since the previous snapshot (2026-05-02 → 2026-05-08):
 | `time` Clock default handler            | shipped via PR #134 — `kai_default_clock_wall_now`, `kai_default_clock_monotonic_now`, `kai_default_clock_sleep_ns` are wired  |
 | `web/dom`, `web/timer`, `web/fetch`, `web/storage`, `web/run` | shipped via #3136: the browser stdlib as ordinary effects over `extern "js"`; events delivered as values through a host queue, `next_event` parks the fiber until the page posts |
 | `crypto/hash`, `crypto/mac`             | shipped via PR #146 (S2 #5): 626 LOC pure-Kai SHA-256/SHA-512 + 83 LOC HMAC; `String` and `Array[Byte]` digest forms via PR #3616 (closes #3609) |
+| `crypto/kdf`                            | shipped: PBKDF2-HMAC-SHA-256 and scrypt as `extern "kai"` builtins over `stage2/runtime/kdf.h`, and `constant_time_eq` |
 | `crypto/legacy`                         | shipped via PR #3153: pure-Kai SHA-1 (RFC 3174) and MD5 (RFC 1321) for interoperability; broken for security                   |
 | `random_secure`                         | shipped via PR #144 (closes #140): 44 LOC, 2 public fns over `getrandom(2)` / `arc4random_buf`                                 |
 | `log` (stdlib minimal)                  | shipped via PR #145 (S2 #7, closes #141): 52 LOC, 4 public fns (`log_debug/info/warn/error`) over a default `Log` handler      |

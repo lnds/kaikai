@@ -1,0 +1,121 @@
+# Password derivation against the RFC 7914 vectors (§11 PBKDF2-HMAC-SHA-256,
+# §12 scrypt), cross-checked with `crypto.mac`, plus the rejected parameters
+# and the constant-time comparison.
+
+import crypto.kdf.{constant_time_eq, pbkdf2_hmac_sha256, scrypt}
+import crypto.mac.{hmac_sha256}
+import encoding.hex.{encode}
+
+fn bytes_of(s: String) : [Int] = string.bytes(s) | byte_to_int
+
+fn shown(r: Option[[Int]]) : String = match r {
+  Some(key) -> encode(key)
+  None -> "None"
+}
+
+fn expect(label: String, got: Option[[Int]], want: String) : Unit / Stdout =
+  if shown(got) == want {
+    Stdout.print("OK #{label}")
+  } else {
+    Stdout.print("FAIL #{label}: #{shown(got)}")
+  }
+
+fn xor_bytes(a: [Int], b: [Int]) : [Int] = match a {
+  [] -> []
+  [x, ...xs] -> match b {
+    [] -> []
+    [y, ...ys] -> [bit_xor(x, y), ...xor_bytes(xs, ys)]
+  }
+}
+
+# PBKDF2's first block at two iterations, spelled with `crypto.mac`.
+fn two_rounds(password: [Int], salt: [Int]) : [Int] {
+  let u1 = hmac_sha256(password, list_append(salt, [0, 0, 0, 1]))
+  xor_bytes(u1, hmac_sha256(password, u1))
+}
+
+fn agrees(label: String, password: [Int], salt: [Int]) : Unit / Stdout =
+  expect(
+    "#{label} against crypto.mac",
+    pbkdf2_hmac_sha256(password, salt, 2, 32),
+    encode(two_rounds(password, salt))
+  )
+
+fn derive_with(f: ([Int], [Int], Int, Int) -> Option[[Int]]) : Option[[Int]] =
+  f(bytes_of("passwd"), bytes_of("salt"), 1, 16)
+
+fn derive_scrypt(f: ([Int], [Int], Int, Int, Int, Int) -> Option[[Int]]) : Option[[Int]] =
+  f([], [], 16, 1, 1, 16)
+
+fn vectors() : Unit / Stdout {
+  expect(
+    "pbkdf2 c=1",
+    pbkdf2_hmac_sha256(bytes_of("passwd"), bytes_of("salt"), 1, 64),
+    "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+  )
+  expect(
+    "pbkdf2 c=80000",
+    pbkdf2_hmac_sha256(bytes_of("Password"), bytes_of("NaCl"), 80000, 64),
+    "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"
+  )
+  expect(
+    "scrypt n=16 r=1 p=1",
+    scrypt([], [], 16, 1, 1, 64),
+    "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+  )
+  expect(
+    "scrypt n=1024 r=8 p=16",
+    scrypt(bytes_of("password"), bytes_of("NaCl"), 1024, 8, 16, 64),
+    "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+  )
+  expect(
+    "scrypt n=16384 r=8 p=1",
+    scrypt(bytes_of("pleaseletmein"), bytes_of("SodiumChloride"), 16384, 8, 1, 64),
+    "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887"
+  )
+}
+
+fn cross_checks() : Unit / Stdout {
+  agrees("empty password and salt", [], [])
+  agrees("64-byte key, 56-byte salt", list.repeat(1, 64), list.repeat(2, 56))
+  agrees("long key and salt", list.repeat(3, 200), list.repeat(255, 150))
+  expect("as a value", derive_with(pbkdf2_hmac_sha256), "55ac046e56e3089fec1691c22544b605")
+  expect("scrypt as a value", derive_scrypt(scrypt), "77d6576238657b203b19ca42c18a0497")
+  expect(
+    "a short key is a prefix",
+    pbkdf2_hmac_sha256(bytes_of("passwd"), bytes_of("salt"), 1, 1),
+    "55"
+  )
+}
+
+fn rejected() : Unit / Stdout {
+  expect("no iterations", pbkdf2_hmac_sha256([1], [2], 0, 32), "None")
+  expect("no length", pbkdf2_hmac_sha256([1], [2], 1, 0), "None")
+  expect("password byte 256", pbkdf2_hmac_sha256([256], [2], 1, 32), "None")
+  expect("negative salt byte", pbkdf2_hmac_sha256([1], [2, -1], 1, 32), "None")
+  expect("n not a power of two", scrypt([1], [2], 1000, 8, 1, 32), "None")
+  expect("n of one", scrypt([1], [2], 1, 8, 1, 32), "None")
+  expect("n too large for r=1", scrypt([1], [2], 65536, 1, 1, 32), "None")
+  expect("no r", scrypt([1], [2], 16, 0, 1, 32), "None")
+  expect("no p", scrypt([1], [2], 16, 1, 0, 32), "None")
+  expect("r * p too large", scrypt([1], [2], 16, 32768, 32768, 32), "None")
+  expect("scrypt no length", scrypt([1], [2], 16, 1, 1, 0), "None")
+  expect("scrypt salt byte 300", scrypt([1], [300], 16, 1, 1, 32), "None")
+}
+
+fn compare(label: String, a: [Int], b: [Int]) : Unit / Stdout =
+  Stdout.print("#{label}: #{constant_time_eq(a, b)}")
+
+fn main() : Int / Stdout {
+  vectors()
+  cross_checks()
+  rejected()
+  compare("equal", [1, 2, 3], [1, 2, 3])
+  compare("both empty", [], [])
+  compare("first byte differs", [9, 2, 3], [1, 2, 3])
+  compare("last byte differs", [1, 2, 9], [1, 2, 3])
+  compare("left shorter", [1, 2], [1, 2, 3])
+  compare("right shorter", [1, 2, 3], [1, 2])
+  compare("one empty", [], [0])
+  0
+}
