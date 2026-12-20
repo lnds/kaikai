@@ -201,14 +201,32 @@ jobs:
             expect: refused
     container: ${{ matrix.image }}
     steps:
+      # Bounded and retried: a crawling mirror is dropped for the next one, and
+      # an install that never completes fails this step by name instead of
+      # burning the job ceiling as `cancelled`. Inline because it runs before
+      # the checkout.
       - name: Install curl, tar and the distribution's cc
         run: |
-          if command -v apt-get >/dev/null 2>&1; then
-            apt-get update
-            apt-get install -y --no-install-recommends ca-certificates curl tar gzip gcc libc6-dev
-          else
-            dnf install -y curl tar gzip gawk findutils diffutils gcc
-          fi
+          install_once() {
+            if command -v apt-get >/dev/null 2>&1; then
+              set -- -o Acquire::Languages=none -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+              # A timeout can kill dpkg mid-install; finish it before retrying.
+              timeout -k 10 180 dpkg --configure -a \
+                && timeout -k 10 180 apt-get "$@" update \
+                && timeout -k 10 180 apt-get "$@" install -y --no-install-recommends \
+                     ca-certificates curl tar gzip gcc libc6-dev
+            else
+              timeout -k 10 360 dnf install -y --setopt=minrate=50000 --setopt=timeout=30 \
+                curl tar gzip gawk findutils diffutils gcc
+            fi
+          }
+          for attempt in 1 2 3; do
+            if install_once; then exit 0; fi
+            echo "package install: attempt $attempt failed" >&2
+            sleep 10
+          done
+          echo "::error::the package install never completed"
+          exit 1
 
       - uses: actions/checkout@v4
 
