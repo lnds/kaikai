@@ -4,12 +4,18 @@ RE2-style regular expressions.
 Pure kaikai Pike-VM NFA simulation (leftmost-first): one pass over the input,
 with a new thread entering at each position until a match is found.
 RE2-compatible subset:
-  - Char literals + escapes (\\d \\w \\s . \\n \\t \\\\ \\/).
-  - Character classes [abc], [^abc], [a-z], [0-9].
-  - Anchors ^ $.
+  - Char literals + escapes (\\d \\w \\s . \\n \\t \\r \\f \\v, and any
+    escaped ASCII punctuation such as \\\\ \\/ \\.). Any other escape is a
+    compile error.
+  - Character classes [abc], [^abc], [a-z], [0-9], [\\d\\s].
+  - Anchors ^ $ and word boundaries \\b \\B.
   - Greedy quantifiers * + ? {n} {n,} {n,m}.
   - Groups (...) capturing, (?:...) non-capturing.
   - Alternation a|b.
+
+`\\w` is ASCII, as in RE2. `\\b` and `\\B` instead count letters of the scripts
+`core.char_unicode` covers (Latin, Greek, Cyrillic) as word characters, so
+`\\bcanci\\b` does not match inside `canción`.
 
 Matching is by codepoint; match offsets are byte offsets. Repeat
 counts above 1000 and inverted class ranges are compile errors.
@@ -256,7 +262,7 @@ fn rx_add(sim: RxSim, work: [RxWork], pos: Int, seen: Vec[Int], out: [Thread]) :
       if vec_get(seen, s) == pos {
         rx_add(sim, rest, pos, seen, out)
       } else {
-        let kids = rx_zero_width_targets(vec_get(sim.tbl, s).transitions, caps, sim.n, pos, [])
+        let kids = rx_zero_width_targets(sim, vec_get(sim.tbl, s).transitions, caps, pos, [])
         rx_add(
           sim,
           list_append(list_reverse(kids), [WEmit(s, caps), ...rest]),
@@ -289,27 +295,55 @@ fn rx_consumes(trs: [NfaTransition]) : Bool = match trs {
 # Every zero-width transition's target as work, newest first. TAnchor only
 # contributes when the anchor condition holds at `pos`.
 fn rx_zero_width_targets(
+  sim: RxSim,
   trs: [NfaTransition],
   caps: [Capture],
-  n: Int,
   pos: Int,
   acc: [RxWork]
 ) : [RxWork] = match trs {
   [] -> acc
-  [t, ...rest] -> match rx_zero_width_step(t, caps, n, pos) {
-    Some(w) -> rx_zero_width_targets(rest, caps, n, pos, [w, ...acc])
-    None -> rx_zero_width_targets(rest, caps, n, pos, acc)
+  [t, ...rest] -> match rx_zero_width_step(sim, t, caps, pos) {
+    Some(w) -> rx_zero_width_targets(sim, rest, caps, pos, [w, ...acc])
+    None -> rx_zero_width_targets(sim, rest, caps, pos, acc)
   }
 }
 
-fn rx_zero_width_step(t: NfaTransition, caps: [Capture], n: Int, pos: Int) : Option[RxWork] =
+fn rx_when(ok: Bool, dst: Int, caps: [Capture]) : Option[RxWork] =
+  if ok { Some(WVisit(dst, caps)) } else { None }
+
+# A word character is an ASCII digit, `_` or a letter of the scripts
+# `core.char_unicode` covers; `\w` stays ASCII.
+fn rx_is_word_cp(c: Char) : Bool =
+  char.is_digit(c) or c == '_' or char_unicode.is_upper(c) or char_unicode.is_lower(c)
+
+# True when exactly one side of `pos` is a word character.
+fn rx_at_boundary(sim: RxSim, pos: Int) : Bool {
+  let before = pos > 0 and rx_is_word_cp(rx_cp_at(sim.input, rx_prev_start(sim.input, pos)))
+  let after = pos < sim.n and rx_is_word_cp(rx_cp_at(sim.input, pos))
+  before != after
+}
+
+# Start of the codepoint that ends at `pos`: step back over UTF-8
+# continuation bytes (10xxxxxx).
+fn rx_prev_start(s: String, pos: Int) : Int {
+  let i = pos - 1
+  if i > 0 and string_byte_at_int(s, i) >= 128 and string_byte_at_int(s, i) < 192 {
+    rx_prev_start(s, i)
+  } else {
+    i
+  }
+}
+
+fn rx_zero_width_step(sim: RxSim, t: NfaTransition, caps: [Capture], pos: Int) : Option[RxWork] =
   match t {
     TEpsilon(dst) -> Some(WVisit(dst, caps))
     TGroupOpen(gid, dst) -> Some(WVisit(dst, rx_capture_set(caps, gid, pos, -1, true)))
     TGroupClose(gid, dst) -> Some(WVisit(dst, rx_capture_close(caps, gid, pos)))
     TAnchor(an, dst) -> match an {
-      AnchorStart -> if pos == 0 { Some(WVisit(dst, caps)) } else { None }
-      AnchorEnd -> if pos >= n { Some(WVisit(dst, caps)) } else { None }
+      AnchorStart -> rx_when(pos == 0, dst, caps)
+      AnchorEnd -> rx_when(pos >= sim.n, dst, caps)
+      AnchorWordB -> rx_when(rx_at_boundary(sim, pos), dst, caps)
+      AnchorNotWordB -> rx_when(not rx_at_boundary(sim, pos), dst, caps)
     }
     _ -> None
   }
