@@ -9930,11 +9930,11 @@ define test_coverage_run
 	echo "test-coverage OK ($(1): per-block lines + coverable + --only + ./... + pruned library + const)"
 endef
 
-test-coverage-report: $(TARGET) build
+test-coverage-report: $(TARGET) bin-kai build
 	$(call test_coverage_run,c)
 
 ifeq ($(KAI_LLVM),1)
-test-coverage-report-native: $(TARGET) build
+test-coverage-report-native: $(TARGET) bin-kai build
 	$(call test_coverage_run,native)
 else
 test-coverage-report-native:
