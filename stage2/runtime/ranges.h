@@ -145,30 +145,6 @@ static inline KaiValue *kai_rec_stamp(KaiValue *v, int32_t head_tag) {
     return v;
 }
 
-/* Issue #300 — nullary variant singletons.
- *
- * `None` alone accounts for 50.7M allocations / 50.0M leaked in
- * the kaic2 self-compile (63.8% of total live count). Every
- * `kai_variant_u(_, "None", 0, 0, NULL)` call freshly allocs a chunk
- * structurally identical to every other `None` chunk: same tag,
- * same name pointer (string literal in .rodata), no payload. They
- * differ only in identity, which kaikai source code never observes
- * (variants don't have referential equality).
- *
- * The fix is the same trick already used for unit/bool/nil/cached
- * ints/chars: keep one immortal chunk per `(tag, name_ptr)` pair,
- * mark it `rc = INT32_MAX`, and return that pointer on every call.
- * `kai_incref` / `kai_decref` already short-circuit on INT32_MAX
- * so the singleton survives every RC operation unchanged and
- * `kai_free_value` is never reached with a singleton.
- *
- * Storage — open-addressed table keyed on (tag, name_ptr). The
- * name pointer is the address of a string literal in the binary's
- * .rodata segment, so it's stable across calls and unique per
- * distinct constructor. kaikai has on the order of 20-30 distinct
- * nullary variants; 64 buckets gives ample headroom.
- */
-#define KAI_NULLARY_SINGLETON_BUCKETS 64
 #if defined(KAI_SEPARATE_COMPILATION)
 extern pthread_mutex_t kai_variant_intern_mu;
 #  if defined(KAI_RUNTIME_OWNER)
@@ -186,113 +162,41 @@ static inline void kai_variant_intern_lock(void) {
 static inline void kai_variant_intern_unlock(void) {
     if (kai_nthreads > 1) pthread_mutex_unlock(&kai_variant_intern_mu);
 }
-typedef struct {
-    int32_t       tag;
-    const char   *name;     /* NULL ⇒ empty bucket */
-    KaiValue     *value;
-} KaiNullarySingletonBucket;
+
+/* One immortal cell per nullary constructor, indexed by its tag. A tag
+ * names one constructor program-wide (docs/variant-tags.md), so the tag
+ * alone is the key, and an enum slot, which holds only the tag, re-boxes
+ * without knowing the name. kai_variant_u fills an entry the first time
+ * the constructor is built. */
 #if defined(KAI_SEPARATE_COMPILATION)
-extern KaiNullarySingletonBucket
-    kai_nullary_singletons[KAI_NULLARY_SINGLETON_BUCKETS];
+extern KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE];
 #  if defined(KAI_RUNTIME_OWNER)
-KaiNullarySingletonBucket
-    kai_nullary_singletons[KAI_NULLARY_SINGLETON_BUCKETS];
+KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE] = {0};
 #  endif
 #else
-static KaiNullarySingletonBucket
-    kai_nullary_singletons[KAI_NULLARY_SINGLETON_BUCKETS];
+static KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE] = {0};
 #endif
 
-static inline size_t kai_nullary_hash(int32_t tag, const char *name) {
-    uintptr_t p = (uintptr_t) name;
-    return (size_t) (((p >> 4) ^ (p >> 12) ^ (uintptr_t) tag)
-                     & (KAI_NULLARY_SINGLETON_BUCKETS - 1));
+static inline KaiValue *kai_nullary_lookup(int64_t tag) {
+    if (tag < 0 || tag >= KAI_VARIANT_TAG_SPACE) return NULL;
+    return __atomic_load_n(&kai_enum_by_tag[tag], __ATOMIC_ACQUIRE);
 }
 
-static KaiValue *kai_nullary_lookup(int32_t tag, const char *name) {
-    size_t i = kai_nullary_hash(tag, name);
-    for (size_t probe = 0; probe < KAI_NULLARY_SINGLETON_BUCKETS; probe++) {
-        KaiNullarySingletonBucket *b = &kai_nullary_singletons[i];
-        const char *bn = __atomic_load_n(&b->name, __ATOMIC_ACQUIRE);
-        if (bn == NULL) return NULL;
-        if (b->tag == tag && bn == name) return b->value;
-        i = (i + 1) & (KAI_NULLARY_SINGLETON_BUCKETS - 1);
-    }
-    return NULL;
-}
-
-/* Enum-slot fast path (KAI_VAR_SLOT_ENUM): a tag->singleton map so a
- * variant slot holding only the immediate `variant_tag` of an
- * all-nullary sum type can be re-boxed back into its interned
- * KaiValue* without knowing the ctor name at the read site. Tags are
- * name-keyed sparse ints spanning the full uint16 space; a flat array
- * indexed by tag is still the cheapest lookup (512 KiB of .bss).
- * Populated lazily by kai_nullary_install as each nullary ctor is
- * first constructed. Singletons are immortal (rc == INT32_MAX), so
- * the stored pointer never dangles. */
-#define KAI_ENUM_TAG_MAX 65536
-#if defined(KAI_SEPARATE_COMPILATION)
-extern KaiValue *kai_enum_by_tag[KAI_ENUM_TAG_MAX];
-#  if defined(KAI_RUNTIME_OWNER)
-KaiValue *kai_enum_by_tag[KAI_ENUM_TAG_MAX] = {0};
-#  endif
-#else
-static KaiValue *kai_enum_by_tag[KAI_ENUM_TAG_MAX] = {0};
-#endif
-
-/* Fast nullary-ctor construction: read the interned singleton straight
- * from kai_enum_by_tag[tag] — an array load — instead of kai_variant_u's
- * NOINLINE call + nullary-cache hash+probe. Every nullary is seeded into
- * kai_enum_by_tag at startup (emit_nullary_enum_seed in
- * _kai_register_proto_tables, before main's body), so the load always
- * hits in steady state; the fallback covers a nullary built before the
- * seed (it self-installs, so later loads hit). On the rb-tree bench the
- * RBLeaf leaves were 13M instructions via the kai_variant_u path — every
- * insert-into-leaf mints two RBLeaf singletons through the hash probe
- * just to read back a pointer the seed already cached. Koka shape: a
- * nullary is kk_datatype_from_tag, an immediate, never a table lookup. */
+/* Nullary construction without the NOINLINE call: user constructors are
+ * seeded at startup, a builtin one is interned by its first build. */
 KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *name,
                                                int n, uint32_t mask,
                                                KaiVarSlot *slots);
 static inline KaiValue *kai_nullary_fast(int32_t tag, const char *name) {
-    if (tag >= 0 && tag < KAI_ENUM_TAG_MAX) {
-        KaiValue *v = __atomic_load_n(&kai_enum_by_tag[tag], __ATOMIC_ACQUIRE);
-        if (v) return v;
-    }
-    return kai_variant_u(tag, name, 0, 0, NULL);
+    KaiValue *v = kai_nullary_lookup(tag);
+    return v ? v : kai_variant_u(tag, name, 0, 0, NULL);
 }
 
-static void kai_nullary_install(int32_t tag, const char *name, KaiValue *v) {
-    if (tag >= 0 && tag < KAI_ENUM_TAG_MAX)
-        __atomic_store_n(&kai_enum_by_tag[tag], v, __ATOMIC_RELEASE);
-    size_t i = kai_nullary_hash(tag, name);
-    for (size_t probe = 0; probe < KAI_NULLARY_SINGLETON_BUCKETS; probe++) {
-        KaiNullarySingletonBucket *b = &kai_nullary_singletons[i];
-        if (b->name == NULL) {
-            b->tag = tag;
-            b->value = v;
-            __atomic_store_n(&b->name, name, __ATOMIC_RELEASE);
-            return;
-        }
-        i = (i + 1) & (KAI_NULLARY_SINGLETON_BUCKETS - 1);
-    }
-    /* Table full — fall back to non-singleton behaviour. With 64
-     * buckets and a known cap of ~30 distinct nullary variants
-     * this branch is unreachable in practice. */
-}
-
-/* Re-box an enum-slot's immediate tag into its interned singleton
- * KaiValue*. The singleton is created the first time the ctor is
- * constructed anywhere in the program (kai_variant_u nullary path,
- * which calls kai_nullary_install). For the slot to have been written
- * with this tag, that construction already happened, so the lookup
- * hits; the fallback (defensive) returns unit rather than dangle. */
+/* Re-box an enum slot's tag into its singleton. Seeding precedes any slot
+ * write, so the lookup hits; unit is the defensive answer. */
 static inline KaiValue *kai_enum_slot_box(int64_t tag) {
-    if (tag >= 0 && tag < KAI_ENUM_TAG_MAX) {
-        KaiValue *v = __atomic_load_n(&kai_enum_by_tag[(int) tag], __ATOMIC_ACQUIRE);
-        if (v) return v;
-    }
-    return kai_unit();
+    KaiValue *v = kai_nullary_lookup(tag);
+    return v ? v : kai_unit();
 }
 
 /* Variants whose every arg is an immortal program-bounded atom are
@@ -478,22 +382,22 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *n
     kai_varname_register(tag, name);
     kai_slotmask_register(tag, mask);
 
-    /* Nullary fast path — shares the singleton cache with all other
-     * `Name`-tag nullaries. Mask is irrelevant when n == 0. */
-    if (n == 0 && name != NULL) {
-        KaiValue *cached = kai_nullary_lookup(tag, name);
+    /* A cell is immortal only because the table holds it: a tag outside the
+     * table gets an ordinary counted cell below. */
+    if (n == 0 && name != NULL && kai_variant_tag_in_space(tag)) {
+        KaiValue *cached = kai_nullary_lookup(tag);
         if (cached) return cached;
         kai_variant_intern_lock();
-        cached = kai_nullary_lookup(tag, name);
-        if (cached) { kai_variant_intern_unlock(); return cached; }
-        KaiValue *v = kai_alloc(KAI_VARIANT);
-        v->variant_tag = tag;
-        v->var_n_args = 0;
-        kai_slotmask_register(v->variant_tag, 0);
-        v->rc = INT32_MAX;
-        kai_nullary_install(tag, name, v);
+        cached = kai_nullary_lookup(tag);
+        if (!cached) {
+            cached = kai_alloc(KAI_VARIANT);
+            cached->variant_tag = tag;
+            cached->var_n_args = 0;
+            cached->rc = INT32_MAX;
+            __atomic_store_n(&kai_enum_by_tag[tag], cached, __ATOMIC_RELEASE);
+        }
         kai_variant_intern_unlock();
-        return v;
+        return cached;
     }
 
     /* Immortal-args fast path — only when every slot is a boxed pointer
