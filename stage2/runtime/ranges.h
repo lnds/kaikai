@@ -192,8 +192,9 @@ static inline KaiValue *kai_nullary_fast(int32_t tag, const char *name) {
     return v ? v : kai_variant_u(tag, name, 0, 0, NULL);
 }
 
-/* Re-box an enum slot's tag into its singleton. Seeding precedes any slot
- * write, so the lookup hits; unit is the defensive answer. */
+/* Re-box an enum slot's tag into its singleton. A tag written as an immediate
+ * is a seeded user constructor and any other was read from a built cell, so
+ * the lookup hits; unit is the defensive answer. */
 static inline KaiValue *kai_enum_slot_box(int64_t tag) {
     KaiValue *v = kai_nullary_lookup(tag);
     return v ? v : kai_unit();
