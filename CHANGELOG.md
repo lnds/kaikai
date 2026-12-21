@@ -84,6 +84,21 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.0 (2026-12-20)
+
+### Added
+
+- **stdlib**: add dir.remove_all for recursive removal
+- **stdlib**: add \b and \B to regexp and reject unknown escapes
+
+### Fixed
+
+- **typer**: give arithmetic results the base type of their operands
+
+### Changed
+
+- **runtime**: share the Result constructors in recursive removal
+
 ## v0.209.0 (2026-12-20)
 
 ### Added
