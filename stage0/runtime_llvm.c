@@ -498,6 +498,7 @@ KaiValue *kaix___file_read_range_thunk(KaiValue *s, KaiValue **a, int n)
 KAIX_CORE_THUNK1(dir_list_dir)
 KAIX_CORE_THUNK1(dir_create_dir)
 KAIX_CORE_THUNK1(dir_remove_dir)
+KAIX_CORE_THUNK1(dir_remove_all)
 KAIX_CORE_THUNK1(dir_walk)
 KAIX_CORE_THUNK1(file_metadata)
 KAIX_CORE_THUNK1(file_symlink_metadata)
@@ -1486,6 +1487,7 @@ KaiValue *kaix_core___file_write_bytes(KaiValue *p, KaiValue *b){ return kai_cor
 KaiValue *kaix_core_dir_list_dir(KaiValue *p)            { return kai_core_dir_list_dir(p); }
 KaiValue *kaix_core_dir_create_dir(KaiValue *p)          { return kai_core_dir_create_dir(p); }
 KaiValue *kaix_core_dir_remove_dir(KaiValue *p)          { return kai_core_dir_remove_dir(p); }
+KaiValue *kaix_core_dir_remove_all(KaiValue *p)          { return kai_core_dir_remove_all(p); }
 KaiValue *kaix_core_dir_walk(KaiValue *p)                { return kai_core_dir_walk(p); }
 KaiValue *kaix_core_file_metadata(KaiValue *p)            { return kai_core_file_metadata(p); }
 KaiValue *kaix_core_file_symlink_metadata(KaiValue *p)    { return kai_core_file_symlink_metadata(p); }

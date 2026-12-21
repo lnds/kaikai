@@ -77,6 +77,7 @@
 #include "runtime/core_collections.h"
 #include "runtime/core_ops_io.h"
 #include "runtime/core_fileio.h"
+#include "runtime/core_rmtree.h"
 #include "runtime/core_parse.h"
 #include "runtime/kdf.h"
 #include "runtime/harness.h"
