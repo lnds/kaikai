@@ -700,17 +700,8 @@ void kaix_register_one_payload_ctor(int32_t tag, const char *name, int32_t mask)
     kai_slotmask_register(tag, (uint32_t) mask);
 }
 
-/* i64-inline parity (#747) — fast nullary-ctor construction. Reads the
- * interned singleton straight from `kai_enum_by_tag[tag]` (an array load)
- * instead of `kai_variant_u`'s NOINLINE call + nullary-cache hash probe.
- * The LLVM backend emitted `kaix_variant(tag, name, 0, NULL)` for every
- * nullary ctor (Red / Black / RBLeaf on the rb-tree), each a cold
- * `kai_variant_u` — that path was ~23% of all instructions on the bench
- * (the RBLeaf-as-RBNode-arg site mints two singletons per insert just to
- * read back a cached pointer). Mirror of the C backend's `kai_nullary_fast`
- * (emit_c `emit_ident_value`). Every nullary is seeded into `kai_enum_by_tag`
- * at startup by `kaix_seed_nullary` (below), so the load always hits in
- * steady state; the `kai_nullary_fast` fallback self-installs otherwise. */
+/* Nullary construction as an array load from `kai_enum_by_tag`; a miss
+ * interns the cell. */
 KaiValue *kaix_nullary_fast(int32_t tag, const char *name) {
     return kai_nullary_fast(tag, name);
 }
