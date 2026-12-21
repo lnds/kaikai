@@ -10,8 +10,8 @@ in their tables, and the runtime hardcoded sites must match.
 
 Today the runtime's `kai_variant` / `kai_variant_u` constructors take a
 `tag` parameter that the strcmp-based matcher ignores; emit sites mostly
-pass `0` (padding). This is wasteful and latently buggy — the nullary
-and immortal variant caches in the runtime key off `(tag, name)`, so two
+pass `0` (padding). This is wasteful and latently buggy — the immortal
+variant cache in the runtime keys off `(tag, name)`, so two
 sites that build `kai_variant(0, "Err", …)` and `kai_variant(1, "Err",
 …)` (both real today, see audit on 2026-05-22) fragment the cache and
 break sharing.
@@ -107,6 +107,9 @@ assume a fixed value for any user constructor.
    alongside `Err=0` in runtime.h — that is the proximate bug this
    convention fixes.)
 2. **No two user variants share a tag** within a single compilation.
+   `stage2/runtime` relies on it: `kai_enum_by_tag` holds the one
+   immortal cell of each nullary constructor under its tag alone, so a
+   shared tag would return another constructor's cell.
 3. **Builtin tag values are stable across kaikai versions within an
    edition.** A change to the table is a breaking change for compiled
    artefacts; treat it as an edition-bump decision.
