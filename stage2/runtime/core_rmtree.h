@@ -23,8 +23,9 @@ static void *_kai_rm_grow(void *p, size_t bytes) {
 static size_t _kai_rm_path_add(KaiRmState *st, const char *name) {
     size_t nl = strlen(name);
     int slash = st->len > 0 && st->path[st->len - 1] != '/';
-    if (st->len + slash + nl + 1 > st->cap) {
-        while (st->len + slash + nl + 1 > st->cap) st->cap *= 2;
+    size_t need = st->len + slash + nl + 1;
+    if (need > st->cap) {
+        st->cap = need * 2;
         st->path = (char *) _kai_rm_grow(st->path, st->cap);
     }
     if (slash) st->path[st->len++] = '/';
@@ -144,14 +145,6 @@ static int _kai_rm_tree(KaiRmState *st, int pfd, size_t base_off) {
     return 0;
 }
 
-static KaiValue *_kai_rm_ok(void) {
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});
-}
-
-static KaiValue *_kai_rm_refuse(const char *msg) {
-    return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str(msg)}});
-}
-
 /* Why `path[0..len)` is not removable, or NULL; `base_off` gets the start of
  * its last component. */
 static const char *_kai_rm_split(const char *path, size_t len, size_t *base_off) {
@@ -164,6 +157,10 @@ static const char *_kai_rm_split(const char *path, size_t len, size_t *base_off)
     if (n == 0 || (n == 1 && base[0] == '.') || (n == 2 && base[0] == '.' && base[1] == '.'))
         return "dir_remove_all: refusing to remove '/', '.' or '..'";
     return NULL;
+}
+
+static KaiValue *_kai_rm_result(int err, const char *path, size_t len) {
+    return err == 0 ? _kai_file_ok(kai_unit()) : _kai_fs_err(path, len, err);
 }
 
 /* The parent is resolved as any path is; only the last component and what is
@@ -181,10 +178,11 @@ static KaiValue *_kai_rm_run(const char *path, size_t len, size_t base_off) {
     int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pfd < 0) {
         int err = kai_errno();
-        r = err == ENOENT || err == ENOTDIR ? _kai_rm_ok() : _kai_fs_err(parent, strlen(parent), err);
+        if (err == ENOENT || err == ENOTDIR) err = 0;
+        r = _kai_rm_result(err, parent, strlen(parent));
     } else {
         int err = _kai_rm_tree(&st, pfd, base_off);
-        r = err == 0 ? _kai_rm_ok() : _kai_fs_err(st.path, st.len, err);
+        r = _kai_rm_result(err, st.path, st.len);
         while (st.n > 0) closedir(st.fr[--st.n].d);
         close(pfd);
     }
@@ -199,13 +197,13 @@ static KaiValue *_kai_rm_run(const char *path, size_t len, size_t base_off) {
 static KaiValue *kai_core_dir_remove_all(KaiValue *path) {
     KaiValue *r;
     if (!path || path->tag != KAI_STR) {
-        r = _kai_rm_refuse("dir_remove_all: path is not a String");
+        r = _kai_file_err("dir_remove_all: path is not a String");
     } else {
         const char *b = path->as.s.bytes;
         size_t len = path->as.s.len, base_off = 0;
         while (len > 1 && b[len - 1] == '/') len--;
         const char *why = _kai_rm_split(b, len, &base_off);
-        r = why ? _kai_rm_refuse(why) : _kai_rm_run(b, len, base_off);
+        r = why ? _kai_file_err(why) : _kai_rm_run(b, len, base_off);
     }
     if (path) kai_decref(path);
     return r;
