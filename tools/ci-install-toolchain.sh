@@ -6,21 +6,37 @@
 #                  clang and llvm-* tools; exports LLVM_CONFIG
 #   bitcode        only that major's clang and llvm-* tools, for a build
 #                  that brings its own libLLVM
+#   packages P...  the named distribution packages
 #
 # A runner image that already carries clang skips apt for the C-only case;
 # every apt call is bounded and retried, so a wedged mirror fails this step
 # by name in minutes instead of burning the job ceiling as `cancelled`.
 # Translation indices are never fetched: no install reads them, and a mirror
-# serving a stale one fails the whole update.
+# serving a stale one fails the whole update. For the same reason apt sees
+# only the distribution's sources and apt.llvm.org: a third-party source the
+# runner image carries fails the update when its server does.
 set -eu
 
 mode="${1:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 major="$(sed -n 's/^LLVM_VERSION ?= *\([0-9]*\)\..*/\1/p' "$ROOT/mk/llvm.mk")"
 
+sources_dir="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+read_dir="$(mktemp -d)"
+trap 'rm -rf "$read_dir"' EXIT
+chmod 755 "$read_dir"
+only_read="Dir::Etc::SourceParts=$read_dir"
+
+select_sources() {
+  for name in ubuntu.sources debian.sources "llvm-$major.list"; do
+    if [ -f "$sources_dir/$name" ]; then cp "$sources_dir/$name" "$read_dir/"; fi
+  done
+}
+
 apt_retry() {
+  select_sources
   for attempt in 1 2 3; do
-    if sudo timeout 180 apt-get -o Acquire::Languages=none \
+    if sudo timeout 180 apt-get -o "$only_read" -o Acquire::Languages=none \
         -o Acquire::Retries=3 -o Acquire::http::Timeout=30 "$@"; then
       return 0
     fi
@@ -35,13 +51,14 @@ apt_retry() {
 
 # The distribution's own archive rarely carries the pinned major.
 add_llvm_apt_source() {
-  apt-cache show "clang-$major" >/dev/null 2>&1 && return 0
+  select_sources
+  apt-cache -o "$only_read" show "clang-$major" >/dev/null 2>&1 && return 0
   codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
   sudo install -d -m 0755 /etc/apt/keyrings
   curl -fsSL --retry 3 --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key \
     | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
   echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$major main" \
-    | sudo tee "/etc/apt/sources.list.d/llvm-$major.list" >/dev/null
+    | sudo tee "$sources_dir/llvm-$major.list" >/dev/null
 }
 
 case "$mode" in
@@ -53,6 +70,12 @@ case "$mode" in
       apt_retry install -y --no-install-recommends clang
     fi
     clang --version | head -1
+    ;;
+  packages)
+    shift
+    [ $# -gt 0 ] || { echo "usage: ci-install-toolchain.sh packages <name>..." >&2; exit 2; }
+    apt_retry update
+    apt_retry install -y --no-install-recommends "$@"
     ;;
   llvm|bitcode)
     [ -n "$major" ] || { echo "::error::no LLVM_VERSION in mk/llvm.mk"; exit 1; }
@@ -76,7 +99,7 @@ case "$mode" in
     fi
     ;;
   *)
-    echo "usage: ci-install-toolchain.sh [llvm|bitcode]" >&2
+    echo "usage: ci-install-toolchain.sh [llvm|bitcode|packages <name>...]" >&2
     exit 2
     ;;
 esac
