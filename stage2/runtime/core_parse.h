@@ -737,6 +737,7 @@ static KaiValue *_kai_core_file_read_range_thunk(KaiValue *s, KaiValue **a, int 
 static KaiValue *_kai_core_dir_list_dir_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_dir_list_dir(a[0]); }
 static KaiValue *_kai_core_dir_create_dir_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_dir_create_dir(a[0]); }
 static KaiValue *_kai_core_dir_remove_dir_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_dir_remove_dir(a[0]); }
+static KaiValue *_kai_core_dir_remove_all_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_dir_remove_all(a[0]); }
 static KaiValue *_kai_core_dir_walk_thunk(KaiValue *s, KaiValue **a, int n)       { (void) s; (void) n; return kai_core_dir_walk(a[0]); }
 static KaiValue *_kai_core_file_metadata_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_file_metadata(a[0]); }
 static KaiValue *_kai_core_file_symlink_metadata_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_file_symlink_metadata(a[0]); }
