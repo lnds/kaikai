@@ -4,6 +4,10 @@
 #
 #   tier1-light-costs-refresh.sh <log>...     rewrite the cost table
 #   ... | tier1-light-costs-refresh.sh        same, logs on stdin
+#   tier1-light-costs-refresh.sh --native-wrapper <log>...
+#                                             the same for
+#                                             tools/native-wrapper-costs.txt,
+#                                             from tier1-native logs
 #
 # A log is the text of one or more tier1-shard-N jobs, in any wrapping
 # (GitHub's timestamps and `gh run view --log` prefixes are skipped):
@@ -25,7 +29,8 @@
 # A target's row is its CPU time (user + sys, which adds up across targets
 # sharing a runner) and its wall time (which bounds the slice it is in). A
 # base is the shard's wall minus its slice's: `base` from runs with
-# selfhosts=1, `base0` from runs with selfhosts=0. The comment header and the
+# selfhosts=1, `base0` from runs with selfhosts=0. The native wrapper has no
+# shard-wall line, so its bases are kept. The comment header and the
 # `default` / `parallelism` / `elastic` / `lag` lines are kept as they are; targets with no
 # sample keep their old row, and rows for targets no longer in the pool
 # are dropped. The report on stderr gives each slice's utilisation (CPU /
@@ -35,8 +40,14 @@ set -eu
 
 here=$(dirname "$0")
 costs="$here/tier1-light-costs.txt"
-pool=$(make -s -C "$here/../stage2" print-light-targets)
-[ -n "$pool" ] || { echo "tier1-light-costs-refresh: the light pool is empty" >&2; exit 2; }
+print=print-light-targets
+if [ "${1:-}" = "--native-wrapper" ]; then
+  shift
+  costs="$here/native-wrapper-costs.txt"
+  print=print-native-wrapper-targets
+fi
+pool=$(make -s -C "$here/../stage2" "$print")
+[ -n "$pool" ] || { echo "tier1-light-costs-refresh: $print gives an empty pool" >&2; exit 2; }
 
 tmp=$(mktemp)
 trap 'rm -f "$tmp" "$tmp.rows"' EXIT

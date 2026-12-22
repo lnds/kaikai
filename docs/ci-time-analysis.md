@@ -206,6 +206,28 @@ per-phase numbers describe the layout of their time.
 > from 285 s to 99 s, and the emit and final `cc` that follow went from 684 s
 > to 727 s (one run against one run).
 
+> **Addendum (2026-12-21).** Over 11 green `tier1-native` runs of 20-22
+> December, `native-shard-1` took a median of 787 s on slice 1 and 326 s on
+> slice 2. Every second target went to each slice, so the split followed the
+> order of the list: `test-packages`, one serial script of 371 s, started late on
+> slice 1 and ran alone on the runner for its last 216 s. The fixed gates on
+> the same slice (M:N soundness 33 s, `native-gates-1` 101 s) explain the
+> rest, and moving them alone would have left slice 1 about 180 s longer.
+>
+> Fixed: `tools/tier1-light-plan.sh` splits this pool too, from
+> `tools/native-wrapper-costs.txt`, which starts `test-packages` first on
+> slice 1; the fixed gates are slice 2's `base`. The planner puts both slices
+> at ~450 s of steps. The first table was measured on a 16-core Mac and
+> scaled so that the old slice 2 gives its measured CI time; `test-packages`'
+> 450 s is an estimate of its wall time beside a full slice. The wrapper now prints
+> `tier1-light-cost` lines, so a refresh replaces those rows with CI times:
+>
+> ```sh
+> gh run view <run-id> --log > run.log
+> tools/tier1-light-costs-refresh.sh --native-wrapper run.log
+> make test-light-partition
+> ```
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no

@@ -11404,19 +11404,29 @@ test-pub-pkg: $(TARGET) bin-kai
 TEST_NATIVE_WRAPPER_TARGETS := $(call registry_pool,native-wrapper) $(FIXTURE_NATIVE_UNITS)
 .PHONY: $(TEST_LIGHT_TARGETS) $(TEST_NATIVE_WRAPPER_TARGETS)
 
-# CI runs slice NATIVE_WRAPPER_SHARD of NATIVE_WRAPPER_SHARDS, one per runner:
-# every N-th target, so the slices partition the list.
+# CI runs slice NATIVE_WRAPPER_SHARD of NATIVE_WRAPPER_SHARDS, one per runner,
+# planned like the light pool from the costs in tools/native-wrapper-costs.txt.
+# Each target runs through tier1-light-timed-%, so the log carries its cost.
 NATIVE_WRAPPER_SHARD  ?= 1
 NATIVE_WRAPPER_SHARDS ?= 1
-native_wrapper_slice = $(shell printf '%s\n' $(TEST_NATIVE_WRAPPER_TARGETS) | awk 'NR % $(NATIVE_WRAPPER_SHARDS) == $(1) % $(NATIVE_WRAPPER_SHARDS)')
+NATIVE_WRAPPER_PLAN = PLAN_COSTS=../tools/native-wrapper-costs.txt sh $(TIER1_LIGHT_PLAN)
+
+print-native-wrapper-targets:
+	@echo $(TEST_NATIVE_WRAPPER_TARGETS)
 
 print-native-wrapper-slice:
-	@printf '%s\n' $(call native_wrapper_slice,$(NATIVE_WRAPPER_SHARD))
+	@$(NATIVE_WRAPPER_PLAN) $(NATIVE_WRAPPER_SHARD) $(NATIVE_WRAPPER_SHARDS) $(TEST_NATIVE_WRAPPER_TARGETS) | tr ' ' '\n'
 
-test-native-wrapper: $(TARGET) build
+test-native-wrapper: $(TARGET) bin-kai build core-cache-warm
 	@../tools/kaic2-native-capable.sh $(TARGET) \
 	  || { echo "test-native-wrapper FAIL: $(TARGET) has no native backend (build with KAI_LLVM=1)"; exit 1; }
-	@$(MAKE) -j$(TEST_JOBS) $(call native_wrapper_slice,$(NATIVE_WRAPPER_SHARD))
+	@slice=$$($(NATIVE_WRAPPER_PLAN) $(NATIVE_WRAPPER_SHARD) $(NATIVE_WRAPPER_SHARDS) $(TEST_NATIVE_WRAPPER_TARGETS)) || exit 1; \
+	[ -n "$$slice" ] || { echo "test-native-wrapper FAIL: slice $(NATIVE_WRAPPER_SHARD)/$(NATIVE_WRAPPER_SHARDS) is empty"; exit 1; }; \
+	echo "test-native-wrapper $(NATIVE_WRAPPER_SHARD)/$(NATIVE_WRAPPER_SHARDS): $$(echo $$slice | wc -w | tr -d ' ') targets"; \
+	start=$$(date +%s); rc=0; \
+	$(MAKE) -j$(TEST_JOBS) $$(printf ' tier1-light-timed-%s' $$slice) || rc=$$?; \
+	echo "tier1-light-slice $(NATIVE_WRAPPER_SHARD) $$(( $$(date +%s) - start ))"; \
+	exit $$rc
 
 # Single-fixture native gates, one `make -j` per list. They write
 # disjoint build/ files, so each list runs its targets side by side.
@@ -11489,6 +11499,7 @@ test-light-partition:
 	  [ -z "$$bad" ] || { echo "test-light-partition FAIL: registry rows with an unknown pool: $$bad"; exit 1; }
 	@TIER1_SELFHOSTS=1 sh $(TIER1_LIGHT_PLAN) --check $(SHARDS) $(TEST_LIGHT_TARGETS)
 	@TIER1_SELFHOSTS=0 sh $(TIER1_LIGHT_PLAN) --check $(SHARDS) $(TEST_LIGHT_TARGETS)
+	@$(NATIVE_WRAPPER_PLAN) --check 2 $(TEST_NATIVE_WRAPPER_TARGETS)
 
 test: $(TARGET) build
 	@$(MAKE) test-costly-parallel
