@@ -76,11 +76,15 @@ trap restore_bc EXIT INT TERM
 fixtures="$(grep -vE '^[[:space:]]*(#|$)' "$CORPUS")"
 [ -n "$fixtures" ] || { echo "rc-detector FAIL — empty corpus $CORPUS"; exit 1; }
 
+JOBS="${RC_DETECTOR_JOBS:-$( { nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null; } | head -n1 )}"
+case "$JOBS" in ''|*[!0-9]*) JOBS=4 ;; esac
+
 fail=0
 sanitizer_hit() { grep -qE 'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$1"; }
 
 # One backend × one fixture: ASAN build+run (sanitizer + golden diff) and
 # strict build+run (DOUBLE flag). $1=backend(c|native) $2=fixture name.
+# Sets fail in the process that runs it.
 check_one() {
   local backend="$1" name="$2"
   local src="$FIXDIR/$name.kai" exp="$FIXDIR/$name.out.expected"
@@ -125,19 +129,42 @@ check_one() {
   echo "  OK   $tag"
 }
 
-echo "rc-detector: C backend (ASAN + no-cell-pool + strict ledger)"
+# One fixture in a process of its own, its report printed in one piece.
+worker() {
+  local report
+  report="$(fail=0; check_one "$1" "$2"; exit "$fail")"
+  local rc=$?
+  printf '%s\n' "$report"
+  return "$rc"
+}
+export ROOT FIXDIR WORK KAI CC ASAN_CFLAGS STRICT_CFLAGS
+export -f sanitizer_hit check_one worker
+
+# The corpus on one backend, fanned out. The first fixture runs alone: it
+# fills the caches the others share. Every fixture must report OK.
+check_corpus() {
+  local backend="$1" report="$WORK/$1.report" first ok
+  first="$(printf '%s\n' $fixtures | head -n 1)"
+  {
+    worker "$backend" "$first"
+    printf '%s\n' $fixtures | tail -n +2 | xargs -P "$JOBS" -I{} bash -c 'worker "$1" "$2"' _ "$backend" {}
+  } | tee "$report"
+  ok="$(grep -c "^  OK   $backend/" "$report")"
+  [ "$ok" -eq "$(printf '%s\n' $fixtures | wc -l)" ] || fail=1
+}
+
 for name in $fixtures; do
-  [ -f "$FIXDIR/$name.kai" ] || { echo "  FAIL missing fixture $name"; fail=1; continue; }
-  check_one c "$name"
+  [ -f "$FIXDIR/$name.kai" ] || { echo "rc-detector FAIL — missing fixture $name"; exit 1; }
 done
+
+echo "rc-detector: C backend (ASAN + no-cell-pool + strict ledger), $JOBS workers"
+check_corpus c
 
 if [ "$have_native" -eq 1 ]; then
   echo "rc-detector: native backend (ASAN + no-cell-pool, runtime instrumented)"
   [ -f "$BC" ] && mv "$BC" "$BC_HIDDEN"
   [ -f "$BC_INLINE" ] && mv "$BC_INLINE" "$BC_INLINE_HIDDEN"
-  for name in $fixtures; do
-    check_one native "$name"
-  done
+  check_corpus native
   restore_bc
   native_ran=1
 else
