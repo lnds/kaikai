@@ -217,10 +217,21 @@ per-phase numbers describe the layout of their time.
 > Fixed: `tools/tier1-light-plan.sh` splits this pool too, from
 > `tools/native-wrapper-costs.txt`, which starts `test-packages` first on
 > slice 1; the fixed gates are slice 2's `base`. The planner puts both slices
-> at ~450 s of steps. The first table was measured on a 16-core Mac and
-> scaled so that the old slice 2 gives its measured CI time; `test-packages`'
-> 450 s is an estimate of its wall time beside a full slice. The wrapper now prints
-> `tier1-light-cost` lines, so a refresh replaces those rows with CI times:
+> at ~470 s of steps, a projection. Slice 2's rows and `test-packages`' CPU
+> come from one CI run of the first split; the other rows were measured on a
+> 16-core Mac and scaled by the CI/Mac ratio of those (0.61 for `test-dir-*`,
+> 1.36 for the rest). `test-packages`' 470 s is an estimate of its wall time
+> beside a full slice.
+>
+> The M:N gates also left the native core object in the cache for the targets
+> after them. Without them slice 1 started cold, every job emitted the whole
+> core at once, and two targets overran their 60 s budget. `native-core-warm`
+> now builds both variants of the object, for programs that open a nursery and
+> for the rest, before the fan-out; on the Mac a build takes 4.3 s of CPU cold
+> and 0.65 s warm.
+>
+> The wrapper prints `tier1-light-cost` lines, so a refresh replaces those rows
+> with CI times:
 >
 > ```sh
 > gh run view <run-id> --log > run.log

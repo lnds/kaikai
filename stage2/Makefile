@@ -11414,6 +11414,23 @@ NATIVE_WRAPPER_PLAN = PLAN_COSTS=../tools/native-wrapper-costs.txt sh $(TIER1_LI
 print-native-wrapper-targets:
 	@echo $(TEST_NATIVE_WRAPPER_TARGETS)
 
+# The native core object has one variant for programs that open a nursery and one
+# for the rest. A target that starts before its variant is cached emits the whole
+# core itself: on a cold cache the fan-out does so in every job at once and
+# overruns its time budgets. A build takes any object already recorded for its
+# own arguments, so the two variants are built by different commands. The sources
+# are no fixture's, so no target finds its own program already built.
+.PHONY: native-core-warm print-native-wrapper-targets print-native-wrapper-slice
+native-core-warm: $(TARGET) bin-kai build
+	@if [ "$(KAI_CORE_CACHE)" = 0 ]; then echo "native-core-warm off (KAI_CORE_CACHE=0)"; exit 0; fi; \
+	w=build/native_core_warm; \
+	printf 'fn main() {\n  print("warm")\n}\n' > $${w}_plain.kai; \
+	printf 'import spawn\n\ntest "warm" {\n  assert nursery { n -> n.await(n.spawn(() => 1)) } == 1\n}\n' > $${w}_nursery.kai; \
+	../bin/kai build --backend=native $${w}_plain.kai -o $$w > $$w.log 2>&1 \
+	  && ../bin/kai test --backend=native $${w}_nursery.kai >> $$w.log 2>&1 \
+	  || { echo "native-core-warm FAIL"; cat $$w.log; exit 1; }; \
+	echo "native-core-warm OK"
+
 print-native-wrapper-slice:
 	@$(NATIVE_WRAPPER_PLAN) $(NATIVE_WRAPPER_SHARD) $(NATIVE_WRAPPER_SHARDS) $(TEST_NATIVE_WRAPPER_TARGETS) | tr ' ' '\n'
 
@@ -11422,6 +11439,7 @@ test-native-wrapper: $(TARGET) bin-kai build core-cache-warm
 	  || { echo "test-native-wrapper FAIL: $(TARGET) has no native backend (build with KAI_LLVM=1)"; exit 1; }
 	@slice=$$($(NATIVE_WRAPPER_PLAN) $(NATIVE_WRAPPER_SHARD) $(NATIVE_WRAPPER_SHARDS) $(TEST_NATIVE_WRAPPER_TARGETS)) || exit 1; \
 	[ -n "$$slice" ] || { echo "test-native-wrapper FAIL: slice $(NATIVE_WRAPPER_SHARD)/$(NATIVE_WRAPPER_SHARDS) is empty"; exit 1; }; \
+	$(MAKE) native-core-warm || exit 1; \
 	echo "test-native-wrapper $(NATIVE_WRAPPER_SHARD)/$(NATIVE_WRAPPER_SHARDS): $$(echo $$slice | wc -w | tr -d ' ') targets"; \
 	start=$$(date +%s); rc=0; \
 	$(MAKE) -j$(TEST_JOBS) $$(printf ' tier1-light-timed-%s' $$slice) || rc=$$?; \
