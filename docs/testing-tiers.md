@@ -109,7 +109,7 @@ run of its own. It is the right form when the check needs one:
   name reach, derives, units, refinements. A shared binary imports more
   modules than the program did and would check something else.
 - **The host**: files, sockets, processes, the environment, stdin,
-  randomness.
+  the secure random source.
 - **The target**: integer width, libm, runtime primitives. The wasm and
   WASI parity gates walk `examples/`, not `tests/`.
 - **More than one thread**: the M:N gate walks `examples/` too, so a
@@ -597,8 +597,8 @@ runs, not by pushes.
 ## Tier 2 — `make daily` (end of day / cron)
 
 Runs once a day on `main` HEAD, not on each PR. Its shards run with
-`TIER1_LIGHT_OPT=-O2`, so every light fixture's emitted C still goes
-through the optimiser once a day.
+`TIER1_LIGHT_OPT=-O2`, so the emitted C of every light fixture and of the
+`tests/stdlib` blocks still goes through the optimiser once a day.
 
 ```
 make tier1
