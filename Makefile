@@ -552,19 +552,17 @@ test-arena:
 test-heap-limit: kaic2
 	@$(MAKE) -C stage2 test-heap-limit
 
-# Issue #1012 — the whole compiler links under --emit=c-modular (shared RC
-# free-list pools). Builds stage2/main.kai through kai's KAI_MODULAR
-# path and smokes --version; a regression of the shared-pool guard trips it
-# at link time (multi-GB .bss). Costly (a full modular self-compile), so it
-# rides tier1-shard-1 with the other self-compiles, not the light pool.
+# The whole compiler links modularly (shared RC free-list pools), answers
+# --version and compiles a program byte-identically; a regression of the
+# shared-pool guard trips it at link time (multi-GB .bss). Costly (a full
+# modular self-compile), so it rides tier1-shard-4, not the light pool.
 test-modular-selfhost: kaic2
 	@$(MAKE) -C stage2 test-modular-selfhost
 
-# Issue #1131 — sep-comp regression gate for the relaxed read-path borrow.
-# The modular-built compiler compiles a `#[derive(Show)]`-over-unit fixture
-# (the inspect-then-escape shape) byte-identically to single-TU; the reverted
-# inference UAF'd here. A full modular self-compile like test-modular-selfhost,
-# so it rides tier1-shard-1 with the other self-compiles, not the light pool.
+# Sep-comp gate for the relaxed read-path borrow: the C-modular compiler
+# compiles a `#[derive(Show)]`-over-unit fixture (the inspect-then-escape
+# shape) byte-identically to single-TU. It runs the binary
+# test-modular-selfhost builds, so it rides the same shard.
 test-perceus-1131-modular-escape: kaic2
 	@$(MAKE) -C stage2 test-perceus-1131-modular-escape
 
@@ -644,11 +642,11 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 #  shard 2 — the C axes of the namespace-collision corpus.
 #  shard 3 — partition + BinSerialize linearity, core text, HTTP redirects,
 #            fmt meaning-preservation corpus part 1/3.
-#  shard 4 — the whole-compiler modular self-host, and the first half of
-#            the Perceus RC leak ledger.
+#  shard 4 — the whole-compiler modular self-host with the modular-escape
+#            gate, and the first half of the Perceus RC leak ledger.
 #  shard 5 — fmt fixtures + fmt self-hosting, packages, editions, kai info,
 #            and the second half of the Perceus RC leak ledger.
-#  shard 6 — the modular-escape gate, fmt meaning-preservation part 2/3.
+#  shard 6 — fmt meaning-preservation part 2/3.
 #  shard 7 — the CLI/tooling tail and the two C-modular axes of the namespace-collision corpus.
 #  shard 8 — fmt meaning-preservation part 3/3.
 #  shard 9  — the kai CLI scripts (`test-kai-cli`).
@@ -659,12 +657,12 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 # the first half, shard 5 the second. The demos baseline is a tier0 gate, so
 # no shard repeats it; `tier1-unsharded` carries it for the daily run.
 #
-# The two modular self-hosts (shards 4 and 6) only detect regressions in the
-# sources they compile, so CI passes TIER1_SELFHOSTS=0 on PRs that touch no
-# compiler source. The light slices on those shards run either way. The
-# plan reads the flag (shards 4 and 6 carry less fixed work without their
-# self-hosts), so CI passes the same value to every shard: shards that saw
-# different values would compute different slices.
+# The modular self-host (shard 4) and the cache identity gate (shard 10) only
+# detect regressions in the sources they compile, so CI passes
+# TIER1_SELFHOSTS=0 on PRs that touch no compiler source. The light slices on
+# those shards run either way. The plan reads the flag (shards 4 and 10 carry
+# less fixed work without their self-compiles), so CI passes the same value to
+# every shard: shards that saw different values would compute different slices.
 #
 # Coverage invariant (do not break): the set
 #   { test-costly-parallel, test-heap-limit, test-user-cache,
@@ -740,20 +738,19 @@ tier1-shard-3: kaic2
 	$(call tier1-shard-wall,3)
 	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + core text contracts + fmt meaning-preservation (corpus part 1/3)"
 
-# The two modular self-hosts sit in separate shards: each rebuilds the whole
-# compiler, and a PR touching stage2/compiler/** misses the warm cache by
-# construction, so the pair does not fit one job's budget.
+# Both checks of the modular compiler are goals of one make: it is built once
+# per invocation.
 tier1-shard-4: kaic2
 	$(tier1-shard-start)
 ifneq ($(TIER1_SELFHOSTS),0)
-	$(MAKE) -C stage2 test-modular-selfhost
+	$(MAKE) -C stage2 test-modular-selfhost test-perceus-1131-modular-escape
 endif
 	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,4)
 	$(MAKE) test-field-types FIELD_TYPES_SHARD=1/8
 	$(MAKE) test-field-types FIELD_TYPES_SHARD=4/8
 	$(call tier1-shard-wall,4)
-	@echo "tier1-shard-4 OK — whole-compiler c-modular link (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + Perceus RC leak ledger (first half) + light slice 4/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-4 OK — whole-compiler c-modular link + modular-escape gate (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + Perceus RC leak ledger (first half) + light slice 4/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-5: kaic2
 	$(tier1-shard-start)
@@ -766,13 +763,10 @@ tier1-shard-5: kaic2
 
 tier1-shard-6: kaic2
 	$(tier1-shard-start)
-ifneq ($(TIER1_SELFHOSTS),0)
-	$(MAKE) -C stage2 test-perceus-1131-modular-escape
-endif
 	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=2/3
 	$(call tier1-light-slice,6)
 	$(call tier1-shard-wall,6)
-	@echo "tier1-shard-6 OK — modular-escape gate (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + fmt meaning-preservation (corpus part 2/3) + light slice 6/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-6 OK — fmt meaning-preservation (corpus part 2/3) + light slice 6/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-7: kaic2
 	$(tier1-shard-start)
@@ -1082,12 +1076,10 @@ test-fmt-help-scope: kaic2
 #
 # Shard placement has two constraints, and both bite. It cannot ride
 # shard-1 (its sibling fmt gates): that shard already runs ~30 min, the
-# job's ceiling, and this gate pushes it over. It cannot ride shard-4 or
-# shard-6 either: those are gated on `compiler-touch`, so on a PR that
-# changes no compiler source they skip — and a formatter gate that goes
-# quiet exactly when the formatter was not touched still has to run,
-# because the corpus it checks can regress from a stdlib or fixture
-# change. shard-3 is unconditional and has headroom.
+# job's ceiling, and this gate pushes it over. It cannot sit under a shard's
+# `TIER1_SELFHOSTS` guard either: on a PR that changes no compiler source
+# that work is skipped, and the corpus this gate checks can regress from a
+# stdlib or fixture change. Shards 3, 6 and 8 run a third each, unguarded.
 test-fmt-property: kaic2
 	@./tests/fmt_property.sh
 
