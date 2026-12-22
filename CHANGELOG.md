@@ -84,6 +84,12 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.1 (2026-12-21)
+
+### Fixed
+
+- **runtime**: intern every nullary constructor by its tag
+
 ## v0.210.0 (2026-12-20)
 
 ### Added
