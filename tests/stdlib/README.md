@@ -1,12 +1,30 @@
-# Core text contracts
+# Stdlib tests
+
+`test` blocks over the public surface of the stdlib, one file or more per
+module. The directory is a package: `kai test` builds its `*_test.kai`
+files as one binary and runs each file's blocks, so a new file needs no
+registration.
+
+```sh
+make test-stdlib-values                                    # C backend
+make test-stdlib-values KAI_TEST_DRIVER="$(command -v kai)" KAI_TEST_BACKEND=native
+KAI_STDLIB="$PWD/stdlib" kai test tests/stdlib/list_test.kai   # one file
+```
+
+CI runs the target on C in tier 1 shard 3 and on native in tier1-native
+shard 2. `docs/testing-tiers.md` §*Stdlib tests* says when a golden
+program under `examples/stdlib/` is the right form instead.
+
+## Core text contracts
 
 `char_test.kai`, `char_unicode_test.kai`, and `string_test.kai` call the
 public core modules through qualified names. They exercise all 50 public
 functions across the three modules; this is API coverage, not a measured
 line or branch coverage percentage. `string_boundaries_test.kai` adds
-boundary grids and runtime sentinel checks. The target also explicitly
-runs the inline string tests, including the private codepoint advance
-contract, through a temporary entry with a different module name.
+boundary grids and runtime sentinel checks. `make test-core-text` runs
+the inline blocks of every core module (`tools/test-core-modules.sh`),
+the private codepoint advance contract included, and the properties
+below.
 
 `core_text_properties_test.kai` contains 12 generated `check` properties:
 ASCII classification and case normalization, Unicode normalization and
@@ -38,9 +56,8 @@ make test-core-text KAI_TEST_DRIVER="$(command -v kai)" KAI_TEST_BACKEND=c
 ```
 
 CI runs `make test-core-text` with the repository driver in tier 1,
-shard 3. The target also runs the regexp, JSON, UTF-8, TOML and
-legacy-crypto suites and `tools/test-core-modules.sh`. Mutation remains
-an opt-in diagnostic, using `kai mutate`. The target runs the properties
+shard 3. Mutation remains an opt-in diagnostic, using `kai mutate`. The
+target runs the properties
 with `kai check --backend=c`, independently of the backend selected for
 `test`. Each property runs 100 generated cases with the runtime's
 reproducible seed. Run just the properties with:

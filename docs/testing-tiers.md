@@ -87,6 +87,38 @@ light slices — the self-compiles, the RC ledger, the namespace axes, the
 sanitizer shards — keep the flags their recipes set. Running
 `make -C stage2 <target>` by hand still uses `-O2`.
 
+## Stdlib tests — a `test` block by default
+
+A stdlib function is tested by a `test` block in
+`tests/stdlib/<module>_test.kai` that asserts on the value it returns.
+`make test-stdlib-values` runs them all. `tests/stdlib` is a package, so
+its files build as one binary and a new `*_test.kai` runs with nothing to
+register. The target runs on the C backend in `tier1-shard-3` and on the
+native one in `native-shard-2`, which is why a check on values needs no
+golden program to cover both backends.
+
+A golden program under `examples/stdlib/` costs a compile, a link and a
+run of its own. It is the right form when the check needs one:
+
+- **The printed form** is what is under test: `show`, interpolation, real
+  formatting, the order of effects, or a grid of results too large to
+  state as asserts.
+- **A diagnostic, a trap, the emitted C or a reference count**, which a
+  block cannot observe.
+- **The compiler** is what is under test through the stdlib: dispatch,
+  name reach, derives, units, refinements. A shared binary imports more
+  modules than the program did and would check something else.
+- **The host**: files, sockets, processes, the environment, stdin,
+  randomness.
+- **The target**: integer width, libm, runtime primitives. The wasm and
+  WASI parity gates walk `examples/`, not `tests/`.
+- **More than one thread**: the M:N gate walks `examples/` too, so a
+  program with fibers stays there.
+- **Scale**: a time, stack or memory bound that needs its own process.
+
+Moving a golden program to a block takes it out of the parity, M:N, wasm
+and WASI walks. Every value the golden pinned must appear in an assert.
+
 ## Negative-space discipline (issue #511)
 
 Positive tests assert "this valid program compiles and runs". They do
