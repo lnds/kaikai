@@ -5718,13 +5718,18 @@ test-selfhost-warnings: $(TARGET) build
 	@rm -f build/kaic2w.c build/kaic2w.err
 	@echo "selfhost warnings: none"
 
-selfhost: $(TARGET) build
-	@set -e; \
-	$(KAIC2) $(SRC) > build/kaic2b.c 2> build/kaic2b.err || { cat build/kaic2b.err >&2; exit 1; }; \
-	cat build/kaic2b.err >&2; \
-	if grep -q '^warning:' build/kaic2b.err; then \
+# The first half of `selfhost`: build/kaic2b.c, emitted without a warning. A
+# caller that stops here proves the fixed point itself.
+.PHONY: selfhost-emit
+selfhost-emit: $(TARGET) build
+	@$(KAIC2) $(SRC) > build/kaic2b.c 2> build/kaic2b.err || { cat build/kaic2b.err >&2; exit 1; }
+	@cat build/kaic2b.err >&2
+	@if grep -q '^warning:' build/kaic2b.err; then \
 	  echo "selfhost warnings: the compiler's own sources must compile without a warning"; exit 1; \
-	fi; \
+	fi
+
+selfhost: selfhost-emit
+	@set -e; \
 	$(CC) $(SELFHOST_CFLAGS) $(CPPFLAGS_CORE) $(COMPILER_DEFS) $(KAI_MAIN_STACK) -I ../stage0 build/kaic2b.c -o build/kaic2b $(LDLIBS_M) ; \
 	./build/kaic2b $(EDITION_FLAG) $(SRC) > build/kaic2c.c; \
 	diff -q build/kaic2b.c build/kaic2c.c > /dev/null \
