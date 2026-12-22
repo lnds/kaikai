@@ -620,7 +620,7 @@ bench-mn-throughput: kaic2
 # Tier 1: pre-PR gate. ~2-4 min. Run before opening / merging a PR.
 # PR description should include the trailing line of this output (or
 # a CI link) — without it, the merge does not happen.
-tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-core-text test-http-redirects test-net-url test-fs-time test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
+tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
 	@echo "tier1 OK — full make test + demos baseline + fmt fixtures + fmt self-hosting ratchet (issue #786) + bench smoke + check smoke + library-mode probes + diagnostics-collected fixtures + negative-space fixtures + stdlib modules compile clean + independence oracle (#962 soundness gate) + package-mode harness (issue #569) + whole-compiler c-modular link (issue #1012) + private-type shadow audit + private-record shadow audit + canonical-only alias audit + M:N determinism (N=1==N=4) + kai info smoke + kai doc smoke + Perceus RC leak ledger (240 fixtures pinned)"
 
 # CI sharding (docs/ci-time-analysis.md §7). The tier1 work is split across
@@ -679,7 +679,7 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 #     test-release-platforms, test-kaic-boot, test-cli-flags, test-kai-cli,
 #     test-kai-cli-rebuilds,
 #     test-partition-linearity, test-binserialize-linearity,
-#     test-core-text, test-http-redirects, test-net-url, test-fs-time }
+#     test-stdlib-values, test-core-text, test-http-redirects }
 # plus both halves of rc-leak-gate and tier0's demos-no-regression cover the
 # prerequisites of `tier1` (the
 # light slices union to TEST_LIGHT_TARGETS, asserted by
@@ -733,10 +733,10 @@ tier1-shard-2: kaic2
 tier1-shard-3: kaic2
 	$(tier1-shard-start)
 	$(call tier1-light-slice,3)
-	$(MAKE) test-partition-linearity test-binserialize-linearity test-core-text test-http-redirects test-net-url test-fs-time
+	$(MAKE) test-partition-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
 	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=1/3
 	$(call tier1-shard-wall,3)
-	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + core text contracts + fmt meaning-preservation (corpus part 1/3)"
+	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + stdlib test blocks + core text contracts + fmt meaning-preservation (corpus part 1/3)"
 
 # Both checks of the modular compiler are goals of one make: it is built once
 # per invocation.
@@ -1407,33 +1407,19 @@ test-negative: kaic2
 test-stdlib-modules: kaic2
 	@./tools/test-stdlib-modules.sh
 
-.PHONY: test-core-text test-http-redirects test-net-url test-fs-time
+.PHONY: test-stdlib-values test-core-text test-http-redirects
 KAI_TEST_DRIVER ?= $(CURDIR)/bin/kai
 KAI_TEST_BACKEND ?= c
 
 test-http-redirects: bin/kai
 	KAI_TEST_DRIVER="$(KAI_TEST_DRIVER)" KAI_TEST_BACKEND="$(KAI_TEST_BACKEND)" python3 tests/http_redirects.py
 	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) stdlib/net/http.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/http_wire_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/http_loopback_test.kai
 
-test-net-url: bin/kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/url_test.kai
-
-test-fs-time: bin/kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/fs_time_test.kai
+# The `test` blocks of every tests/stdlib/*_test.kai, built as one binary.
+test-stdlib-values: bin/kai
+	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib
 
 test-core-text: bin/kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/char_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/char_unicode_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/string_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/string_boundaries_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/regexp_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/json_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/json_report_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/utf8_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/toml_test.kai
-	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib/crypto_legacy_test.kai
 	KAI_TEST_DRIVER="$(KAI_TEST_DRIVER)" KAI_TEST_BACKEND="$(KAI_TEST_BACKEND)" tools/test-core-modules.sh
 	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" check --backend=c tests/stdlib/core_text_properties_test.kai
 
