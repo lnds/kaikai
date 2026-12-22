@@ -485,7 +485,7 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
   # genuinely-fixed one. Only suggest tightening the baseline for fixtures
   # that pass CONSISTENTLY — re-verify each candidate and keep it only if
   # it does NOT diverge on ANY of the N consecutive rechecks. A real fix
-  # survives; a flaky gap (e.g. hex_basic at ~50%) is dropped from the
+  # survives; a flaky gap is dropped from the
   # suggestion so a lane is not nudged to remove a gap that will reappear.
   stable_closed=""
   for g in $closed_gaps; do
