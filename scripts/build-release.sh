@@ -119,20 +119,18 @@ make -C stage1 kaic1 >&2
 echo "==> booting kaic2 from the bootstrap seed (KAI_LLVM=1, static libLLVM)"
 KAIC_BOOT_MODULAR=hop-a make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
 
-# Verify byte-identical selfhost before packaging — mandatory per CLAUDE.md.
-# selfhost goes through the C path (the bootstrap oracle), so it is
-# unaffected by the native link. Its second generation runs once and is
-# compiled unoptimised here; the gate every merge passes compiles it as
-# kaic2 ships.
-echo "==> verifying selfhost byte-identical"
+# Stage 1 self-hosts here. Stage 2 emits its own source, without a warning;
+# that C is the seed, and the step below proves it is a fixed point.
+echo "==> verifying the stage 1 selfhost and emitting stage 2 from itself"
 make -C stage1 selfhost >&2
-make -C stage2 selfhost SELFHOST_ONCE=1 >&2
+make -C stage2 selfhost-emit >&2
 
 # The next release's seed: the C this kaic2 emits for its own source and the
 # runtime it includes (runtime.h, runtime/ and runtime_llvm.c). Linked from
-# those files alone, as a rescue would, it must reproduce itself.
+# those files alone, as a rescue would, it must reproduce itself: this is the
+# release's stage 2 self-host check.
 SEED="$DIST/bootstrap-seed-v$VERSION"
-echo "==> emitting and verifying bootstrap-seed-v$VERSION"
+echo "==> verifying the stage 2 selfhost through bootstrap-seed-v$VERSION"
 rm -rf "$SEED"
 mkdir -p "$SEED/bootstrap"
 cp stage2/build/kaic2b.c "$SEED/bootstrap/stage2.c"
