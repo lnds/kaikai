@@ -339,6 +339,127 @@ time.
 > fixtures as serial, so the planner underfills shard 1 until the table is
 > refreshed from a green run of this layout.
 
+> **Addendum (2026-12-22).** What the shipped `kaic2` would cost and gain if
+> the release built it from one translation unit per module (435 units) instead
+> of one, with and without ThinLTO. The release has not changed. The source is
+> that of v0.210.1. Every binary measured compiled the compiler to the same C
+> and passed `tools/native-probe.sh`.
+>
+> *On GitHub runners.* These are the only numbers that tell the release's time.
+> The first row is the last five releases, v0.207.0 to v0.210.1, from `building
+> stage2` to the runtime bitcode, so it includes the link and the native probe.
+> The second is the compile and link that `kaic-link` reports in the nine
+> `tier1-native` runs of 20-21 December that compiled every unit.
+>
+> | Form | linux-x86_64 | linux-aarch64 | darwin-arm64 |
+> |---|---|---|---|
+> | one unit, `cc -O2`, median (range) | 560 s (482-724) | 626 s (460-646) | 640 s (588-792) |
+> | per module, `cc -O2`, median (range) | 333 s (267-435), 4 jobs | not measured | not measured |
+> | per module, ThinLTO | not measured | not measured | not measured |
+>
+> Releases compile with GCC 13.3.0 on Linux and the `macos-15` image's Apple
+> clang (17.0.0 in its readme). The two x86_64 cells are not the same build:
+> releases use the `ubuntu-24.04` image and a static libLLVM; those runs use
+> `cc` on `ubuntu-26.04` (its readme lists GCC up to 15.2.0) and a dynamic one.
+>
+> *Build, on one Mac.* M3 Max, 16 cores, 64 GB, macOS 27.3, busy with other work
+> (load 15-22). darwin-arm64 is Apple clang 21.0.0 with 3 jobs, the runner's
+> count. linux-aarch64 is an `ubuntu:24.04` container on that Mac with 4 CPUs
+> and 14 GB: GCC 13.3.0, the release's compiler, and clang 22.1.8 with lld,
+> because GCC has no ThinLTO. All link the release's static libLLVM, from an
+> empty object cache. Wall times moved with the load; CPU is user + sys. Peak is
+> the largest single process. Each Mac form was built twice, each Linux form
+> once, so the Linux wall times rank nothing by themselves.
+>
+> | Platform, compiler | Form | Wall | CPU | Peak memory |
+> |---|---|---|---|---|
+> | darwin-arm64, clang | one unit | 714 s, 677 s | 467 s, 465 s | 15.0-17.2 GiB |
+> | | per module | 277 s, 288 s | 690 s, 658 s | 1.1 GiB |
+> | | per module, ThinLTO | 378 s, 455 s | 971 s, 967 s | 2.4 GiB |
+> | linux-aarch64, GCC (container) | one unit | 1058 s | 1058 s | 8.5 GiB |
+> | | per module | 488 s | 1228 s | 1.0 GiB |
+> | linux-aarch64, clang (container) | one unit | 1184 s, swapping | 1184 s | 14.0 GiB, the container's limit |
+> | | per module | 639 s | 1510 s | 0.9 GiB |
+> | | per module, ThinLTO | 440 s | 1700 s | 2.3 GiB |
+>
+> On the Mac the one-unit step also writes a debug bundle nobody ships
+> (`dsymutil`, 10 s).
+>
+> *The binaries, same machines.* Instructions are in thousands of millions.
+> On darwin they are retired instructions, the mean of 3 self-compiles and the
+> median of 25 empty programs; in the container, which has no counters, they are
+> user instructions counted by cachegrind, one run each. Compare within a
+> platform only. "kai CLI" is `tools/kai/main.kai`.
+>
+> | Platform, compiler | Form | Self-compile | kai CLI | Empty program | Self-compile memory | Size | Stripped |
+> |---|---|---|---|---|---|---|---|
+> | darwin-arm64, clang | one unit | 334.3 | - | 1.139 | 1688 MiB | 83.9 MB | 64.3 MB |
+> | | per module | 341.3 (+2.1 %) | - | 1.194 (+4.8 %) | 1780 MiB | 92.0 MB | 70.8 MB |
+> | | per module, ThinLTO | 332.3 (-0.6 %) | - | 1.133 (-0.5 %) | 1786 MiB | 85.9 MB | 70.7 MB |
+> | linux-aarch64, GCC | one unit | 434.3 | 28.88 | 1.187 | 1627 MiB | 220.0 MB | 51.8 MB |
+> | | per module | 404.0 (-7.0 %) | 26.70 (-7.5 %) | 1.150 (-3.2 %) | 1642 MiB | 338.3 MB | 67.1 MB |
+> | linux-aarch64, clang | one unit | 298.3 (-31.3 %) | 19.89 (-31.1 %) | 0.836 (-29.6 %) | 1641 MiB | 258.9 MB | 71.4 MB |
+> | | per module | 307.3 (-29.2 %) | 20.44 (-29.2 %) | 0.880 (-25.9 %) | 1654 MiB | 281.4 MB | 80.4 MB |
+> | | per module, ThinLTO | 292.8 (-32.6 %) | 19.48 (-32.5 %) | 0.817 (-31.2 %) | 1656 MiB | 278.6 MB | 78.2 MB |
+>
+> Percentages are against the form each platform ships. In CPU time the best of
+> three darwin self-compiles is 43.2 s for one unit, 44.6 s per module and
+> 42.3 s with ThinLTO. The container's self-compile times cannot rank the forms
+> (one binary took 51 to 114 s), so there the kai CLI was timed instead, best of
+> 12 interleaved runs: GCC 3.40 s as one unit and 3.30 s per module; clang
+> 2.59 s, 2.56 s and 2.46 s with ThinLTO. An empty program takes 0.16-0.17 s on
+> the Mac in every form, and its instruction ranges overlap.
+>
+> The size growth is partly debug information, which the release does not strip.
+> Compressed with gzip, the GCC binary goes from 75.1 MB to 119.2 MB per module
+> and the darwin one from 26.7 MB to 29.7 MB (27.6 MB with ThinLTO). The rebuilt
+> GCC one-unit binary is within 96 bytes of the one v0.210.1 ships for
+> linux-aarch64 (219,952,248 bytes). The shipped linux-x86_64 one is
+> 219,290,832 bytes, 52.5 MB stripped; its other forms were not built.
+>
+> **The fixed-point check decides how much time is left to save.** #3663
+> compares `stage2.c` with `kaic2b.c`. That is a proof because `kaic2` was linked
+> from `stage2.c`. A per-module `stage2.c` is a stream of files, so the two never
+> match, and the release would need both of:
+>
+> - **`kaic2 --emit=c-modular` over its own source, compared with `stage2.c`.**
+>   One more self-compile by the finished compiler. The comparison holds today:
+>   the unoptimised `kaic2-a`, the released `kaic2` and a `kaic2` linked per
+>   module emit the same 47,202,239 bytes, and the stream's marker depends only
+>   on the program's text.
+> - **The new seed run once over the compiler's source, as the release does
+>   today.** The seed stays one unit, because a rescue has only `cc`. The stream
+>   comparison says nothing about a binary linked from the seed's C, so the run
+>   that #3663 removes would come back. An unoptimised compiler took a median of
+>   174 s for that work on linux-x86_64, 64 s on linux-aarch64 and 197 s on
+>   darwin-arm64 in the same five releases (its `stage2.c` hop).
+>
+> On linux-x86_64 the medians put the per-module link 227 s ahead, and the seed
+> run alone takes back 174 s of it.
+>
+> **Recommendation: keep one unit.**
+>
+> - **Linux, per module with GCC: no.** The compiler is not slower, but the
+>   download grows by more than half and, with the check above, the release gets
+>   little faster.
+> - **darwin, per module without LTO: no.** A self-compile costs 2.1 % more
+>   instructions in every round, over the 1 % that `cost-ab` allows a PR.
+> - **darwin, per module with ThinLTO: the one worth a trial.** The binary does no
+>   more work than today's, is 2 % larger, and no process needs 15 GiB to compile
+>   it. First time it on a release runner, in a job that publishes nothing: it
+>   has to beat 640 s by more than the 197 s the seed run costs there.
+> - **Linux with clang is a change of compiler, not of form.** The kai CLI takes
+>   24 % less CPU with clang's one unit already, and ThinLTO adds little to that.
+>   It deserves its own decision, with times on both Linux runners and a check of
+>   the glibc and libstdc++ versions the binary binds.
+>
+> To repeat it, from `stage2/` with a `kaic2` and the static libLLVM of `make
+> llvm-prebuilt`: emit `main.kai` with and without `--emit=c-modular`, and pass
+> each file to `tools/kaic-link.sh` with the flags `make -n KAI_LLVM=1 kaic2`
+> prints and an empty `KAIC_OBJ_CACHE`. ThinLTO adds `-flto=thin` to the flags
+> and, on Linux, `CC=clang-22` and `-fuse-ld=lld` in `LDLIBS`. The binaries were
+> then run as `tools/cost-ab.sh` runs them.
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no
