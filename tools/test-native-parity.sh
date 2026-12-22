@@ -58,25 +58,10 @@ RUNTIME_LLVM_C="$ROOT/stage0/runtime_llvm.c"
 RUNTIME_LLVM_BC="$ROOT/stage0/runtime_llvm.bc"
 [ -f "$RUNTIME_LLVM_BC" ] || RUNTIME_LLVM_BC=""
 
-# The native backend needs a kaic2 linked against libLLVM. The default
-# `make kaic2` does NOT link it, so (re)build with KAI_LLVM=1 here. The
-# bootstrap chain (kaic0/kaic1) is rebuilt by the stage2 Makefile as a
-# prerequisite, so the native prims registered in stage1 reach kaic1.
-#
-# CRITICAL: `make` keys off prerequisite timestamps, NOT compiler flags.
-# A kaic2 already built WITHOUT KAI_LLVM (e.g. by a prior `make selfhost`)
-# is "up to date" w.r.t. build/stage2.c, so `make KAI_LLVM=1 kaic2` would
-# NOT relink it against libLLVM — the binary would keep the `#else` stub
-# that aborts `--emit=native` ("not built into this compiler"). Force the
-# relink by removing the binary first. This only redoes the final link
-# (seconds); the kaic0/kaic1 chain and build/stage2.c are untouched.
-echo "test-native-parity: building kaic2 with KAI_LLVM=1 …"
-rm -f "$KAIC2"
-LLVM_CONFIG="$LLVM_CONFIG" make -C "$ROOT/stage2" KAI_LLVM=1 kaic2 >/dev/null 2>&1 \
-  || { echo "test-native-parity FAIL — kaic2 (KAI_LLVM=1) build failed"; exit 1; }
-
-if [ ! -x "$KAIC2" ]; then
-  echo "test-native-parity FAIL — kaic2 not found at $KAIC2"
+# The compiler under test is the one already built: relinking it here would
+# recompile the whole compiler. A kaic2 without the native backend fails now.
+if [ ! -x "$KAIC2" ] || ! "$ROOT/tools/native-probe.sh" "$KAIC2"; then
+  echo "test-native-parity FAIL — no native-capable kaic2 at $KAIC2; build it with KAI_LLVM=1"
   exit 1
 fi
 if [ ! -f "$RUNTIME_LLVM_C" ]; then

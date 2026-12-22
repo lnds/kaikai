@@ -3011,29 +3011,9 @@ test-perceus-asan: $(TARGET) build
 	    || { echo "perceus-asan DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/pa-$$name-asan.out; exit 1; }; \
 	done
 
-# Native sibling, both runtime bitcodes hidden as in test-monitor-ref-asan-native.
+# Native sibling.
 test-perceus-asan-native: $(TARGET) bin-kai build
-	@mv ../stage0/runtime_llvm.bc ../stage0/runtime_llvm.bc.hidpa 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc ../stage0/runtime_inline.bc.hidpa 2>/dev/null || true; \
-	st=0; \
-	for name in $(PERCEUS_ASAN_FIXTURES); do \
-	  CFLAGS="-std=c99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -DKAI_NO_CELL_POOL -Wno-unused-function -Wno-unused-variable" \
-	    KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/pa-$$name-asan-n 2> build/pa-$$name-asan-n.err \
-	    || { echo "perceus-asan-native FAIL $$name (native ASAN build errored)"; cat build/pa-$$name-asan-n.err; st=1; break; }; \
-	  ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" KAI_THREADS=1 \
-	    ./build/pa-$$name-asan-n > build/pa-$$name-asan-n.out 2> build/pa-$$name-asan-n.asan; \
-	  rc=$$?; \
-	  if grep -qE 'AddressSanitizer' build/pa-$$name-asan-n.asan; then \
-	    echo "perceus-asan-native FAIL $$name — sanitizer diagnostic:"; cat build/pa-$$name-asan-n.asan; st=1; break; \
-	  fi; \
-	  [ "$$rc" -eq 0 ] || { echo "perceus-asan-native FAIL $$name (exit $$rc)"; tail -20 build/pa-$$name-asan-n.asan; st=1; break; }; \
-	  diff -q ../examples/perceus/$$name.out.expected build/pa-$$name-asan-n.out > /dev/null \
-	    && echo "perceus-asan-native OK $$name" \
-	    || { echo "perceus-asan-native DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/pa-$$name-asan-n.out; st=1; break; }; \
-	done; \
-	mv ../stage0/runtime_llvm.bc.hidpa ../stage0/runtime_llvm.bc 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc.hidpa ../stage0/runtime_inline.bc 2>/dev/null || true; \
-	exit $$st
+	@RUN_THREADS=1 ../tools/asan-native-fixtures.sh perceus-asan-native examples/perceus $(PERCEUS_ASAN_FIXTURES)
 
 # A declared core builtin takes its args owned and returns its result owned,
 # as a builtin_table row does; the fixture runs against both under ASAN.
@@ -3044,32 +3024,9 @@ test-kai-builtins-asan: $(TARGET) build
 test-kai-builtins-asan-native: $(TARGET) bin-kai build
 	@bash ../tools/kai-builtins-asan.sh native
 
-# Native sibling. Both runtime bitcodes are hidden while it runs: they are
-# uninstrumented, and the inline one would splice its hot paths past ASAN.
+# Native sibling.
 test-monitor-ref-asan-native: $(TARGET) bin-kai build
-	@mv ../stage0/runtime_llvm.bc ../stage0/runtime_llvm.bc.hidmr 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc ../stage0/runtime_inline.bc.hidmr 2>/dev/null || true; \
-	st=0; \
-	for name in $(MONITOR_REF_ASAN_FIXTURES); do \
-	  CFLAGS="-std=c99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -DKAI_NO_CELL_POOL -Wno-unused-function -Wno-unused-variable" \
-	    KAI_BACKEND=native ../bin/kai build ../examples/effects/$$name.kai -o build/mr-$$name-asan-n 2> build/mr-$$name-asan-n.err \
-	    || { echo "monitor-ref-asan-native FAIL $$name (native ASAN build errored)"; cat build/mr-$$name-asan-n.err; st=1; break; }; \
-	  ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" KAI_THREADS=1 \
-	    ./build/mr-$$name-asan-n > build/mr-$$name-asan-n.out 2> build/mr-$$name-asan-n.asan; \
-	  rc=$$?; \
-	  if grep -qE 'AddressSanitizer|heap-use-after-free|runtime error:' build/mr-$$name-asan-n.asan; then \
-	    echo "monitor-ref-asan-native FAIL $$name — sanitizer diagnostic:"; \
-	    cat build/mr-$$name-asan-n.asan; st=1; break; \
-	  fi; \
-	  [ "$$rc" -eq 0 ] \
-	    || { echo "monitor-ref-asan-native FAIL $$name (run crashed, exit $$rc)"; tail -20 build/mr-$$name-asan-n.asan; st=1; break; }; \
-	  diff -q ../examples/effects/$$name.out.expected build/mr-$$name-asan-n.out > /dev/null \
-	    && echo "monitor-ref-asan-native OK $$name" \
-	    || { echo "monitor-ref-asan-native DIFF $$name"; diff ../examples/effects/$$name.out.expected build/mr-$$name-asan-n.out; st=1; break; }; \
-	done; \
-	mv ../stage0/runtime_llvm.bc.hidmr ../stage0/runtime_llvm.bc 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc.hidmr ../stage0/runtime_inline.bc 2>/dev/null || true; \
-	exit $$st
+	@RUN_THREADS=1 ../tools/asan-native-fixtures.sh monitor-ref-asan-native examples/effects $(MONITOR_REF_ASAN_FIXTURES)
 
 # A user Cancel clause the runtime dispatches is called through its own
 # function type. Linux clang's -fsanitize=function checks the call; a
@@ -10545,34 +10502,9 @@ test-perceus-nested-reuse: $(TARGET) build
 	    || { echo "perceus-nested-reuse DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Native sibling: the default backend proves the same RC soundness. The
-# runtime compiles from source with ASAN + KAI_NO_CELL_POOL; both .bc
-# runtimes are hidden — they are uninstrumented, and the inline bitcode
-# would splice uninstrumented hot paths past the sanitizer.
+# Native sibling: the default backend proves the same RC soundness.
 test-perceus-nested-reuse-asan-native: $(TARGET) bin-kai build
-	@mv ../stage0/runtime_llvm.bc ../stage0/runtime_llvm.bc.hidnr 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc ../stage0/runtime_inline.bc.hidnr 2>/dev/null || true; \
-	st=0; \
-	for name in $(PERCEUS_NESTED_REUSE_FIXTURES) $(REUSE_NESTED_REBUILD); do \
-	  CFLAGS="-std=c99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -DKAI_NO_CELL_POOL -Wno-unused-function -Wno-unused-variable" \
-	    KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/$$name-asan-n 2> build/$$name-asan-n.err \
-	    || { echo "perceus-nested-reuse-asan-native FAIL $$name (native ASAN build errored)"; cat build/$$name-asan-n.err; st=1; break; }; \
-	  ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" \
-	    ./build/$$name-asan-n > build/$$name-asan-n.out 2> build/$$name-asan-n.asan; \
-	  rc=$$?; \
-	  if grep -qE 'AddressSanitizer|heap-use-after-free|runtime error:' build/$$name-asan-n.asan; then \
-	    echo "perceus-nested-reuse-asan-native FAIL $$name — sanitizer diagnostic:"; \
-	    cat build/$$name-asan-n.asan; st=1; break; \
-	  fi; \
-	  [ "$$rc" -eq 0 ] \
-	    || { echo "perceus-nested-reuse-asan-native FAIL $$name (run crashed, exit $$rc)"; tail -20 build/$$name-asan-n.asan; st=1; break; }; \
-	  diff -q ../examples/perceus/$$name.out.expected build/$$name-asan-n.out > /dev/null \
-	    && echo "perceus-nested-reuse-asan-native OK $$name" \
-	    || { echo "perceus-nested-reuse-asan-native DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name-asan-n.out; st=1; break; }; \
-	done; \
-	mv ../stage0/runtime_llvm.bc.hidnr ../stage0/runtime_llvm.bc 2>/dev/null || true; \
-	mv ../stage0/runtime_inline.bc.hidnr ../stage0/runtime_inline.bc 2>/dev/null || true; \
-	exit $$st
+	@../tools/asan-native-fixtures.sh perceus-nested-reuse-asan-native examples/perceus $(PERCEUS_NESTED_REUSE_FIXTURES) $(REUSE_NESTED_REBUILD)
 
 # Phase 1.A (perceus-int-cache) — widened small-int cache. The
 # canonical reuse-in-place `bump` shape: cons cells reused in place
@@ -11580,12 +11512,10 @@ test-prune-differential: $(TARGET) bin-kai
 # script is self-contained under /tmp and exits 0/1.
 # The kaic2 binary must be built first because the fixtures invoke
 # bin/kai (which uses it) and kaic2 directly.
-test-user-cache: $(TARGET)
-	@set -e; \
-	for f in ../examples/cache/userb_*.sh ../examples/cache/typedc_*.sh; do \
-	  sh "$$f" || { echo "user-cache FAIL: $$f"; exit 1; }; \
-	done; \
-	echo "user-cache OK (Phase B invalidation + typed interface-hash fixtures passed)"
+USER_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,userb_*.sh typedc_*.sh))))
+test-user-cache: $(TARGET) bin-kai
+	@$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(addprefix test-cache-fixture-,$(USER_CACHE_FIXTURES))
+	@echo "user-cache OK (Phase B invalidation + typed interface-hash fixtures passed)"
 
 # The compiler's own source built with the per-module typed cache, cold and
 # warm, matches the plain build in C and KIR. It rides the shard that already
@@ -11629,12 +11559,17 @@ test-core-typed-cut: $(TARGET)
 test-core-front: $(TARGET)
 	@../tools/core-front-gate.sh
 
+CORE_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,corec_*.sh emitc_*.sh wrapper_*.sh ncoreobj_*.sh nmodular_*.sh))))
 test-core-cache: $(TARGET) bin-kai
-	@set -e; \
-	for f in ../examples/cache/corec_*.sh ../examples/cache/emitc_*.sh ../examples/cache/wrapper_*.sh ../examples/cache/ncoreobj_*.sh ../examples/cache/nmodular_*.sh; do \
-	  sh "$$f" || { echo "core-cache FAIL: $$f"; exit 1; }; \
-	done; \
-	echo "core-cache OK (post-parse + emit-cache + wrapper-stats + native-core-obj + native-modular fixtures passed)"
+	@$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(addprefix test-cache-fixture-,$(CORE_CACHE_FIXTURES))
+	@echo "core-cache OK (post-parse + emit-cache + wrapper-stats + native-core-obj + native-modular fixtures passed)"
+
+# One cache fixture. They run side by side, so each keeps its caches, and any
+# compiler it alters, in a directory of its own. The report is printed whole.
+test-cache-fixture-%:
+	@rc=0; report="$$(sh ../examples/cache/$*.sh 2>&1)" || rc=$$?; \
+	printf '%s\n' "$$report"; \
+	[ "$$rc" -eq 0 ] || { echo "cache fixture FAIL: $*"; exit 1; }
 
 # KIR Lane 0 — KIR dumper goldens + determinism gate. Goldens pin the RAW
 # lowering (`--emit=kir-noinline`), decoupled from inline thresholds; the

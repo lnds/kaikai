@@ -4,20 +4,23 @@
 
 A PR that touches the compiler builds it twice: `tier1.yml` builds the C
 `kaic2` and runs against it tier0, the tier1 shards, `tier1-tsan`,
-`doc-blocks`, `cost-ab` (which also builds the base commit's compiler) and
-the path-gated `tier1-asan`, wasm, WASI and web jobs, with `fast-gates`
-riding the `selfhost-fixed-point` job; `tier1-native.yml` builds the
-native `kaic2` and runs its shards, the native self-host gate,
-`tier1-mn-corpus` and the path-gated `rc-detector`. The critical path is the
-slower of the two workflows.
+`tier1-gcc15`, `doc-blocks`, `cost-ab` (against the base commit's compiler,
+from `cost-ab-base`) and the path-gated `tier1-asan`, `tier1-wasm` and
+`tier1-web`, with `fast-gates` riding the `selfhost-fixed-point` job;
+`tier1-native.yml` builds the native `kaic2` and runs its shards, the parity
+corpus, the native self-host gate, `native-fixtures`, `native-rc-leak-gate`,
+`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab` and
+`native-wasm`. The critical path is the slower of the two workflows.
 
-Measured at 0.178.0 over the 66 commits whose two workflows both finished
-green among the last 80 PR runs of each (wall clock from run creation to
-completion, queueing included): the critical path has a **median of 35 min**
-(p75 41 min, range 22–67 min). Taken separately, `tier1` has a median of 32
-min and `tier1-native` of 30 min. The 21–26 min target in the first addendum
-below was not reached. The addenda record how the layout got here; their
-per-phase numbers describe the layout of their time.
+A PR that fires every path gate runs about 65 jobs and the account runs 40 at
+once, so what a PR waits for depends on whether another one is running. The
+target is the last required check at 20 min (median) and 25 (p75). Measured
+from run creation, queueing included: 22.5 and 27.9 over 20 green
+first-attempt PRs since 2 December. On 22 December, with warm caches, a
+PR alone took 15.2 min, and two that started 2 min apart took 24.2 and 27.1.
+The last addendum has what was changed for that case. The addenda record how
+the layout got here; their per-phase numbers describe the layout of their
+time.
 
 > **Addendum (2026-07-19).** The baseline below drifted: by mid-July the PR
 > critical path had degraded from ~20 to ~36-40 min, and the required checks
@@ -251,6 +254,90 @@ per-phase numbers describe the layout of their time.
 > that leaves out the oracle time each leg saves). No required check waits on
 > anything new; `native-parity` pays one extra one-thread run per fixture, and
 > only when `native-wasm` is in scope.
+
+> **Addendum (2026-12-22, overlapping PRs).** Two PRs that overlap ask for
+> about 130 jobs from a pool of 40 (the busiest instant over 288 runs held
+> exactly 40, all labels counted). Minutes from run creation to the last
+> required check, warm caches, first attempt except #3674:
+>
+> | PR | another one started within | last required check | longest wait for a runner |
+> |---|---|---|---|
+> | #3677 | none | 15.2 | 4.5 |
+> | #3674 (second attempt) | 9 min | 17.7 | 1.0 |
+> | #3676 | 9 min | 19.4 | 5.5 |
+> | #3678 | 2 min | 24.2 | 11.7 |
+> | the PR of `item/3663` | 2 min | 27.1 | 13.4 |
+> | #3672, older layout | same minute | 31.7 | 15.3 |
+> | #3673, older layout | same minute | 26.2 | 14.9 |
+>
+> *Fewer, fuller jobs do not help by themselves.* A job spends 10 to 45 s on
+> checkout, toolchain and artifact, so merging two saves less than a minute of
+> runner time. The jobs behind the required checks of #3678 add up to 335
+> runner-minutes; two such PRs are 17 min of the whole pool before any build
+> or uneven end. The work itself had to shrink, and part of it was waste:
+>
+> - `native-smoke-asan` compiled the whole compiler again, 303 s and 426 s in
+>   two runs, although its artifact carries that binary. It now probes the
+>   binary, as the self-host gate does, and `test-selfhost-gate-no-rebuild`
+>   holds both to it.
+> - The cache fixtures (561 s), the RC detector (343 s) and three native ASAN
+>   lists (163, 85 and 38 s) were serial loops on 4 vCPUs. They fan out. The
+>   cache fixtures of `tier1-shard-1` (230 s) do too.
+> - What is left of `native-smoke-asan` and `native-cache-fixtures` is one job,
+>   `native-fixtures`.
+>
+> *Order.* Runners are handed out roughly in the order jobs are created, with
+> later jobs overtaking by some minutes:
+>
+> - The M:N corpus shards were planned by a 6 s job that waited 3.2 min for a
+>   runner in #3678, and only then did its four shards join the queue. The
+>   `changes` job plans them now.
+> - `tier1-wasm`, eight jobs that no required check waits for, is created when
+>   tier0 ends instead of when `tier1-tsan` does. The cost is that more of its
+>   results arrive after an auto-merge. In 8 of the 11 runs that had it from 20
+>   to 22 December, 6 to 9 of its jobs and `tier1-web` together had ended
+>   before the last required check; in the three runs since its walks share
+>   eight longer jobs, 0 to 2 had. Its last job ended after that check in 10 of
+>   the 11. A PR could already merge without the whole result, so this moves a
+>   line that was already crossed; the November addendum rejected the same
+>   delay when most of it still arrived in time. `tier1-web` is not delayed.
+> - The aggregators stay. In #3678 and the PR beside it they waited 0.1 to
+>   0.9 min; the 409 s wait seen before did not recur.
+> - Running overlapping PRs one after the other was rejected: the second would
+>   wait 15 min before it starts.
+>
+> | jobs that run on a PR with every path gate | before | after |
+> |---|---|---|
+> | `tier1` | 35 | 35 |
+> | `tier1-native` | 32 | 30 |
+> | `tier1-macos-mn` | 2 | 2 |
+>
+> The numbers after the change are a **projection**, not CI runs: a replay of
+> two overlapping pairs with their own job durations, the other jobs that held
+> runners in that window, 40 runners, and a queue in creation order with up to
+> 6 min of overtaking. Each fan-out is taken as 2x on 4 vCPUs (nine cold ASAN
+> fixtures on a 16-core Mac: 86 s with one worker, 24 s with four). For the old
+> layout the replay is 4 min late on #3678, 3 min early on #3672, and within
+> 0.3 min on the other two: read the difference, not the level.
+>
+> | replayed pair (median of 80) | #3678 and `item/3663` | #3672 and #3673, older layout |
+> |---|---|---|
+> | runner-minutes behind the required checks, before | 335 / 310 | 315 / 329 |
+> | the same, after | 317 / 293 | 300 / 313 |
+> | last required check of the later PR, before | 28.5 | 29.0 |
+> | after, `tier1-wasm` not delayed | 26.0 | 28.4 |
+> | after | 25.0 | 28.1 |
+>
+> That is 1 to 3.5 min less, and **it does not bring two PRs that start
+> together under 20 min**. In the replay of the first pair, 20 takes about 60
+> more runner-minutes off each PR. The largest duplicate left is the corpus
+> itself: `native-parity` and `tier1-mn-corpus` each build every fixture with
+> the C backend at `-O2`. Compiling the parity oracle at `-O0` was not done,
+> because the gate would stop comparing the optimised C.
+>
+> The `base 1` rows of `tools/tier1-light-costs.txt` still count the cache
+> fixtures as serial, so the planner underfills shard 1 until the table is
+> refreshed from a green run of this layout.
 
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits

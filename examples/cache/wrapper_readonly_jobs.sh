@@ -3,6 +3,9 @@
 
 set -eu
 
+# An enclosing make would make kai a jobserver client, which takes no slot.
+unset MAKEFLAGS MFLAGS MAKELEVEL
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KAI="$ROOT/bin/kai"
 PROJ="$(mktemp -d)"

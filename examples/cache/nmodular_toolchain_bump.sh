@@ -7,20 +7,19 @@
 # key. This gate builds a two-module native project twice (cold populates,
 # warm reuses without rewriting any .o), then perturbs the toolchain id
 # (touch kaic2) and asserts the third build MISSES into a fresh cache dir
-# instead of reusing the old objects.
+# instead of reusing the old objects. The kaic2 it touches is a copy in a
+# development layout of its own: other builds may be using the tree's.
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-KAI="$ROOT/bin/kai"
 KAIC2="$ROOT/stage2/kaic2"
 
 # A flagless kaic2 runs the oldest edition; the cache keys carry the
 # edition, so this fixture must exercise the one the repo declares.
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 PROJ="$(mktemp -d)"
-restore_mtime() { [ -f "$PROJ/kaic2.mtime.ref" ] && touch -r "$PROJ/kaic2.mtime.ref" "$KAIC2" 2>/dev/null; rm -rf "$PROJ"; }
-trap 'restore_mtime' EXIT INT TERM
+trap 'rm -rf "$PROJ"' EXIT INT TERM
 
 # Native-modular only engages on a native-capable kaic2.
 native_capable=0
@@ -34,6 +33,16 @@ if [ "$native_capable" != "1" ]; then
   echo "nmodular_toolchain_bump SKIP — kaic2 has no libLLVM native backend"
   exit 0
 fi
+
+TREE="$PROJ/tree"
+KAI="$TREE/bin/kai"
+mkdir -p "$TREE/bin" "$TREE/stage2"
+cp "$ROOT/bin/kai" "$TREE/bin/kai"
+cp "$KAIC2" "$TREE/stage2/kaic2"
+cp "$ROOT/VERSION" "$ROOT/EDITION" "$TREE/"
+for d in stage0 stdlib tools stage2/runtime.h stage2/runtime; do
+  ln -s "$ROOT/$d" "$TREE/$d"
+done
 
 # A local import is what routes bin/kai onto the native-modular path.
 cat > "$PROJ/dom.kai" <<'EOF'
@@ -74,13 +83,10 @@ dirs2=$(find "$nmroot" -mindepth 1 -maxdepth 1 -type d -not -name runtime | wc -
 [ "$dirs2" = "1" ] || { echo "nmodular_toolchain_bump FAIL — warm build changed the cache-dir key ($dirs2 dirs)"; exit 1; }
 [ "$rewritten" = "0" ] || { echo "nmodular_toolchain_bump FAIL — warm build rewrote $rewritten objects (want 0: all hits)"; exit 1; }
 
-# Perturb the toolchain id: a new kaic2 mtime is a new build id. The ref
-# file preserves the original mtime for restore on exit.
-touch -r "$KAIC2" "$PROJ/kaic2.mtime.ref"
-touch "$KAIC2"
+# Perturb the toolchain id: a new kaic2 mtime is a new build id.
+touch -t 200001010000 "$TREE/stage2/kaic2"
 touch "$PROJ/stamp2"
 build bumped
-touch -r "$PROJ/kaic2.mtime.ref" "$KAIC2"
 dirs3=$(find "$nmroot" -mindepth 1 -maxdepth 1 -type d -not -name runtime | wc -l | tr -d ' ')
 fresh=$(find "$nmroot" -name '*.o' -not -path '*/runtime/*' -newer "$PROJ/stamp2" | wc -l | tr -d ' ')
 [ "$dirs3" = "2" ] || { echo "nmodular_toolchain_bump FAIL — toolchain bump did not rotate the cache dir ($dirs3 dirs, want 2: stale objects would be reused)"; exit 1; }
