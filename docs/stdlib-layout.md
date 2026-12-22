@@ -200,22 +200,11 @@ core modules, the stage 2 driver (`bin/kai`) prepends the full chain
 
 ### The fixture-side rule
 
-The same boundary applies to the test fixtures under
-`examples/stdlib/`:
-
-- Fixtures that exercise `core/*` (`list_basic`, `list_extrema`,
-  `list_sort`, `list_while_uniq`, `list_flat_zip`) are written in
-  **kaikai-minimal** and must remain bootstrap-safe. They use the
-  pre-effect `print` builtin (no row), unqualified
-  `string_concat(a, b)` rather than `a ++ b`, and avoid every
-  full-kaikai sugar. Validation: they must still compile under
-  `kaic1 --prelude stdlib/core/*.kai`.
-- Fixtures that exercise full-kaikai modules (`base64_basic`,
-  `hex_basic`, `map_basic`, `jwt_encoder`) **are full-kaikai**.
-  They use `Stdout.print` with the `/ Stdout` row, the `++`
-  operator, and other m7+ features. Validation lives in
-  `make test-stdlib`, which routes through kaic2 with the full
-  core chain.
+A module's values are tested by `test` blocks in `tests/stdlib/`, run by
+`make test-stdlib-values`. A golden program under `examples/stdlib/`, run
+by `make test-stdlib`, is for what a block cannot check;
+`docs/testing-tiers.md` §*Stdlib tests* lists the cases. Both are written
+in full kaikai: nothing under them is compiled by stage 1.
 
 The `make test-stdlib` target validates the full-kaikai layer
 end-to-end (kaic2 + complete core chain). The bootstrap-safe
@@ -370,7 +359,7 @@ land in each module's own spec when implemented.
 ### math (pure, stage 2)
 
 - `math.numeric` — the `Numeric` protocol (`stdlib/math/numeric.kai`), dispatched single-arg: `zero`, `one`, `abs`, `sign`, `pow_int`, `clamp`; `impl Numeric for Int` / `for Real` (and `for Decimal` in `decimal.kai`). A ring is `Numeric + Add + Mul`: `add`/`mul` are the operator protocols' operations, declared once. `list.sum` / `list.product` ask for that ring. The typer does not verify the ring axioms — implementor's contract.
-- `math.int` — `min`, `max`, `gcd`, `lcm`, `factorial`, `fib`, `is_prime`, `log2`, `div_mod` *(all shipped; `log2` and `div_mod` via #347)*. `abs`, `signum`, `clamp`, `pow` are NOT here — they dispatch through `Numeric for Int` (`stdlib/math/numeric.kai`); `signum` is `Numeric.sign` and `pow` is `Numeric.pow_int`. Coverage for the four Numeric ops over Int lives in `examples/stdlib/math_int_basic.kai`. Bit ops (`shl`, `shr`, `and`, `or`, `xor`, `not`, `popcount`, `leading_zeros`, `trailing_zeros`) are intrinsic — they live in `math/bits.kai`, NOT in `math/int.kai`.
+- `math.int` — `min`, `max`, `gcd`, `lcm`, `factorial`, `fib`, `is_prime`, `log2`, `div_mod` *(all shipped; `log2` and `div_mod` via #347)*. `abs`, `signum`, `clamp`, `pow` are NOT here — they dispatch through `Numeric for Int` (`stdlib/math/numeric.kai`); `signum` is `Numeric.sign` and `pow` is `Numeric.pow_int`. Coverage for the four Numeric ops over Int lives in `tests/stdlib/int_test.kai`. Bit ops (`shl`, `shr`, `and`, `or`, `xor`, `not`, `popcount`, `leading_zeros`, `trailing_zeros`) are intrinsic — they live in `math/bits.kai`, NOT in `math/int.kai`.
 - `math.real` *(shipped — was `math.float` in earlier drafts; the module file is `stdlib/math/real.kai` and the namespace is `math.real`. `math.float` does not exist.)* — `min`, `max`, `floor`, `ceil`, `round`, `round_half_even`, `trunc` *(shipped; generic over `Real<u>`)*, `round_to(x, decimals)` *(shipped)*, `to_fixed(x, digits)` *(shipped; half-even)*; libm bindings — `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `pow` — *(shipped via PR #359, closes #343)*; `rem` (`fmod`) wires `impl Rem for Real` so `r1 % r2` type-checks — *(shipped, closes #364)*. NaN and infinity tests are the flat `real_is_nan` / `real_is_inf` *(shipped — declared in `math.numeric`)*.
 - `math.linalg` — shape-indexed linear algebra over the `Dim` kind *(shipped — closes #1271)*. `Matrix[t]<m, n>` carries two positional `Dim` habitants; `Vec[Real]<n>` ops (`dot`) and matrix ops (`of`, `rows`, `cols`, `at`, `matmul`, `matvec`, `transpose`) state their shape rules in signatures, checked at compile time and erased at runtime. Fixed-width inline representation for `Vec[t]<n>` is the codegen follow-up.
 - `math.bigint` — arbitrary-precision signed integers, pure kaikai, no GMP *(shipped — numeric lane B)*. Sign-magnitude carrier with an inline `Int`-range fast path (`Small(Int) | Big(sign, Array[Int])`); promotes on overflow, never overflows. `from_int` / `from_string` / `to_int`, `add` / `sub` / `mul` / `compare`, `neg` / `abs` / `sign`, `to_string`, and `divmod` / `div` / `rem`. The `n` literal suffix (`99n`) desugars to `bigint.from_int`. `Show` / `Serialize` / `Eq` / `Ord` / `Hash` and the total operators `Add` / `Sub` / `Mul` / `Neg` (infix `+ - *`, unary `-`) in the same module; division stays the named `div` / `divmod` (truncating). Magnitude limb arithmetic in `bigint_limbs`; multiplication is Karatsuba above a limb threshold, division is Knuth below and Burnikel–Ziegler above one, and decimal conversion splits at cached powers of ten above a size threshold, so `mul`, `from_string` and `to_string` scale subquadratically.
@@ -657,10 +646,10 @@ classes (ASCII semantics only). Subset shipped:
   - Alternation `a|b`.
   - Replacement back-references `$0..$9`, `$$` for literal `$`.
 
-End-to-end fixture: `examples/stdlib/regex_basic.kai` (38-line
-golden covering match / captures / find_all / replace / split).
-Validation: `make test-stdlib` passes; selfhost OK on both C and
-LLVM backends.
+Tests: `tests/stdlib/regexp_test.kai` and `regexp_ops_test.kai` (match,
+captures, find_all, replace, split), run by `make test-stdlib-values`;
+`examples/stdlib/regexp_semantics.kai` is the golden grid of patterns
+over inputs.
 
 ### crypto (pure, stage 2 — shipped via PR #146)
 

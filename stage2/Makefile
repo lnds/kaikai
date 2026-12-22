@@ -3307,9 +3307,10 @@ test-unused-bindings: $(TARGET) build
 	    || { echo "unused-bindings DIFF $$name"; diff $$exp build/typer-$$name.err; exit 1; }; \
 	done
 
-# stdlib smoke tests. Each fixture under examples/stdlib/ is compiled
-# with kaic2 and its stdout diffed against `<name>.out.expected`. One
-# fixture per group of related ops: list_basic, list_*-by, list_sort, …
+# stdlib golden programs. Each fixture under examples/stdlib/ is compiled
+# with kaic2 and its stdout diffed against `<name>.out.expected`. A check
+# on values alone is a `test` block in tests/stdlib instead
+# (docs/testing-tiers.md, "Stdlib tests").
 #
 # Hanga Roa: the core module set (core/*, math/numeric, math/complex,
 # protocols, effects, array) is loaded automatically by the compiler
