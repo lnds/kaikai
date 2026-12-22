@@ -1,14 +1,15 @@
 #!/bin/sh
-# tools/tier1-light-plan.sh — split the tier1 light pool across CI shards
-# by measured cost.
+# tools/tier1-light-plan.sh — split a pool of test targets across CI shards
+# by measured cost: the tier1 light pool, or the one whose table PLAN_COSTS
+# names.
 #
 #   tier1-light-plan.sh <shard> <shards> <target>...   print slice <shard>
 #   tier1-light-plan.sh --check <shards> <target>...   assert the slices
 #                                                      partition the pool
 #
-# Costs come from tools/tier1-light-costs.txt: per target, the CPU seconds
-# it burns and the wall seconds it takes inside a slice. The assignment is
-# greedy longest-processing-time: targets in descending size (the larger of
+# Costs come from PLAN_COSTS (default tools/tier1-light-costs.txt): per
+# target, the CPU seconds it burns and the wall seconds it takes inside a
+# slice. The assignment is greedy longest-processing-time: targets in descending size (the larger of
 # their wall time and CPU / parallelism) each go to the slice whose
 # projected wall-clock is lowest after taking it. A slice's
 # wall-clock is modelled as its fixed base plus the larger of
@@ -29,7 +30,7 @@
 
 set -eu
 
-COSTS="$(dirname "$0")/tier1-light-costs.txt"
+COSTS="${PLAN_COSTS:-$(dirname "$0")/tier1-light-costs.txt}"
 
 usage() {
   echo "usage: $0 <shard> <shards> <target>... | --check <shards> <target>..." >&2
