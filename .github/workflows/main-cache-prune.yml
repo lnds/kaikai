@@ -7,6 +7,11 @@
 # only a release or the weekly warmer reads. The bootstrap chain is the exception: cost-ab
 # restores the chain of its PR's base commit, which trails main by however
 # many siblings merged meanwhile, so the newest few are kept.
+#
+# The caches of a closed PR are dead weight too: only the PR's own merge ref
+# can read them. They are swept from here because a run on main holds a token
+# that can delete them, which a fork's `pull_request` run does not, and because
+# a sweep also takes what a run still in flight saved after the PR closed.
 
 name: main-cache-prune
 
@@ -19,6 +24,7 @@ on:
 
 permissions:
   actions: write   # deleting a cache needs write; the default is read
+  pull-requests: read
 
 concurrency:
   group: main-cache-prune
@@ -65,4 +71,35 @@ jobs:
             fi
           done < <(gh api "repos/$REPO/actions/caches?per_page=100&ref=refs/heads/main&sort=created_at&direction=desc" \
                      --jq '.actions_caches[] | "\(.id) \(.size_in_bytes) \(.key)"')
+          echo "$n cache(s) deleted, $((freed / 1048576)) MB freed" >> "$GITHUB_STEP_SUMMARY"
+
+  closed-prs:
+    name: Evict the caches of closed PRs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete every cache scoped to a closed PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Listed in full before the first delete, which would shift the pages.
+          caches=$(gh api --paginate "repos/$REPO/actions/caches?per_page=100" \
+                     --jq '.actions_caches[] | select(.ref | test("^refs/pull/[0-9]+/"))
+                           | "\(.ref | split("/")[2]) \(.id) \(.size_in_bytes) \(.key)"')
+          freed=0; n=0; last=""; state=""
+          while read -r pr id bytes key; do
+            [ -n "$pr" ] || continue
+            if [ "$pr" != "$last" ]; then
+              state=$(gh api "repos/$REPO/pulls/$pr" --jq .state)
+              last=$pr
+            fi
+            [ "$state" = closed ] || continue
+            if gh api --method DELETE "repos/$REPO/actions/caches/$id" >/dev/null 2>&1; then
+              freed=$((freed + bytes)); n=$((n + 1))
+              echo "deleted $key of PR $pr ($((bytes / 1048576)) MB)"
+            else
+              echo "::warning::could not delete cache $id ($key)"
+            fi
+          done <<< "$(sort -n <<< "$caches")"
           echo "$n cache(s) deleted, $((freed / 1048576)) MB freed" >> "$GITHUB_STEP_SUMMARY"
