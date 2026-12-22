@@ -120,7 +120,7 @@ Match function returns the leftmost match with Perl/RE2 priority: alternatives l
 3. **NFA construction** (`rx_compile_nfa : RxAst → Nfa`) ~150 LOC. Fixtures: `rx_compile_dump : Regex → String` golden snapshots.
 4. **Simulator** (`rx_simulate : Nfa, String → Option[Match]`) ~300 LOC. Fixtures: positive (matches), negative (no match), capture groups.
 5. **Public API + module** (`stdlib/regexp.kai`) ~50 LOC wrappers. `regex_compile` returns `Result`; `regex_replace` builds output with substitution syntax (`$1`, `$2`).
-6. **Fixtures end-to-end** (`examples/stdlib/regex_basic.kai`, plus a battery against RFC test cases — IPv4, email subset, URL parsing).
+6. **Fixtures end-to-end** (`tests/stdlib/regexp_ops_test.kai`, plus a battery against RFC test cases — IPv4, email subset, URL parsing).
 7. **Wire in** `bin/kai` + `stage2/Makefile` `EXTRA_PRELUDE_FLAGS` + `test-stdlib`.
 8. **Docs**: update `stdlib-layout.md` to mark `regexp` as landed; mark m12.6.x #7 as unblocked (the refinement-side `where matches ~r/.../` sigil + predicate landed in a follow-up lane closing issue #85, 2026-05-03).
 
@@ -143,7 +143,7 @@ Match function returns the leftmost match with Perl/RE2 priority: alternatives l
 | File | Type |
 |---|---|
 | `stdlib/regexp.kai` | New module (~750 LOC). |
-| `examples/stdlib/regex_basic.kai` | New fixture + golden. |
+| `tests/stdlib/regexp_ops_test.kai` | New tests. |
 | `examples/regex/` | New dir for engine-level test cases. |
 | `bin/kai` | +1 line (`STDLIB_REGEX` + load). |
 | `stage2/Makefile` | +1 line in `EXTRA_PRELUDE_FLAGS`. |

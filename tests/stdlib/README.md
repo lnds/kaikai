@@ -57,10 +57,9 @@ make test-core-text KAI_TEST_DRIVER="$(command -v kai)" KAI_TEST_BACKEND=c
 
 CI runs `make test-core-text` with the repository driver in tier 1,
 shard 3. Mutation remains an opt-in diagnostic, using `kai mutate`. The
-target runs the properties
-with `kai check --backend=c`, independently of the backend selected for
-`test`. Each property runs 100 generated cases with the runtime's
-reproducible seed. Run just the properties with:
+target runs the properties with `kai check --backend=c`, independently
+of the backend selected for `test`. Each property runs 100 generated
+cases with the runtime's reproducible seed. Run just the properties with:
 
 ```sh
 KAI_STDLIB="$PWD/stdlib" kai check --backend=c tests/stdlib/core_text_properties_test.kai
