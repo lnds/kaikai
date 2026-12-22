@@ -112,9 +112,12 @@ esac
 # missing/broken vendored libLLVM breaks the release loudly instead of
 # silently shipping a C-only binary that cannot honour the native default.
 KAIC_BOOT=seed
-export KAIC_BOOT
-# A hop runs once, to emit C, and is thrown away. On Linux the clang that writes
-# the runtime bitcode compiles it: GCC takes minutes on a hop's single unit.
+# One translation unit, the form kaic2 emits: the fixed point compares the two.
+KAIC_BOOT_MODULAR=
+export KAIC_BOOT KAIC_BOOT_MODULAR
+# A hop runs at most once, to emit C, and is thrown away. On Linux the clang
+# that writes the runtime bitcode compiles it: GCC takes minutes on a hop's
+# single unit.
 # The kaic2 that ships is still compiled by cc.
 if [ "$OS" = linux ]; then
   HOP_CC="$(tools/gen-runtime-bc.sh --clang)" || {
@@ -129,20 +132,26 @@ echo "==> building the frozen chain kaic0 → kaic1"
 make -C stage0 kaic0 >&2
 make -C stage1 kaic1 >&2
 echo "==> booting kaic2 from the bootstrap seed (KAI_LLVM=1, static libLLVM)"
+# The fixed point below holds only for a kaic2 linked from this stage2.c.
+rm -f stage2/build/stage2.c stage2/kaic2
 make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
 
-# Stage 1 self-hosts here. Stage 2 emits its own source, without a warning;
-# that C is the seed, and the step below proves it is a fixed point.
-echo "==> verifying the stage 1 selfhost and emitting stage 2 from itself"
+# Stage 1 self-hosts here. Stage 2 emits its own source, without a warning.
+# When that C is the C kaic2 was built from, compiling it yields the same
+# compiler again: a fixed point, with no need to run the second one.
+echo "==> verifying the stage 1 selfhost and the stage 2 fixed point"
 make -C stage1 selfhost >&2
 make -C stage2 selfhost-emit >&2
+if ! cmp stage2/build/stage2.c stage2/build/kaic2b.c >&2; then
+  echo "build-release.sh: kaic2 does not emit the C it was built from (stage2.c != kaic2b.c)" >&2
+  exit 2
+fi
 
 # The next release's seed: the C this kaic2 emits for its own source and the
-# runtime it includes (runtime.h, runtime/ and runtime_llvm.c). Linked from
-# those files alone, as a rescue would, it must reproduce itself: this is the
-# release's stage 2 self-host check.
+# runtime it includes (runtime.h, runtime/ and runtime_llvm.c). It must link
+# from those files alone, as a rescue would: that proves none is missing.
 SEED="$DIST/bootstrap-seed-v$VERSION"
-echo "==> verifying the stage 2 selfhost through bootstrap-seed-v$VERSION"
+echo "==> linking bootstrap-seed-v$VERSION against its own headers"
 rm -rf "$SEED"
 mkdir -p "$SEED/bootstrap"
 cp stage2/build/kaic2b.c "$SEED/bootstrap/stage2.c"
@@ -151,13 +160,11 @@ cp -R stage2/runtime     "$SEED/bootstrap/runtime"
 mkdir "$SEED/bootstrap/llvm"
 cp stage2/llvm/*.h       "$SEED/bootstrap/llvm/"
 cp stage0/runtime_llvm.c "$SEED/bootstrap/runtime_llvm.c"
-make -s -C stage2 boot-hop HOP_C="$SEED/bootstrap/stage2.c" HOP_BIN="$SEED/kaic2" HOP_INC="$SEED/bootstrap" >&2
-(cd stage2 && KAIKAI_STDLIB_PATH="$ROOT/stdlib" "$SEED/kaic2" --edition "$(cat ../EDITION)" main.kai) > "$SEED/self.c"
-if ! cmp -s "$SEED/bootstrap/stage2.c" "$SEED/self.c"; then
-  echo "build-release.sh: the seed linked against its own runtime.h does not reproduce itself" >&2
+if ! make -s -C stage2 boot-hop HOP_C="$SEED/bootstrap/stage2.c" HOP_BIN="$SEED/kaic2" HOP_INC="$SEED/bootstrap" >&2; then
+  echo "build-release.sh: the seed does not link against its bundled headers alone" >&2
   exit 2
 fi
-rm -f "$SEED/kaic2" "$SEED/self.c"
+rm -f "$SEED/kaic2"
 
 # The kai binary, built into bin/kai by its own Makefile, which drives kaic2
 # directly. Every step below that runs ./bin/kai needs it.
