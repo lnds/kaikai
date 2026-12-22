@@ -106,18 +106,30 @@ case " $("$LLVM_CONFIG" --targets-built) " in
 esac
 
 # A release anchors the chain of trust in cc: kaic2 boots from the newest
-# bootstrap seed up to VERSION, C that cc alone compiles. The frozen
+# bootstrap seed up to VERSION, C that a C compiler alone builds. The frozen
 # kaic0 → kaic1 chain no longer compiles stage 2; it is still built and
 # self-hosted below. kaic2 is built KAI_LLVM=1 — FORCE native-capable so a
 # missing/broken vendored libLLVM breaks the release loudly instead of
 # silently shipping a C-only binary that cannot honour the native default.
 KAIC_BOOT=seed
 export KAIC_BOOT
+# A hop runs once, to emit C, and is thrown away. On Linux the clang that writes
+# the runtime bitcode compiles it: GCC takes minutes on a hop's single unit.
+# The kaic2 that ships is still compiled by cc.
+if [ "$OS" = linux ]; then
+  HOP_CC="$(tools/gen-runtime-bc.sh --clang)" || {
+    echo "build-release.sh: no clang of the vendored libLLVM's major to compile the boot hops" >&2
+    exit 2
+  }
+  HOP_OPT=-O0
+  export HOP_CC HOP_OPT
+  echo "==> boot hops compiled by $HOP_CC $HOP_OPT"
+fi
 echo "==> building the frozen chain kaic0 → kaic1"
 make -C stage0 kaic0 >&2
 make -C stage1 kaic1 >&2
 echo "==> booting kaic2 from the bootstrap seed (KAI_LLVM=1, static libLLVM)"
-KAIC_BOOT_MODULAR=hop-a make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
+make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 >&2
 
 # Stage 1 self-hosts here. Stage 2 emits its own source, without a warning;
 # that C is the seed, and the step below proves it is a fixed point.
