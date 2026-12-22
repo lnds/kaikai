@@ -7060,24 +7060,16 @@ test-perceus-1131-borrow-descent: $(TARGET) build
 	  && echo "perceus-1131-borrow-descent OK (inferred borrow elides per-level dup; incref_total=$$inc < 22000 — below the owned baseline, NO annotation)" \
 	  || { echo "perceus-1131-borrow-descent FAIL (incref_total=$$inc >= 22000 — borrow not inferred, regressed to owned)"; exit 1; }
 
-# Issue #1131 — the sep-comp regression gate. A `#[derive(Show)]` record with a
-# unit-typed field runs the compiler's inspect-then-escape derive path; the
-# relaxed borrow once trusted a dup-on-bind the RC pass never had, so the
-# MODULAR-built compiler (donation OFF) UAF'd here with `non-exhaustive match`
-# — a shape no single-TU gate could see. This gate builds the compiler under
-# `--emit=c-modular` and asserts it compiles the fixture byte-identically to
-# the single-TU compiler (a UAF would panic or diverge). Needs KAI_BACKEND=c
-# on a native-default kaic2 (the wrapper else routes main.kai to single-TU
-# native and the helper link lacks the libLLVM shim). KAI_CACHE=0: the
-# assertion is byte-identity; publishing typed blobs for every compiler
-# module only adds wall-clock.
-test-perceus-1131-modular-escape: $(TARGET) bin-kai build
+# The sep-comp gate of the relaxed read-path borrow. A `#[derive(Show)]` record
+# with a unit-typed field runs the compiler's inspect-then-escape derive path;
+# trusting a dup-on-bind the RC pass does not have makes the MODULAR-built
+# compiler (donation OFF) use freed memory here (`non-exhaustive match`), a
+# shape no single-TU gate can see. The C-modular compiler must emit the fixture
+# byte-identically to the single-TU one.
+test-perceus-1131-modular-escape: modular-selfhost-bin-c
 	@set -e; \
 	src=../examples/perceus/borrow_modular_escape_1131.kai; \
-	out=$$(pwd)/build/s2-1131modesc.bin; rm -f $$out; \
-	( cd .. && KAI_CACHE=0 KAI_BACKEND=c KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
-	  2> build/s2-1131modesc.log \
-	  || { echo "perceus-1131-modular-escape FAIL (modular compiler build/link)"; cat build/s2-1131modesc.log; exit 1; }; \
+	out=build/modular-selfhost-c.bin; \
 	KAIKAI_STDLIB_PATH=$(STDLIB_ABS) $$out $$src > build/s2-1131modesc.c 2> build/s2-1131modesc.err \
 	  || { echo "perceus-1131-modular-escape FAIL (modular compiler UAF'd compiling the fixture)"; cat build/s2-1131modesc.err; exit 1; }; \
 	KAIKAI_STDLIB_PATH=$(STDLIB_ABS) $(KAIC2) $(TEST_CORE_CACHE) $$src > build/s2-1131modesc-ref.c; \
@@ -11194,41 +11186,41 @@ test-modular-hermetic: $(TARGET) build
 	echo "modular-hermetic OK lambda-add (only math.c/__root__.c + their decls slices changed)"; \
 	echo "modular-hermetic OK"
 
-# Shared c-modular .o cache dir for the two full-compiler self-hosts below
-# (test-modular-selfhost, test-perceus-1131-modular-escape). Build-local
-# (gitignored), so it survives across both gates within a run and, when a
-# harness persists it (CI's actions/cache), across runs. The cache keys each
-# .o by a content hash folding the compiler, its flags, the target arch, the
-# TU's header slices, and the emitted .c — a stale hit is impossible, so the cache
-# only elides recompiling byte-identical emitted C. The link (which exercises
-# the shared-pool guard) and the byte-identity checks below always run.
+# The c-modular .o cache of the full-compiler self-host. Build-local
+# (gitignored); CI persists it across runs. The cache keys each .o by a content
+# hash folding the compiler, its flags, the target arch, the TU's header slices,
+# and the emitted .c — a stale hit is impossible, so the cache only elides
+# recompiling byte-identical emitted C. The link (which exercises the
+# shared-pool guard) and the byte-identity checks always run.
 CMODULAR_SELFHOST_CACHE := $(CURDIR)/build/cmodular-selfhost-cache
 
-# The WHOLE self-hosted compiler links under --emit=c-modular. runtime.h's
-# RC free-list pools (~159 MB) are file-local `static` in the single-TU
-# build; the ~86-TU modular split would replicate them into every TU and
-# overflow the small-code-model link reach. The shared-pool guard
-# (KAI_SEPARATE_COMPILATION / KAI_RUNTIME_OWNER) emits one copy, so the
-# split links. Drives kai's KAI_MODULAR path on the compiler itself,
-# smokes `--version`, and then makes the modular-built binary COMPILE a
-# program, byte-compared against $(TARGET)'s output — linking and
-# answering --version is not evidence the binary works (per-TU runtime
-# state can corrupt the first real compile while leaving --version
-# intact). The .o cache never masks a regression: byte-identity is checked
-# against the single-TU compiler on every run; the content hash guarantees a
-# hit reproduces the exact object a fresh compile would. KAI_CACHE=0: the
-# gate proves the modular link, not the typed-blob cache — publishing typed
-# blobs for every compiler module roughly doubles the build for nothing
-# the gate asserts.
-test-modular-selfhost: $(TARGET) bin-kai build
+# The WHOLE compiler built modularly, once per make invocation, for every check
+# that runs it. `-c` pins the C backend; `-default` takes the one $(TARGET)
+# defaults to. runtime.h's RC free-list pools (~159 MB) are file-local `static`
+# in the single-TU build; replicated into every TU they would overflow the
+# small-code-model link reach, so the shared-pool guard
+# (KAI_SEPARATE_COMPILATION / KAI_RUNTIME_OWNER) emits one copy, and a regression
+# of it fails this link. KAI_CACHE=0: publishing typed blobs for every compiler
+# module roughly doubles the build for nothing the checks assert.
+MODULAR_SELFHOST_BACKEND := $(if $(filter 1,$(KAI_LLVM)),default,c)
+.PHONY: modular-selfhost-bin-c modular-selfhost-bin-default
+modular-selfhost-bin-c modular-selfhost-bin-default: modular-selfhost-bin-%: $(TARGET) bin-kai build
 	@set -e; \
-	out=$$(pwd)/build/modular-selfhost.bin; \
+	out=$$(pwd)/build/modular-selfhost-$*.bin; \
 	rm -f $$out; \
-	echo "== test-modular-selfhost: full compiler links under --emit=c-modular =="; \
-	( cd .. && KAI_CACHE=0 KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
-	  2> build/modular-selfhost.log \
-	  || { echo "modular-selfhost FAIL (build/link)"; cat build/modular-selfhost.log; exit 1; }; \
-	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced)"; exit 1; }; \
+	echo "== modular-selfhost-bin-$*: the full compiler links modularly =="; \
+	( cd .. && $(if $(filter c,$*),KAI_BACKEND=c) KAI_CACHE=0 KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
+	  2> build/modular-selfhost-$*.log \
+	  || { echo "modular-selfhost FAIL (build/link, $* backend)"; cat build/modular-selfhost-$*.log; exit 1; }; \
+	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced, $* backend)"; exit 1; }
+
+# The modular-built compiler answers `--version` and COMPILES a program,
+# byte-compared against $(TARGET)'s output — linking and answering --version is
+# not evidence the binary works (per-TU runtime state can corrupt the first real
+# compile while leaving --version intact).
+test-modular-selfhost: modular-selfhost-bin-$(MODULAR_SELFHOST_BACKEND)
+	@set -e; \
+	out=build/modular-selfhost-$(MODULAR_SELFHOST_BACKEND).bin; \
 	$$out --version > build/modular-selfhost.ver 2>&1 \
 	  || { echo "modular-selfhost FAIL (--version run)"; cat build/modular-selfhost.ver; exit 1; }; \
 	grep -q "self-hosted" build/modular-selfhost.ver \
