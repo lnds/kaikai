@@ -139,7 +139,7 @@ jobs:
           CHANGED=$(git diff --name-only \
             "${{ github.event.pull_request.base.sha }}" \
             "${{ github.event.pull_request.head.sha }}")
-          if echo "$CHANGED" | grep -qE '^(stage0/runtime_llvm\.c|stage2/runtime\.h|stage2/runtime/|stage2/llvm/|stage2/compiler/emit_native|stage2/Makefile|tools/(gen-runtime-bc|test-backend-parity)\.sh|tools/(wasi|wasm)-native-parity-baseline\.txt|tools/kai/|\.github/workflows/tier1-native\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(stage0/runtime_llvm\.c|stage2/runtime\.h|stage2/runtime/|stage2/llvm/|stage2/compiler/emit_native|stage2/Makefile|tools/(gen-runtime-bc|test-backend-parity|lib/parity-reference)\.sh|tools/(wasi|wasm)-native-parity-baseline\.txt|tools/kai/|\.github/workflows/tier1-native\.yml)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -479,12 +479,24 @@ jobs:
         run: |
           chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
           ./tools/ci-touch-build.sh
+      # native-wasm compares against the same oracle, so its results are stored
+      # when that job is in scope.
       - name: "Ratchet part ${{ matrix.shard }}/3 (native vs C-direct)"
+        env:
+          BACKEND_PARITY_REFERENCE_OUT: ${{ needs.changes.outputs.wasm == 'true' && format('{0}/c-reference', runner.temp) || '' }}
         run: |
           CC=clang LLVM_CONFIG="$LLVM_CONFIG" \
             TARGET_BACKEND=native ORACLE_BACKEND=c NATIVE_PARITY_RATCHET=1 \
             BACKEND_PARITY_SHARD="${{ matrix.shard }}/3" \
             tools/test-backend-parity.sh
+      - name: Upload the C reference
+        if: ${{ !cancelled() && needs.changes.outputs.wasm == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: c-reference-${{ matrix.shard }}
+          path: ${{ runner.temp }}/c-reference
+          retention-days: 1
+          if-no-files-found: error
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -984,10 +996,12 @@ jobs:
   # oracle, as ratchets (tools/{wasi,wasm}-native-parity-baseline.txt). Reports
   # "skipped" when this kaic2 has no WebAssembly target. Not a required check;
   # it is created after the jobs that wait on the bootstrap, which would
-  # otherwise queue behind it for a runner.
+  # otherwise queue behind it for a runner. The oracle's results come from
+  # native-parity; a red parity shard still stores them, so it does not skip
+  # these legs.
   native-wasm:
-    needs: [changes, build-native, bootstrap-native]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.wasm == 'true' && needs.changes.outputs.scope == 'full'
+    needs: [changes, build-native, bootstrap-native, native-parity]
+    if: ${{ !cancelled() && needs.build-native.result == 'success' && needs.bootstrap-native.result == 'success' && needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.wasm == 'true' && needs.changes.outputs.scope == 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1043,6 +1057,11 @@ jobs:
           ./tools/ci-touch-build.sh
       - name: Generate the WebAssembly runtime bitcode
         run: LLVM_CONFIG="$LLVM_CONFIG" tools/gen-runtime-bc.sh
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: c-reference-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/c-reference
       - name: native ${{ matrix.leg }} (corpus vs the C oracle)
         run: |
           . tools/lib/corpus.sh
@@ -1050,5 +1069,6 @@ jobs:
           target="${leg%-*}"; shard="${leg#*-}"
           dirs="$KAI_CORPUS_DEFAULT_DIRS examples/$([ "$target" = wasi ] && echo wasi || echo web)"
           TARGET_BACKEND="$target" WASM_BACKEND=native NATIVE_PARITY_RATCHET=1 \
+            BACKEND_PARITY_REFERENCE_IN="$RUNNER_TEMP/c-reference" \
             BACKEND_PARITY_DIRS="$dirs" BACKEND_PARITY_SHARD="$shard/4" \
             ./tools/ci-bounded-step.sh 2400 "native-${{ matrix.leg }}" tools/test-backend-parity.sh

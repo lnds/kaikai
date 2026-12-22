@@ -393,6 +393,8 @@ TARGET_BACKEND=native ORACLE_BACKEND=c BACKEND_PARITY_JOBS=1 \
 
 `BACKEND_PARITY_JOBS=1` = serial (the parallel ratchet is false-green; serial is authoritative). `BACKEND_PARITY_DIRS` scopes the corpus. The ratchet gates against `tools/native-parity-baseline.txt` (must stay empty = full parity).
 
+`BACKEND_PARITY_REFERENCE_OUT=<dir>` also stores the C result of each fixture (normalized stdout+stderr and exit code, at the fixture's thread pin or one thread); `BACKEND_PARITY_REFERENCE_IN=<dir>` lets a wasm or wasi walk compare against that instead of building the oracle. A corpus fixture without a stored result fails the gate by name; it is never rebuilt silently. `examples/web` and `examples/wasi` are walked by one gate each, which builds their oracle itself. Rechecks of a new gap always build a fresh oracle.
+
 ## Host facilities — the `KAI_HOST_*` macros
 
 `stage2/runtime.h` puts each facility a small host cannot provide behind one macro, defined to 1 unless the build says otherwise:
@@ -444,7 +446,7 @@ node stage2/web/kai_host.mjs app.wasm
 
 `kai build --target=wasm32-wasi` compiles the same way with `-DKAI_HOST_JS=0`: no `kai` or `kai_js` import, no stack exports, and `KAI_HOST_FIBERS` defaults to 0, so the module is one file a WASI runtime loads. A program whose link still imports the `kai` context switch (fibers, actors, kept continuations) is rebuilt with `-DKAI_WASM_SWITCH=1` (through the backend that was requested; the native one links the `wasm32-wasi-switch` bitcode) and merged with `stage2/wasi/switch.wat` by binaryen's `wasm-merge` (CI pins binaryen 133); it runs only on an engine with the stack-switching proposal (`wasmtime -W stack-switching=y`, x86_64). `kai run --target=wasm32-wasi` runs it on `wasmtime` from `PATH` with the current directory preopened (`KAI_WASI_DIRS` replaces the list).
 
-- **Gate**: `TARGET_BACKEND=wasi NATIVE_PARITY_RATCHET=1 tools/test-backend-parity.sh` builds each corpus fixture with `bin/kai build --target=wasm32-wasi` and runs it under `wasmtime` (with `-W stack-switching=y` where the engine has it) with `.` and `/tmp` preopened. A fixture whose `main` the target refuses (sockets, signals, `Js`, `Process` beside a fiber effect) is counted `refused`, not as a failure; `tools/wasi-parity-baseline.txt` lists only real differences. CI runs it as `tier1-wasi` (not a required check) together with `tools/test-wasi.sh`, which checks `kai run`'s arguments, environment, stdin, exit status, preopens and diagnostics.
+- **Gate**: `TARGET_BACKEND=wasi NATIVE_PARITY_RATCHET=1 tools/test-backend-parity.sh` builds each corpus fixture with `bin/kai build --target=wasm32-wasi` and runs it under `wasmtime` (with `-W stack-switching=y` where the engine has it) with `.` and `/tmp` preopened. A fixture whose `main` the target refuses (sockets, signals, `Js`, `Process` beside a fiber effect) is counted `refused`, not as a failure; `tools/wasi-parity-baseline.txt` lists only real differences. CI runs it in the `tier1-wasm` job (not a required check), after the wasm walk whose C results it reads, together with `tools/test-wasi.sh`, which checks `kai run`'s arguments, environment, stdin, exit status, preopens and diagnostics.
 
 ### The native backend for WebAssembly
 
@@ -454,7 +456,7 @@ The layout follows 32-bit pointers through two rules: the evidence blob and node
 
 `tools/gen-runtime-bc.sh` writes `stage0/runtime_{llvm,inline}.<target>.bc` for `wasm32-wasi`, `wasm32-wasi-switch` (the same runtime built with `-DKAI_WASM_SWITCH=1`) and `wasm32-browser` when a wasi-sdk sysroot is found (`WASI_SYSROOT`, `KAI_WASI_SDK`, `WASI_SDK`, or the `kai` cache), using the clang that matches the libLLVM (wasi-sdk's own clang is newer and cannot write them). The `.macros` file beside each records its `-DKAI_*` macros; `kai` stops a build whose `CFLAGS` set others, and kaic2 refuses bitcode of another architecture than the target.
 
-- **Gate**: `TARGET_BACKEND=wasi|wasm WASM_BACKEND=native NATIVE_PARITY_RATCHET=1 tools/test-backend-parity.sh` against `tools/{wasi,wasm}-native-parity-baseline.txt`; it prints `SKIP` when the kaic2 has no WebAssembly target. CI runs it as `native-wasm` in `tier1-native.yml` (not a required check).
+- **Gate**: `TARGET_BACKEND=wasi|wasm WASM_BACKEND=native NATIVE_PARITY_RATCHET=1 tools/test-backend-parity.sh` against `tools/{wasi,wasm}-native-parity-baseline.txt`; it prints `SKIP` when the kaic2 has no WebAssembly target. CI runs it as `native-wasm` in `tier1-native.yml` (not a required check), against the C results the `native-parity` jobs store.
 
 ## Traps (verified, recurring)
 

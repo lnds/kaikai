@@ -21,6 +21,11 @@
 # cache); anything else is built as a standalone file. The fixtures that
 # cannot be built from the tree alone are listed in the skips file.
 #
+# BACKEND_PARITY_REFERENCE_OUT=<dir> also stores each fixture's oracle result
+# (tools/lib/parity-reference.sh); BACKEND_PARITY_REFERENCE_IN=<dir> lets a
+# WebAssembly walk compare against stored results instead of building the
+# oracle. A fixture of the walk without its stored result fails the gate.
+#
 # The entry-point walk and the skip discipline live in tools/lib/corpus.sh,
 # shared with the M:N corpus-determinism gate so the two cannot drift into
 # covering different corpora.
@@ -32,6 +37,7 @@ ROOT="$(pwd)"
 KAI="$ROOT/bin/kai"
 
 . "$ROOT/tools/lib/corpus.sh"
+. "$ROOT/tools/lib/parity-reference.sh"
 
 # Parametrised axis. The harness diffs a TARGET backend against an
 # ORACLE backend over the same corpus. The default gates the in-process
@@ -42,6 +48,14 @@ TARGET_BACKEND="${TARGET_BACKEND:-native}"
 # The backend the wasm and wasi legs build with; `native` runs the same corpus through the
 # in-process libLLVM emitter against its own baseline.
 WASM_BACKEND="${WASM_BACKEND:-c}"
+REFERENCE_OUT="${BACKEND_PARITY_REFERENCE_OUT:-}"
+REFERENCE_IN="${BACKEND_PARITY_REFERENCE_IN:-}"
+
+# Stored results are one-thread runs; the native walk compares at the default count.
+if [ -n "$REFERENCE_IN" ] && [ "$TARGET_BACKEND" != wasm ] && [ "$TARGET_BACKEND" != wasi ]; then
+  echo "test-backend-parity FAIL — BACKEND_PARITY_REFERENCE_IN applies to TARGET_BACKEND=wasm|wasi, not $TARGET_BACKEND"
+  exit 2
+fi
 
 # SKIP, as the native leg does, only when this kaic2 has no WebAssembly target;
 # a hello world that fails to build for either wasm target is a failure.
@@ -239,6 +253,19 @@ if [ -n "${BACKEND_PARITY_SHARD:-}" ]; then
   mv "$tmp/entry-points.part" "$tmp/entry-points"
 fi
 
+if [ -n "$REFERENCE_IN" ]; then
+  parity_reference_missing "$REFERENCE_IN" "$tmp/entry-points" > "$tmp/reference.missing"
+  if [ -s "$tmp/reference.missing" ]; then
+    echo "test-backend-parity FAIL — $(wc -l < "$tmp/reference.missing" | tr -d ' ') fixture(s) without a stored $ORACLE_BACKEND reference in $REFERENCE_IN:"
+    sed 's/^/    /' "$tmp/reference.missing"
+    exit 1
+  fi
+fi
+if [ -n "$REFERENCE_OUT" ]; then
+  mkdir -p "$REFERENCE_OUT"
+  REFERENCE_OUT="$(cd "$REFERENCE_OUT" && pwd)"
+fi
+
 # Jobs: number of parallel workers. Defaults to the host's logical CPU count;
 # override via BACKEND_PARITY_JOBS. macOS uses sysctl, Linux uses nproc.
 if [ -n "${BACKEND_PARITY_JOBS:-}" ]; then
@@ -255,6 +282,44 @@ failures="$tmp/failures.log"
 results="$tmp/results"   # one line per fixture: P|F|S
 : > "$failures"
 : > "$results"
+
+# Run the oracle binary at a thread count (empty: the default) into a
+# normalized output file; echoes the exit code. Args: <binary> <threads> <out>
+oracle_run() {
+  local rc=0
+  run_with_timeout env ${2:+KAI_THREADS="$2"} "$1" >"$3.raw" 2>&1 </dev/null || rc=$?
+  kai_corpus_normalize_timestamps <"$3.raw" >"$3"
+  echo "$rc"
+}
+
+# The oracle's side of a fixture: sets o_rc and fills $o_out_file, from the
+# stored reference or by building and running it. Non-zero when the oracle
+# does not build, with the log in $o_blog. Args: <fixture>
+oracle_observe() {
+  local pin
+  if [ -n "$REFERENCE_IN" ] && parity_reference_is_shared "$1"; then
+    if [ -f "$REFERENCE_IN/$1.build-failed" ]; then
+      cp "$REFERENCE_IN/$1.build-failed" "$o_blog"
+      return 1
+    fi
+    cp "$REFERENCE_IN/$1.out" "$o_out_file"
+    o_rc="$(cat "$REFERENCE_IN/$1.rc")"
+    return 0
+  fi
+
+  if ! kai_corpus_build "$1" "$o_bin" KAI_BACKEND="$ORACLE_BACKEND" >"$o_blog" 2>&1; then
+    [ -z "$REFERENCE_OUT" ] || parity_reference_store_build_failure "$REFERENCE_OUT" "$1" "$o_blog"
+    return 1
+  fi
+  pin="$(parity_pin "$1")"
+  o_rc="$(oracle_run "$o_bin" "$pin" "$o_out_file")"
+  [ -n "$REFERENCE_OUT" ] || return 0
+  if [ -n "$pin" ]; then
+    parity_reference_store "$REFERENCE_OUT" "$1" "$o_out_file" "$o_rc"
+  else
+    parity_reference_store "$REFERENCE_OUT" "$1" "$o_out_file.one" "$(oracle_run "$o_bin" 1 "$o_out_file.one")"
+  fi
+}
 
 # Worker — invoked once per fixture via `xargs -P $JOBS -n 1`.
 # Side-effects: appends one of "P", "F", "S" to $results; appends a
@@ -275,7 +340,10 @@ process_one() {
   o_blog="$tmp/${slug}.oracle.build.log"
   t_blog="$tmp/${slug}.target.build.log"
 
-  if ! kai_corpus_build "$f" "$o_bin" KAI_BACKEND="$ORACLE_BACKEND" >"$o_blog" 2>&1; then
+  o_out_file="$tmp/${slug}.oracle.out"
+  t_out_file="$tmp/${slug}.target.out"
+  o_rc=0
+  if ! oracle_observe "$f"; then
     {
       echo "FAIL $f — $ORACLE_BACKEND (oracle) build failed:"
       tail -10 "$o_blog" | sed 's/^/    /'
@@ -316,14 +384,9 @@ process_one() {
     return 0
   fi
 
-  o_out_file="$tmp/${slug}.oracle.out"
-  t_out_file="$tmp/${slug}.target.out"
   pin="$(parity_pin "$f")"
-  o_rc=0
-  run_with_timeout env ${pin:+KAI_THREADS="$pin"} "$o_bin" >"$o_out_file" 2>&1 </dev/null || o_rc=$?
   t_rc=0
   run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$t_bin" >"$t_out_file" 2>&1 </dev/null || t_rc=$?
-  kai_corpus_normalize_timestamps <"$o_out_file" >"$o_out_file.norm" && mv "$o_out_file.norm" "$o_out_file"
   kai_corpus_normalize_timestamps <"$t_out_file" >"$t_out_file.norm" && mv "$t_out_file.norm" "$t_out_file"
 
   if [ "$o_rc" != "$t_rc" ]; then
@@ -355,7 +418,8 @@ process_one() {
 # Export the worker + the helpers and state it touches so xargs can
 # reach them from each forked subshell.
 export KAI tmp failures results KAI_CORPUS_SKIPS RUN_TIMEOUT TIMEOUT_CMD
-export ORACLE_BACKEND TARGET_BACKEND WASM_BACKEND
+export ORACLE_BACKEND TARGET_BACKEND WASM_BACKEND REFERENCE_IN REFERENCE_OUT KAI_CORPUS_DEFAULT_DIRS
+export -f oracle_run oracle_observe parity_reference_store parity_reference_store_build_failure parity_reference_is_shared
 export -f target_build target_exec parity_pin process_one kai_corpus_build kai_corpus_is_skipped kai_corpus_meta run_with_timeout kai_corpus_normalize_timestamps
 
 # Total fixtures (pre-skip).

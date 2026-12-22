@@ -183,7 +183,15 @@ that's not a backend-parity concern.
 
 In CI the harness runs on every PR in the three `native-parity` jobs of
 `tier1-native` (with `NATIVE_PARITY_RATCHET=1`), and
-for the wasm/WASI targets in path-gated jobs. Locally it runs as
+for the wasm/WASI targets in path-gated jobs. Each workflow builds the C
+oracle of a fixture once for its parity walks: `native-parity` stores the
+results `native-wasm` reads, and in `tier1-wasm` the wasm walk stores those
+of the WASI walk (`tools/lib/parity-reference.sh`). An `.out.expected` golden
+is not used as the reference: it pins stdout alone, and reading it instead
+would stop comparing the target with what this tree's C backend does. The
+M:N corpus gate keeps its own C build, because it compares one binary with
+itself across thread counts and builds with the default `cc`, where
+`native-parity` builds with clang. Locally it runs as
 `tools/test-backend-parity.sh` from the repo root after `make all`.
 
 The `make tier1-backend-parity` convenience target rebuilds `kaic2`

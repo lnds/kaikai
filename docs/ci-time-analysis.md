@@ -239,6 +239,19 @@ per-phase numbers describe the layout of their time.
 > make test-light-partition
 > ```
 
+> **Addendum (2026-12-22).** The wasm and WASI walks no longer build the C
+> oracle that another walk of the same workflow builds. In `tier1`, both walks
+> of a shard share a job (eight shards instead of four and four), with no
+> artifact and no new wait. In `tier1-native`, `native-wasm` waits for
+> `native-parity`: over the 17 green runs where both ran, that would have
+> delayed its start by a median of 308 s (0 to 738 s). It is not a required
+> check, so a PR can merge without its result, and the wait makes that more
+> likely: it ended after the last required check in 14 of those runs (median
+> 277 s after), and adding the wait makes it 17 (median 591 s, an upper bound
+> that leaves out the oracle time each leg saves). No required check waits on
+> anything new; `native-parity` pays one extra one-thread run per fixture, and
+> only when `native-wasm` is in scope.
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no
