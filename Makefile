@@ -1416,6 +1416,8 @@ test-http-redirects: bin/kai
 	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) stdlib/net/http.kai
 
 # The `test` blocks of every tests/stdlib/*_test.kai, built as one binary.
+# TIER1_LIGHT_OPT sets the C level, so the daily run optimises these too.
+test-stdlib-values: export KAI_C_OPT = $(patsubst -O%,%,$(TIER1_LIGHT_OPT))
 test-stdlib-values: bin/kai
 	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" test --backend=$(KAI_TEST_BACKEND) tests/stdlib
 
