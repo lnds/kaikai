@@ -1,0 +1,142 @@
+import encoding.toml
+
+# The document re-encoded, or the message of the line decoding stopped on.
+fn report(src: String) : Result[String, String] = match toml.decode_report(src) {
+  Ok(v) -> Ok(toml.encode(v))
+  Err(e) -> Err(toml.error_message(e))
+}
+
+fn bad_header(line: Int) : Result[String, String] =
+  Err("line #{line}: malformed, repeated or conflicting table header")
+
+fn bad_value(line: Int, key: String) : Result[String, String] =
+  Err("line #{line}: key #{key}: unsupported or malformed value, or a repeated key")
+
+fn native_table(src: String, module: String) : Option[String] = match toml.decode(src) {
+  Some(TTbl(root)) -> match toml.pairs_get(root, "native") {
+    Some(TTbl(native)) -> toml.pairs_get(native, module) | toml.encode(.)
+    _ -> None
+  }
+  _ -> None
+}
+
+test "dotted and quoted headers nest under their parent" {
+  let manifest =
+    "name = \"kohau\"\n\n[native]\ninclude = [\"c\"]\n\n[native.sqlite]\nsources = [\"c/sqlite_shim.c\"]\n\n[ native . \"db.pg\" ]\nlibs = [\"pq\"]\n"
+  assert native_table(manifest, "sqlite") == Some("sources = [\"c/sqlite_shim.c\"]\n")
+  assert native_table(manifest, "db.pg") == Some("libs = [\"pq\"]\n")
+  assert native_table(manifest, "db") == None
+  assert report("[a.\"b.c\"]\nx = 1\n[a.\"b.c\".d]\ny = 2\n")
+    == Ok("[a]\n\"b.c\" = { x = 1, d = { y = 2 } }\n\n")
+}
+
+test "a parent header may follow its children" {
+  assert report("[a.b]\nx = 1\n\n[a]\ny = 2\n") == Ok("[a]\nb = { x = 1 }\ny = 2\n\n")
+  assert report("[a.b]\nx = 1\n[a.c]\ny = 2\n[a]\nz = 3\n")
+    == Ok("[a]\nb = { x = 1 }\nc = { y = 2 }\nz = 3\n\n")
+  assert report("[a.b.c]\nx = 1\n[a.b]\ny = 2\n[a]\nz = 3\n")
+    == Ok("[a]\nb = { c = { x = 1 }, y = 2 }\nz = 3\n\n")
+}
+
+test "a table or key defined twice is rejected at its line" {
+  assert report("[a]\nx = 1\n[a]\ny = 2\n") == bad_header(3)
+  assert report("[a]\nx = 1\n\n[a]\ny = 2\n") == bad_header(4)
+  assert report("[native.sqlite]\nlibs = [\"sqlite3\"]\n\n[native.sqlite]\nlibs = [\"sqlite3\"]\n")
+    == bad_header(4)
+  assert report("[a]\nx = 1\nx = 2\n") == bad_value(3, "x")
+  assert report("x = 1\ny = 2\nx = 3\n") == bad_value(3, "x")
+}
+
+test "a header over a value is rejected" {
+  assert report("a = 1\n[a]\nx = 1\n") == bad_header(2)
+  assert report("[a]\nx = 1\n[b]\n[a.x]\ny = 1\n") == bad_header(4)
+  assert report("[a]\nb = 1\n\n[a.b]\nc = 2\n") == bad_header(4)
+  assert report("[a.]\nx = 1\n") == bad_header(1)
+}
+
+test "an array of tables collects its elements in order" {
+  assert report("[[p]]\nn = 1\n[[p]]\nn = 2\n[[p]]\nn = 3\n")
+    == Ok("[[p]]\nn = 1\n\n[[p]]\nn = 2\n\n[[p]]\nn = 3\n\n")
+}
+
+test "a sub-table belongs to the last element" {
+  assert report("[[p]]\nn = 1\n[p.q]\nr = 1\n[[p]]\nn = 2\n[p.q]\nr = 2\n")
+    == Ok("[[p]]\nn = 1\nq = { r = 1 }\n\n[[p]]\nn = 2\nq = { r = 2 }\n\n")
+  assert report(
+    "[[fruit]]\nname = \"apple\"\n\n[fruit.physical]\ncolor = \"red\"\n\n[[fruit]]\nname = \"banana\"\n\n[fruit.physical]\ncolor = \"yellow\"\n"
+  )
+    == Ok(
+      "[[fruit]]\nname = \"apple\"\nphysical = { color = \"red\" }\n\n[[fruit]]\nname = \"banana\"\nphysical = { color = \"yellow\" }\n\n"
+    )
+  assert report("[[p]]\nn = 1\n[[p.s]]\nm = 1\n[[p.s]]\nm = 2\n[[p]]\nn = 2\n[[p.s]]\nm = 3\n")
+    == Ok("[[p]]\nn = 1\ns = [{ m = 1 }, { m = 2 }]\n\n[[p]]\nn = 2\ns = [{ m = 3 }]\n\n")
+  assert report("[[p]]\n[p.q]\n[[p]]\n[p.q]\n[p.q]\n") == bad_header(5)
+}
+
+test "an array of tables does not mix with a table or a key" {
+  assert report("[p]\nx = 1\n[[p]]\n") == bad_header(3)
+  assert report("[a]\nx = 1\n\n[[a]]\ny = 2\n") == bad_header(4)
+  assert report("p = 1\n[[p]]\n") == bad_header(2)
+  assert report("[[p]]\nn = 1\n[p]\nx = 1\n") == bad_header(3)
+}
+
+test "an array of tables extends a literal array of tables" {
+  assert report("p = [{ a = 1 }]\n[[p]]\nb = 2\n") == Ok("[[p]]\na = 1\n\n[[p]]\nb = 2\n\n")
+  assert report("p = []\n[[p]]\nb = 2\n") == Ok("[[p]]\nb = 2\n\n")
+  assert report("p = [1, 2]\n[[p]]\nb = 2\n") == bad_header(2)
+}
+
+test "a header enters the last table of a literal array" {
+  assert report("p = [{ a = 1 }, { a = 2 }]\n[p.q]\nb = 2\n")
+    == Ok("[[p]]\na = 1\n\n[[p]]\na = 2\nq = { b = 2 }\n\n")
+  assert report("p = [1, { a = 1 }]\n[p.q]\nb = 2\n") == Ok("p = [1, { a = 1, q = { b = 2 } }]\n")
+  assert report("p = [1, 2]\n[p.q]\nb = 2\n") == bad_header(2)
+  assert report("p = []\n[p.q]\nb = 2\n") == bad_header(2)
+}
+
+test "a header extends an inline table once" {
+  assert report("t = { a = 1 }\n[t]\nb = 2\n") == Ok("[t]\na = 1\nb = 2\n\n")
+  assert report("t = { a = 1 }\n[t]\n[t]\n") == bad_header(3)
+}
+
+test "an inline table keeps its pairs and rejects a repeated key" {
+  assert report("t = { a = 1, b = \"x\", c = true, d = 1.5 }\n")
+    == Ok("[t]\na = 1\nb = \"x\"\nc = true\nd = 1.5\n\n")
+  assert report("t = { a = 1, a = 2 }\n") == bad_value(1, "t")
+  assert report("t = { a = 1, a = 2 }\n[t]\nb = 1\n") == bad_value(1, "t")
+  assert report("p = [{ a = 1, a = 2 }]\n[p.q]\nb = 1\n") == bad_value(1, "p")
+}
+
+test "strings re-encode with their escapes" {
+  let doc = "s = \"a\\\"b\\\\c\\nd\\te\\rf\"\nt = \"plain\"\nu = \"\"\n"
+  assert report(doc) == Ok(doc)
+  assert report("s = \"a\\qb\"\n") == bad_value(1, "s")
+  assert report("s = \"abc\n") == bad_value(1, "s")
+}
+
+test "arrays re-encode on one line" {
+  assert report(
+    "a = [1, 2, 3]\nb = [\"x\", \"y\",]\nc = [\n  1, # one\n  2,\n]\nd = [[1, 2], [3]]\ne = []\n"
+  )
+    == Ok("a = [1, 2, 3]\nb = [\"x\", \"y\"]\nc = [1, 2]\nd = [[1, 2], [3]]\ne = []\n")
+  let mixed = "a = [1, \"x\", true, 1.5, { k = 1 }]\n"
+  assert report(mixed) == Ok(mixed)
+  assert report("a = [1, 2\n") == bad_value(1, "a")
+}
+
+test "document order survives, comments do not" {
+  assert report("z = 1\n[b]\ny = 1\nx = 2\n[a]\nq = 1\n")
+    == Ok("z = 1\n\n[b]\ny = 1\nx = 2\n\n[a]\nq = 1\n\n")
+  assert report("") == Ok("")
+  assert report("# c\nx = 1 # tail\n\n# d\n[a] # h\ny = 2\n") == Ok("x = 1\n\n[a]\ny = 2\n\n")
+}
+
+test "decode_report names the line and key it stopped on" {
+  assert report("[run]\nworkers = 8\n\n[score]\nthreshold = 0.8\n")
+    == Ok("[run]\nworkers = 8\n\n[score]\nthreshold = 0.8\n\n")
+  assert report("[run]\nworkers = 8\n\n[score]\nthreshold = 1970-01-01\n")
+    == bad_value(5, "threshold")
+  assert report("[run]\nbudget = 1_000\n") == bad_value(2, "budget")
+  assert report("[run\nworkers = 8\n") == bad_header(1)
+  assert report("[run]\nworkers = 8\n??? = 1\n") == Err("line 3: unsupported or malformed line")
+}
