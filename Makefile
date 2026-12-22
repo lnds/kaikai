@@ -898,6 +898,14 @@ test-kaic-boot:
 	@out=$$($(MAKE) -n -C stage2 kaic2 KAIC_BOOT=/nonexistent/kaic2 2>&1); \
 	case "$$out" in *"kaic-boot: "*) echo "test-kaic-boot: FAIL: make -n ran the boot:"; echo "$$out"; exit 1 ;; esac; \
 	echo "test-kaic-boot: ok — make -n prints the boot, never runs it"
+	@hop() { $(MAKE) -n -C stage2 CC=shipcc KAIC_BOOT=/nonexistent/kaic2 "$$@" 2>&1; }; \
+	hop boot-hop HOP_C=a.c HOP_BIN=a | grep -q "^CC='shipcc' .* a\.c a " \
+	  || { echo "test-kaic-boot: FAIL: a hop is not compiled by CC when HOP_CC is unset"; exit 1; }; \
+	hop boot-hop HOP_C=a.c HOP_BIN=a HOP_CC=hopcc HOP_OPT=-O7 | grep -q "^CC='hopcc' .* a\.c a .* -O7 " \
+	  || { echo "test-kaic-boot: FAIL: HOP_CC and HOP_OPT do not reach the hop"; exit 1; }; \
+	hop kaic2 HOP_CC=hopcc HOP_OPT=-O7 | grep "kaic-link.sh build/stage2.c kaic2 " | grep "^CC='shipcc' " | grep -qv -e -O7 \
+	  || { echo "test-kaic-boot: FAIL: HOP_CC or HOP_OPT reaches the shipped kaic2"; exit 1; }; \
+	echo "test-kaic-boot: ok — HOP_CC and HOP_OPT shape the hops, never kaic2"
 
 # Issue #643 — institutional regression gate for the private-type
 # leak fix. `tools/audit-prelude-private-types.sh` walks every

@@ -240,12 +240,13 @@ LINK_SH := ../tools/kaic-link.sh
 # A hop's binary runs once, to emit C, and is thrown away. Optimising it
 # costs several times what the slower binary loses in that one run, and
 # the C it emits does not depend on how it was compiled.
-# -O0 puts the aarch64 Linux image text past the reach of a direct call, so a
-# hop there is built at -O1.
-HOP_OPT := $(if $(filter aarch64,$(shell uname -m)),-O1,-O0)
+# HOP_CC and HOP_OPT choose the hops' compiler and level; $(TARGET) takes
+# neither. The default level is for $(CC): name both together.
+HOP_CC  ?= $(CC)
+HOP_OPT ?= $(if $(filter aarch64,$(shell uname -m)),-O1,-O0)
 CFLAGS_HOP := $(filter-out -O2 -O1 -g,$(CFLAGS)) $(HOP_OPT)
 boot-hop:
-	CC='$(CC)' LDLIBS='$(LDLIBS_M)' $(LINK_SH) $(HOP_C) $(HOP_BIN) $(CFLAGS_HOP) $(COMPILER_DEFS) $(if $(HOP_INC),-I $(HOP_INC),$(CPPFLAGS_CORE) -I ../stage0) $(KAI_MAIN_STACK) $(HOP_COMPAT)
+	CC='$(HOP_CC)' LDLIBS='$(LDLIBS_M)' $(LINK_SH) $(HOP_C) $(HOP_BIN) $(CFLAGS_HOP) $(COMPILER_DEFS) $(if $(HOP_INC),-I $(HOP_INC),$(CPPFLAGS_CORE) -I ../stage0) $(KAI_MAIN_STACK) $(HOP_COMPAT)
 
 # Announce which backend capability got compiled in, so a dev never has
 # to guess why `kai build` behaves differently across two checkouts (the
