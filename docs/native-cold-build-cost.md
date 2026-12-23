@@ -108,7 +108,7 @@ Each row is the default build with the change it names.
 
 Savings are shares of the default cold build, in instructions. They are not additive.
 
-1. **Do the prologue once per build.** Expected saving: up to 25 %, and most of the wall time of emission. Build the call-site index and the symbol names once and pass them to every partition. Declare functions, and register evidence frames, only for what a partition defines or calls.
+1. **Do the prologue once per build.** Done; see *The prologue, once per build*. Expected saving: up to 25 %, and most of the wall time of emission. Build the call-site index and the symbol names once and pass them to every partition. Declare functions, and register evidence frames, only for what a partition defines or calls.
 2. **Inline less of the runtime.** Expected saving: up to 49 %, the bound when nothing is inlined. The three reference-count operations are the first candidates, kept as calls or inlined only on their fast path. What this costs the compiled program was not measured, and it decides whether the change suits every build or only development builds.
 3. **Ship the runtime bitcode already trimmed.** Expected saving: up to 3 % (101 G to parse, trim and link it, and about 10 G of `globaldce`). Every partition has its own LLVM context, so each must parse the file. Today each one also trims it, and `globaldce` then drops 93 % of what was linked. Trimming when the file is built makes every later step smaller. Cause 2 may make this one unnecessary.
 4. **Use the fast instruction selector in native `--debug`.** Expected saving: 41 % of that build. It runs the O0 pipeline but leaves codegen at its default level.
