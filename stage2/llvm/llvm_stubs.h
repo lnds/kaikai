@@ -69,8 +69,8 @@ static KaiValue *kai_llvm_add_memory_none(void *fn) { (void) fn; kai_llvm_native
 static int64_t kai_llvm_set_musttail(void *call) { (void) call; kai_llvm_native_unavailable(); return 0; }
 static KaiValue *kai_llvm_set_internal_linkage(void *fn) { (void) fn; kai_llvm_native_unavailable(); return kai_unit(); }
 static int64_t kai_native_target_abi(void) { kai_llvm_native_unavailable(); return 0; }
-/* Silent (no abort): the driver probes this to decide whether the split
- * core-object cache can engage; "" means it cannot on a C-only kaic2. */
+/* Silent (no abort): "" is how a C-only kaic2 says it has no native
+ * backend, to `--backend-tag` and to the split core-object cache. */
 static KaiValue *kai_llvm_backend_tag(void) { return kai_str(""); }
 static void *kai_llvm_build_trunc(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_sext(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }

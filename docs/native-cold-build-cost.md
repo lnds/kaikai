@@ -7,7 +7,7 @@ Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai buil
 - **Inlining the runtime is half of the build.** Without the runtime bitcode the same build retires 49 % fewer instructions. Merging the bitcode is only 3 %; the rest is O2 and codegen working on IR that inlining made 4.8 times larger.
 - **Lowering repeats whole-program work in every partition.** Each of the 435 partitions declares every function of the program, registers every evidence frame and builds an index over all of them before it lowers its own functions. That is 25 % of the instructions, on one thread, and it takes most of the wall time.
 - **No user function is compiled twice.** Sharing generic code between partitions would save nothing.
-- **`kai build --debug` on an empty cache does not use LLVM.** It falls back to the C backend because of a bug, and native `--debug` cannot build the compiler because of another. The `--debug` time in the request for this note (719 CPU seconds in 137 s, on Linux x86_64) most likely measures `cc -O0` too: it kept about 5 cores busy, and native `--debug` uses one thread. That was not reproduced on Linux.
+- **`kai build --debug` on an empty cache does not use LLVM in 0.210.1.** It falls back to the C backend because of a bug, and native `--debug` cannot build the compiler because of another. The `--debug` time in the request for this note (719 CPU seconds in 137 s, on Linux x86_64) most likely measures `cc -O0` too: it kept about 5 cores busy, and native `--debug` uses one thread. That was not reproduced on Linux.
 
 ## Machine and method
 
@@ -62,7 +62,7 @@ The prologue seconds of the first run are a fit over partition size; the other t
 
 ## `--debug`
 
-On an empty cache the unmodified 0.210.1 takes the C backend (see *Bugs* below). User CPU seconds, one run:
+On an empty cache the unmodified 0.210.1 takes the C backend: `kai` reads the tag a debug build leaves empty as a compiler without libLLVM. User CPU seconds, one run:
 
 | C backend, `cc -O0` | CPU seconds |
 |---|---:|
@@ -120,14 +120,6 @@ Not worth an issue: sharing generic code, the core objects, the link, the wrappe
 A direct code generator would replace all the work of the emit threads, 156 G in that build: 4 % of today's build, but 27 % of the projected one. It is worth designing only after causes 1 and 2, and against a front end that by then costs more than twice as much.
 
 ## Bugs found on the way
-
-**`--debug` on an empty cache selects the C backend, and later builds inherit it.** `kaic2 --backend-tag` prints nothing when `KAI_BUILD_MODE=debug`, to keep a debug build off the shared core object. The wrapper (`lacks_llvm` in `tools/kai/cli_native.kai`) reads an empty tag as "built without libLLVM", prints that note and uses C. It also stores the answer under a key without the build mode, so the next plain `kai build` with that cache uses C too:
-
-```sh
-export XDG_CACHE_HOME=$(mktemp -d)
-kai build --debug h.kai -o h   # note: native backend unavailable in this kaic2 (built without libLLVM)
-kai build h.kai -o h           # the same note, without --debug
-```
 
 **Native `--debug` rejects a program that tail-calls a closure parameter.** The stub that calls the `__bounce` body carries no debug location, and the module fails verification: `inlinable function call in a function with debug info must have a !dbg location`. This program builds at the default level and fails with `kai build --backend=native --debug`:
 
