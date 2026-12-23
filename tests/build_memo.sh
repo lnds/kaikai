@@ -201,6 +201,45 @@ scenario manifest-warm 0 "$pkg" "$pkg/buildmemo" --
 printf 'name = "buildmemo"\nentry = "main.kai"\n# a\n' > "$pkg/kai.toml"
 scenario manifest-reverted 0 "$pkg" "$pkg/buildmemo" --
 
+# The text of the output's path also stands in the path of a source: as
+# the package's folder, as a module, and as the start of an absolute one.
+# named <label> <dir> <binary> [kai build args...]: a second build starts
+# no compiler, and an edited module rebuilds.
+greeting() { printf '#[doc("Hi.")]\npub fn hi(n: String) : String = "%s #{n}"\n' "$2" > "$1/greet.kai"; }
+named() {
+  nl="$1"; ndir="$2"; nbin="$3"; shift 3
+  mkdir -p "$ndir"
+  printf 'name = "app"\nversion = "0.1.0"\n' > "$ndir/kai.toml"
+  printf 'import greet\n\nfn main() : Unit / Stdout = Stdout.print(greet.hi("x"))\n' > "$ndir/main.kai"
+  greeting "$ndir" hola
+  scenario "$nl-cold" 1 "$ndir" "$nbin" -- "$@"
+  : > "$calls"
+  build "$nl-quiet" on "$ndir" "$nbin" -- "$@"
+  if [ -s "$calls" ]; then
+    echo "  FAIL $nl-quiet: a kept build started the compiler $(wc -l < "$calls" | tr -d ' ') times"
+    fail=$((fail + 1))
+  else
+    echo "  ok   $nl-quiet (no compiler started)"
+  fi
+  greeting "$ndir" adios
+  scenario "$nl-edited" 1 "$ndir" "$nbin" -- "$@"
+  grep -q '^adios x$' "$work/$nl-edited-memo.ran" \
+    || { echo "  FAIL $nl-edited: stale binary"; fail=$((fail + 1)); }
+}
+named as-folder "$work/n1/app" "$work/n1/app/app" .
+named as-module "$work/n2/app" "$work/n2/app/greet" main.kai -o greet
+named as-prefix "$work/n3/kai" "$work/n3/k" main.kai -o "$work/n3/k"
+
+# A module the compile found missing is watched under its own path when
+# the output's name is part of it.
+printf 'import path\n\nfn main() : Unit / Stdout = Stdout.print(path.basename("a/b"))\n' > "$work/n2/app/main.kai"
+scenario missing-cold 1 "$work/n2/app" "$work/n2/app/path" -- main.kai -o path
+scenario missing-warm 0 "$work/n2/app" "$work/n2/app/path" -- main.kai -o path
+printf '#[doc("The local one.")]\npub fn basename(p: String) : String = "local #{p}"\n' > "$work/n2/app/path.kai"
+scenario missing-appeared 1 "$work/n2/app" "$work/n2/app/path" -- main.kai -o path
+grep -q '^local a/b$' "$work/missing-appeared-memo.ran" \
+  || { echo "  FAIL missing-appeared: stale binary"; fail=$((fail + 1)); }
+
 build off 0 "$solo" "$app" -- main.kai -o "$app"
 if [ "$(cat "$work/off.n")" -lt 1 ]; then
   echo "  FAIL off: KAI_BIN_MEMO=0 reused a binary"; fail=$((fail + 1))
