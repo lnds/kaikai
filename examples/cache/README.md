@@ -82,7 +82,8 @@ surface change misses.
 
 ## Wrapper and native objects (`wrapper_*`, `ncoreobj_*`, `nmodular_*`)
 
-What `bin/kai` routes and caches around the compiler: core-cache hit
+What `bin/kai` routes and caches around the compiler: whether kaic2 has
+the native backend, the same for every build mode, core-cache hit
 stats through the wrapper, c-modular routing and shared-cache soundness,
 ThinLTO under `--release`, read-only caches, the cached native core
 object (build mode, closure specialisations, the inline-bitcode

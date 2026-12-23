@@ -638,15 +638,14 @@ static int64_t kai_native_target_abi(void) {
  * object: the target triple, the opt level, and the runtime bitcodes the
  * emit step merges. Folded into the cached core object's content key so a
  * toolchain-, target- or bitcode-level change can never resurrect a stale
- * object whose KIR text happens to match. Empty string when the split
- * cache must not engage: an explicit KAI_NATIVE_CORE_OBJ=0, a
- * non-default opt level (`--debug` keeps the single-object path and its
- * dSYM flow), or the whole-program runtime bitcode present without its
- * inline twin — a split partition would then leave every `kaix_*` op an
- * out-of-line call (an order of magnitude on hot loops), while the
- * whole-program merge still inlines them. Bitcode identity is mtime-size
- * (the kaic2 toolchain-id discipline), not a content hash: a regenerated
- * identical bitcode costs one spurious miss, never a stale hit. */
+ * object whose KIR text happens to match. `unshared` when the split cache
+ * must not engage: an explicit KAI_NATIVE_CORE_OBJ=0, a debug build (it keeps
+ * the single-object path and its dSYM flow), or the whole-program runtime
+ * bitcode present without its inline twin — a split partition would then
+ * leave every `kaix_*` op an out-of-line call (an order of magnitude on hot
+ * loops), while the whole-program merge still inlines them. Bitcode identity
+ * is mtime-size (the kaic2 toolchain-id discipline), not a content hash: a
+ * regenerated identical bitcode costs one spurious miss, never a stale hit. */
 static void kai_llvm_bc_id(const char *env, char *out, size_t outsz) {
     const char *p = getenv(env);
     struct stat st;
@@ -681,16 +680,19 @@ static LLVMCodeGenOptLevel kai_llvm_cgen_level(void) {
     return (strcmp(kai_llvm_cgen_level_id(), "none") == 0)
         ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault;
 }
+/* The empty tag says one thing only: this compiler cannot emit objects for
+ * the target, whatever build asks. */
+#define KAI_LLVM_TAG_UNSHARED "unshared"
 static KaiValue *kai_llvm_backend_tag(void) {
 #ifndef KAI_LLVM_WEBASSEMBLY
     if (kai_llvm_wasm_target()) return kai_str("");
 #endif
     const char *off = getenv("KAI_NATIVE_CORE_OBJ");
-    if (off && strcmp(off, "0") == 0) return kai_str("");
+    if (off && strcmp(off, "0") == 0) return kai_str(KAI_LLVM_TAG_UNSHARED);
     /* A debug build's DWARF names the program's own source file, so its core
-     * object is never program-invariant: no tag, no shared core object. */
+     * object is never program-invariant: it is not shared. */
     const char *mode = getenv("KAI_BUILD_MODE");
-    if (mode && strcmp(mode, "debug") == 0) return kai_str("");
+    if (mode && strcmp(mode, "debug") == 0) return kai_str(KAI_LLVM_TAG_UNSHARED);
     /* The opt level keys the object: each level gets its own shared core
      * object, so `kai run` (1) and `kai test` (0) reuse one too. */
     const char *lvl = getenv("KAI_NATIVE_OPT");
@@ -706,7 +708,7 @@ static KaiValue *kai_llvm_backend_tag(void) {
                     "skipping the core-object split, using the whole-program "
                     "runtime merge (slower build, runtime ops stay inlined)\n");
         }
-        return kai_str("");
+        return kai_str(KAI_LLVM_TAG_UNSHARED);
     }
     char *triple = kai_llvm_target_triple();
     snprintf(tag, sizeof tag, "%s|O%s|cg:%s|bc:%s|inlbc:%s",
