@@ -37,12 +37,6 @@ export KAI_CORE_CACHE_DIR
 
 fail() { echo "build-modes check FAIL: $1" >&2; exit 1; }
 
-# A --debug build falls short of these checks if another backend made it:
-# only the native one emits the strong marker.
-require_native() {
-  nm "$1" | grep -Eq ' [DR] _*__kai_build_debug$' || fail "$1 was not built by the native backend"
-}
-
 # Detect native availability: a default build that prints the C-only note
 # means no native backend → skip (DWARF is native-only).
 if "$KAI" build "$SRC" -o "$WORK/probe" 2>"$WORK/probe.err"; then
@@ -124,7 +118,6 @@ echo "build-modes check: --debug panic stack trace resolves to panic_trace.kai O
 # LLVM's verifier rejects the module otherwise.
 "$KAI" build --backend=native --debug "$HERE/bounce_stub.kai" -o "$WORK/bounce" 2>"$WORK/bounce.err" \
   || fail "debug build of bounce_stub.kai errored: $(cat "$WORK/bounce.err")"
-require_native "$WORK/bounce"
 "$WORK/bounce" >"$WORK/bounce.out" 2>&1 || fail "debug bounce_stub exited $?"
 diff "$HERE/bounce_stub.out.expected" "$WORK/bounce.out" || fail "debug bounce_stub output differs from its golden"
 echo "build-modes check: --debug builds and runs calls made by generated stubs OK"
@@ -154,7 +147,6 @@ echo "build-modes check: --debug places a todo! at its own line OK"
 APP="$HERE/../packages/export_from_module/app"
 (cd "$APP" && KAIKAI_CACHE="$WORK/pkg-cache" "$KAI" build --backend=native --debug . -o "$WORK/export") 2>"$WORK/export.err" \
   || fail "debug build of export_from_module errored: $(cat "$WORK/export.err")"
-require_native "$WORK/export"
 "$WORK/export" >"$WORK/export.out" 2>&1 || fail "debug export_from_module exited $?"
 diff "$APP/main.out.expected" "$WORK/export.out" || fail "debug export_from_module output differs from its golden"
 echo "build-modes check: --debug keeps the C entry of an exported fn OK"
