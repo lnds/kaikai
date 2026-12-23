@@ -9,6 +9,7 @@
 #               and prints its golden output.
 #               closure_call_line.kai: a panic under a closure call names
 #               the line of the call.
+#               todo_line.kai: a `todo!` keeps its line.
 #               export_from_module: C code of the link reaches an exported fn.
 #   default   : still builds and runs (no regression).
 #
@@ -35,6 +36,12 @@ rm -rf "$KAI_CORE_CACHE_DIR"
 export KAI_CORE_CACHE_DIR
 
 fail() { echo "build-modes check FAIL: $1" >&2; exit 1; }
+
+# A --debug build falls short of these checks if another backend made it:
+# only the native one emits the strong marker.
+require_native() {
+  nm "$1" | grep -Eq ' [DR] _*__kai_build_debug$' || fail "$1 was not built by the native backend"
+}
 
 # Detect native availability: a default build that prints the C-only note
 # means no native backend → skip (DWARF is native-only).
@@ -117,6 +124,7 @@ echo "build-modes check: --debug panic stack trace resolves to panic_trace.kai O
 # LLVM's verifier rejects the module otherwise.
 "$KAI" build --backend=native --debug "$HERE/bounce_stub.kai" -o "$WORK/bounce" 2>"$WORK/bounce.err" \
   || fail "debug build of bounce_stub.kai errored: $(cat "$WORK/bounce.err")"
+require_native "$WORK/bounce"
 "$WORK/bounce" >"$WORK/bounce.out" 2>&1 || fail "debug bounce_stub exited $?"
 diff "$HERE/bounce_stub.out.expected" "$WORK/bounce.out" || fail "debug bounce_stub output differs from its golden"
 echo "build-modes check: --debug builds and runs calls made by generated stubs OK"
@@ -130,11 +138,23 @@ echo "$clo_out" | grep "apply_first" | grep -Eq "closure_call_line\.kai:$call_li
   || fail "the trace does not place the closure call at line $call_line: $clo_out"
 echo "build-modes check: --debug trace places a closure call at its own line OK"
 
+# --- --debug: a `todo!` is placed at its own line in the line table ---
+"$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \
+  || fail "debug build of todo_line.kai errored: $(cat "$WORK/todo.err")"
+if [ -d "$WORK/todo.dSYM" ]; then dbg_bin="$WORK/todo.dSYM"; else dbg_bin="$WORK/todo"; fi
+if command -v dwarfdump >/dev/null 2>&1; then rows=$(dwarfdump --debug-line "$dbg_bin" | awk '/^0x/ { print $2 }')
+elif command -v objdump >/dev/null 2>&1; then rows=$(objdump --dwarf=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }')
+else rows=$(readelf --debug-dump=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }'); fi
+want=$(grep -n '^  todo!' "$HERE/todo_line.kai" | cut -d: -f1)
+echo "$rows" | grep -qx "$want" || fail "the line table has no row for the todo! at line $want"
+echo "build-modes check: --debug places a todo! at its own line OK"
+
 # --- --debug: C code of the link reaches an exported fn ---
 # A debug build links one whole-program object, which hides its other symbols.
 APP="$HERE/../packages/export_from_module/app"
 (cd "$APP" && KAIKAI_CACHE="$WORK/pkg-cache" "$KAI" build --backend=native --debug . -o "$WORK/export") 2>"$WORK/export.err" \
   || fail "debug build of export_from_module errored: $(cat "$WORK/export.err")"
+require_native "$WORK/export"
 "$WORK/export" >"$WORK/export.out" 2>&1 || fail "debug export_from_module exited $?"
 diff "$APP/main.out.expected" "$WORK/export.out" || fail "debug export_from_module output differs from its golden"
 echo "build-modes check: --debug keeps the C entry of an exported fn OK"
