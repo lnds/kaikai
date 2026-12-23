@@ -1,6 +1,6 @@
 # Where a cold native build spends its CPU time
 
-Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed.
+Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed. Cause 1 has been fixed since; every number outside *The prologue, once per build* is from before that.
 
 ## Summary
 
@@ -118,6 +118,30 @@ Not worth an issue: sharing generic code, the core objects, the link, the wrappe
 **For development builds**, the cheap path is less IR and no repeated prologue. With O0, no runtime bitcode and the prologue done once, the build would retire about 576 G, 15 % of today's (projected from the rows above). The front end would be 375 G of that, 65 %.
 
 A direct code generator would replace all the work of the emit threads, 156 G in that build: 4 % of today's build, but 27 % of the projected one. It is worth designing only after causes 1 and 2, and against a front end that by then costs more than twice as much.
+
+## The prologue, once per build
+
+Measured afterwards on the same machine, with cause 1 fixed. The call-site index, the symbol names, the labels of the evidence frames and the handler table are built once and shared. A partition declares, and registers frames for, the functions it defines or names, in program order.
+
+`kaic2` alone, `--emit=native-modular` from an empty directory, both compilers linked the same way and reading the same sources. The package is generated: 40 modules in a chain and a root, 6,360 lines.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| The compiler, instructions | 3,792 – 3,808 G | 2,800 – 2,817 G | −26 % |
+| The package, instructions | 92.2 G | 88.6 G | −4 % |
+| The package, declarations as lowered | 75,227 | 3,417 | −95 % |
+
+Wall time is not as firm: other jobs kept the load average between 17 and 62 on the 16 cores, and the same build took from 138 to 697 s. Running both compilers at the same moment gives each the same contention:
+
+| Side by side, 8 emit threads each | Before | After |
+|---|---:|---:|
+| The compiler, first pair | 393 s | 223 s |
+| The compiler, second pair | 785 s | 697 s |
+| The package, three pairs | 5.7, 10.9, 15.4 s | 5.7, 11.2, 15.6 s |
+
+One at a time, with 12 emit threads, the compiler took 236, 255 and 439 s before and 138, 294 and 294 s after; a fourth run before, of 825 s, shared the machine with the test gates and is left out. The package shows no difference in wall time.
+
+The objects did not change. All 435 objects of the compiler, those of the package and the 5,200 of the example programs, which include the whole native parity corpus, are byte-identical before and after. LLVM drops an unused declaration before it writes the object, and the ones that stay keep their order. `tests/native_partition_decls.sh` checks that no partition declares a function it never names.
 
 ## Bugs found on the way
 
