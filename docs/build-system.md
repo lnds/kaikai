@@ -317,6 +317,8 @@ CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1
 
 `KAI_PASS_CLOCK=1 kaic2 …` prints one `pass-clock <pass> <monotonic ns>` line per driver pass to stderr (`core` is the core load, then `open` … `emit`); a pass costs the difference from the previous line. It reads the runtime's monotonic clock (the `PassClock` effect), so it is wall time, not instructions: use it to see which pass a cost sits in, and `cost-ab` to size it. The variable is left out of the native-core pre-key. Without it each pass boundary costs one `Env.get`.
 
+What a native build spends after the front end (lowering, the runtime bitcode, O2, codegen) is broken down in [`docs/native-cold-build-cost.md`](native-cold-build-cost.md).
+
 ## The compile-slot budget
 
 Every place `kai` runs a C or LLVM compile (the c-modular fan-out, the single-TU C compile, runtime owner objects, `[native]` objects, the link lines, and the native backend's per-module emit threads inside `kaic2`) draws a slot from one budget shared by all `kai` processes of the user, so harness workers x per-build fan-out cannot multiply: 14 workers each fanning out 14 compiles is how a 24 GB machine ran out of memory.
