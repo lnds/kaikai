@@ -5,6 +5,10 @@
 #               the .kai source, AND a panic prints a kaikai-source stack
 #               trace naming the .kai file.
 #   --release : binary is stripped and measurably smaller than the default.
+#   --debug   : bounce_stub.kai, whose stubs call user functions, builds
+#               and prints its golden output.
+#               closure_call_line.kai: a panic under a closure call names
+#               the line of the call.
 #   default   : still builds and runs (no regression).
 #
 # Usage: check.sh <path-to-bin/kai> [workdir]
@@ -105,5 +109,22 @@ echo "$dbg_out" | grep -q "panic: boom" || fail "--debug binary did not panic"
 echo "$dbg_out" | grep -q "stack trace (kaikai source)" || fail "--debug panic printed no stack-trace header"
 echo "$dbg_out" | grep -q "panic_trace.kai" || fail "--debug panic stack trace did not resolve to panic_trace.kai"
 echo "build-modes check: --debug panic stack trace resolves to panic_trace.kai OK"
+
+# --- --debug: a call in compiler-generated code carries a location ---
+# LLVM's verifier rejects the module otherwise.
+"$KAI" build --backend=native --debug "$HERE/bounce_stub.kai" -o "$WORK/bounce" 2>"$WORK/bounce.err" \
+  || fail "debug build of bounce_stub.kai errored: $(cat "$WORK/bounce.err")"
+"$WORK/bounce" >"$WORK/bounce.out" 2>&1 || fail "debug bounce_stub exited $?"
+diff "$HERE/bounce_stub.out.expected" "$WORK/bounce.out" || fail "debug bounce_stub output differs from its golden"
+echo "build-modes check: --debug builds and runs calls made by generated stubs OK"
+
+# --- --debug: a call through a closure keeps its own line in the trace ---
+"$KAI" build --backend=native --debug "$HERE/closure_call_line.kai" -o "$WORK/closure" 2>"$WORK/closure.err" \
+  || fail "debug build of closure_call_line.kai errored: $(cat "$WORK/closure.err")"
+call_line=$(grep -n '^    f(a) + 1$' "$HERE/closure_call_line.kai" | cut -d: -f1)
+clo_out="$("$WORK/closure" 2>&1 || true)"
+echo "$clo_out" | grep "apply_first" | grep -Eq "closure_call_line\.kai:$call_line([^0-9]|\$)" \
+  || fail "the trace does not place the closure call at line $call_line: $clo_out"
+echo "build-modes check: --debug trace places a closure call at its own line OK"
 
 echo "build-modes check PASS"

@@ -264,20 +264,16 @@ static KaiValue *kai_native_ctx_begin_fn(void *cv, void *fnval) {
     for (int i = 0; i < c->nblks; i++) free(c->blks[i].label);
     kai_nidx_clear(&c->regix); kai_nidx_clear(&c->blkix);
     c->nregs = 0; c->nblks = 0; c->fnval = fnval; c->in_fn = 1; c->pad = NULL;
-    /* DWARF (#500): start each fn with NO subprogram + no current location.
-     * Only a fn that calls `native_di_subprogram` (the user-fn walk) gets a
-     * scope; a synthetic fn (thunk / runtime hook / runner driver) keeps
-     * `disub == NULL`, so its instructions carry no `!dbg` — which avoids a
-     * location whose scope is the PREVIOUS fn's subprogram (the verifier's
-     * "wrong subprogram" rejection). The builder's stale location is
-     * cleared too so no instruction inherits one across the fn boundary. */
-    c->disub = NULL;
-    if (c->b) LLVMSetCurrentDebugLocation2((LLVMBuilderRef) c->b, NULL);
     return kai_unit();
 }
 static KaiValue *kai_native_ctx_end_fn(void *cv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     c->in_fn = 0; c->pad = NULL;
+    /* A function that opens no subprogram (a thunk, an adapter, a runtime
+     * hook) carries no debug location: one left over here would be scoped
+     * to this function. */
+    c->disub = NULL;
+    LLVMSetCurrentDebugLocation2((LLVMBuilderRef) c->b, NULL);
     return kai_unit();
 }
 

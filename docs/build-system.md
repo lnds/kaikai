@@ -405,6 +405,8 @@ TARGET_BACKEND=native ORACLE_BACKEND=c BACKEND_PARITY_JOBS=1 \
 
 `BACKEND_PARITY_JOBS=1` = serial (the parallel ratchet is false-green; serial is authoritative). `BACKEND_PARITY_DIRS` scopes the corpus. The ratchet gates against `tools/native-parity-baseline.txt` (must stay empty = full parity).
 
+`NATIVE_PARITY_DEBUG=1` builds the native side with `--debug` over the same corpus and drops the stack trace such a binary prints on a panic before comparing. No CI job runs it; run it after a change to the debug info the native backend emits.
+
 `BACKEND_PARITY_REFERENCE_OUT=<dir>` also stores the C result of each fixture (normalized stdout+stderr and exit code, at the fixture's thread pin or one thread); `BACKEND_PARITY_REFERENCE_IN=<dir>` lets a wasm or wasi walk compare against that instead of building the oracle. A corpus fixture without a stored result fails the gate by name; it is never rebuilt silently. `examples/web` and `examples/wasi` are walked by one gate each, which builds their oracle itself. Rechecks of a new gap always build a fresh oracle.
 
 ## Host facilities — the `KAI_HOST_*` macros

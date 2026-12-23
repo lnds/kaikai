@@ -26,6 +26,9 @@
 # WebAssembly walk compare against stored results instead of building the
 # oracle. A fixture of the walk without its stored result fails the gate.
 #
+# NATIVE_PARITY_DEBUG=1 builds the native side with --debug and drops the
+# stack trace such a binary adds to a panic before comparing.
+#
 # The entry-point walk and the skip discipline live in tools/lib/corpus.sh,
 # shared with the M:N corpus-determinism gate so the two cannot drift into
 # covering different corpora.
@@ -48,6 +51,7 @@ TARGET_BACKEND="${TARGET_BACKEND:-native}"
 # The backend the wasm and wasi legs build with; `native` runs the same corpus through the
 # in-process libLLVM emitter against its own baseline.
 WASM_BACKEND="${WASM_BACKEND:-c}"
+NATIVE_PARITY_DEBUG="${NATIVE_PARITY_DEBUG:-0}"
 REFERENCE_OUT="${BACKEND_PARITY_REFERENCE_OUT:-}"
 REFERENCE_IN="${BACKEND_PARITY_REFERENCE_IN:-}"
 
@@ -143,7 +147,22 @@ target_build() {
     nopt="$(kai_corpus_meta "$1" KAI_NATIVE_OPT)" || nopt=""
     local verify=""
     [ "$TARGET_BACKEND" = native ] && verify="$2.kv"
-    kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0
+    local flags=""
+    [ "$NATIVE_PARITY_DEBUG" = 1 ] && flags="--debug"
+    KAI_CORPUS_BUILD_FLAGS="$flags" kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0 || return 1
+    if [ -n "$flags" ] && ! nm "$2" | grep -Eq ' [DR] _*__kai_build_debug$'; then
+      echo "the --debug build was not made by the native backend"
+      return 1
+    fi
+  fi
+}
+
+# The target's output as it is compared.
+target_normalize() {
+  if [ "$NATIVE_PARITY_DEBUG" = 1 ]; then
+    awk '/^stack trace \(kaikai source\):$/ { t = 1; next } t && /^  .*\.kai/ { next } { t = 0; print }' | kai_corpus_normalize_timestamps
+  else
+    kai_corpus_normalize_timestamps
   fi
 }
 
@@ -387,7 +406,7 @@ process_one() {
   pin="$(parity_pin "$f")"
   t_rc=0
   run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$t_bin" >"$t_out_file" 2>&1 </dev/null || t_rc=$?
-  kai_corpus_normalize_timestamps <"$t_out_file" >"$t_out_file.norm" && mv "$t_out_file.norm" "$t_out_file"
+  target_normalize <"$t_out_file" >"$t_out_file.norm" && mv "$t_out_file.norm" "$t_out_file"
 
   if [ "$o_rc" != "$t_rc" ]; then
     {
@@ -418,9 +437,9 @@ process_one() {
 # Export the worker + the helpers and state it touches so xargs can
 # reach them from each forked subshell.
 export KAI tmp failures results KAI_CORPUS_SKIPS RUN_TIMEOUT TIMEOUT_CMD
-export ORACLE_BACKEND TARGET_BACKEND WASM_BACKEND REFERENCE_IN REFERENCE_OUT KAI_CORPUS_DEFAULT_DIRS
+export ORACLE_BACKEND TARGET_BACKEND WASM_BACKEND NATIVE_PARITY_DEBUG REFERENCE_IN REFERENCE_OUT KAI_CORPUS_DEFAULT_DIRS
 export -f oracle_run oracle_observe parity_reference_store parity_reference_store_build_failure parity_reference_is_shared
-export -f target_build target_exec parity_pin process_one kai_corpus_build kai_corpus_is_skipped kai_corpus_meta run_with_timeout kai_corpus_normalize_timestamps
+export -f target_build target_normalize target_exec parity_pin process_one kai_corpus_build kai_corpus_is_skipped kai_corpus_meta run_with_timeout kai_corpus_normalize_timestamps
 
 # Total fixtures (pre-skip).
 total=$(wc -l < "$tmp/entry-points" | tr -d ' ')
@@ -503,7 +522,7 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
         return 0   # target build failed => a deterministic, real gap.
       fi
       [ -s "$rtb.kv" ] && return 0   # a linearity violation is deterministic.
-      rt=0; rtout="$(run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$rtb" 2>&1 </dev/null | kai_corpus_normalize_timestamps)" || rt=$?
+      rt=0; rtout="$(run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$rtb" 2>&1 </dev/null | target_normalize)" || rt=$?
       if [ "$rt" != "$oref" ] || [ "$rtout" != "$orefout" ]; then
         return 0   # diverged on a recheck => a real (new) gap.
       fi
