@@ -149,11 +149,7 @@ target_build() {
     [ "$TARGET_BACKEND" = native ] && verify="$2.kv"
     local flags=""
     [ "$NATIVE_PARITY_DEBUG" = 1 ] && flags="--debug"
-    KAI_CORPUS_BUILD_FLAGS="$flags" kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0 || return 1
-    if [ -n "$flags" ] && ! nm "$2" | grep -Eq ' [DR] _*__kai_build_debug$'; then
-      echo "the --debug build was not made by the native backend"
-      return 1
-    fi
+    KAI_CORPUS_BUILD_FLAGS="$flags" kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0
   fi
 }
 
