@@ -56,12 +56,24 @@ static int kai_llvm_is_owner_entry_point(const char *nm) {
         || strcmp(nm, "kai_main_teardown_defaults") == 0;/* default-handler teardown */
 }
 
+/* The C entry of an `extern "C" fn` with a body is called from C objects of
+ * the link, so it stays external. Every such entry, and nothing else, calls
+ * `kaix_export_call`. */
+static void kai_llvm_externalize_c_exports(LLVMModuleRef m) {
+    LLVMValueRef door = LLVMGetNamedFunction(m, "kaix_export_call");
+    for (LLVMUseRef u = door ? LLVMGetFirstUse(door) : NULL; u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef call = LLVMIsAInstruction(LLVMGetUser(u));
+        if (call) LLVMSetLinkage(LLVMGetBasicBlockParent(LLVMGetInstructionParent(call)), LLVMExternalLinkage);
+    }
+}
+
 static void kai_llvm_internalize_except_main(LLVMModuleRef m) {
     for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
         if (LLVMIsDeclaration(f)) continue;            /* nothing to internalise */
         if (kai_llvm_is_owner_entry_point(LLVMGetValueName(f))) continue;
         LLVMSetLinkage(f, LLVMInternalLinkage);
     }
+    kai_llvm_externalize_c_exports(m);
     /* Globals defined by the runtime (string/variant-head tables, the
      * default-evidence blobs) are referenced only from inside this now-merged
      * module; internalise them too so globalDCE under O2 can drop the unused

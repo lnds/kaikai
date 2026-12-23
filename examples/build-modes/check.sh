@@ -9,6 +9,7 @@
 #               and prints its golden output.
 #               closure_call_line.kai: a panic under a closure call names
 #               the line of the call.
+#               export_from_module: C code of the link reaches an exported fn.
 #   default   : still builds and runs (no regression).
 #
 # Usage: check.sh <path-to-bin/kai> [workdir]
@@ -20,10 +21,12 @@
 set -eu
 
 KAI="${1:?usage: check.sh <bin/kai> [workdir]}"
+KAI="$(cd "$(dirname "$KAI")" && pwd)/$(basename "$KAI")"
 WORK="${2:-$(mktemp -d)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/panic_trace.kai"
 mkdir -p "$WORK"
+WORK="$(cd "$WORK" && pwd)"
 
 # Sizes compare builds made in the same cache state: a warm build links a
 # pruned core, so a shared cache warmed by other builds skews them.
@@ -126,5 +129,14 @@ clo_out="$("$WORK/closure" 2>&1 || true)"
 echo "$clo_out" | grep "apply_first" | grep -Eq "closure_call_line\.kai:$call_line([^0-9]|\$)" \
   || fail "the trace does not place the closure call at line $call_line: $clo_out"
 echo "build-modes check: --debug trace places a closure call at its own line OK"
+
+# --- --debug: C code of the link reaches an exported fn ---
+# A debug build links one whole-program object, which hides its other symbols.
+APP="$HERE/../packages/export_from_module/app"
+(cd "$APP" && KAIKAI_CACHE="$WORK/pkg-cache" "$KAI" build --backend=native --debug . -o "$WORK/export") 2>"$WORK/export.err" \
+  || fail "debug build of export_from_module errored: $(cat "$WORK/export.err")"
+"$WORK/export" >"$WORK/export.out" 2>&1 || fail "debug export_from_module exited $?"
+diff "$APP/main.out.expected" "$WORK/export.out" || fail "debug export_from_module output differs from its golden"
+echo "build-modes check: --debug keeps the C entry of an exported fn OK"
 
 echo "build-modes check PASS"
