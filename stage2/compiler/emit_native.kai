@@ -32,19 +32,18 @@ C-text backend stays the default + bootstrap + the differential oracle
 every construct is validated against. The flip to native-default is
 
 
-This file is the orchestration: cache the LLVM types, declare every
-user function up front (so a call can forward-reference a fn defined
-later), walk each `KFn` (the per-fn walk lives in `emit_native_fn` /
-`emit_native_ops` / `emit_native_term`), emit the runtime-entry hooks,
-and — IFF every node lowered (`e.ok`) — verify + emit the object. A node
-that breaks a lowering invariant flips `e.ok` false (a loud
-`nemit_unsupported`), and `build_native_object` returns non-zero rather
-than emit a half-built module.
+This file is the orchestration: cache the LLVM types, declare up front
+every user function the module defines or names (so a call can
+forward-reference a fn defined later), walk each `KFn` (the per-fn walk
+lives in `emit_native_fn` / `emit_native_ops` / `emit_native_term`), emit
+the runtime-entry hooks, and — IFF every node lowered (`e.ok`) — verify +
+emit the object. A node that breaks a lowering invariant flips `e.ok` false
+(a loud `nemit_unsupported`), and `build_native_object` returns non-zero
+rather than emit a half-built module.
 """)]
 
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.effect_instance
 import compiler.emit_native_def
 import compiler.emit_native_export
 import compiler.emit_native_fn
@@ -55,7 +54,6 @@ import compiler.emit_shared_syms
 import compiler.fn_index
 import compiler.fnreg
 import compiler.kir
-import compiler.kir_syms
 import compiler.modules_paths
 import compiler.util
 
@@ -221,7 +219,6 @@ pub fn build_native_object(
     bmode,
     src_path,
     kp.fns,
-    kp.fns,
     NModWhole,
     ndecl_env(kp, decls)
   )
@@ -235,14 +232,14 @@ pub fn build_native_object(
   }
 }
 
-# Populate one LLVM module: register the evidence-frame ABI, DECLARE every
-# program fn (`all_fns`, so a cross-TU call forward-references its callee's
-# signature), then DEFINE only `define_fns` (the walk). A root TU additionally
-# mints the whole-program singletons; a leaf declares the default globals as
-# externals so its `perform` sites resolve the node the root defines.
+# Populate one LLVM module: DECLARE the program fns it defines or names, each
+# with its evidence-frame ABI (so a cross-TU call forward-references its
+# callee's signature), then DEFINE only `define_fns` (the walk). A root TU
+# additionally mints the whole-program singletons; a leaf declares the default
+# globals as externals so its `perform` sites resolve the node the root defines.
 #
 # The per-module artefact is a PROJECTION of the whole-program computation:
-# `all_fns` / `kp` are the SAME whole-program tables every TU sees, so the
+# `env` / `kp` are the SAME whole-program tables every TU sees, so the
 # emitted signatures agree across objects by construction — no serialised ABI
 # to drift.
 pub fn nemit_build_module(
@@ -254,7 +251,6 @@ pub fn nemit_build_module(
   bmode: BuildMode,
   src_path: String,
   define_fns: [KFn],
-  all_fns: [KFn],
   role: NModRole,
   env: NDeclEnv
 ) : Unit / Console {
@@ -262,37 +258,28 @@ pub fn nemit_build_module(
   # byte-identical.
   ndi_enable(ctx, src_path)
   ndi_debug_marker(ctx)
-  # Register the per-fn evidence-frame ABI under each fn's emitted symbol,
-  # so signature / call / perform resolve the same slots without threading.
-  let frames = env.frames
-  nframes_register(ctx, kp, decls, frames)
-  # Every fn whose LOWERED body is memory-clean, and every fn that cannot
-  # trap, over the same post-perceus decls the C backend sees, so both stamp
-  # the same set.
-  let const_fns = env.const_fns
-  let free_fns = env.free_fns
-  # Declare every program fn first (forward + cross-TU references).
-  let nm = kp_names(kp)
-  nemit_declare_fns(ctx, nm, all_fns, const_fns, free_fns)
-  # A builtin effect (`Stdout`) has no user `KHandlerDecl`; synthesise one per
-  # default-block effect so `nemit_perform` resolves the op's field index.
-  # DISPATCH uses `synth_defaults` (the SUPERSET) because a dead fn's
-  # `KPerform` still needs a synth handler for its field index or the build
-  # aborts; the actual handler resolves from the evidence stack at runtime.
-  let all_handlers = list_append(kp.handlers, ndef_synth_handlers(kp.tab, kp.synth_defaults))
+  let impls =
+    if nmod_owns_singletons(role) { Some(nproto_impls(decls, kp.ids, fns)) } else { None }
+  let owned = match impls {
+    Some(t) -> nemit_owned_syms(kp, t, bmode)
+    None -> []
+  }
+  let named = ndecl_reached(kp, env, define_fns, owned)
+  # Register the per-fn evidence-frame ABI under each fn's symbol, so
+  # signature / call / perform resolve the same slots without threading.
+  foreach(named, r => nframes_register_slots(ctx, r.sym, ndecl_slots(env, r.sym)))
+  nemit_declare_fns(ctx, named, env.const_fns, env.free_fns)
   # The default-evidence globals: the owner DEFINES them, a leaf declares them
   # as an external so its `perform` site resolves the node the owner supplies.
   # Whole-program keeps internal linkage; modular root uses external so the
   # definition is visible across objects. `llvm_get_named_global` in the walk
   # finds every shape.
   nemit_declare_default_globals_for(ctx, kp.tab, kp.synth_defaults, role)
-  # Walk only this TU's fns; `all_fns` stays the stable P3 call-site lookup.
-  let fx = nfnx_build(all_fns, nm, kp.ids, frames)
-  nemit_walk_fns(ctx, define_fns, all_handlers, fx)
+  nemit_walk_fns(ctx, define_fns, env.handlers, env.fx)
   # The whole-program singletons live in exactly one TU (the owner, which also
   # owns the runtime): the fn thunks, the proto impl-table init, the default
   # install/teardown, and the synthetic `kai_main` runner driver. A leaf emits
-  # none of them. The block is gated by an if-expression.
+  # none of them.
   # A function's thunk lives beside the function, and only when the program
   # takes the function as a value: a closure over it in another object
   # resolves the one definition its own object carries, and a function added
@@ -304,22 +291,23 @@ pub fn nemit_build_module(
       NModSplitCore -> define_fns
       _ -> filter(define_fns, f => ndecl_thunked(kp, env, f))
     },
-    fx
+    env.fx
   )
-  let _s = if nmod_owns_singletons(role) {
-    native_build_runtime_hooks(
-      ctx,
-      kp,
-      nemit_entry_defaults(kp, bmode),
-      decls,
-      variants,
-      fns,
-      nadapters_for(role, define_fns)
-    )
-    nemit_build_runner_driver(ctx, kp.runners, bmode)
-    nemit_exports(ctx, kp.exports)
-  } else {
-    ()
+  match impls {
+    Some(t) -> {
+      native_build_runtime_hooks(
+        ctx,
+        kp,
+        nemit_entry_defaults(kp, bmode),
+        decls,
+        variants,
+        t,
+        nadapters_for(role, define_fns)
+      )
+      nemit_build_runner_driver(ctx, kp.runners, bmode)
+      nemit_exports(ctx, kp.exports)
+    }
+    None -> ()
   }
   # The split core's share of the P3 boxed adapters (the split root registers
   # every row and resolves these extern).
@@ -342,26 +330,16 @@ fn nadapters_for(role: NModRole, define_fns: [KFn]) : NAdapters = match role {
 # The declarations among `fns`: an impl row is matched against them.
 fn nemit_decls_of(fns: [KFn]) : [FnId] = map(fns, kfn_fid)
 
-# Replay the AST-derived evidence-frame table into the ctx, one slot per
-# `add_frame_slot` call in canonical order: each declared fn's frame under
-# the symbol it is emitted with, each slot under its instance's label.
-fn nframes_register(ctx: Handle, kp: KProgram, decls: [Decl], frames: EvFrames) : Unit =
-  match decls {
-    [] -> ()
-    [d, ...rest] -> {
-      match d {
-        DFn(_, fid, _, _, _, _, _, _, _, _, _, mo) ->
-          nframes_register_slots(
-            ctx,
-            fn_enc(kp.tab, kp.specs, fid, mo).sym,
-            map(frame_slots_of(frames, fid), k => inst_key_text(kp.tab, k))
-          )
-        _ -> ()
-      }
-      nframes_register(ctx, kp, rest, frames)
-    }
-  }
+# The fns the owner of the singletons names outside any body: the impls its
+# table registers, the ops of the defaults it installs, the runners it drives.
+fn nemit_owned_syms(kp: KProgram, impls: NImpls, bmode: BuildMode) : [String] =
+  concat([
+    nproto_impl_syms(impls),
+    flat_map(nemit_entry_defaults(kp, bmode), ndef_op_syms),
+    if nemit_is_runner_mode(bmode) { map(kp.runners, .sym) } else { [] }
+  ])
 
+# One slot per `add_frame_slot` call, in the frame's order.
 fn nframes_register_slots(ctx: Handle, sym: String, slots: [String]) : Unit = match slots {
   [] -> ()
   [s, ...rest] -> {
@@ -370,18 +348,17 @@ fn nframes_register_slots(ctx: Handle, sym: String, slots: [String]) : Unit = ma
   }
 }
 
-# Declare every `KFnNormal` (all-boxed) + `KFnClause` (the clause ABI) up
-# front so a call/install site resolves the symbol even when the definition
-# comes later in the list. (Lambda thunks declare lazily at their use.)
+# Declare each `KFnNormal` + `KFnClause` (the clause ABI) up front so a
+# call/install site resolves the symbol even when the definition comes later
+# in the list. (Lambda thunks declare lazily at their use.)
 fn nemit_declare_fns(
   ctx: Handle,
-  nm: KNames,
-  fns: [KFn],
+  rows: [NFnRow],
   const_fns: FnSet,
   free_fns: FnSet
-) : Unit = match fns {
+) : Unit = match rows {
   [] -> ()
-  [f, ...rest] -> match f.kind {
+  [r, ...rest] -> match r.f.kind {
     # `KFnFfi` shares the all-boxed declaration: its callers invoke the
     # kaikai-visible wrapper `kai_<name>(boxed args) -> boxed` like any fn;
     # only its body differs (a synthesised unbox→extern→re-box shim). No
@@ -389,10 +366,10 @@ fn nemit_declare_fns(
     KFnFfi(_) -> {
       let _f = llvm_get_or_declare_fn(
         native_ctx_m(ctx),
-        nfn_sym(nm, f),
-        llvm_fn_type_boxed(native_ctx_ptrt(ctx), list_length(f.params))
+        nfn_emitted(r.f, r.sym),
+        llvm_fn_type_boxed(native_ctx_ptrt(ctx), list_length(r.f.params))
       )
-      nemit_declare_fns(ctx, nm, rest, const_fns, free_fns)
+      nemit_declare_fns(ctx, rest, const_fns, free_fns)
     }
     KFnNormal -> {
       # Bind the declaration handle in a `let` (the handle-binder
@@ -409,29 +386,29 @@ fn nemit_declare_fns(
       # bind two distinct functions. `nfn_llvm_type` returns the legacy
       # boxed `ptr (ptr × n)` for a fully-boxed fn, so non-UFn decls are
       # unchanged.
-      let sym = nfn_sym(nm, f)
-      let _d = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, nfn_llvm_type(ctx, sym, f))
+      let sym = nfn_emitted(r.f, r.sym)
+      let _d = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, nfn_llvm_type(ctx, sym, r.f))
       # `memory(none)` only when the confirmation table proved the body
       # memory-clean; `nounwind` only when nothing in it can trap, since a
       # trap unwinds through these frames.
-      let _nu = if fn_set_has(free_fns, kfn_fid(f)) { llvm_add_nounwind(_d) } else { () }
-      let _mn = if fn_set_has(const_fns, kfn_fid(f)) { llvm_add_memory_none(_d) } else { () }
-      nemit_declare_fns(ctx, nm, rest, const_fns, free_fns)
+      let _nu = if fn_set_has(free_fns, kfn_fid(r.f)) { llvm_add_nounwind(_d) } else { () }
+      let _mn = if fn_set_has(const_fns, kfn_fid(r.f)) { llvm_add_memory_none(_d) } else { () }
+      nemit_declare_fns(ctx, rest, const_fns, free_fns)
     }
     # A clause thunk is referenced by the install (`kaix_ev_set_op` stores
     # its address) before its own definition is walked, so forward-declare
     # it with the clause ABI `ptr (ptr self, <args>, ptr k)`.
     KFnClause -> {
-      let _c = nemit_declare_clause(ctx, kfn_sym(nm, f), f.params)
-      nemit_declare_fns(ctx, nm, rest, const_fns, free_fns)
+      let _c = nemit_declare_clause(ctx, r.sym, r.f.params)
+      nemit_declare_fns(ctx, rest, const_fns, free_fns)
     }
     # The install arms the cleanup thunk's address before its own definition
     # is walked, so forward-declare it with the `void (ptr self)` ABI.
     KFnCleanup -> {
-      let _c = nemit_declare_cleanup(ctx, kfn_sym(nm, f))
-      nemit_declare_fns(ctx, nm, rest, const_fns, free_fns)
+      let _c = nemit_declare_cleanup(ctx, r.sym)
+      nemit_declare_fns(ctx, rest, const_fns, free_fns)
     }
-    _ -> nemit_declare_fns(ctx, nm, rest, const_fns, free_fns)
+    _ -> nemit_declare_fns(ctx, rest, const_fns, free_fns)
   }
 }
 
@@ -468,7 +445,7 @@ fn nemit_walk_fns(
 # C-direct `_kai_register_proto_tables` and the LLVM-text `_kai_proto_init_
 # llvm`. Without it `kai_lookup_impl` stayed NULL and every `hash`/`==`/`<`
 # dispatch panicked "no impl" (hashmap/hashset/crypto). The `decls`/
-# `variants`/`fns` are the post-perceus AST tables the driver already
+# `variants` are the post-perceus AST tables the driver already
 # builds for the KIR lowering; the pure collectors live in `emit_shared`.
 fn native_build_runtime_hooks(
   ctx: Handle,
@@ -476,12 +453,12 @@ fn native_build_runtime_hooks(
   defaults: [KDefault],
   decls: [Decl],
   variants: [VariantEntry],
-  fns: [EFn],
+  impls: NImpls,
   adapters: NAdapters
 ) : Unit / Console {
   nemit_build_install_defaults(ctx, kp.tab, defaults)
   nemit_build_teardown_defaults(ctx, defaults)
-  nproto_build_init(ctx, decls, kp.tab, kp.ids, variants, fns, adapters, kp.reuse_tags)
+  nproto_build_init(ctx, decls, kp.tab, impls, variants, adapters, kp.reuse_tags)
 }
 
 # Derive the object-file path from the source path: `foo.kai` -> `foo.o`.
