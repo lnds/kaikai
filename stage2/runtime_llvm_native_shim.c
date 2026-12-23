@@ -126,7 +126,6 @@ int64_t kaix_core_native_ctx_reg_slot(void *cv, KaiValue *name) { return kai_nat
 int64_t kaix_core_native_ctx_reg_slot_at(void *cv, int64_t i) { return kai_native_ctx_reg_slot_at(cv, i); }
 KaiValue * kaix_core_native_ctx_set_fnval(void *c, void *fn) { return kai_native_ctx_set_fnval(c, fn); }
 void * kaix_core_native_ctx_voidt(void *c) { return kai_native_ctx_voidt(c); }
-KaiValue * kaix_core_native_di_clear_loc(void *cv) { return kai_native_di_clear_loc(cv); }
 KaiValue * kaix_core_native_di_debug_marker(void *cv) { return kai_native_di_debug_marker(cv); }
 KaiValue * kaix_core_native_di_enable(void *cv, KaiValue *fnamev, KaiValue *dirv) { return kai_native_di_enable(cv, fnamev, dirv); }
 int64_t kaix_core_native_di_enabled(void *cv) { return kai_native_di_enabled(cv); }

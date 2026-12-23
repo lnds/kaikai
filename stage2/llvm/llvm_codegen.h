@@ -25,11 +25,14 @@ static void *kai_llvm_build_alloca_entry(void *cv, void *ty, KaiValue *name) {
     /* The insert block's function: `c->fnval` can name another function
      * than the one being built. */
     LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(LLVMGetBasicBlockParent(cur));
+    /* Positioning before an instruction also takes its debug location. */
+    LLVMMetadataRef loc = LLVMGetCurrentDebugLocation2(b);
     LLVMValueRef first = LLVMGetFirstInstruction(entry);
     if (first) LLVMPositionBuilderBefore(b, first);
     else LLVMPositionBuilderAtEnd(b, entry);
     LLVMValueRef a = LLVMBuildAlloca(b, (LLVMTypeRef) ty, name->as.s.bytes);
     LLVMPositionBuilderAtEnd(b, cur);
+    LLVMSetCurrentDebugLocation2(b, loc);
     if (name) kai_decref(name);
     return (void *) a;
 }
@@ -549,10 +552,10 @@ static KaiValue *kai_native_di_subprogram(void *cv, void *fnval, KaiValue *namev
 }
 
 /* Set the builder's current debug location to (line, col) under the
- * current subprogram scope. No-op when DI is off or no subprogram is open
- * (a synthetic fn with no source). The walk calls this before each
- * source-bearing instruction; `set_loc(0,0)` style positions never reach
- * here (the walk only calls on a real KAt). */
+ * current subprogram scope. Line 0 marks an instruction with no source.
+ * No-op when DI is off or no subprogram is open (a synthetic fn). The
+ * builder always has a location while a subprogram is open: the verifier
+ * rejects a call without one. */
 static KaiValue *kai_native_di_set_loc(void *cv, int64_t line, int64_t col) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     if (!c->dib || !c->disub) return kai_unit();
@@ -560,15 +563,6 @@ static KaiValue *kai_native_di_set_loc(void *cv, int64_t line, int64_t col) {
     LLVMMetadataRef loc = LLVMDIBuilderCreateDebugLocation(
         ctx, (unsigned) line, (unsigned) col, (LLVMMetadataRef) c->disub, NULL);
     LLVMSetCurrentDebugLocation2((LLVMBuilderRef) c->b, loc);
-    return kai_unit();
-}
-
-/* Clear the builder's current debug location (the prologue / synthetic
- * instructions carry none). No-op when DI is off. */
-static KaiValue *kai_native_di_clear_loc(void *cv) {
-    KaiNativeCtx *c = (KaiNativeCtx *) cv;
-    if (!c->dib) return kai_unit();
-    LLVMSetCurrentDebugLocation2((LLVMBuilderRef) c->b, NULL);
     return kai_unit();
 }
 
