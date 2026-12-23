@@ -347,6 +347,13 @@ a different reason: size and decode cost, not corruption. Until a representation
 lands whose decode is cheaper than inference, `--user-cache` builds pay the cut
 rather than profit from it.
 
+On a self-compile, a warm run with every cache layer on takes about 13 % fewer
+instructions than one without the cache; the typed cut's part of that was not
+isolated. Decoding blobs is 3.9 % of the samples of the warm run and decoding
+types 1.0 %, so a flat representation of types alone is not the lever; see
+`docs/decisions/type-representation-stays-a-tree-2026-12-22.md`. The package
+figures above have not been measured again.
+
 ### The derived codec
 
 The hand-written codec (`compiler.cache_typed`, `compiler.cache_typedprog`,
