@@ -313,26 +313,29 @@ KAI_RT_SHARED void kai_free_rec(KaiValue *v, int depth) { kai_free_one(v, depth,
 
 static void kai_free_value(KaiValue *v) { kai_free_rec(v, 0); }
 
-/* Out-of-line drop-to-zero path: the cell reached rc==0, reclaim it.
- * Split out of kai_decref so the common case (decrement, still live)
- * stays a small inlinable body and only the rare free crosses a call.
- * Idea adapted from Koka's kk_block_decref / kk_block_drop split: the
- * drop fast path is inline at the call site, the free is a cold helper.
- * kaikai keeps its own counters + kai_free_value walker, not kklib's
- * free-list shape — the split is the idea, the body stays ours. */
-KAI_RT_SHARED void kai_decref_free(KaiValue *v) {
-    kai_free_value(v);
+/* Every decrement kai_decref does not finish inline: an atomic cell and a
+ * recorded count. */
+KAI_RT_SHARED __attribute__((noinline)) void kai_decref_slow(KaiValue *v) {
+    if (kai_drop_hits_zero(v)) kai_free_value(v);
 }
 
-/* Decrement a reference. The fast path — immediate Int / null /
- * saturated singleton / still-shared after decrement — is branch-only
- * and inlines into the caller; only a cell hitting rc==0 calls out to
- * kai_decref_free. Previously kai_decref was a non-inline `static void`
- * (callgrind: 48M instructions on the rb-tree bench, a real call at
- * every drop). Under tracing the counters still fire for full fidelity.
- * The inline body must stay small to be inlined. */
+/* Decrement a reference. The native backend copies this body to every drop, so
+ * it holds the plain and the immortal count and calls out for the rest.
+ * Testing the bit KAI_RC_SPECIAL sets separates both from a plain count in one
+ * instruction. */
 KAI_RT_SHARED_INLINE void kai_decref(KaiValue *v) {
-    if (kai_drop_hits_zero(v)) kai_decref_free(v);
+    if (kai_is_value(v) || !v) return;
+    int32_t r = kai_rc_load(v);
+    if (r & KAI_RC_SPECIAL) {
+        if (r == INT32_MAX) return;
+        goto slow;
+    }
+    if (KAI_RC_LEDGER_ON()) goto slow;
+    v->rc = r - 1;
+    if (r == 1) kai_free_rec(v, 0);
+    return;
+slow:
+    kai_decref_slow(v);
 }
 
 /* m5 #4 — Perceus dup/drop wrappers callable as KaiValue-returning fns.

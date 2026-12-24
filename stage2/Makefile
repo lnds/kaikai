@@ -5499,6 +5499,16 @@ test-link-runtime: build
 	  && echo "link-runtime OK" \
 	  || { echo "link-runtime FAIL"; exit 1; }
 
+# kai_incref and kai_decref on every kind of count, in a plain build and in a
+# trace build, whose counts all take the out-of-line path.
+.PHONY: test-rc-edges
+test-rc-edges: build
+	@$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 tests/rc_edges_test.c -o build/rc_edges_test $(LDLIBS_M)
+	@$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -DKAI_TRACE_RC -I ../stage0 tests/rc_edges_test.c -o build/rc_edges_test_trace $(LDLIBS_M)
+	@./build/rc_edges_test && ./build/rc_edges_test_trace 2>/dev/null \
+	  && echo "rc-edges OK" \
+	  || { echo "rc-edges FAIL"; exit 1; }
+
 # The stack-segment switch primitive, driven from C: values cross both ways,
 # callee-saved state survives on both sides, a fresh frame is ABI aligned.
 test-segment-switch: build

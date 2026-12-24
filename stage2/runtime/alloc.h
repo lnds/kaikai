@@ -15,41 +15,43 @@ KAI_RT_SHARED __attribute__((noinline, cold)) void kai_rc_overflow(const KaiValu
     abort();
 }
 
-/* An atomic cell's increment, and the trap for a plain count about to
- * reach KAI_RC_SPECIAL. */
-KAI_RT_SHARED __attribute__((noinline)) KaiValue *kai_incref_special(KaiValue *v, int32_t r) {
-    if (r < KAI_RC_SPECIAL) kai_rc_overflow(v);
-    if (atomic_fetch_add_explicit((_Atomic int32_t *) &v->rc, 1,
-                                  memory_order_relaxed) >= INT32_MAX - 1)
-        kai_rc_overflow(v);
+/* Every increment kai_incref does not finish inline: an atomic cell, a
+ * recorded count, and the trap for a plain count about to reach
+ * KAI_RC_SPECIAL. */
+KAI_RT_SHARED __attribute__((noinline)) void kai_incref_slow(KaiValue *v) {
+    int32_t r = kai_rc_load(v);
+    if (r >= KAI_RC_SPECIAL) {
+        if (atomic_fetch_add_explicit((_Atomic int32_t *) &v->rc, 1,
+                                      memory_order_relaxed) >= INT32_MAX - 1)
+            kai_rc_overflow(v);
+    } else {
+        if (r == KAI_RC_SPECIAL - 1) kai_rc_overflow(v);
+        v->rc = r + 1;
+    }
     KAI_RC_TRAFFIC_INC(kai_rc_incref_total);
 #ifdef KAI_TRACE_RC
     kai_rc_history_log(v, /* op=incref */ 1, v->tag);
 #endif
-    return v;
 }
 
-/* Increment a reference. Pure fast path — no free, no out-of-line case
- * — so the whole body is inlined into the caller. Previously a non-inline
- * `static KaiValue *` (a real call at every dup, the symmetric cost to
- * the old non-inline kai_decref). Timing hooks would have
- * blocked the inline. Under tracing the
- * counters still fire. Koka's kk_block_dup is likewise inline. */
+/* Increment a reference. The native backend copies this body to every dup, so
+ * it holds the plain and the immortal count and calls out for the rest. */
 KAI_RT_SHARED_INLINE KaiValue *kai_incref(KaiValue *v) {
     if (kai_is_value(v) || !v) return v;
     int32_t r = kai_rc_load(v);
-    if (r >= KAI_RC_SPECIAL - 1) {
-        if (r != INT32_MAX) return kai_incref_special(v, r);
+    uint32_t n = (uint32_t) r + 1;
+    if (n >= KAI_RC_SPECIAL) {
+        if (r != INT32_MAX) goto slow;
 #ifdef KAI_TRACE_RC
         kai_rc_history_log(v, /* op=incref */ 1, v->tag);
 #endif
         return v;
     }
-    v->rc = r + 1;
-    KAI_RC_TRAFFIC_INC(kai_rc_incref_total);
-#ifdef KAI_TRACE_RC
-    kai_rc_history_log(v, /* op=incref */ 1, v->tag);
-#endif
+    if (KAI_RC_LEDGER_ON()) goto slow;
+    v->rc = (int32_t) n;
+    return v;
+slow:
+    kai_incref_slow(v);
     return v;
 }
 KAI_RT_SHARED void       kai_decref(KaiValue *v);
