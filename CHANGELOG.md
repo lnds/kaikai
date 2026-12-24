@@ -84,6 +84,20 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.2 (2026-12-24)
+
+### Fixed
+
+- **lower**: keep the source line of assert, todo! and hole panics
+- **native**: keep the C entry of an exported fn in a whole-program object
+- **native**: give every call in a function with debug info a location
+- **cli**: ask kaic2 for its native backend, not for the shared core object
+- **cli**: keep a build whose output's name appears in a source path
+
+### Changed
+
+- **native**: build the per-program tables once and declare only what a partition names
+
 ## v0.210.1 (2026-12-21)
 
 ### Fixed
