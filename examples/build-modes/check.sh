@@ -11,6 +11,8 @@
 #               the line of the call.
 #               todo_line.kai: a `todo!` keeps its line.
 #               export_from_module: C code of the link reaches an exported fn.
+#               The code generator runs at its fast level, and guaranteed tail
+#               calls hold there.
 #   default   : still builds and runs (no regression).
 #
 # Usage: check.sh <path-to-bin/kai> [workdir]
@@ -36,6 +38,14 @@ rm -rf "$KAI_CORE_CACHE_DIR"
 export KAI_CORE_CACHE_DIR
 
 fail() { echo "build-modes check FAIL: $1" >&2; exit 1; }
+
+# The line numbers of a --debug binary's line table, in address order.
+line_rows() { # binary source-name
+  bin="$1"; [ ! -d "$1.dSYM" ] || bin="$1.dSYM"
+  if command -v dwarfdump >/dev/null 2>&1; then dwarfdump --debug-line "$bin" | awk '/^0x/ { print $2 }'
+  elif command -v objdump >/dev/null 2>&1; then objdump --dwarf=decodedline "$bin" | awk -v f="$2" '$1 == f { print $2 }'
+  else readelf --debug-dump=decodedline "$bin" | awk -v f="$2" '$1 == f { print $2 }'; fi
+}
 
 # Detect native availability: a default build that prints the C-only note
 # means no native backend → skip (DWARF is native-only).
@@ -134,10 +144,7 @@ echo "build-modes check: --debug trace places a closure call at its own line OK"
 # --- --debug: a `todo!` is placed at its own line in the line table ---
 "$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \
   || fail "debug build of todo_line.kai errored: $(cat "$WORK/todo.err")"
-if [ -d "$WORK/todo.dSYM" ]; then dbg_bin="$WORK/todo.dSYM"; else dbg_bin="$WORK/todo"; fi
-if command -v dwarfdump >/dev/null 2>&1; then rows=$(dwarfdump --debug-line "$dbg_bin" | awk '/^0x/ { print $2 }')
-elif command -v objdump >/dev/null 2>&1; then rows=$(objdump --dwarf=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }')
-else rows=$(readelf --debug-dump=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }'); fi
+rows=$(line_rows "$WORK/todo" todo_line.kai)
 want=$(grep -n '^  todo!' "$HERE/todo_line.kai" | cut -d: -f1)
 echo "$rows" | grep -qx "$want" || fail "the line table has no row for the todo! at line $want"
 echo "build-modes check: --debug places a todo! at its own line OK"
@@ -150,5 +157,25 @@ APP="$HERE/../packages/export_from_module/app"
 "$WORK/export" >"$WORK/export.out" 2>&1 || fail "debug export_from_module exited $?"
 diff "$APP/main.out.expected" "$WORK/export.out" || fail "debug export_from_module output differs from its golden"
 echo "build-modes check: --debug keeps the C entry of an exported fn OK"
+
+# --- --debug: the code generator runs at the level of its O0 pipeline ---
+# KAI_NATIVE_CGLEVEL forces a level: 0 the fast one, 1 the default one.
+for lvl in 0 1; do
+  KAI_NATIVE_CGLEVEL=$lvl "$KAI" build --backend=native --debug "$SRC" -o "$WORK/dbg_cg$lvl" 2>"$WORK/dbg_cg$lvl.err" \
+    || fail "debug build at codegen level $lvl errored: $(cat "$WORK/dbg_cg$lvl.err")"
+done
+dbg_rows=$(line_rows "$WORK/dbg" panic_trace.kai)
+[ "$dbg_rows" = "$(line_rows "$WORK/dbg_cg0" panic_trace.kai)" ] || fail "--debug does not generate code at the fast level"
+[ "$dbg_rows" != "$(line_rows "$WORK/dbg_cg1" panic_trace.kai)" ] || fail "--debug generates the code of the default level"
+echo "build-modes check: --debug generates code at the fast level OK"
+
+# --- --debug: a guaranteed tail call holds at that level ---
+for t in tco/tail_closure_cycle tco/tail_closure_wide tco/tail_jump_protocol tco_native/tail_protocol_mutual; do
+  bin="$WORK/$(basename "$t")"
+  "$KAI" build --backend=native --debug "$HERE/../$t.kai" -o "$bin" 2>"$bin.err" || fail "debug build of $t.kai errored: $(cat "$bin.err")"
+  "$bin" >"$bin.out" 2>&1 || fail "debug $t exited $?"
+  diff "$HERE/../$t.out.expected" "$bin.out" || fail "debug $t output differs from its golden"
+done
+echo "build-modes check: --debug keeps guaranteed tail calls OK"
 
 echo "build-modes check PASS"
