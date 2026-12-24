@@ -1,6 +1,6 @@
 # Where a cold native build spends its CPU time
 
-Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed. Causes 1 and 2 have been acted on since; every number outside *The prologue, once per build* and *Inlining less of the runtime* is from before that.
+Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed. Causes 1, 2 and 4 have been acted on since; every number outside *The prologue, once per build*, *Inlining less of the runtime* and *The code generator of `--debug`* is from before that.
 
 ## Summary
 
@@ -111,7 +111,7 @@ Savings are shares of the default cold build, in instructions. They are not addi
 1. **Do the prologue once per build.** Done; see *The prologue, once per build*. Expected saving: up to 25 %, and most of the wall time of emission. Build the call-site index and the symbol names once and pass them to every partition. Declare functions, and register evidence frames, only for what a partition defines or calls.
 2. **Inline less of the runtime.** Measured; see *Inlining less of the runtime*. A smaller inline body for the reference counts saves 5 % and suits every build. Keeping them as calls saves 39 %, but the programs run slower, so it is an option for development builds only.
 3. **Ship the runtime bitcode already trimmed.** Expected saving: up to 3 % (101 G to parse, trim and link it, and about 10 G of `globaldce`). Every partition has its own LLVM context, so each must parse the file. Today each one also trims it, and `globaldce` then drops 93 % of what was linked. Trimming when the file is built makes every later step smaller. Cause 2 may make this one unnecessary.
-4. **Use the fast instruction selector in native `--debug`.** Expected saving: 41 % of that build. It runs the O0 pipeline but leaves codegen at its default level.
+4. **Use the fast instruction selector in native `--debug`.** Done; see *The code generator of `--debug`*. Expected saving: 41 % of that build. It ran the O0 pipeline but left codegen at its default level.
 
 Not worth an issue: sharing generic code, the core objects, the link, the wrapper, and the build mode of libLLVM.
 
@@ -184,6 +184,17 @@ The programs of `tools/native-perf`, change against *Before*, as instructions / 
 Two other shapes of the fast path were measured and dropped. Sending the free through the slow call as well saves one more point of the build and costs `list_fold` 2 % more instructions. Marking the atomic and immortal branch as unlikely makes `rc_walk` 5 % slower in cycles.
 
 **For development builds**, *Calls* is the candidate: 39 % fewer instructions to build, for a compiler that takes 17 % more cycles and loops of reference counts that take 70 % more. Whether development builds get a different default is not decided.
+
+## The code generator of `--debug`
+
+Measured afterwards on the same machine, with cause 4 fixed: `--debug` runs the code generator at level `none`, to match its O0 pipeline. `kaic2` alone, `kai build --backend=native --debug` from an empty cache, two builds of each, with LLVM 21.
+
+| Program | Before | After | Change |
+|---|---:|---:|---:|
+| The `kai` CLI (`tools/kai/main.kai`, 11,113 lines with its modules) | 59.3 G | 38.1 G | −36 % |
+| `demos/poker/main.kai` | 6.7 G | 4.4 G | −34 % |
+
+The `--debug` binary of the second grows from 714,800 to 797,456 bytes. Its default and `--release` binaries are byte-identical before and after.
 
 ## Bugs found on the way
 

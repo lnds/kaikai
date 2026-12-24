@@ -465,8 +465,7 @@ static void *kai_llvm_add_global_extern_decl(void *m, void *ty, KaiValue *name) 
  * needs no env-var prim. */
 static KaiValue *kai_native_di_enable(void *cv, KaiValue *fnamev, KaiValue *dirv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
-    const char *mode = getenv("KAI_BUILD_MODE");
-    if (!mode || strcmp(mode, "debug") != 0) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
+    if (!kai_llvm_debug_build()) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
     if (c->dib) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
     LLVMModuleRef m = (LLVMModuleRef) c->m;
     LLVMContextRef ctx = LLVMGetModuleContext(m);
