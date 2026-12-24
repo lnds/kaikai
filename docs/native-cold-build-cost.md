@@ -196,6 +196,8 @@ Measured afterwards on the same machine, with cause 4 fixed: `--debug` runs the 
 
 The `--debug` binary of the second grows from 714,800 to 797,456 bytes. Its default and `--release` binaries are byte-identical before and after.
 
+At this level the branch from a function's prologue into its body is a real instruction. A self-recursive function is a loop, and a line on that branch would hold its breakpoint outside the loop, so the prologue of a loop carries no line.
+
 ## Bugs found on the way
 
 **Native `--debug` rejects a program that tail-calls a closure parameter.** The stub that calls the `__bounce` body carries no debug location, and the module fails verification: `inlinable function call in a function with debug info must have a !dbg location`. This program builds at the default level and fails with `kai build --backend=native --debug`:

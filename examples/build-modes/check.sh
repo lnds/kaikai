@@ -12,7 +12,7 @@
 #               todo_line.kai: a `todo!` keeps its line.
 #               export_from_module: C code of the link reaches an exported fn.
 #               The code generator runs at its fast level, and guaranteed tail
-#               calls hold there.
+#               calls hold there. The entry of a loop carries no line.
 #   default   : still builds and runs (no regression).
 #
 # Usage: check.sh <path-to-bin/kai> [workdir]
@@ -39,12 +39,11 @@ export KAI_CORE_CACHE_DIR
 
 fail() { echo "build-modes check FAIL: $1" >&2; exit 1; }
 
-# The line numbers of a --debug binary's line table, in address order.
-line_rows() { # binary source-name
-  bin="$1"; [ ! -d "$1.dSYM" ] || bin="$1.dSYM"
-  if command -v dwarfdump >/dev/null 2>&1; then dwarfdump --debug-line "$bin" | awk '/^0x/ { print $2 }'
-  elif command -v objdump >/dev/null 2>&1; then objdump --dwarf=decodedline "$bin" | awk -v f="$2" '$1 == f { print $2 }'
-  else readelf --debug-dump=decodedline "$bin" | awk -v f="$2" '$1 == f { print $2 }'; fi
+# The machine code of a binary, disassembled, without the line that names the file.
+code_of() { # binary out
+  objdump -d "$1" >"$2.raw" || fail "objdump cannot disassemble $1"
+  grep -v 'file format' "$2.raw" | sed "s|^$1:||" >"$2"
+  grep -q 'main' "$2" || fail "the disassembly of $1 has no main"
 }
 
 # Detect native availability: a default build that prints the C-only note
@@ -144,7 +143,10 @@ echo "build-modes check: --debug trace places a closure call at its own line OK"
 # --- --debug: a `todo!` is placed at its own line in the line table ---
 "$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \
   || fail "debug build of todo_line.kai errored: $(cat "$WORK/todo.err")"
-rows=$(line_rows "$WORK/todo" todo_line.kai)
+if [ -d "$WORK/todo.dSYM" ]; then dbg_bin="$WORK/todo.dSYM"; else dbg_bin="$WORK/todo"; fi
+if command -v dwarfdump >/dev/null 2>&1; then rows=$(dwarfdump --debug-line "$dbg_bin" | awk '/^0x/ { print $2 }')
+elif command -v objdump >/dev/null 2>&1; then rows=$(objdump --dwarf=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }')
+else rows=$(readelf --debug-dump=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }'); fi
 want=$(grep -n '^  todo!' "$HERE/todo_line.kai" | cut -d: -f1)
 echo "$rows" | grep -qx "$want" || fail "the line table has no row for the todo! at line $want"
 echo "build-modes check: --debug places a todo! at its own line OK"
@@ -164,10 +166,20 @@ for lvl in 0 1; do
   KAI_NATIVE_CGLEVEL=$lvl "$KAI" build --backend=native --debug "$SRC" -o "$WORK/dbg_cg$lvl" 2>"$WORK/dbg_cg$lvl.err" \
     || fail "debug build at codegen level $lvl errored: $(cat "$WORK/dbg_cg$lvl.err")"
 done
-dbg_rows=$(line_rows "$WORK/dbg" panic_trace.kai)
-[ "$dbg_rows" = "$(line_rows "$WORK/dbg_cg0" panic_trace.kai)" ] || fail "--debug does not generate code at the fast level"
-[ "$dbg_rows" != "$(line_rows "$WORK/dbg_cg1" panic_trace.kai)" ] || fail "--debug generates the code of the default level"
+for b in dbg dbg_cg0 dbg_cg1; do code_of "$WORK/$b" "$WORK/$b.asm"; done
+cmp -s "$WORK/dbg.asm" "$WORK/dbg_cg0.asm" || fail "--debug does not generate code at the fast level"
+! cmp -s "$WORK/dbg.asm" "$WORK/dbg_cg1.asm" || fail "--debug generates the code of the default level"
 echo "build-modes check: --debug generates code at the fast level OK"
+
+# --- --debug: a breakpoint on a self-recursive function stops at every call ---
+# Its body is a loop, and a line on the branch that enters the loop would take
+# the breakpoint out of it.
+KAI_NATIVE_DUMP_IR="$WORK/loop.ll" KAI_NATIVE_MODULAR=0 KAI_NATIVE_CORE_OBJ=0 \
+  "$KAI" build --backend=native --debug "$SRC" -o "$WORK/loop" 2>"$WORK/loop.err" || fail "debug build with an IR dump errored: $(cat "$WORK/loop.err")"
+loc=$(awk '/^define .*panic_trace__inner\(/ { f = 1 } f && /^  br label/ { sub(/.*!dbg /, ""); print; exit }' "$WORK/loop.ll")
+[ -n "$loc" ] || fail "found no entry branch with a location in inner"
+grep -q "^$loc = !DILocation(line: 0," "$WORK/loop.ll" || fail "the entry of the loop in inner carries a source line"
+echo "build-modes check: --debug keeps a breakpoint inside a self-recursive loop OK"
 
 # --- --debug: a guaranteed tail call holds at that level ---
 for t in tco/tail_closure_cycle tco/tail_closure_wide tco/tail_jump_protocol tco_native/tail_protocol_mutual; do
