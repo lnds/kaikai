@@ -35,6 +35,10 @@ arithmetic loop a misleading benchmark.
 - `list_fold` — cons build + fold, alloc/RC heavy.
 - `rbtree_corpus` — the canonical Perceus rb-tree (`rb_tree.kai`, copied from
   `examples/perceus/`), 2M inserts.
+- `rc_shared`, `rc_walk` — reference counts and little else: over three
+  distinct cells, and down a shared tree on a path that changes every round.
+- `rc_one_cell` — every count on the same cell, so the loop times a chain of
+  stores read back at once. Fewer instructions can take more cycles here.
 - `vec_fill_sum_int`, `vec_fill_sum_point`, `vec_collect_point` — flat
   `Vec` build and indexed sum over `Int` and an inline record;
   `vec_fill_sum_point_mod` is the same through `import collections.vec`.

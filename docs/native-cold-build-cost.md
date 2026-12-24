@@ -1,6 +1,6 @@
 # Where a cold native build spends its CPU time
 
-Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed. Cause 1 has been fixed since; every number outside *The prologue, once per build* is from before that.
+Measured on 2026-12-23 at the v0.210.1 compiler sources (`d25a9976b`): `kai build` of the compiler itself (`stage2/main.kai`), starting from an empty cache. No generated code changed. Causes 1 and 2 have been acted on since; every number outside *The prologue, once per build* and *Inlining less of the runtime* is from before that.
 
 ## Summary
 
@@ -109,7 +109,7 @@ Each row is the default build with the change it names.
 Savings are shares of the default cold build, in instructions. They are not additive.
 
 1. **Do the prologue once per build.** Done; see *The prologue, once per build*. Expected saving: up to 25 %, and most of the wall time of emission. Build the call-site index and the symbol names once and pass them to every partition. Declare functions, and register evidence frames, only for what a partition defines or calls.
-2. **Inline less of the runtime.** Expected saving: up to 49 %, the bound when nothing is inlined. The three reference-count operations are the first candidates, kept as calls or inlined only on their fast path. What this costs the compiled program was not measured, and it decides whether the change suits every build or only development builds.
+2. **Inline less of the runtime.** Measured; see *Inlining less of the runtime*. A smaller inline body for the reference counts saves 5 % and suits every build. Keeping them as calls saves 39 %, but the programs run slower, so it is an option for development builds only.
 3. **Ship the runtime bitcode already trimmed.** Expected saving: up to 3 % (101 G to parse, trim and link it, and about 10 G of `globaldce`). Every partition has its own LLVM context, so each must parse the file. Today each one also trims it, and `globaldce` then drops 93 % of what was linked. Trimming when the file is built makes every later step smaller. Cause 2 may make this one unnecessary.
 4. **Use the fast instruction selector in native `--debug`.** Expected saving: 41 % of that build. It runs the O0 pipeline but leaves codegen at its default level.
 
@@ -142,6 +142,48 @@ Wall time is not as firm: other jobs kept the load average between 17 and 62 on 
 One at a time, with 12 emit threads, the compiler took 236, 255 and 439 s before and 138, 294 and 294 s after; a fourth run before, of 825 s, shared the machine with the test gates and is left out. The package shows no difference in wall time.
 
 The objects did not change. All 435 objects of the compiler, those of the package and the 5,200 of the example programs, which include the whole native parity corpus, are byte-identical before and after. LLVM drops an unused declaration before it writes the object, and the ones that stay keep their order. `tests/native_partition_decls.sh` checks that no partition declares a function it never names.
+
+## Inlining less of the runtime
+
+Measured on 2026-12-24 at v0.210.2, with cause 1 fixed: same machine, Homebrew LLVM 21.1.8 for `kaic2` and the bitcode. The variants differ in the reference-count operations `kaix_decref`, `kaix_internal_drop` and `kaix_internal_dup`:
+
+- **Before:** each operation inlined whole.
+- **Fast path:** a plain count, an immortal cell and the call that frees are inline; atomic cells, a recorded count and the overflow trap are behind one call. This is what every build does now. The change is in `kai_incref` and `kai_decref`, so the other runtime operations and the C backend get it too.
+- **Calls:** the three operations are calls, and the rest of the runtime is still inlined.
+- **None:** no runtime body is inlined.
+
+*Calls* and *None* run on the new runtime.
+
+| | Before | Fast path | Calls | None |
+|---|---:|---:|---:|---:|
+| Cold build of the compiler, instructions | 2,233 – 2,236 G | 2,117 G (−5 %) | 1,353 G (−39 %) | 789 G (−65 %) |
+| Code of the compiler built | 36.5 MB | 31.0 MB | 19.0 MB | 12.4 MB |
+| That compiler on its own source, instructions | 348.9 G | 336.4 G (−3.6 %) | 384.9 G (+10 %) | 459.3 G (+32 %) |
+| The same, cycles | 85.1 – 86.1 G | 83.5 – 85.2 G | 100.2 – 100.7 G | 123.9 – 124.9 G |
+
+The build is `kaic2 --emit=native-modular` from an empty directory. The compiler it produces then emits the C of `stage2/main.kai` on one thread, three rounds with the variants side by side; the C is identical in all of them. Built with the C backend, the compiler goes from 340.0 to 327.4 G instructions (−3.7 %).
+
+The programs of `tools/native-perf`, change against *Before*, as instructions / cycles (best of four rounds):
+
+| Program | Fast path | Calls | None |
+|---|---:|---:|---:|
+| `rc_shared` | −7 % / −3 % | +34 % / +74 % | +50 % / +111 % |
+| `rc_walk` | −7 % / −1 % | +43 % / +71 % | +106 % / +186 % |
+| `rc_one_cell` | −21 % / **+47 %** | +28 % / +17 % | +39 % / +19 % |
+| `list_fold` | −1 % / 0 % | +9 % / +28 % | +37 % / +69 % |
+| `rbtree_corpus` | 0 % / 0 %¹ | +3 % / +9 % | +151 % / +55 % |
+| `variant_match` | +1 % / +2 % | −2 % / −10 % | +32 % / +20 % |
+| `deep_rec` | 0 % / −1 % | 0 % / +2 % | +168 % / +166 % |
+| `vec_*`, four programs | −1 to +1 % / −1 to +3 % | −1 to +3 % / −1 to +3 % | +164 to +294 % / +61 to +167 % |
+| `arith_*`, two programs | 0 % / 0 % | 0 % / +1 % | 0 % / +1 % |
+
+¹ The cycles are the median of 15 alternating rounds, 3.09 G against 3.08 G: that program varies by 20 % between runs.
+
+**`rc_one_cell` is the exception.** Every count in it is on the same cell, so each one waits for the store of the one before. Both versions make about nine updates per round, and the shorter code takes more cycles for each. *Calls* and *None*, which do more work, are also faster there than *Fast path*. The likely cause is the delay of reading back a store that has just been issued; no hardware counter was read to confirm it. With distinct cells (`rc_shared`) it does not appear.
+
+Two other shapes of the fast path were measured and dropped. Sending the free through the slow call as well saves one more point of the build and costs `list_fold` 2 % more instructions. Marking the atomic and immortal branch as unlikely makes `rc_walk` 5 % slower in cycles.
+
+**For development builds**, *Calls* is the candidate: 39 % fewer instructions to build, for a compiler that takes 17 % more cycles and loops of reference counts that take 70 % more. Whether development builds get a different default is not decided.
 
 ## Bugs found on the way
 
