@@ -264,12 +264,7 @@ static KaiValue *kai_core_ref_store(KaiValue *r, KaiValue *v) {
 /* ---------- core: lists ---------- */
 
 static KaiValue *kai_core_list_length(KaiValue *xs) {
-    int64_t n = 0;
-    KaiValue *p = xs;
-    while (kai_is_ptr(p) && p->tag == KAI_CONS) { n++; p = p->as.cons.tail; }
-    if (kai_is_ptr(p) && p->tag == KAI_RANGE && !kai_range_is_empty(p))
-        n += kai_range_len(p);
-    KaiValue *r = kai_int(n);
+    KaiValue *r = kai_int(kai_list_len(xs));
     if (xs) kai_decref(xs);
     return r;
 }

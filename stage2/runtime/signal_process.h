@@ -305,19 +305,19 @@ static KaiValue *_kai_process_ok(KaiCont *k, KaiValue *payload) {
     return kai_cont_resume(k, ok);
 }
 
-/* Walk a [String] cons list once to count entries, then again to
+/* Walk a [String] list once to count entries, then again to
  * copy the C strings into a NULL-terminated argv vector. The
  * vector and its element copies are owned by the caller and freed
  * after execvp returns / does not return. argv[0] is `cmd`; the
  * supplied `args` list fills argv[1..n]. */
 static char **_kai_process_build_argv(const char *cmd, KaiValue *args, int *out_n) {
     int n = 1;  /* slot 0 is cmd */
-    for (KaiValue *p = args; p && p->tag == KAI_CONS; p = p->as.cons.tail) ++n;
+    KAI_LIST_EACH(p, args) ++n;
     char **argv = (char **) malloc(((size_t) n + 1) * sizeof(char *));
     if (!argv) return NULL;
     argv[0] = strdup(cmd ? cmd : "");
     int i = 1;
-    for (KaiValue *p = args; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, args) {
         KaiValue *h = p->as.cons.head;
         if (kai_is_ptr(h) && h->tag == KAI_STR) {
             argv[i] = strdup(h->as.s.bytes ? h->as.s.bytes : "");

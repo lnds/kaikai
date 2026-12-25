@@ -415,7 +415,7 @@ static KAI_RC_NOINLINE KaiValue *kai_string_concat(KaiValue *a, KaiValue *b) {
    dominates emit-heavy workloads like the self-hosting compiler. */
 static KAI_RC_NOINLINE KaiValue *kai_string_concat_all_impl(KaiValue *xs) {
     size_t total = 0;
-    for (KaiValue *p = xs; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, xs) {
         KaiValue *s = p->as.cons.head;
         if (kai_is_ptr(s) && s->tag == KAI_STR) total += s->as.s.len;
     }
@@ -423,7 +423,7 @@ static KAI_RC_NOINLINE KaiValue *kai_string_concat_all_impl(KaiValue *xs) {
     v->as.s.len = total;
     v->as.s.bytes = (char *) kai_heap_malloc(total + 1);
     size_t off = 0;
-    for (KaiValue *p = xs; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, xs) {
         KaiValue *s = p->as.cons.head;
         if (s && s->tag == KAI_STR && s->as.s.len > 0) {
             memcpy(v->as.s.bytes + off, s->as.s.bytes, s->as.s.len);
@@ -439,7 +439,7 @@ static KAI_RC_NOINLINE KaiValue *kai_string_join_impl(KaiValue *xs, KaiValue *se
     size_t slen = (kai_is_ptr(sep) && sep->tag == KAI_STR) ? sep->as.s.len : 0;
     size_t total = 0;
     int count = 0;
-    for (KaiValue *p = xs; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, xs) {
         KaiValue *s = p->as.cons.head;
         if (kai_is_ptr(s) && s->tag == KAI_STR) total += s->as.s.len;
         count++;
@@ -450,7 +450,7 @@ static KAI_RC_NOINLINE KaiValue *kai_string_join_impl(KaiValue *xs, KaiValue *se
     v->as.s.bytes = (char *) kai_heap_malloc(total + 1);
     size_t off = 0;
     int first = 1;
-    for (KaiValue *p = xs; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, xs) {
         if (!first && slen > 0) {
             memcpy(v->as.s.bytes + off, sep->as.s.bytes, slen);
             off += slen;

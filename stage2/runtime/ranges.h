@@ -73,6 +73,15 @@ static KaiValue *kai_seq_norm(KaiValue *v) {
     return v;
 }
 
+/* Walk the cells of the list `xs` without owning them. A runtime entry
+ * that takes a list reads it through this or through KaiSeqIt; a loop on
+ * the KAI_CONS tag alone sees a range as empty. Prefer the cursor for an
+ * `[Int]`: this one turns a range into cells as it goes. */
+#define KAI_LIST_EACH(cell, xs)                                          \
+    for (KaiValue *cell = kai_seq_norm(xs);                              \
+         kai_is_ptr(cell) && cell->tag == KAI_CONS;                      \
+         cell = kai_seq_norm(cell->as.cons.tail))
+
 /* Sequence cursor for generic list walkers (eq, show, conversions):
  * yields the elements of a cons/range list without mutating or
  * materialising it. Walks cons cells first; once a range node is hit,
@@ -108,6 +117,21 @@ KAI_RT_SHARED KaiValue *kai_seq_it_next(KaiSeqIt *it) {
     KaiValue *r = kai_int(it->from);
     it->from = kai_range_next(it->from, it->step);
     return r;
+}
+
+/* Whether a cursor that yielded NULL reached the end of a list, rather
+ * than a value that is not one. */
+static inline int kai_seq_it_at_end(const KaiSeqIt *it) {
+    return it->in_range || (kai_is_ptr(it->node) && it->node->tag == KAI_NIL);
+}
+
+/* The length of the list `xs`; O(1) over a range. */
+static inline int64_t kai_list_len(KaiValue *xs) {
+    int64_t n = 0;
+    while (kai_is_ptr(xs) && xs->tag == KAI_CONS) { n++; xs = xs->as.cons.tail; }
+    if (kai_is_ptr(xs) && xs->tag == KAI_RANGE && !kai_range_is_empty(xs))
+        n += kai_range_len(xs);
+    return n;
 }
 
 /* A record whose field `i` is stored as the slot kind `mask` names. */
