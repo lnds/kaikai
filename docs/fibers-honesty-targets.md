@@ -338,6 +338,16 @@ their children before it terminates, so none outlives it. Coverage:
 `receive_timeout` leaves the waiter chain and the wheel before it
 unwinds (`examples/effects/cancel_in_receive_timeout.kai`).
 
+A wait on a socket or a file op gives back what it held when a cancel
+unwinds it: buffers, a connecting socket, the op's arguments. A file op a
+pool worker has already started runs to its end on data of its own, and its
+result is dropped; one still queued is not started. Coverage:
+`examples/runtime_edges/cancel_net_op.kai`, `cancel_file_op.kai`.
+
+An await of a fiber that ended without a value raises `Cancel` instead of
+returning a unit typed as the value. Coverage:
+`examples/runtime_edges/await_without_value.kai`.
+
 When `main` returns, the root scope joins its `Spawn.spawn` children, then
 cancels the actors still alive (a server parked in `receive` included) and
 joins them, so no fiber outlives `main` and actor cleanup runs. Every spawned

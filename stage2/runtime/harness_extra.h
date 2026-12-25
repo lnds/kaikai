@@ -450,8 +450,9 @@ static int kai_check_shrink_iters_limit(void) {
     const char *env = getenv("KAI_CHECK_SHRINK_ITERS");
     int n = KAI_CHECK_SHRINK_ITERS_DEFAULT;
     if (env && *env) {
-        int parsed = atoi(env);
-        if (parsed >= 0) n = parsed;
+        char *end = NULL;
+        long parsed = strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed >= 0 && parsed <= INT_MAX) n = (int) parsed;
     }
     kai_check_shrink_iters_cached = n;
     return n;

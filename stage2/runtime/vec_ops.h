@@ -266,9 +266,10 @@ static KaiValue *kai_vec_slice_impl(KaiValue *v, int64_t start, int64_t slen) {
     }
     int64_t len = v->as.vec.len;
     if (start < 0 || slen < 0 || start > len || slen > len - start) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof(buf), "slice [%lld, +%lld] out of range (len=%lld)",
                  (long long) start, (long long) slen, (long long) len);
+        kai_decref(v);
         kai_trap_abort(buf);
     }
     if (slen == 0) { kai_decref(v); return kai_vec_empty(); }
@@ -428,6 +429,7 @@ __attribute__((noinline)) static void kai_bounce_put(KaiValue *clo, int argc, Ka
     KaiValue **dst = b->args;
     if (argc > KAI_BOUNCE_MAX) {
         b->big = (KaiValue **) malloc((size_t) argc * sizeof(KaiValue *));
+        if (!b->big) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
         dst = b->big;
     }
     for (int i = 0; i < argc; ++i) dst[i] = argv[i];
@@ -461,6 +463,7 @@ static KaiValue **kai_bounce_keep(KaiValue **posts, int *np, int *cap, KaiValue 
     if (*np == *cap) {
         *cap = *cap ? *cap * 2 : 4;
         posts = (KaiValue **) realloc(posts, (size_t) *cap * sizeof(KaiValue *));
+        if (!posts) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
     }
     posts[(*np)++] = post;
     return posts;

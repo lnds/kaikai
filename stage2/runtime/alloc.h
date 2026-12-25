@@ -87,12 +87,14 @@ typedef struct KaiFiber   KaiFiber;
 /* `n` consecutive slots a frame owns across a call that can unwind; a
  * non-local exit that skips the frame releases each non-NULL slot. A
  * negative `n` names what `base` is instead: a handle's node, a lazy
- * cell whose thunk is running, or the initialiser of a constant being
- * evaluated. */
+ * cell whose thunk is running, the initialiser of a constant being
+ * evaluated, or a `KaiUnwCall`. */
 typedef struct { KaiValue **base; intptr_t n; } KaiUnwEntry;
 #define KAI_UNW_HANDLE (-1)
 #define KAI_UNW_SEQ    (-2)
 #define KAI_UNW_CONST  (-3)
+#define KAI_UNW_CALL   (-4)
+typedef struct { void (*fn)(void *arg); void *arg; } KaiUnwCall;
 /* A constant this fiber evaluated, keyed by its initialiser; not `ready`
  * while the initialiser runs. */
 typedef struct { KaiFn init; KaiValue *value; int ready; } KaiConstCell;
@@ -175,10 +177,10 @@ struct KaiFiber {
      * cancel_pad like Cancel does, but sets `trapped` so the
      * trampoline reports KAI_EXIT_TRAPPED instead of CRASHED — a
      * program bug, distinguishable from cooperative cancellation.
-     * trap_msg is a static C string (never freed). With no pad
+     * trap_msg is a copy the fiber owns. With no pad
      * installed (main_fiber) a trap terminates the process. */
     int             trapped;
-    const char     *trap_msg;
+    char           *trap_msg;
     /* Links to other fibers, guarded by the exit record's lock. Atomic so the
      * owner can test for an empty chain without it. */
     KaiLinkNode *_Atomic linked_head;
@@ -761,12 +763,23 @@ KAI_RT_SHARED void kai_trap_land_fiber(void *arg) {
     kai_fiber_pad_jump((KaiFiber *) arg, 1);
 }
 
+/* An owned copy of a trap message. NULL, as for a NULL `msg` or with no memory
+ * left, reads as the generic "runtime trap". */
+static char *kai_trap_msg_dup(const char *msg) {
+    if (!msg) return NULL;
+    size_t n = strlen(msg) + 1;
+    char *copy = (char *) malloc(n);
+    if (copy) memcpy(copy, msg, n);
+    return copy;
+}
+
 /* A recoverable runtime trap (index out of range, divide by zero,
  * non-exhaustive match). With a fiber pad installed, unwind to it
  * like Cancel — the trampoline reports the fiber TRAPPED and a
  * supervisor contains the fault. With no pad (main_fiber, or before
  * runtime init) terminate the process, preserving the pre-existing
- * top-level behaviour. `msg` must be a static string. Out of line: the
+ * top-level behaviour. `msg` is copied before the unwind, so it may live
+ * in the caller's frame. Out of line: the
  * unwind runs `finally` clauses that can switch context, and a caller
  * inlining it would hold its own frame across that switch. */
 __attribute__((noinline, noreturn))
@@ -778,7 +791,8 @@ KAI_RT_SHARED void kai_trap_abort(const char *msg) {
     }
     if (f && f->cancel_pad_set) {
         f->trapped  = 1;
-        f->trap_msg = msg;
+        free(f->trap_msg);
+        f->trap_msg = kai_trap_msg_dup(msg);
         /* Before the walk: once a landing pad has run, the frames below it
          * are dead and the unwinder's own calls reuse their stack, which
          * the unwind entries point into. */

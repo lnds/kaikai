@@ -152,6 +152,7 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
 
     char *buf = NULL;
     size_t n = 0, cap = 0;
+    KaiUnwCall undo = { kai_unw_free_buf, &buf };
 
     for (;;) {
         ssize_t r = 0;
@@ -173,7 +174,10 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
             free(buf);
             return kai_cont_resume(k, kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = s}}));
         } else if (e == EAGAIN || e == EWOULDBLOCK) {
-            if (kai_reactor_park_stdin(kai_current_fiber()) != 0) {
+            KaiFiber *me = kai_unw_push_call(&undo);
+            int busy = kai_reactor_park_stdin(me);
+            kai_unw_pop(me);
+            if (busy) {
                 kai_eprintf(
                     "kai: stdin: multiple fibers reading concurrently "
                     "is undefined; serialize via an actor\n");
@@ -218,6 +222,7 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_bytes(void *self, KaiValue *n, Kai
     char *buf = (char *) malloc((size_t) want);
     if (!buf) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
     size_t got = kai_stdin_drain(buf, (size_t) want);
+    KaiUnwCall undo = { kai_unw_free_buf, &buf };
 
     while (got < (size_t) want) {
         ssize_t r = read(STDIN_FILENO, buf + got, (size_t) want - got);
@@ -228,7 +233,10 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_bytes(void *self, KaiValue *n, Kai
             /* EOF — return what we have. */
             break;
         } else if (e == EAGAIN || e == EWOULDBLOCK) {
-            if (kai_reactor_park_stdin(kai_current_fiber()) != 0) {
+            KaiFiber *me = kai_unw_push_call(&undo);
+            int busy = kai_reactor_park_stdin(me);
+            kai_unw_pop(me);
+            if (busy) {
                 kai_eprintf(
                     "kai: stdin: multiple fibers reading concurrently "
                     "is undefined; serialize via an actor\n");
@@ -348,47 +356,109 @@ static KaiValue *kai_default_env_vars(void *self, KaiCont *k) {
     return kai_cont_resume(k, acc);
 }
 
-/* m7a #7: default File handlers. Each reuses the core helper —
- * which already produces `Result[T, String]` shapes per Doc B
- * §`File` error model — but routes the call through the Phase R1
- * reactor's file-pool worker (issue #611) so the blocking `fopen`
- * / `fread` / `fwrite` syscall runs off the scheduler thread.
- * Other fibers therefore make forward progress while one is mid
- * file op.
- *
- * Each `_arg` struct lives on the calling fiber's stack for the
- * lifetime of the work; the `_thunk` runs on a pool worker thread
- * and returns the KaiValue * the core produced. */
-typedef struct {
-    KaiValue *path;
-} KaiFileReadFileArg;
-static KaiValue *_kai_file_read_file_thunk(void *arg) {
-    KaiFileReadFileArg *a = (KaiFileReadFileArg *) arg;
-    return kai_core_read_file(a->path);
+/* Default File handlers. Each runs its core helper on a file-pool worker, so a
+ * blocking syscall leaves the scheduler thread free: regular files are not
+ * pollable. The op goes on past a cancel of the fiber that asked for it, on
+ * another thread, so its arguments are copies nobody else holds, and a chunk
+ * op works on a duplicate of the handle's fd: closing the handle meanwhile
+ * must not point the op at whatever file reuses the number. */
+static void _kai_file_drop_args(KaiValue *a, KaiValue *b) {
+    kai_decref(a);
+    if (b) kai_decref(b);
 }
+
+/* `drop` for an op whose first argument is a handle it is to close. */
+static void _kai_file_drop_handle(KaiValue *h, KaiValue *b) {
+    kai_decref(kai_core_file_close(h));
+    if (b) kai_decref(b);
+}
+
+static void _kai_file_discard(KaiValue *r) { kai_decref(r); }
+
+/* `discard` for an open: nobody is left to close the handle. */
+static void _kai_file_discard_open(KaiValue *r) {
+    if (r->variant_tag == 2 /* Ok */) kai_decref(kai_core_file_close(kai_incref(kai_var_slots(r)[0].ptr)));
+    kai_decref(r);
+}
+
+/* Run `op` on copies of `a` and `b`, the op's own arguments: a call that a
+ * cancel unwinds does not return to release them, so the wait holds them. */
+static KaiValue *_kai_file_run_with(const KaiFilepoolOp *op, KaiValue *a, KaiValue *b, KaiValue *copy) {
+#if KAI_HOST_REACTOR
+    kai_reactor_init();
+#endif
+    KaiValue *held[2] = { a, b };
+    KaiFiber *me = kai_unw_push(held, 2);
+    KaiValue *r = kai_reactor_run_in_pool(op, copy, b ? kai_deep_copy_cross(b) : NULL);
+    kai_unw_pop(me);
+    return r;
+}
+
+static KaiValue *_kai_file_run(const KaiFilepoolOp *op, KaiValue *a, KaiValue *b) {
+    return _kai_file_run_with(op, a, b, kai_deep_copy_cross(a));
+}
+
+/* Run a chunk op on a duplicate of `h`, which the op closes. */
+static KaiValue *_kai_file_run_chunk(const KaiFilepoolOp *op, KaiValue *h, KaiValue *b) {
+    int fd = _kai_file_handle_fd(h);
+    if (fd < 0) return _kai_file_err("file handle: not a FileHandle");
+    int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (own < 0) return _kai_fs_err("", 0, kai_errno());
+    return _kai_file_run_with(op, h, b, _kai_file_make_handle(own));
+}
+
+static KaiValue *_kai_file_read_file_work(KaiValue *path, KaiValue *none) {
+    (void) none;
+    return kai_core_read_file(path);
+}
+static KaiValue *_kai_file_open_read_work(KaiValue *path, KaiValue *none) {
+    (void) none;
+    return kai_core_file_open_read(path);
+}
+static KaiValue *_kai_file_open_write_work(KaiValue *path, KaiValue *none) {
+    (void) none;
+    return kai_core_file_open_write(path);
+}
+static KaiValue *_kai_file_read_chunk_work(KaiValue *h, KaiValue *max) {
+    KaiValue *r = kai_core_file_read_chunk(kai_incref(h), max);
+    kai_decref(kai_core_file_close(h));
+    return r;
+}
+static KaiValue *_kai_file_write_chunk_work(KaiValue *h, KaiValue *data) {
+    KaiValue *r = kai_core_file_write_chunk(kai_incref(h), data);
+    kai_decref(kai_core_file_close(h));
+    return r;
+}
+static KaiValue *_kai_file_close_work(KaiValue *h, KaiValue *none) {
+    (void) none;
+    return kai_core_file_close(h);
+}
+
+static const KaiFilepoolOp kai_file_read_file_op =
+    { _kai_file_read_file_work, _kai_file_drop_args, _kai_file_discard };
+static const KaiFilepoolOp kai_file_write_file_op =
+    { kai_core_write_file, _kai_file_drop_args, _kai_file_discard };
+static const KaiFilepoolOp kai_file_open_read_op =
+    { _kai_file_open_read_work, _kai_file_drop_args, _kai_file_discard_open };
+static const KaiFilepoolOp kai_file_open_write_op =
+    { _kai_file_open_write_work, _kai_file_drop_args, _kai_file_discard_open };
+static const KaiFilepoolOp kai_file_read_chunk_op =
+    { _kai_file_read_chunk_work, _kai_file_drop_handle, _kai_file_discard };
+static const KaiFilepoolOp kai_file_write_chunk_op =
+    { _kai_file_write_chunk_work, _kai_file_drop_handle, _kai_file_discard };
+static const KaiFilepoolOp kai_file_close_op =
+    { _kai_file_close_work, _kai_file_drop_handle, _kai_file_discard };
+
 KAI_SCHED_FN KaiValue *kai_default_file_read_file(void *self, KaiValue *path, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileReadFileArg a = { kai_incref(path) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_read_file_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run(&kai_file_read_file_op, path, NULL));
 }
 #endif
 
-typedef struct {
-    KaiValue *path;
-    KaiValue *contents;
-} KaiFileWriteFileArg;
-static KaiValue *_kai_file_write_file_thunk(void *arg) {
-    KaiFileWriteFileArg *a = (KaiFileWriteFileArg *) arg;
-    return kai_core_write_file(a->path, a->contents);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_write_file(void *self, KaiValue *path,
                                               KaiValue *contents, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
@@ -396,119 +466,57 @@ KAI_SCHED_FN KaiValue *kai_default_file_write_file(void *self, KaiValue *path,
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileWriteFileArg a = { kai_incref(path), kai_incref(contents) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_write_file_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run(&kai_file_write_file_op, path, contents));
 }
 #endif
 
-/* The `_thunk`s below reach `kai_core_*` helpers that consume their
- * arguments, so each op arg is increfed into the `_arg` struct: the ref
- * the call site handed over is the one the extern-handler bridge
- * releases (see the op-argument ABI note at `kai_default_spawn_yield`).
- *
- * Issue #771 Phase 1: default handlers for the five chunked `File`
- * ops. Each offloads its blocking syscall to the R1 pool worker and
- * parks the fiber, identical to read_file/write_file above — regular
- * files are not epoll-pollable, so the pool is the readiness path. The
- * `_arg` struct lives on the fiber stack for the duration of the work;
- * the `_thunk` runs on a pool thread and returns the core's value. */
-typedef struct { KaiValue *path; } KaiFileOpenArg;
-static KaiValue *_kai_file_open_read_thunk(void *arg) {
-    return kai_core_file_open_read(((KaiFileOpenArg *) arg)->path);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_open_read(void *self, KaiValue *path, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileOpenArg a = { kai_incref(path) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_open_read_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run(&kai_file_open_read_op, path, NULL));
 }
 #endif
 
-typedef struct { KaiValue *h; KaiValue *max; } KaiFileReadChunkArg;
-static KaiValue *_kai_file_read_chunk_thunk(void *arg) {
-    KaiFileReadChunkArg *a = (KaiFileReadChunkArg *) arg;
-    return kai_core_file_read_chunk(a->h, a->max);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_read_chunk(void *self, KaiValue *h, KaiValue *max, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileReadChunkArg a = { kai_incref(h), kai_incref(max) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_read_chunk_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run_chunk(&kai_file_read_chunk_op, h, max));
 }
 #endif
 
-static KaiValue *_kai_file_open_write_thunk(void *arg) {
-    return kai_core_file_open_write(((KaiFileOpenArg *) arg)->path);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_open_write(void *self, KaiValue *path, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileOpenArg a = { kai_incref(path) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_open_write_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run(&kai_file_open_write_op, path, NULL));
 }
 #endif
 
-typedef struct { KaiValue *h; KaiValue *data; } KaiFileWriteChunkArg;
-static KaiValue *_kai_file_write_chunk_thunk(void *arg) {
-    KaiFileWriteChunkArg *a = (KaiFileWriteChunkArg *) arg;
-    return kai_core_file_write_chunk(a->h, a->data);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_write_chunk(void *self, KaiValue *h, KaiValue *data, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileWriteChunkArg a = { kai_incref(h), kai_incref(data) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_write_chunk_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run_chunk(&kai_file_write_chunk_op, h, data));
 }
 #endif
 
-typedef struct { KaiValue *h; } KaiFileCloseArg;
-static KaiValue *_kai_file_close_thunk(void *arg) {
-    return kai_core_file_close(((KaiFileCloseArg *) arg)->h);
-}
 KAI_SCHED_FN KaiValue *kai_default_file_close_file(void *self, KaiValue *h, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
 #else
 {
     (void) self;
-#if KAI_HOST_REACTOR
-    kai_reactor_init();
-#endif
-    KaiFileCloseArg a = { kai_incref(h) };
-    KaiValue *r = kai_reactor_run_in_pool(_kai_file_close_thunk, &a);
-    return kai_cont_resume(k, r);
+    return kai_cont_resume(k, _kai_file_run(&kai_file_close_op, h, NULL));
 }
 #endif
 

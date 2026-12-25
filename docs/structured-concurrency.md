@@ -121,9 +121,16 @@ fn main() : Int / Spawn = {
 - `n.spawn(f: () -> t / e) : Fiber[t] / Spawn + Cancel`
   creates a child fiber.
 - `n.await(f: Fiber[t]) : t / Spawn + Cancel` suspends until
-  the child finishes, returns its value.
+  the child finishes, returns its value. A child that was cancelled
+  or trapped has none: the await raises `Cancel` in the awaiting
+  fiber, through its handlers like any other, and at the program
+  root with no handler prints
+  `kai: await: the fiber was cancelled and has no value` and exits
+  non-zero. A `Fiber[Unit]` has nothing to miss, so awaiting it only
+  joins.
 - `n.select(fs: [Fiber[t]]) : t / Spawn + Cancel` returns when
-  **any** listed child finishes; the others are cancelled.
+  **any** listed child finishes; the others are cancelled. A winner
+  that ended without a value raises as an await does.
 - `n.cancel(f: Fiber[t]) : Unit / Spawn` requests cancellation
   of one specific child. The child receives `Cancel.raise()`
   at its next yield point.

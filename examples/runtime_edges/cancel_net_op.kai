@@ -1,0 +1,63 @@
+# A fiber cancelled while it waits on a socket or a child gives back what the
+# wait held, whether the cancel ends the fiber or a handler inside it.
+# The buffers are what the ASAN run of this fixture looks at.
+
+import net.tcp
+import os.process
+import spawn
+
+type Wait = Recv | TimedRecv | Send | Accept | Child
+
+fn wait_on(w: Wait, l: Listener, c: Conn) : Unit / NetTcp + Process {
+  let _ = match w {
+    Recv -> is_ok(NetTcp.recv(c, 1048576))
+    TimedRecv -> option.is_some(NetTcp.recv_bytes_timeout(c, 1048576, 60000000000))
+    Send -> is_ok(NetTcp.send(c, [1..4000000]))
+    Accept -> is_ok(NetTcp.accept(l))
+    Child -> match process.start("sleep", ["30"]) {
+      Err(_) -> false
+      Ok(k) -> handle {
+        is_ok(process.wait(k))
+      } with Cancel {
+        raise(resume) -> is_ok(process.kill(k, 9))
+      }
+    }
+  }
+  ()
+}
+
+fn guarded(w: Wait, l: Listener, c: Conn) : Unit / NetTcp + Process =
+  handle {
+    wait_on(w, l, c)
+  } with Cancel {
+    raise(resume) -> ()
+  }
+
+fn cancelled(w: Wait, l: Listener, c: Conn, times: Int) : Unit / Spawn + NetTcp + Process =
+  if times > 0 {
+    nursery { n ->
+      let f = n.spawn(() => if times % 2 == 0 { guarded(w, l, c) } else { wait_on(w, l, c) })
+      Spawn.yield()
+      Spawn.yield()
+      n.cancel(f)
+    }
+    cancelled(w, l, c, times - 1)
+  }
+
+fn main() : Unit / Stdout + NetTcp + Spawn + Process = match NetTcp.listen("127.0.0.1", 0) {
+  Err(e) -> Stdout.print(e)
+  Ok(l) -> match NetTcp.connect("127.0.0.1", tcp.local_port(l)) {
+    Err(e) -> Stdout.print(e)
+    Ok(c) -> {
+      # The handshake of `c` is still queued on the listener.
+      let _ = NetTcp.accept(l)
+      cancelled(Accept, l, c, 5)
+      cancelled(Recv, l, c, 20)
+      cancelled(TimedRecv, l, c, 20)
+      cancelled(Child, l, c, 2)
+      cancelled(Send, l, c, 2)
+      NetTcp.close(c)
+      Stdout.print("done")
+    }
+  }
+}

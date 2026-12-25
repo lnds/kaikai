@@ -28,4 +28,11 @@ for n in 1 8; do
       || { echo "main-stack FAIL ($backend, KAI_THREADS=$n, ulimit -s $limit: overflow not diagnosed, exit=$rc)"; cat "$work/overflow.err"; exit 1; }
   done
 done
+# A value that is no usable size is named, and the default stands.
+for bad in 8M 65536; do
+  out="$(KAI_MAIN_STACK_SIZE=$bad "$work/main_stack_sized" 2> "$work/size.err")" \
+    && [ "$out" = "$(cat "$fx/main_stack_sized.out.expected")" ] \
+    && grep -q "KAI_MAIN_STACK_SIZE=$bad is not a byte count" "$work/size.err" \
+    || { echo "main-stack FAIL ($backend: KAI_MAIN_STACK_SIZE=$bad not reported)"; cat "$work/size.err"; exit 1; }
+done
 echo "main-stack OK ($backend: 50K deep completes, 3M deep diagnosed, at 1 and 8 threads)"

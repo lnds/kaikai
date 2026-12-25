@@ -794,8 +794,8 @@ static void kai_rc_strict_report(void) {
         if (a == 0 && f == 0) continue;
         int64_t live = a - f;
         const char *flag =
-            (live != 0)              ? " LEAK"     :
-            (f > a)                  ? " DOUBLE"   : "";
+            (live > 0) ? " LEAK" :
+            (live < 0) ? " DOUBLE" : "";
         fprintf(stderr,
             "[KAI_TRACE_RC] tag=%-7s allocs=%lld frees=%lld live=%lld%s\n",
             kai_rc_tag_name(i),
@@ -808,8 +808,8 @@ static void kai_rc_strict_report(void) {
      * never moves for arena values. */
     if (kai_arena_alloc_total > 0 || kai_arena_free_total > 0) {
         int64_t arena_live = kai_arena_alloc_total - kai_arena_free_total;
-        const char *aflag = (arena_live != 0) ? " LEAK"
-                          : (kai_arena_free_total > kai_arena_alloc_total) ? " DOUBLE"
+        const char *aflag = (arena_live > 0) ? " LEAK"
+                          : (arena_live < 0) ? " DOUBLE"
                           : "";
         fprintf(stderr,
             "[KAI_TRACE_RC] arena   allocs=%lld frees=%lld live=%lld%s\n",

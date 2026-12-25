@@ -637,8 +637,8 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_spawn(void *self, KaiValue *thunk, KaiC
  * awaiter's own Fiber[T] handle, so reading it here is safe.
  *
  * A CANCELLED target may have unwound before assigning, leaving `result`
- * NULL; the caller's continuation still needs a well-typed value, so that
- * yields unit. */
+ * NULL. That yields unit, which `kai_awaited_value` turns into a cancel of the
+ * awaiter where the awaited type is another. */
 static KaiValue *kai_fiber_result_for_awaiter(KaiFiber *f) {
     if (!f->result) return kai_unit();
     return kai_deep_copy_cross(f->result);
@@ -658,9 +658,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_await(void *self, KaiValue *fib_v, KaiC
     /* Issue #679: a fiber cancelled mid-flight (e.g. cancelled
      * while parked in NetTcp.accept) terminates in state
      * CANCELLED, not DONE. Treat both as "terminated" for the
-     * purposes of awaiting. The fiber's `result` is set to
-     * kai_unit() on cancel-driven unwind (see the cancel pad
-     * setup). */
+     * purposes of awaiting. */
     /* Check-and-link under f's slot lock so the terminate walk cannot
      * snapshot the chain between our state read and our link (the lost
      * wakeup). Loop: a resume is a hint, not a proof — re-check the
