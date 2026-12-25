@@ -1,0 +1,105 @@
+# Runs of tier1 and tier1-native on main save per-commit caches (a push the
+# bootstrap chains and boot objects, a full run also the c-modular self-host
+# objects), and nothing deletes the set a newer one supersedes. A restore only
+# ever wants the newest one (the restore-keys prefix picks it), so the older
+# sets are dead weight that pushes the repo past its 10 GB ceiling, and
+# GitHub's LRU then evicts the vendored libLLVM the release boots from, which
+# only a release or the weekly warmer reads. The bootstrap chain is the exception: cost-ab
+# restores the chain of its PR's base commit, which trails main by however
+# many siblings merged meanwhile, so the newest few are kept.
+#
+# The caches of a closed PR are dead weight too: only the PR's own merge ref
+# can read them. They are swept from here because a run on main holds a token
+# that can delete them, which a fork's `pull_request` run does not, and because
+# a sweep also takes what a run still in flight saved after the PR closed.
+
+name: main-cache-prune
+
+on:
+  workflow_run:
+    workflows: [tier1, tier1-native]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  actions: write   # deleting a cache needs write; the default is read
+  pull-requests: read
+
+concurrency:
+  group: main-cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Keep only the newest per-commit cache of each family on main
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete superseded main caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Family = key with its trailing per-commit hash removed; the
+          # longer prefixes come first so kaic2-c-obj is not read as kaic2-c.
+          family() {
+            case "$1" in
+              cmodular-selfhost-*) echo "${1%-*}" ;;
+              kaic2-c-obj-*|kaic2-native-obj-*) echo "${1%-*}" ;;
+              kaic2-c-*|kaic2-native-*) echo "${1%-*}" ;;
+              *) echo "" ;;
+            esac
+          }
+          keep_chain=4
+          freed=0; n=0
+          declare -A seen=()
+          # Newest first, so the first key of a family is the one kept.
+          while read -r id bytes key; do
+            [ -n "$id" ] || continue
+            fam=$(family "$key")
+            [ -n "$fam" ] || continue
+            limit=1
+            case "$key" in kaic2-c-obj-*) ;; kaic2-c-*) limit=$keep_chain ;; esac
+            seen[$fam]=$(( ${seen[$fam]:-0} + 1 ))
+            if [ "${seen[$fam]}" -le "$limit" ]; then continue; fi
+            if gh api --method DELETE "repos/$REPO/actions/caches/$id" >/dev/null 2>&1; then
+              freed=$((freed + bytes)); n=$((n + 1))
+              echo "deleted $key ($((bytes / 1048576)) MB)"
+            else
+              echo "::warning::could not delete cache $id ($key)"
+            fi
+          done < <(gh api "repos/$REPO/actions/caches?per_page=100&ref=refs/heads/main&sort=created_at&direction=desc" \
+                     --jq '.actions_caches[] | "\(.id) \(.size_in_bytes) \(.key)"')
+          echo "$n cache(s) deleted, $((freed / 1048576)) MB freed" >> "$GITHUB_STEP_SUMMARY"
+
+  closed-prs:
+    name: Evict the caches of closed PRs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete every cache scoped to a closed PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Listed in full before the first delete, which would shift the pages.
+          caches=$(gh api --paginate "repos/$REPO/actions/caches?per_page=100" \
+                     --jq '.actions_caches[] | select(.ref | test("^refs/pull/[0-9]+/"))
+                           | "\(.ref | split("/")[2]) \(.id) \(.size_in_bytes) \(.key)"')
+          freed=0; n=0; last=""; state=""
+          while read -r pr id bytes key; do
+            [ -n "$pr" ] || continue
+            if [ "$pr" != "$last" ]; then
+              state=$(gh api "repos/$REPO/pulls/$pr" --jq .state)
+              last=$pr
+            fi
+            [ "$state" = closed ] || continue
+            if gh api --method DELETE "repos/$REPO/actions/caches/$id" >/dev/null 2>&1; then
+              freed=$((freed + bytes)); n=$((n + 1))
+              echo "deleted $key of PR $pr ($((bytes / 1048576)) MB)"
+            else
+              echo "::warning::could not delete cache $id ($key)"
+            fi
+          done <<< "$(sort -n <<< "$caches")"
+          echo "$n cache(s) deleted, $((freed / 1048576)) MB freed" >> "$GITHUB_STEP_SUMMARY"

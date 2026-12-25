@@ -1,0 +1,516 @@
+#[doc("The scope of type names, and the table it is read from.")]
+
+# compiler/type_scope.kai — module scoping for type names.
+#
+# Every annotation, record literal and type-qualified constructor path
+# of a contested type name is settled to the declaration its module
+# means (type_scope_table); transparent aliases settle unconditionally,
+# gated on use-site arity so a 0-argument alias never captures a generic
+# use. Runs on the parsed stream before the qualifier passes: a
+# qualified `m.T` picks the home here, and the unscoped forms are left
+# for those passes to validate and strip.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.modules_paths
+import compiler.modules_segments
+import compiler.scope_view
+import compiler.symtab
+import compiler.written
+import compiler.module_table
+import compiler.package_id
+
+#[doc("Settle the contested type names of each import segment under its own module's viewpoint; the decls past the marks are the root file's. `sels` carries every file's selective imports, which outrank the plain import list on a contested bare name.")]
+pub(pkg) fn ts_segmented(
+  segs: [ImportSeg],
+  decls: [Decl],
+  coll: [TSEntry],
+  tabs: ModTables,
+  imps: [ModImports],
+  target: String,
+  cores: [String],
+  sels: [SelImport]
+) : [Decl] =
+  if list_length(coll) == 0 {
+    decls
+  } else {
+    ts_seg_loop(segs, decls, coll, tabs, target, cores, imps, sels, [])
+  }
+
+fn ts_seg_loop(
+  segs: [ImportSeg],
+  decls: [Decl],
+  coll: [TSEntry],
+  tabs: ModTables,
+  target: String,
+  cores: [String],
+  imps: [ModImports],
+  sels: [SelImport],
+  done: [[Decl]]
+) : [Decl] = match segs {
+  [] -> {
+    let last = ts_decls(decls, ts_ctx(coll, target, target, cores, tabs, imps, sels))
+    concat(list_reverse([last, ...done]))
+  }
+  [ISeg(home, n), ...rest] -> {
+    let piece = ts_decls(seg_take(decls, n), ts_ctx(coll, home, target, cores, tabs, imps, sels))
+    ts_seg_loop(
+      rest,
+      seg_drop(decls, n),
+      coll,
+      tabs,
+      target,
+      cores,
+      imps,
+      sels,
+      [piece, ...done]
+    )
+  }
+}
+
+fn ts_ctx(
+  coll: [TSEntry],
+  home: String,
+  target: String,
+  cores: [String],
+  tabs: ModTables,
+  imps: [ModImports],
+  sels: [SelImport]
+) : TSCtx {
+  let owner = if home == target { "" } else { home }
+  let mt = mtabs_of(tabs, owner).entries
+  TSCtx {
+    coll: coll,
+    home: home,
+    target: target,
+    cores: cores,
+    imports: ts_imports_of(imps, owner),
+    picks: nt_picks_of(sels, owner),
+    mt: mt
+  }
+}
+
+fn ts_imports_of(imps: [ModImports], owner: String) : [String] = match imps {
+  [] -> []
+  [MImp(o, names), ...rest] -> if o == owner { names } else { ts_imports_of(rest, owner) }
+}
+
+fn ts_decls(ds: [Decl], cx: TSCtx) : [Decl] = match ds {
+  [] -> []
+  [d, ...rest] -> [ts_decl(d, cx), ...ts_decls(rest, cx)]
+}
+
+fn ts_decl(d: Decl, cx: TSCtx) : Decl = decl_map_inner(d, x => ts_decl_leaf(x, cx))
+
+fn ts_decl_leaf(d: Decl, cx: TSCtx) : Decl = match d {
+  DFn(p, fid, tps, ps, ret, row, body, l, c, nlp, ncp, mo) ->
+    DFn(
+      p,
+      fid,
+      tps,
+      ts_params(ps, cx),
+      ts_ty_opt(ret, cx),
+      ts_row(row, cx),
+      ts_expr(body, sw_params(ps, []), cx),
+      l,
+      c,
+      nlp,
+      ncp,
+      mo
+    )
+  DType(p, s, tps, body, l, c, nlp, ncp, mo, slots) ->
+    DType(p, s, tps, ts_tbody(body, cx), l, c, nlp, ncp, mo, slots)
+  DEffect(p, s, tps, ops, dblk, l, c, nlp, ncp, mo) ->
+    DEffect(p, s, tps, map(ops, o => ts_eop(o, cx)), ts_dblk(dblk, cx), l, c, nlp, ncp, mo)
+  DConst(p, s, ty, body, mo, l, c, nl, nc) ->
+    DConst(p, s, ts_ty(ty, cx), ts_expr(body, [], cx), mo, l, c, nl, nc)
+  DTest(n, body, l, c, mo) -> DTest(n, ts_expr(body, [], cx), l, c, mo)
+  DBench(n, body, l, c, mo) -> DBench(n, ts_expr(body, [], cx), l, c, mo)
+  DCheck(n, ps, body, l, c, mo) ->
+    DCheck(n, ts_params(ps, cx), ts_expr(body, sw_params(ps, []), cx), l, c, mo)
+  DProtocol(p, s, tps, ops, l, c, nl, nc, mo) ->
+    DProtocol(p, s, tps, map(ops, o => ts_pop(o, cx)), l, c, nl, nc, mo)
+  DImpl(pn, tas, fty, subs, l, c, ss, isym) ->
+    DImpl(pn, map(tas, t => ts_ty(t, cx)), ts_ty(fty, cx), ts_decls(subs, cx), l, c, ss, isym)
+  DAxiom(p, sm, n, cso, tps, ps, ret, row, l, c) ->
+    DAxiom(p, sm, n, cso, tps, ts_params(ps, cx), ts_ty(ret, cx), ts_row(row, cx), l, c)
+  _ -> d
+}
+
+fn ts_eop(o: EffectOp, cx: TSCtx) : EffectOp = match o {
+  EffOp(n, tps, ps, ret, l, c) -> EffOp(n, tps, ts_params(ps, cx), ts_ty(ret, cx), l, c)
+}
+
+fn ts_pop(o: ProtoOp, cx: TSCtx) : ProtoOp = match o {
+  POp(n, tps, ps, ret, l, c) -> POp(n, tps, ts_params(ps, cx), ts_ty(ret, cx), l, c)
+}
+
+fn ts_dblk(o: Option[DefaultBlock], cx: TSCtx) : Option[DefaultBlock] = match o {
+  None -> None
+  Some(DBlk(hcs, ret, l, c)) ->
+    Some(
+      DBlk(
+        sw_hclauses(hcs, [], (x, s) => ts_leaf(x, s, cx), t => ts_ty(t, cx), r => sw_head_same(r)),
+        sw_hreturn_opt(
+          ret,
+          [],
+          (x, s) => ts_leaf(x, s, cx),
+          t => ts_ty(t, cx),
+          r => sw_head_same(r)
+        ),
+        l,
+        c
+      )
+    )
+}
+
+fn ts_tbody(b: TypeBody, cx: TSCtx) : TypeBody = match b {
+  TBAlias(t) -> TBAlias(ts_ty(t, cx))
+  TBRecord(fs) -> TBRecord(map(fs, f => ts_field(f, cx)))
+  TBSum(vs) -> TBSum(map(vs, v => ts_variant(v, cx)))
+  TBEffectAlias(ls) -> TBEffectAlias(ls)
+}
+
+fn ts_field(f: FieldDecl, cx: TSCtx) : FieldDecl = match f {
+  FD(p, n, t, attrs, nl, nc) -> FD(p, n, ts_ty(t, cx), attrs, nl, nc)
+}
+
+fn ts_variant(v: Variant, cx: TSCtx) : Variant = match v {
+  Var(c, ts, nl, nc) -> Var(c, map(ts, t => ts_ty(t, cx)), nl, nc)
+}
+
+fn ts_params(ps: [Param], cx: TSCtx) : [Param] =
+  map(ps, p => Param { ...p, ptype: ts_ty_opt(p.ptype, cx) })
+
+fn ts_ty_opt(o: Option[TypeExpr], cx: TSCtx) : Option[TypeExpr] = o | (t => ts_ty(t, cx))
+
+fn ts_ty(t: TypeExpr, cx: TSCtx) : TypeExpr {
+  let k = match t.tkind {
+    TyName(r, ts) -> TyName(ts_ref(r, list_length(ts), cx), map(ts, x => ts_ty(x, cx)))
+    TyParam(p, ts) -> TyParam(p, map(ts, x => ts_ty(x, cx)))
+    TyList(x) -> TyList(ts_ty(x, cx))
+    TyFn(ps, r, row) -> TyFn(map(ps, x => ts_ty(x, cx)), ts_ty(r, cx), ts_row(row, cx))
+    TyDim(x, u) -> TyDim(ts_ty(x, cx), u)
+    TyRefine(x, pred, al) -> TyRefine(ts_ty(x, cx), pred, al)
+    TyRow(row) -> TyRow(ts_row(row, cx))
+    _ -> t.tkind
+  }
+  TypeExpr { tkind: k, line: t.line, col: t.col }
+}
+
+fn ts_row(r: RowExpr, cx: TSCtx) : RowExpr = match r {
+  REmpty -> REmpty
+  RClosed(ls) -> RClosed(map(ls, l => ts_label(l, cx)))
+  ROpen(v, ls) -> ROpen(v, map(ls, l => ts_label(l, cx)))
+}
+
+fn ts_label(l: RowLabel, cx: TSCtx) : RowLabel = match l {
+  RL(r, ts) -> RL(r, map(ts, x => ts_ty(x, cx)))
+}
+
+# A type head taking `nargs` type arguments: `m.T` picks the home, a bare
+# `T` follows the ladder, and a head neither settles stays as written. A
+# head already settled keeps its declaration.
+fn ts_ref(r: DeclRef, nargs: Int, cx: TSCtx) : DeclRef = match r {
+  DrSym(_) -> r
+  DrWritten(Some(m), n) -> ts_ref_qualified(r, written_text(m), written_text(n), nargs, cx)
+  DrWritten(None, n) -> match split_dotted_qualifier(written_text(n)) {
+    Some(QSplit(m, bare)) -> ts_ref_qualified(r, m, bare, nargs, cx)
+    None -> ts_ref_of(r, ts_resolve(cx, written_text(n), nargs))
+  }
+}
+
+fn ts_ref_qualified(r: DeclRef, m: String, bare: String, nargs: Int, cx: TSCtx) : DeclRef =
+  match ts_resolve_qualified(cx, m, bare, nargs) {
+    Some(s) -> DrSym(s)
+    None -> r
+  }
+
+fn ts_ref_of(r: DeclRef, s: SymId) : DeclRef = if sym_raw(s) < 0 { r } else { DrSym(s) }
+
+fn ts_expr(e: Expr, sh: [String], cx: TSCtx) : Expr =
+  sw_expr(e, sh, (x, s) => ts_leaf(x, s, cx), t => ts_ty(t, cx), r => sw_head_same(r))
+
+# A type-qualified constructor path: `T.Ctor` with `T` free and not a
+# module, or `m.T.Ctor` with `m` free.
+fn ts_leaf(e: Expr, sh: [String], cx: TSCtx) : Option[Expr] = match e.kind {
+  EField(obj, f) -> match obj.kind {
+    EName(w) ->
+      if list_has(sh, written_text(w)) or ts_is_module(cx, written_text(w)) {
+        None
+      } else {
+        ts_bare_path(e, obj, written_text(w), f, cx)
+      }
+    EField(inner, mid) -> ts_qualified_path(e, inner, mid, f, sh, cx)
+    _ -> None
+  }
+  _ -> None
+}
+
+fn ts_bare_path(e: Expr, obj: Expr, n: String, f: String, cx: TSCtx) : Option[Expr] {
+  let s = ts_resolve(cx, n, 0)
+  if sym_raw(s) < 0 {
+    None
+  } else {
+    Some(ts_re(e, EField(ts_re(obj, ESym(s, spec_none())), f)))
+  }
+}
+
+fn ts_qualified_path(
+  e: Expr,
+  inner: Expr,
+  mid: String,
+  f: String,
+  sh: [String],
+  cx: TSCtx
+) : Option[Expr] = match inner.kind {
+  EName(w) ->
+    if list_has(sh, written_text(w)) {
+      None
+    } else {
+      ts_resolve_qualified(cx, written_text(w), mid, 0)
+        | (s => ts_re(e, EField(ts_re(inner, ESym(s, spec_none())), f)))
+    }
+  _ -> None
+}
+
+fn ts_re(e: Expr, k: ExprKind) : Expr =
+  Expr { kind: k, line: e.line, col: e.col, ty: e.ty, mode: e.mode, site: e.site }
+
+#[doc("One scoped type declaration: `TSE(name, home, pub, arity, is_alias)`. Nominal entries exist only when contested; alias entries always. Root declarations carry the target module as home.")]
+pub(pkg) type TSEntry = TSE(String, String, Bool, Int, Bool)
+
+type TSCtx = {
+  coll: [TSEntry],
+  home: String,
+  target: String,
+  cores: [String],
+  imports: [String],
+  picks: [SvPick],
+  mt: [ModuleEntry]
+}
+
+#[doc("The type declarations of `decls` that carry per-home identity: contested nominals and aliases, plus every remaining transparent alias. Single-name bodies resolving to effects stay with the effect-alias machinery.")]
+pub(pkg) fn ts_collect(decls: [Decl], tab: SymTab, target: String, effs: [String]) : [TSEntry] {
+  let all = ts_entries(decls, tab, target, effs, [])
+  let kept = ts_keep_contested(all, all, [])
+  ts_add_uncontested_aliases(all, kept, kept)
+}
+
+fn ts_entries(ds: [Decl], tab: SymTab, target: String, effs: [String], acc: [TSEntry]) : [TSEntry] =
+  match ds {
+    [] -> list_reverse(acc)
+    [d, ...rest] -> ts_entries(rest, tab, target, effs, ts_entry(d, tab, target, effs, acc))
+  }
+
+fn ts_entry(d: Decl, tab: SymTab, target: String, effs: [String], acc: [TSEntry]) : [TSEntry] =
+  match decl_transparent_inner(d) {
+    Some(inner) -> ts_entry(inner, tab, target, effs, acc)
+    None -> match d {
+      DType(p, s, tps, body, _, _, _, _, mo, _) ->
+        if ts_scoped_body(body, effs) {
+          [
+            TSE(
+              written_text(sym_name(tab, s)),
+              mo ?? target,
+              p,
+              list_length(tps),
+              ts_is_alias_body(body)
+            ),
+            ...acc
+          ]
+        } else {
+          acc
+        }
+      _ -> acc
+    }
+  }
+
+fn ts_scoped_body(body: TypeBody, effs: [String]) : Bool = match body {
+  TBRecord(_) -> true
+  TBSum(_) -> true
+  TBAlias(t) -> not ts_effect_named(t, effs)
+  TBEffectAlias(_) -> false
+}
+
+fn ts_is_alias_body(body: TypeBody) : Bool = match body {
+  TBAlias(_) -> true
+  _ -> false
+}
+
+fn ts_effect_named(t: TypeExpr, effs: [String]) : Bool = match t.tkind {
+  TyName(DrWritten(None, n), []) -> list_has(effs, written_text(n))
+  _ -> false
+}
+
+fn ts_keep_contested(all: [TSEntry], todo: [TSEntry], acc: [TSEntry]) : [TSEntry] = match todo {
+  [] -> list_reverse(acc)
+  [e, ...rest] -> match e {
+    TSE(n, home, _, _, _) ->
+      if ts_other_home(all, n, home) {
+        ts_keep_contested(all, rest, [e, ...acc])
+      } else {
+        ts_keep_contested(all, rest, acc)
+      }
+  }
+}
+
+fn ts_other_home(t: [TSEntry], name: String, home: String) : Bool = match t {
+  [] -> false
+  [TSE(n, h, _, _, _), ...rest] ->
+    if n == name and h != home { true } else { ts_other_home(rest, name, home) }
+}
+
+# An uncontested alias still settles always, so its name can never be
+# captured by an unrelated module at expansion time.
+fn ts_add_uncontested_aliases(all: [TSEntry], kept: [TSEntry], acc: [TSEntry]) : [TSEntry] =
+  match all {
+    [] -> acc
+    [e, ...rest] -> match e {
+      TSE(n, h, _, _, is_alias) ->
+        if is_alias and (not ts_declares(kept, n, h)) {
+          ts_add_uncontested_aliases(rest, kept, [e, ...acc])
+        } else {
+          ts_add_uncontested_aliases(rest, kept, acc)
+        }
+    }
+  }
+
+# The declaration `name` of `home` is, when the scope tells it from its
+# homonyms: an entry of a module that is neither core nor root.
+# `sym_none()` otherwise, and the name stays as written.
+fn ts_scoped_sym(cx: TSCtx, name: String, home: String) : SymId =
+  if home == cx.target or list_has(cx.cores, home) {
+    sym_none()
+  } else {
+    match ts_entry_of(cx.coll, name, home) {
+      Some(_) -> sym_derive(NCType, name, home)
+      None -> sym_none()
+    }
+  }
+
+fn ts_entry_of(t: [TSEntry], name: String, home: String) : Option[TSEntry] =
+  match t {
+    [] -> None
+    [e, ...rest] -> match e {
+      TSE(n, h, _, _, _) ->
+        if n == name and h == home { Some(e) } else { ts_entry_of(rest, name, home) }
+    }
+  }
+
+fn ts_declares(t: [TSEntry], name: String, home: String) : Bool = match t {
+  [] -> false
+  [TSE(n, h, _, _, _), ...rest] ->
+    if n == name and h == home { true } else { ts_declares(rest, name, home) }
+}
+
+# Only an alias entry is arity-gated: a 0-argument alias must not answer
+# a generic use like `Option[Int]` (the generic core type wins those),
+# and a parameterised alias must not answer a bare use. Nominal entries
+# stay arity-agnostic, exactly as before.
+fn ts_arity_ok(e: TSEntry, nargs: Int) : Bool = match e {
+  TSE(_, _, _, arity, is_alias) -> (not is_alias) or arity == nargs
+}
+
+fn ts_resolve(cx: TSCtx, name: String, nargs: Int) : SymId =
+  match ts_entry_of(cx.coll, name, cx.home) {
+    Some(e) ->
+      if ts_arity_ok(e, nargs) {
+        ts_scoped_sym(cx, name, cx.home)
+      } else {
+        ts_resolve_imported(cx, name, nargs)
+      }
+    None -> ts_resolve_imported(cx, name, nargs)
+  }
+
+# A selective import naming the type outranks the plain import list:
+# `import m.{T}` says which `T` the file means, so it decides even when
+# a second import also exports one.
+fn ts_resolve_imported(cx: TSCtx, name: String, nargs: Int) : SymId =
+  match ts_imported(cx.coll, name, nargs, h => nt_picked(cx.picks, name, h), []) {
+    [h] -> ts_scoped_sym(cx, name, h)
+    _ -> match ts_imported(cx.coll, name, nargs, h => list_has(cx.imports, h), []) {
+      [h] -> ts_scoped_sym(cx, name, h)
+      _ -> sym_none()
+    }
+  }
+
+fn ts_imported(
+  t: [TSEntry],
+  name: String,
+  nargs: Int,
+  from: (String) -> Bool,
+  acc: [String]
+) : [String] = match t {
+  [] -> acc
+  [e, ...rest] -> match e {
+    TSE(n, h, p, _, _) -> {
+      let cand = n == name and p and from(h)
+      let ok = cand and ts_arity_ok(e, nargs) and (not list_has(acc, h))
+      if ok {
+        ts_imported(rest, name, nargs, from, [h, ...acc])
+      } else {
+        ts_imported(rest, name, nargs, from, acc)
+      }
+    }
+  }
+}
+
+fn ts_resolve_qualified(cx: TSCtx, mod: String, name: String, nargs: Int) : Option[SymId] =
+  mt_lookup_member(cx.mt, mod, name)
+    || (me => {
+      let home = mt_member_home(cx.mt, mod, name)
+      ts_entry_of(cx.coll, name, home)
+        || (e => if me_has_export(me, name) and ts_arity_ok(e, nargs) {
+          Some(sym_derive(NCType, name, home))
+        } else {
+          None
+        })
+    })
+
+fn ts_is_module(cx: TSCtx, name: String) : Bool = match mt_lookup(cx.mt, name) {
+  Some(_) -> true
+  None -> false
+}
+
+#[doc("The package of every module; empty when no declaration is exported to its package alone, so a program without one pays nothing.")]
+pub(pkg) fn package_picks(
+  rows: [NEnt],
+  mods: [ModuleEntry],
+  root_pkg: PkgId,
+  root_home: String
+) : PkgMap =
+  if any(rows, is_package_row) {
+    pkgs_of([
+      PkgPick(root_pkg, st_module_id(root_home)),
+      ...map(
+        mods,
+        m => match m {
+          ME(home, _, _, _, pkg) -> PkgPick(pkg, st_module_id(home))
+        }
+      )
+    ])
+  } else {
+    pkgs_empty()
+  }
+
+#[doc("The markers of the exports the rows of a module of the package `pkg` declare `pub(pkg)`, each naming the package that sees it.")]
+pub(pkg) fn package_markers(rows: [NEnt], pkg: PkgId) : [String] =
+  if any(rows, is_package_row) {
+    flat_map(
+      rows,
+      e => match e {
+        NEnt(_, name, _, _, mint) -> if mint_package(mint) { [pkg_marker(pkg, name)] } else { [] }
+      }
+    )
+  } else {
+    []
+  }
+
+fn is_package_row(e: NEnt) : Bool = match e {
+  NEnt(_, _, _, _, mint) -> mint_package(mint)
+}

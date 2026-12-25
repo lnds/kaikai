@@ -1,0 +1,399 @@
+#[doc("The instance tables: the polymorphic function table, the index over resolved call-site instantiations and the specialised copies made from them.")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.infer_glue
+import compiler.infer_env_exhaust
+import compiler.infer_index
+import compiler.call_site_target
+import compiler.fnreg
+import compiler.effect_instance
+import compiler.type_text
+import compiler.proto_ids
+import compiler.core_refs
+import compiler.expr_positions
+import compiler.infer_clause_holes
+import compiler.monomorph_subst
+
+# Hash index over the typer's resolved call-site instantiations.
+#
+# `find_mono_insts_at` collects the instantiations of one declaration
+# recorded at one `(line, col)`, and the monomorphiser asks once per call
+# site it rewrites, against one entry per instantiation in the whole
+# program. The index buckets by the instantiated declaration so the
+# position filter runs over its instantiations instead of all of them.
+#
+# The collected order is load-bearing: `resolve_call_inst_first` takes
+# the HEAD of the collected list, so a chain must preserve the table's
+# order. The index builds newest-first, so the table is indexed back
+# to front and each chain comes out in table order.
+
+#[doc("The resolved call-site table plus an index from a declaration to its instantiations.")]
+pub(pkg) type InstIndex = { ix: NameIndex[ResolvedCS], all: [ResolvedCS] }
+
+#[doc("The index over an empty call-site table.")]
+pub(pkg) fn iix_empty() : InstIndex = InstIndex { ix: idx_empty(), all: [] }
+
+#[doc("Index the resolved call-site table so one declaration's instantiations are reachable without scanning it.")]
+pub(pkg) fn iix_build(insts: [ResolvedCS]) : InstIndex =
+  InstIndex { ix: iix_add_rev(list_reverse(insts), idx_empty()), all: insts }
+
+#[doc("The index over the instantiations that bind a type or unit parameter; one that binds only row variables specialises nothing.")]
+pub(pkg) fn iix_build_mono(insts: [ResolvedCS]) : InstIndex =
+  iix_build(
+    filter(
+      insts,
+      c => match c {
+        RCS(_, _, _, tys, units, _, _, _) -> list_length(tys) > 0 or list_length(units) > 0
+      }
+    )
+  )
+
+fn iix_add_rev(rev: [ResolvedCS], ix: NameIndex[ResolvedCS]) : NameIndex[ResolvedCS] = match rev {
+  [] -> ix
+  [r, ...rest] -> match r {
+    RCS(s, _, _, _, _, _, _, _) -> iix_add_rev(rest, idx_prepend_sym(ix, s, r))
+  }
+}
+
+#[doc("The instantiations of the declaration `s`, in table order; empty when it has none.")]
+pub(pkg) fn iix_chain(ix: InstIndex, s: SymId) : [ResolvedCS] =
+  idx_chain_sym(ix.ix, s)
+
+#[doc("The whole resolved call-site table, in its original order.")]
+pub(pkg) fn iix_all(ix: InstIndex) : [ResolvedCS] = ix.all
+
+#[doc("""
+The poly fns of the program, by declaration. A `DFn` with non-empty
+`tparams` is polymorphic and a candidate for specialisation.
+Implicit tparams (auto-collected lowercase identifiers) are folded
+into the explicit tparam list at type-check time so this single
+check covers both surface forms.
+""")]
+pub(pkg) type PolyFn = PFn(SymId, Decl)
+
+#[doc("""
+The poly fns, the module the translation unit is compiled as (a root
+fn's bounds resolve from it), the poly fns by declaration id and their
+instance parameters.
+""")]
+pub(pkg) type PolyIx = PIx([PolyFn], String, NameIndex[Decl], InstParams)
+
+#[doc("The type parameters of each function that name an effect instance.")]
+pub(pkg) type InstParams = NameIndex[[TBinder]]
+
+#[doc("No function has an instance parameter.")]
+pub(pkg) fn ip_empty() : InstParams = idx_empty()
+
+#[doc("Record `tps` as the instance parameters of the function `s`.")]
+pub(pkg) fn ip_set(ps: InstParams, s: SymId, tps: [TBinder]) : InstParams =
+  idx_prepend_sym(ps, s, tps)
+
+#[doc("The instance parameters of the function `s`.")]
+pub(pkg) fn ip_of(ps: InstParams, s: SymId) : [TBinder] = match idx_chain_sym(ps, s) {
+  [tps, ..._] -> tps
+  [] -> []
+}
+
+#[doc("Every generic function of the index.")]
+pub(pkg) fn poly_ix_fns(px: PolyIx) : [PolyFn] = match px {
+  PIx(fns, _, _, _) -> fns
+}
+
+#[doc("The module the translation unit is compiled as.")]
+pub(pkg) fn poly_ix_target(px: PolyIx) : String = match px {
+  PIx(_, t, _, _) -> t
+}
+
+#[doc("The index of the generic functions among `ds`.")]
+pub(pkg) fn collect_poly_fns(
+  ds: [Decl],
+  target_mod: String,
+  ids: ProtoIds,
+  inst: InstParams
+) : PolyIx {
+  let fns = collect_poly_fns_loop(ds, ids, inst)
+  PIx(
+    fns,
+    target_mod,
+    poly_decl_index(list_reverse(fns), idx_empty()),
+    inst
+  )
+}
+
+fn poly_decl_index(fns: [PolyFn], ix: NameIndex[Decl]) : NameIndex[Decl] = match fns {
+  [] -> ix
+  [PFn(s, d), ...rest] ->
+    poly_decl_index(rest, if sym_raw(s) >= 0 { idx_prepend_sym(ix, s, d) } else { ix })
+}
+
+fn collect_poly_fns_loop(ds: [Decl], ids: ProtoIds, inst: InstParams) : [PolyFn] {
+  match ds {
+    [] -> []
+    [d, ...rest] -> match d {
+      # An extern shim takes boxed values whatever its type arguments, so
+      # its calls keep naming the one declaration.
+      DFn(_, fid, tparams, _, _, _, body, _, _, _, _, _) ->
+        if (tbs_declared(tparams) != []
+          or ip_of(inst, fnid_sym(fid)) != []
+          or dispatches_on_implicit(tparams, body, ids))
+          and (not body_is_extern(body)) {
+          [PFn(fnid_sym(fid), d), ...collect_poly_fns_loop(rest, ids, inst)]
+        } else {
+          collect_poly_fns_loop(rest, ids, inst)
+        }
+      _ -> collect_poly_fns_loop(rest, ids, inst)
+    }
+  }
+}
+
+# A function over implicit type parameters stays one shared copy unless its
+# body applies a protocol operation to a value of such a type: only a
+# specialisation sees the concrete head the dispatch needs.
+fn dispatches_on_implicit(tparams: [TBinder], body: Expr, ids: ProtoIds) : Bool =
+  any(tparams, b => b.implicit and tb_is_type(b))
+    and xp_exists(body, false, e => applies_op_on_var(e, ids))
+
+fn applies_op_on_var(e: Expr, ids: ProtoIds) : Bool = match e.kind {
+  ECall(callee, [a, ..._]) -> match pid_bare_disp(ids, callee) {
+    Some(_) -> not ty_is_known(a.ty)
+    None -> false
+  }
+  EBinop(op, l, _) -> bp_is_arith(binop_proto(op)) and (not ty_is_known(l.ty))
+  _ -> false
+}
+
+fn ty_is_known(t: Option[Ty]) : Bool = match t {
+  Some(ty) -> ty_concrete(ty)
+  None -> true
+}
+
+#[doc("""
+The poly decl a CALL names: the declaration its id names. A
+specialisation is already specialised, and a local names no
+declaration, so neither names one.
+""")]
+pub(pkg) fn lookup_poly_fn_at(polys: PolyIx, callee: Expr) : Option[Decl] =
+  callee_fnid(callee)
+    || (f => if fnid_inst(f) == spec_none() {
+      lookup_poly_fn_sym(polys, fnid_sym(f))
+    } else {
+      None
+    })
+
+#[doc("The generic declared under the id `s`.")]
+pub(pkg) fn lookup_poly_fn_sym(px: PolyIx, s: SymId) : Option[Decl] = match px {
+  PIx(_, _, ix, _) -> match idx_chain_sym(ix, s) {
+    [d, ..._] -> Some(d)
+    [] -> None
+  }
+}
+
+#[doc("The instance parameters of the generic `s`.")]
+pub(pkg) fn poly_instance_params(px: PolyIx, s: SymId) : [TBinder] = match px {
+  PIx(_, _, _, inst) -> ip_of(inst, s)
+}
+
+#[doc("The generic with an instance parameter that `e` names.")]
+pub(pkg) fn lookup_instance_poly_at(polys: PolyIx, e: Expr) : Option[Decl] = match e.kind {
+  ESym(s, _) -> if poly_instance_params(polys, s) == [] {
+    None
+  } else {
+    lookup_poly_fn_at(polys, e)
+  }
+  _ -> None
+}
+
+#[doc("The function id of a declaration; none for anything but a function.")]
+pub(pkg) fn poly_decl_fid(d: Decl) : FnId = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> fid
+  _ -> fnid_none()
+}
+
+#[doc("The symbol of a function declaration.")]
+pub(pkg) fn poly_decl_sym(d: Decl) : SymId = fnid_sym(poly_decl_fid(d))
+
+#[doc("""
+One specialisation: the generic's declaration and the concrete
+`(tys, units)` it is instantiated at. Two generics spelled alike in two
+modules are two declarations, so each has its own specs.
+""")]
+pub(pkg) type MonoTuple = MT(SymId, [Ty], [UnitExprT])
+
+#[doc("The generic a specialisation is of.")]
+pub(pkg) fn mt_sym(t: MonoTuple) : SymId = match t {
+  MT(s, _, _) -> s
+}
+
+# A spec's signature must read concrete: `subst_decl` only rewrites
+# the body, leaving `Param.ptype` / `opt_ret` at the written
+# type parameter. The unbox classifier reads the SIGNATURE, so an
+# unconcreted one keeps the spec boxed (lost int64 ABI on every
+# scalar `fn[T:P]`). These helpers concrete the syntactic signature
+# by mapping each type-kind tparam name to its actual TypeExpr.
+
+# Reverse of resolve_ty for the slots that matter to unboxing.
+# Primitives become bare TyName so the classifier sees Int/Real/Bool/
+# Char; compound types reconstruct structurally (a boxed param either
+# way, but kept faithful for the rest of the signature walk).
+fn ty_to_typeexpr(t: Ty) : TypeExpr {
+  let k = match t {
+    TyInt -> TyName(ref_written("Int"), [])
+    TyReal -> TyName(ref_written("Real"), [])
+    TyBool -> TyName(ref_written("Bool"), [])
+    TyString -> TyName(ref_written("String"), [])
+    TyChar -> TyName(ref_written("Char"), [])
+    TyUnit -> TyName(ref_written("Unit"), [])
+    TyByte -> TyName(ref_written("Byte"), [])
+    TyInt32 -> TyName(ref_written("Int32"), [])
+    TyUInt32 -> TyName(ref_written("UInt32"), [])
+    TyUInt64 -> TyName(ref_written("UInt64"), [])
+    TyInt128 -> TyName(ref_written("Int128"), [])
+    TyHandle -> TyName(ref_written("Handle"), [])
+    TyAny -> TyName(ref_written("Any"), [])
+    TyNothing -> TyName(ref_written("Nothing"), [])
+    TyListT(inner) -> TyList(ty_to_typeexpr(inner))
+    TyFnT(ps, ret, _) -> TyFn(map(ps, ty_to_typeexpr), ty_to_typeexpr(ret), REmpty)
+    TyCon(csym, tas) -> TyName(DrSym(csym), map(tas, ty_to_typeexpr))
+    TyVarT(_) -> TyName(ref_written("Any"), [])
+    # a resolved shape app is erased before this conversion; an
+    # unresolved one has no surface constructor, like a bare tvar.
+    TyShapeApp(_, _) -> TyName(ref_written("Any"), [])
+    TyDimT(base, u) -> TyDim(ty_to_typeexpr(base), u)
+    TyRefineT(base, p, al) -> TyRefine(ty_to_typeexpr(base), p, al)
+    TyUnion(parts) -> union_head_tkind(parts)
+  }
+
+  mk_ty(k, 0, 0)
+}
+
+fn union_head_tkind(parts: [Ty]) : TyKind = match parts {
+  [p, ..._] -> {
+    let te = ty_to_typeexpr(p)
+    te.tkind
+  }
+  [] -> TyName(ref_written("Any"), [])
+}
+
+type SigSubst = SS(TLocalId, TypeExpr)
+
+# Pair the decl's type-kind tparams (unit-kind dropped, matching the
+# `tys` alignment) with their concrete TypeExprs, in the ordering
+# build_subst_map uses.
+fn build_sig_subst(d: Decl, tys: [Ty]) : [SigSubst] = zip_sig_subst(sig_type_names(d), tys)
+
+#[doc("The type parameters of a function, unit parameters left out, in declaration order.")]
+pub(pkg) fn sig_type_names(d: Decl) : [TBinder] = match d {
+  DFn(_, _, tparams, _, _, _, _, _, _, _, _, _) ->
+    filter(tbs_positional(tparams), n => not tb_is_unit(n))
+  _ -> []
+}
+
+fn zip_sig_subst(names: [TBinder], tys: [Ty]) : [SigSubst] {
+  match names {
+    [] -> []
+    [n, ...nrest] -> match tys {
+      [] -> []
+      [t, ...trest] -> [SS(n.id, ty_to_typeexpr(t)), ...zip_sig_subst(nrest, trest)]
+    }
+  }
+}
+
+# The concrete form of the type parameter `id`.
+fn sig_subst_of(subst: [SigSubst], id: TLocalId) : Option[TypeExpr] = match subst {
+  [] -> None
+  [SS(n, te), ...rest] -> if tlocal_eq(n, id) { Some(te) } else { sig_subst_of(rest, id) }
+}
+
+# Rewrite a TypeExpr, replacing each use of a type parameter with its
+# concrete form.
+fn apply_sig_subst_te(te: TypeExpr, subst: [SigSubst]) : TypeExpr {
+  let k = match te.tkind {
+    TyName(r, targs) -> TyName(r, map(targs, a => apply_sig_subst_te(a, subst)))
+    TyParam(p, targs) -> {
+      let targs1 = map(targs, a => apply_sig_subst_te(a, subst))
+      match sig_subst_of(subst, p) {
+        Some(rep) -> if targs1 == [] { rep.tkind } else { TyParam(p, targs1) }
+        None -> TyParam(p, targs1)
+      }
+    }
+    TyList(inner) -> TyList(apply_sig_subst_te(inner, subst))
+    TyFn(ps, ret, row) -> TyFn(
+      map(ps, p => apply_sig_subst_te(p, subst)),
+      apply_sig_subst_te(ret, subst),
+      row
+    )
+    TyDim(base, u) -> TyDim(apply_sig_subst_te(base, subst), u)
+    TyRefine(base, p, al) -> TyRefine(apply_sig_subst_te(base, subst), p, al)
+    TyRow(row) -> TyRow(row)
+    TySurface(ts) -> TySurface(
+      tysurface_rebuild(ts, map(tysurface_children(ts), c => apply_sig_subst_te(c, subst)))
+    )
+  }
+  mk_ty(k, te.line, te.col)
+}
+
+fn subst_param_sig(p: Param, subst: [SigSubst]) : Param =
+  match p.ptype {
+    None -> p
+    Some(te) -> Param {
+      binder: p.binder,
+      ptype: Some(apply_sig_subst_te(te, subst)),
+      pline: p.pline,
+      pcol: p.pcol,
+      pborrow: p.pborrow
+    }
+  }
+
+#[doc("The spec of `d` at `tys`: instance `inst` of the generic's id.")]
+pub(pkg) fn specialise_decl(d: Decl, tys: [Ty], inst: Int) : Decl {
+  match d {
+    DFn(is_pub, fid, _, params, opt_ret, row, body, ln, cl, nl, nc, mo) -> {
+      let subst = build_sig_subst(d, tys)
+      let params1 = map(params, p => subst_param_sig(p, subst))
+      let opt_ret1 = opt_ret | (te => apply_sig_subst_te(te, subst))
+      let body1 =
+        if handle_instance_tparams(d) == [] { body } else { subst_handle_sig(body, subst) }
+      DFn(
+        is_pub,
+        FnId(fnid_sym(fid), inst),
+        [],
+        params1,
+        opt_ret1,
+        subst_row_sig(row, subst),
+        body1,
+        ln,
+        cl,
+        nl,
+        nc,
+        mo
+      )
+    }
+    _ -> d
+  }
+}
+
+# A spec's row labels and `handle` type arguments name its instances, which
+# evidence selection keys on, so they read concrete too.
+fn subst_row_sig(r: RowExpr, subst: [SigSubst]) : RowExpr = match r {
+  REmpty -> REmpty
+  RClosed([]) -> r
+  RClosed(ls) -> RClosed(map(ls, l => subst_label_sig(l, subst)))
+  ROpen(t, ls) -> ROpen(t, map(ls, l => subst_label_sig(l, subst)))
+}
+
+fn subst_label_sig(l: RowLabel, subst: [SigSubst]) : RowLabel = match l {
+  RL(r, ts) -> RL(r, map(ts, t => apply_sig_subst_te(t, subst)))
+}
+
+fn subst_handle_sig(e: Expr, subst: [SigSubst]) : Expr {
+  let k = mono_map_expr_kind(e.kind, sub => subst_handle_sig(sub, subst))
+  let k1 = match k {
+    EHandle(body, eff, tas, init, alias, cls, ret) ->
+      EHandle(body, eff, map(tas, t => apply_sig_subst_te(t, subst)), init, alias, cls, ret)
+    _ -> k
+  }
+  Expr { kind: k1, line: e.line, col: e.col, ty: e.ty, mode: e.mode, site: e.site }
+}

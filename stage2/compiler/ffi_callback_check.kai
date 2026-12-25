@@ -1,0 +1,228 @@
+#[doc("""
+compiler.ffi_callback_check — a function C calls back is an exported one.
+
+An imported `extern "C" fn` with a function-typed parameter hands C the entry
+of an `extern "C" fn` with a body. So every call of it names such an export at
+each of those positions, with the C types the parameter spells, and the import
+is only ever called, never taken as a value that could reach one of them with
+anything else.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.call_site_target
+import compiler.diag
+import compiler.diag_file
+import compiler.emit_shared_proto
+import compiler.expr_positions
+import compiler.fnreg
+import compiler.infer_export
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+# An import with callbacks: its id and per parameter the function type of a
+# callback, None for any other parameter.
+type CbImport = CbImport(SymId, [Option[TypeExpr]])
+
+# An export: its id, its parameter types and its return type.
+type CbExport = CbExport(SymId, [TypeExpr], TypeExpr)
+
+type CbCx = { imports: [CbImport], exports: [CbExport], tab: SymTab, file: String }
+
+#[doc("Every call that passes a callback anything but an export of the same C signature, and every use of an import with callbacks other than a direct call.")]
+pub(pkg) fn ffi_callback_diags(decls: [Decl], tab: SymTab, df: DiagFiles) : [Diagnostic] {
+  let imports = flat_map(decls, cb_import)
+  if list_is_empty(imports) {
+    []
+  } else {
+    let exports = flat_map(decls, d => cb_export(d, tab))
+    flat_map(
+      decls,
+      d => {
+        let cx = CbCx { imports: imports, exports: exports, tab: tab, file: decl_diag_file(d, df) }
+        list_reverse(walk_list(decl_bodies(d), cx, []))
+      }
+    )
+  }
+}
+
+fn cb_import(d: Decl) : [CbImport] = match d {
+  DFn(_, fid, _, params, _, _, body, _, _, _, _, _) ->
+    if body_is_ffi_extern(body) and any(params, p => is_some(param_fn_type(p))) {
+      [CbImport(fnid_sym(fid), map(params, param_fn_type))]
+    } else {
+      []
+    }
+  DDoc(_, _, inner, _, _) -> cb_import(inner)
+  DAttr(_, inner, _, _) -> cb_import(inner)
+  _ -> []
+}
+
+fn cb_export(d: Decl, tab: SymTab) : [CbExport] = match d {
+  DFn(_, fid, _, params, Some(ret), _, _, _, _, _, _, _) ->
+    if fn_is_c_export_in(tab, fid) {
+      [CbExport(fnid_sym(fid), flat_map(params, param_type), ret)]
+    } else {
+      []
+    }
+  DDoc(_, _, inner, _, _) -> cb_export(inner, tab)
+  DAttr(_, inner, _, _) -> cb_export(inner, tab)
+  _ -> []
+}
+
+fn shown(cx: CbCx, s: SymId) : String = written_text(sym_name(cx.tab, s))
+
+fn param_type(p: Param) : [TypeExpr] = match p.ptype {
+  Some(t) -> [t]
+  None -> []
+}
+
+fn param_fn_type(p: Param) : Option[TypeExpr] = and_then(p.ptype, fn_type)
+
+fn fn_type(t: TypeExpr) : Option[TypeExpr] = match t.tkind {
+  TyFn(_, _, _) -> Some(t)
+  _ -> None
+}
+
+fn walk_list(es: [Expr], cx: CbCx, acc: [Diagnostic]) : [Diagnostic] = match es {
+  [] -> acc
+  [e, ...rest] -> walk_list(rest, cx, walk(e, cx, acc))
+}
+
+# A pipe is the call it spells, its left side the first argument.
+fn walk(e: Expr, cx: CbCx, acc: [Diagnostic]) : [Diagnostic] = match e.kind {
+  ECall(f, args) -> walk_call(e, f, args, cx, acc)
+  EPipe(x, rhs) -> match rhs.kind {
+    ECall(f, args) -> walk_call(e, f, [x, ...args], cx, acc)
+    _ -> walk_call(e, rhs, [x], cx, acc)
+  }
+  _ -> match import_named(e, cx) {
+    Some(imp) -> [not_called(e, imp, cx), ...acc]
+    None -> walk_list(xp_children(e), cx, acc)
+  }
+}
+
+fn walk_call(e: Expr, f: Expr, args: [Expr], cx: CbCx, acc: [Diagnostic]) : [Diagnostic] =
+  match import_named(f, cx) {
+    Some(CbImport(s, slots)) -> walk_list(args, cx, check_args(shown(cx, s), slots, args, cx, acc))
+    None -> walk_list(xp_children(e), cx, acc)
+  }
+
+fn import_named(e: Expr, cx: CbCx) : Option[CbImport] = and_then(
+  callee_id(e),
+  id => find(
+    cx.imports,
+    i => match i {
+      CbImport(s, _) -> sym_same(s, id)
+    }
+  )
+)
+
+fn export_named(e: Expr, cx: CbCx) : Option[CbExport] = and_then(
+  callee_id(e),
+  id => find(
+    cx.exports,
+    x => match x {
+      CbExport(s, _, _) -> sym_same(s, id)
+    }
+  )
+)
+
+fn check_args(
+  name: String,
+  slots: [Option[TypeExpr]],
+  args: [Expr],
+  cx: CbCx,
+  acc: [Diagnostic]
+) : [Diagnostic] = match slots {
+  [] -> acc
+  [slot, ...rest] -> match args {
+    [] -> acc
+    [a, ...more] -> {
+      let acc1 = match slot {
+        Some(fty) -> match check_arg(name, fty, a, cx) {
+          Some(d) -> [d, ...acc]
+          None -> acc
+        }
+        None -> acc
+      }
+      check_args(name, rest, more, cx, acc1)
+    }
+  }
+}
+
+fn check_arg(name: String, fty: TypeExpr, a: Expr, cx: CbCx) : Option[Diagnostic] =
+  match export_named(a, cx) {
+    None -> Some(
+      cb_diag(
+        cx,
+        a,
+        concat_all(["the callback passed to `", name, "` is not an exported function"]),
+        "C calls it through a C entry, which only an `extern \"C\" fn` with a body has; name one"
+      )
+    )
+    Some(CbExport(e, ps, ret)) ->
+      if same_c_signature(fty, ps, ret, cx.tab) {
+        None
+      } else {
+        Some(
+          cb_diag(
+            cx,
+            a,
+            concat_all([
+              "`",
+              shown(cx, e),
+              "` has another C signature than the callback `",
+              name,
+              "` takes"
+            ]),
+            "declare the export with the C types the parameter's function type spells"
+          )
+        )
+      }
+  }
+
+fn same_c_signature(fty: TypeExpr, ps: [TypeExpr], ret: TypeExpr, tab: SymTab) : Bool =
+  match fty.tkind {
+    TyFn(want, want_ret, _) ->
+      same_c_types(want, ps, tab) and c_type(want_ret, tab) == c_type(ret, tab)
+    _ -> false
+  }
+
+fn same_c_types(a: [TypeExpr], b: [TypeExpr], tab: SymTab) : Bool = match a {
+  [] -> list_is_empty(b)
+  [x, ...xs] -> match b {
+    [] -> false
+    [y, ...ys] -> c_type(x, tab) == c_type(y, tab) and same_c_types(xs, ys, tab)
+  }
+}
+
+# The C type a scalar crosses as. A handle crosses as a pointer whatever its
+# name, and which handle it is the typer has already settled.
+fn c_type(t: TypeExpr, tab: SymTab) : String = match ffi_kind_of_ty(t, tab) {
+  FfiRetUnit -> "void"
+  FfiRetInt -> "int64_t"
+  FfiRetReal -> "double"
+  FfiRetBool -> "int32_t"
+  FfiRetChar -> "int32_t"
+  FfiRetString -> "const char *"
+  FfiRetFixed(fx) -> ffi_fixed_c_type(fx)
+  FfiRetFixedVal(v) -> fixed_val_c_type(v)
+  FfiRetStruct(_) -> "struct"
+  FfiRetForeign(_) -> "void *"
+  FfiRetUnknown(_) -> "void *"
+}
+
+fn not_called(e: Expr, imp: CbImport, cx: CbCx) : Diagnostic = match imp {
+  CbImport(s, _) -> cb_diag(
+    cx,
+    e,
+    concat_all(["`", shown(cx, s), "` takes a callback, so it can only be called directly"]),
+    "a function value could reach its callback with a function that is not an export; call it by name"
+  )
+}
+
+fn cb_diag(cx: CbCx, at: Expr, msg: String, help: String) : Diagnostic =
+  mk_diag(SevError, cx.file, at.line, at.col, msg, [ri_help(cx.file, at.line, at.col, help)])

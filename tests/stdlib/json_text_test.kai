@@ -1,0 +1,198 @@
+import encoding.json.{json_decode, json_encode}
+import encoding.json_bind
+
+fn rejects(s: String) : Bool = option.is_none(json_decode(s))
+
+fn reencoded(s: String) : Option[String] = json_decode(s) | json_encode(.)
+
+fn stable(v: JsonValue, text: String) : Bool =
+  json_encode(v) == text and reencoded(text) == Some(text)
+
+fn round_trips(s: String) : Bool = json_decode(json_encode(JStr(s))) == Some(JStr(s))
+
+# The value under `k` in `{"k": <number>}`.
+fn number(text: String) : Option[JsonValue] = match json_decode("{\"k\": #{text}}") {
+  Some(JObj([Pair { fst: _, snd: v }])) -> Some(v)
+  _ -> None
+}
+
+# The bytes of a decoded string, and the string encoded again.
+fn string_of(text: String) : Option[([Int], String)] = match json_decode(text) {
+  Some(JStr(s)) -> Some((string.bytes(s) | byte_to_int(.), json_encode(JStr(s))))
+  _ -> None
+}
+
+test "encode scalars" {
+  assert json_encode(JNull) == "null"
+  assert json_encode(JBool(true)) == "true"
+  assert json_encode(JBool(false)) == "false"
+  assert json_encode(JNum(0)) == "0"
+  assert json_encode(JNum(42)) == "42"
+  assert json_encode(JNum(-7)) == "-7"
+  assert json_encode(JStr("")) == "\"\""
+  assert json_encode(JStr("hi")) == "\"hi\""
+  assert json_encode(JStr("a\"b\\c")) == "\"a\\\"b\\\\c\""
+  assert json_encode(JStr("x\ny")) == "\"x\\ny\""
+  assert json_encode(JStr("\n\"\\\t\r\x01é")) == "\"\\n\\\"\\\\\\t\\r\\u0001é\""
+}
+
+test "encode arrays and objects" {
+  assert json_encode(JArr([])) == "[]"
+  assert json_encode(JArr([JNum(1), JNum(2), JNum(3)])) == "[1,2,3]"
+  assert json_encode(JArr([JNum(1), JStr("a"), JBool(true), JNull])) == "[1,\"a\",true,null]"
+  assert json_encode(JObj([])) == "{}"
+  assert json_encode(JObj([("a", JNum(1))])) == "{\"a\":1}"
+  assert json_encode(
+    JObj([("name", JStr("Eric")), ("tags", JArr([JStr("kai"), JStr("design")]))])
+  )
+    == "{\"name\":\"Eric\",\"tags\":[\"kai\",\"design\"]}"
+}
+
+test "decode then encode normalises the text" {
+  assert reencoded("null") == Some("null")
+  assert reencoded("true") == Some("true")
+  assert reencoded("false") == Some("false")
+  assert reencoded("0") == Some("0")
+  assert reencoded("123") == Some("123")
+  assert reencoded("-42") == Some("-42")
+  assert reencoded("\"\"") == Some("\"\"")
+  assert reencoded("\"hi\"") == Some("\"hi\"")
+  assert reencoded("\"a\\nb\"") == Some("\"a\\nb\"")
+  assert reencoded("\"a\\\\b\"") == Some("\"a\\\\b\"")
+  assert reencoded("\"\\u0041\"") == Some("\"A\"")
+  assert reencoded("[]") == Some("[]")
+  assert reencoded("[1]") == Some("[1]")
+  assert reencoded(" [ 1 , 2 ] ") == Some("[1,2]")
+  assert reencoded("[1,\"a\",true,null]") == Some("[1,\"a\",true,null]")
+  assert reencoded("{}") == Some("{}")
+  assert reencoded("{\"a\":1}") == Some("{\"a\":1}")
+  assert reencoded(" { \"a\" : 1 } ") == Some("{\"a\":1}")
+  assert reencoded("{\"x\":[1,2],\"y\":{\"z\":true}}") == Some("{\"x\":[1,2],\"y\":{\"z\":true}}")
+}
+
+test "decode rejects malformed documents" {
+  assert rejects("nope")
+  assert rejects("[1,]")
+  assert rejects("{")
+  assert rejects("\"unterm")
+  assert rejects("1.2.3")
+  assert rejects("1 2")
+}
+
+test "a number without fraction or exponent is an integer" {
+  assert number("0") == Some(JNum(0))
+  assert number("42") == Some(JNum(42))
+  assert number("-7") == Some(JNum(-7))
+  assert number("-42") == Some(JNum(-42))
+  assert number("9999999") == Some(JNum(9999999))
+}
+
+test "a fraction or an exponent makes a real" {
+  assert number("19.99") == Some(JReal(19.99))
+  assert number("0.42") == Some(JReal(0.42))
+  assert number("0.0") == Some(JReal(0.0))
+  assert number("-3.14") == Some(JReal(-3.14))
+  assert number("-1.5e2") == Some(JReal(-150.0))
+  assert number("1.5e10") == Some(JReal(15000000000.0))
+  assert number("23.5e-1") == Some(JReal(2.35))
+  assert number("1E2") == Some(JReal(100.0))
+  assert number("2.0e+3") == Some(JReal(2000.0))
+}
+
+test "decode rejects malformed reals" {
+  assert number("1.2.3") == None
+  assert number("1.") == None
+  assert number("1e") == None
+  assert number("1e+") == None
+  assert number(".5") == None
+}
+
+test "NUL and control bytes round-trip" {
+  assert round_trips("\u{0}ab")
+  assert round_trips("a\u{0}b")
+  assert round_trips("ab\u{0}")
+  assert round_trips("\u{0}")
+  assert round_trips("a\u{1}b\u{1f}c")
+  assert json_decode("\"a\\u0000b\"") == Some(JStr("a\u{0}b"))
+  assert string.byte_length("a\u{0}b") == 3
+}
+
+test "every string escape decodes to its bytes" {
+  assert string_of("\"\"") == Some(([], "\"\""))
+  assert string_of("\"hello\"") == Some(([104, 101, 108, 108, 111], "\"hello\""))
+  assert string_of("\"\\n\\t\\r\\\"\\\\\\/\\b\\f\"")
+    == Some(
+      (
+        [10, 9, 13, 34, 92, 47, 8, 12],
+        "\"\\n\\t\\r\\\"\\\\/\\b\\f\""
+      )
+    )
+  assert string_of("\"ab\\ncd\\\"ef\\\\gh\"")
+    == Some(
+      (
+        [97, 98, 10, 99, 100, 34, 101, 102, 92, 103, 104],
+        "\"ab\\ncd\\\"ef\\\\gh\""
+      )
+    )
+  assert string_of("\"\\nabc\"") == Some(([10, 97, 98, 99], "\"\\nabc\""))
+  assert string_of("\"abc\\n\"") == Some(([97, 98, 99, 10], "\"abc\\n\""))
+  assert string_of("\"\\u0001\\u001f\"") == Some(([1, 31], "\"\\u0001\\u001f\""))
+}
+
+test "unicode escapes decode to UTF-8 and encode raw" {
+  assert string_of("\"x\\u00e9y\\u20acz\"")
+    == Some(([120, 195, 169, 121, 226, 130, 172, 122], "\"xéy€z\""))
+  assert string_of("\"\\u0041\\u00e9\\u20ac\"")
+    == Some(([65, 195, 169, 226, 130, 172], "\"Aé€\""))
+  assert string_of("\"a\\ud83d\\ude00b\"")
+    == Some(([97, 240, 159, 152, 128, 98], "\"a😀b\""))
+  assert string_of("\"é€😀\"")
+    == Some(([195, 169, 226, 130, 172, 240, 159, 152, 128], "\"é€😀\""))
+}
+
+test "decode rejects lone surrogates, unknown escapes and an open string" {
+  assert rejects("\"\\udc00\"")
+  assert rejects("\"\\ud83dx\"")
+  assert rejects("\"abc")
+  assert rejects("\"\\q\"")
+}
+
+test "unicode escapes across the UTF-8 widths" {
+  assert json_decode("\"\\u0041\"") == Some(JStr("A"))
+  assert json_decode("\"a\\u0009b\"") == Some(JStr("a\tb"))
+  assert json_decode("\"caf\\u00e9\"") == Some(JStr("café"))
+  assert json_decode("\"\\u00f1\"") == Some(JStr("ñ"))
+  assert json_decode("\"\\u20ac\"") == Some(JStr("€"))
+  assert json_decode("\"\\u4e2d\"") == Some(JStr("中"))
+}
+
+test "surrogate pairs decode to one codepoint" {
+  assert json_decode("\"\\uD83D\\uDE00\"") == Some(JStr("😀"))
+  assert json_decode("\"\\uD834\\uDD1E\"") == Some(JStr("𝄞"))
+  assert json_decode("\"\\uD869\\uDEDF\"") == Some(JStr("𪛟"))
+  assert json_decode("\"hi \\uD83D\\uDE00 caf\\u00e9\"") == Some(JStr("hi 😀 café"))
+  assert json_decode("\"😀\"") == Some(JStr("😀"))
+  assert json_decode("\"café\"") == Some(JStr("café"))
+}
+
+test "non-ASCII text encodes raw and survives a round-trip" {
+  assert stable(JStr("😀"), "\"😀\"")
+  assert stable(JStr("𝄞"), "\"𝄞\"")
+  assert stable(JStr("café"), "\"café\"")
+  assert stable(JStr("hi 😀 café"), "\"hi 😀 café\"")
+  assert reencoded("\"\\uD83D\\uDE00\"") == Some("\"😀\"")
+  assert stable(
+    JObj([("name", JStr("Eric")), ("mood", JStr("😀"))]),
+    "{\"name\":\"Eric\",\"mood\":\"😀\"}"
+  )
+}
+
+test "decode rejects every malformed surrogate sequence" {
+  assert rejects("\"\\uD83D\"")
+  assert rejects("\"\\uDC00\"")
+  assert rejects("\"\\uD83D\\u0041\"")
+  assert rejects("\"\\uD83D\\uD83D\"")
+  assert rejects("\"\\uD83D\\n\"")
+  assert rejects("\"\\uD83D")
+  assert rejects("\"\\uD83Dx\"")
+}

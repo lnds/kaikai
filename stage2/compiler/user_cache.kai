@@ -1,0 +1,314 @@
+# compiler/user_cache.kai - the user-file parse cache.
+#
+# Extends the KAB2 post-parse [Decl] codec (compiler.cache) to *user* source
+# files so an unchanged module is deserialised instead of re-parsed. The codec
+# is reused verbatim from compiler.cache; this module owns the *cache key*, the
+# hit/miss decision, and the atomic on-disk write.
+#
+# The blob is what `parse_program` and the doc strip make of one file's text
+# under its home: imports are only recorded (DImport nodes), and resolution,
+# derive expansion and everything else that reads another module runs after the
+# lookup, over the decls. So the key is the file's own content:
+#
+#   content_hash = string_hash(key version ++ home ++ source_bytes)
+#
+# materialised as the blob filename "<content_hex>-<no-dep>.kab" under
+# under `--user-cache-dir`. An edit to a file re-parses that file only; an
+# edit to an import never invalidates its importers' parse. Version/format
+# drift and corruption are rejected by the KAB2 header (cache_read_header), so
+# a stale blob is never deserialised into wrong decls.
+#
+# This layer does NOT skip typechecking: the typer still runs over the merged
+# core++user decl stream.
+#
+# string_hash is the runtime FNV-1a 64-bit digest over the raw bytes,
+# cast to a signed Int64, so it may be negative; the hex
+# conversion below normalises the sign with arithmetic only (see the
+# note at ck_hex16). The digest is not cryptographic - it only
+# needs to change when content changes, which FNV-1a guarantees for
+# any byte edit.
+
+import compiler.ast_decl
+import compiler.cache
+import compiler.cache_key
+import compiler.symtab
+import compiler.lex
+import compiler.modules_paths
+import compiler.cache.{cache_fnv_bytes}
+import compiler.util
+
+# ---- composite key + blob path ---------------------------------------
+
+# The header's key field: both halves of the composite key plus zero-padding.
+# The reader checks it against the key it looked up.
+fn uc_header_sha(content_hex: String, dep_hex: String) : String =
+  concat_all([
+    content_hex, dep_hex,
+    "00000000000000000000000000000000"  # 32 zeros -> 64 total
+  ])
+
+# Blob filename for a composite key: "<content>-<dep>.kab".
+fn uc_blob_name(content_hex: String, dep_hex: String) : String =
+  concat_all([content_hex, "-", dep_hex, ".kab"])
+
+#[doc("Path of the cache blob for a module's content and dependency hex hashes inside the cache directory.")]
+pub fn uc_blob_path(cache_dir: String, content_hex: String, dep_hex: String) : String =
+  concat_all([cache_dir, "/", uc_blob_name(content_hex, dep_hex)])
+
+# ---- import scan -------------------------------------------------------
+
+# Module paths a source imports, as dotted strings, recovered by
+# scanning the token stream rather than a full parse. tokenize is what
+# the cache exists to amortise the *parse* on top of, so dep discovery
+# must not itself parse. The scan reproduces the import grammar's path
+# shape only (TkImport then TkIdent (TkDot TkIdent)*, stopping at `as`,
+# `{`, `?`, or newline): aliases and selective lists do not change which
+# file is loaded, and `import ?hole` loads no file at all - matching how
+# process_imports treats IkHole.
+fn uc_import_paths(src: String, toks: [Token]) : [String] =
+  uc_scan_imports(src, toks, [])
+
+fn uc_scan_imports(src: String, toks: [Token], acc: [String]) : [String] = match toks {
+  [] -> list_reverse(acc)
+  [t, ...rest] -> match t.kind {
+    TkImport -> uc_scan_one_import(src, rest, acc)
+    _ -> uc_scan_imports(src, rest, acc)
+  }
+}
+
+# Continue an import scan past one `import` keyword: read the dotted
+# path, record it (unless empty), and resume scanning from the tokens
+# after the path.
+fn uc_scan_one_import(src: String, toks: [Token], acc: [String]) : [String] {
+  let dp = uc_scan_path(src, toks, "")
+  match dp {
+    UDP(path, after) ->
+      uc_scan_imports(src, after, if path == "" { acc } else { [path, ...acc] })
+  }
+}
+
+# A dotted path accumulated mid-scan plus the tokens left after it.
+type UcDottedPath = UDP(String, [Token])
+
+# Consume `ident (. ident)*` from the head of `toks`, building the
+# dotted path. Stops before `as` / `{` / `?` / newline / anything that
+# is not a continuing `.ident`. An `import` whose first token is not an
+# identifier (e.g. `import ?hole`) yields the empty path.
+fn uc_scan_path(src: String, toks: [Token], acc: String) : UcDottedPath = match toks {
+  [] -> UDP(acc, [])
+  [t, ...rest] -> match t.kind {
+    TkIdent -> uc_scan_path_seg(src, t, rest, acc)
+    _ -> UDP(acc, toks)
+  }
+}
+
+# Append one identifier segment to the dotted path and continue past an
+# optional `.`.
+fn uc_scan_path_seg(src: String, t: Token, rest: [Token], acc: String) : UcDottedPath {
+  let seg = string_slice(src, t.start, t.length)
+  let next = if acc == "" { seg } else { concat_all([acc, ".", seg]) }
+  uc_scan_dot(src, rest, next)
+}
+
+# After an identifier segment: a `.` continues the path, anything else
+# ends it.
+fn uc_scan_dot(src: String, toks: [Token], acc: String) : UcDottedPath = match toks {
+  [] -> UDP(acc, [])
+  [t, ...rest] -> match t.kind {
+    TkDot -> uc_scan_path(src, rest, acc)
+    _ -> UDP(acc, toks)
+  }
+}
+
+# ---- lookup + atomic write -------------------------------------------
+
+#[doc("Result of a cache lookup: a hit carries the deserialised decls and their table rows; a miss carries the composite key (content_hex, dep_hex) so the caller can write the blob after parsing.")]
+pub type UcLookup
+  = UcHit([Decl], [NEnt])
+  | UcMiss(String, String)  # content_hex, dep_hex
+
+#[doc("The second half of a blob name. A parse blob is a function of the file's own text and home, so no dependency enters the key.")]
+pub fn uc_no_dep() : String = "0000000000000000"
+
+#[doc("Look up the cache for a file from its source. The key is the content over a key version, `home` and src; a hit hands back the deserialised decls and rows, a miss (absent, version or format drift, corruption) the key to write the blob under after parsing. Never parses.")]
+pub fn uc_lookup(cache_dir: String, home: String, src: String) : UcLookup / Console + File {
+  # The blob holds ids derived from the home the file was parsed under.
+  let content_hex = ck_hex(concat_all(["parse-v2\n", home, "\n", src]))
+  let dep_hex = uc_no_dep()
+  let blob_path = uc_blob_path(cache_dir, content_hex, dep_hex)
+  match __file_read_bytes(blob_path) {
+    Err(_) -> UcMiss(content_hex, dep_hex)
+    Ok(blob) -> match cache_deserialize_module(blob, uc_header_sha(content_hex, dep_hex)) {
+      None -> UcMiss(content_hex, dep_hex)
+      Some(cds) -> match cds {
+        CDs(decls, rows, _) -> {
+          cache_touch(blob_path)
+          UcHit(decls, rows)
+        }
+      }
+    }
+  }
+}
+
+#[doc("Publish a cache blob atomically: write to a temp path next to the final one, then rename onto it, so a concurrent reader never sees a torn entry. Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]
+pub fn cache_publish(final_path: String, blob: String) : Unit / Console + File {
+  let tmp = cache_tmp_path(final_path, string_hash(blob))
+  cache_commit(__file_write(tmp, blob), tmp, final_path)
+}
+
+#[doc("`cache_publish` for a binary blob.")]
+pub fn cache_publish_bytes(final_path: String, blob: Array[Byte]) : Unit / Console + File {
+  let tmp = cache_tmp_path(final_path, cache_fnv_bytes("", blob))
+  cache_commit(__file_write_bytes(tmp, blob), tmp, final_path)
+}
+
+#[doc("Mark the blob at `path` as used by republishing it once it is an hour older than its bucket's `.used` stamp: the cache trim goes by modification time.")]
+pub fn cache_touch(path: String) : Unit / Console + File {
+  let dir = dir_of(path)
+  match (cache_mtime(path), cache_stamp(dir)) {
+    (Some(used), Some(now)) if now - used >= 3600 -> match __file_read_bytes(path) {
+      Ok(blob) -> cache_publish_bytes(path, blob)
+      Err(_) -> ()
+    }
+    _ -> ()
+  }
+}
+
+# The wrapper stamps the bucket it hands a compile, so this compiler needs no
+# clock. A blob sits in the bucket or one directory below it.
+fn cache_stamp(dir: String) : Option[Int] / File = match cache_mtime(concat_all([dir, "/.used"])) {
+  None -> cache_mtime(concat_all([dir_of(dir), "/.used"]))
+  found -> found
+}
+
+fn cache_mtime(path: String) : Option[Int] / File = match file_metadata(path) {
+  Ok([_, secs, ..._]) -> Some(secs)
+  _ -> None
+}
+
+# The temp name derives from the blob's hash: concurrent publishers of
+# different content use distinct temps, and same-content publishers
+# interleave identical bytes harmlessly. Directory creation stays in
+# bin/kai (mkdir -p before invoking kaic2).
+fn cache_tmp_path(final_path: String, blob_hash: Int) : String =
+  concat_all([final_path, ".", int_to_string(blob_hash), ".tmp"])
+
+fn cache_commit(
+  written: Result[Unit, String],
+  tmp: String,
+  final_path: String
+) : Unit / Console + File = match written {
+  Err(_) -> ()
+  Ok(_) -> match __file_rename(tmp, final_path) {
+    Err(_) -> ()
+    Ok(_) -> ()
+  }
+}
+
+#[doc("Write decls to the cache for the given composite key: serialise via the reused KAB2 codec and publish the blob atomically to its content-addressed path in `cache_dir`, which must already exist (bin/kai creates it before invoking kaic2). Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]
+pub fn uc_write(
+  cache_dir: String,
+  content_hex: String,
+  dep_hex: String,
+  decls: [Decl],
+  rows: [NEnt]
+) : Unit / Console + File {
+  let blob = cache_serialize_module(decls, rows, uc_header_sha(content_hex, dep_hex))
+  cache_publish_bytes(uc_blob_path(cache_dir, content_hex, dep_hex), blob)
+}
+
+# ---- source inputs of a compile ------------------------------------------
+
+#[doc("""
+The sources the import closure of `root_path` reads besides the root, as
+absolute paths in discovery order; the modules in `roots` load as if the
+root imported them first. A file that does not exist is listed with a
+leading `-`, so its later appearance changes the list. Each source's own
+imports are kept in `memo_dir` by content (none when empty), so a closure
+shared by many roots is scanned once.
+""")]
+pub fn uc_input_files(
+  root_path: String,
+  src: String,
+  roots: [String],
+  search_paths: [String],
+  memo_dir: String
+) : [String] / Console + File {
+  let w = UIW(search_paths, memo_dir)
+  let st0 = UIF([abspath(root_path)], [])
+  match uif_imports(w, dir_of(root_path), list_append(roots, uif_imports_of(w, src)), st0) {
+    UIF(_, out) -> list_reverse(out)
+  }
+}
+
+#[doc("The `cores` and the closure of their imports, listed as `uc_input_files` lists a root's.")]
+pub fn uc_core_input_files(cores: [String], search_paths: [String]) : [String] / Console + File =
+  match uif_files(UIW(search_paths, ""), cores, UIF([], [])) {
+    UIF(_, out) -> list_reverse(out)
+  }
+
+# Where the walk resolves imports, and where it keeps each source's own.
+type UifWalk = UIW([String], String)
+
+# Files already met, and the listing so far, newest first.
+type UifState = UIF([String], [String])
+
+fn uif_imports(w: UifWalk, base: String, mods: [String], st: UifState) : UifState / Console + File =
+  match w {
+    UIW(sp, _) -> match mods {
+      [] -> st
+      [m, ...rest] -> uif_imports(w, base, rest, match find_module_file(base, m, sp) {
+        CF(raw, opt_src) -> uif_visit(w, abspath(raw), opt_src, st)
+      })
+    }
+  }
+
+fn uif_files(w: UifWalk, paths: [String], st: UifState) : UifState / Console + File = match paths {
+  [] -> st
+  [p, ...rest] -> {
+    let opt_src = match __file_read(p) {
+      Ok(s) -> Some(s)
+      Err(_) -> None
+    }
+    uif_files(w, rest, uif_visit(w, abspath(p), opt_src, st))
+  }
+}
+
+fn uif_visit(
+  w: UifWalk,
+  abs: String,
+  opt_src: Option[String],
+  st: UifState
+) : UifState / Console + File =
+  match st {
+    UIF(seen, out) -> if list_has(seen, abs) {
+      st
+    } else {
+      match opt_src {
+        None -> UIF([abs, ...seen], [cat2("-", abs), ...out])
+        Some(s) ->
+          uif_imports(w, dir_of(abs), uif_imports_of(w, s), UIF([abs, ...seen], [abs, ...out]))
+      }
+    }
+  }
+
+# A source's imports, from the memo when a scan of the same content left
+# one. An entry ends with a `.` line, so a truncated one reads as a miss.
+fn uif_imports_of(w: UifWalk, src: String) : [String] / Console + File = match w {
+  UIW(_, "") -> uc_import_paths(src, tokenize(src))
+  UIW(_, dir) -> {
+    let f = concat_all([dir, "/", ck_hex(src), "-", int_to_string(string_length(src))])
+    match __file_read(f) {
+      Ok(text) if string_length(text) >= 2
+        and string_slice(text, string_length(text) - 2, 2) == "\n." -> {
+        cache_touch(f)
+        filter(string_split(string_slice(text, 0, string_length(text) - 2), "\n"), l => l != "")
+      }
+      _ -> {
+        let found = uc_import_paths(src, tokenize(src))
+        cache_publish(f, concat_all([string_join(found, "\n"), "\n."]))
+        found
+      }
+    }
+  }
+}

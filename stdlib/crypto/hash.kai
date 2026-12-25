@@ -1,0 +1,607 @@
+#[doc("""
+stdlib/crypto/hash.kai — SHA-256 + SHA-512.
+
+Pure kaikai implementations of the FIPS 180-4 secure hash
+algorithms: no FFI, no runtime helpers. Throughput is well below
+libcrypto on large payloads; the trade is zero-dependency
+portability.
+
+Each digest takes the message in one of three forms:
+
+  sha256(bytes: [Int])          sha512(bytes: [Int])
+  sha256_bytes(data: Array[Byte])   sha512_bytes(data: Array[Byte])
+  sha256_string(s: String)      sha512_string(s: String)
+
+The `Array[Byte]` and `String` forms hash the input where it is, so
+their memory use does not grow with a copy of the message. Prefer
+them over building a `[Int]` list, which costs far more memory than
+the bytes it holds.
+
+Every form returns the raw digest bytes (32 for SHA-256, 64 for
+SHA-512). Compose with `encoding.hex` for a printable digest:
+
+  hex.encode(sha256_string("abc"))
+    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+`[Int]` elements are bytes in [0, 255]; other values are not
+validated.
+
+`Int` is signed 64-bit, and SHA-512 needs unsigned 64-bit modular
+arithmetic, so its wide shifts and additions work on two 32-bit
+halves to keep every intermediate clear of the sign bit.
+""")]
+
+# ---- Common 32-bit helpers ---------------------------------------
+
+# Mask `x` to its low 32 bits. Used everywhere SHA-256 needs
+# modular-2^32 arithmetic. `4294967295` is `2^32 - 1`.
+fn sha_mask32(x: Int) : Int = bit_and(x, 4294967295)
+
+# Logical right shift, fed to SHR^n in σ0/σ1. `bit_ushr` already
+# treats the operand as `uint64_t`, so masking afterwards is
+# unnecessary as long as `x` was masked into 32 bits beforehand.
+fn sha_shr32(x: Int, n: Int) : Int = bit_ushr(x, n)
+
+# Right rotation of a 32-bit value by `n` positions.
+# Pre-condition: `x` is in [0, 2^32-1] and `n` in [1, 31].
+# Both halves of the OR mask back into 32 bits implicitly:
+#   - `bit_ushr(x, n)` keeps bits in positions 0..(31-n).
+#   - `bit_shl(x, 32 - n)` could leak above bit 31; mask explicitly.
+# `bit_shl(x, 32 - n)` never overflows the sign bit because
+# x < 2^32 and (32 - n) <= 30 → result < 2^62.
+fn sha_rotr32(x: Int, n: Int) : Int =
+  bit_or(bit_ushr(x, n), sha_mask32(bit_shl(x, 32 - n)))
+
+# `Ch(x, y, z) = (x AND y) XOR (NOT x AND z)`. The intermediate
+# `bit_not(x)` has the high 32 bits set, but `bit_and(_, z)`
+# clears them because `z` is already in 32 bits.
+fn sha_ch(x: Int, y: Int, z: Int) : Int =
+  bit_xor(bit_and(x, y), bit_and(bit_not(x), z))
+
+fn sha_maj(x: Int, y: Int, z: Int) : Int =
+  bit_xor(bit_xor(bit_and(x, y), bit_and(x, z)), bit_and(y, z))
+
+# ---- Message input -----------------------------------------------
+
+type ShaInput = ShaVec(Vec[Int]) | ShaArray(Array[Byte]) | ShaString(String)
+
+fn sha_input_length(m: ShaInput) : Int = match m {
+  ShaVec(v) -> vec_length(v)
+  ShaArray(a) -> array_length(a)
+  ShaString(s) -> string_length(s)
+}
+
+fn sha_byte_at(m: ShaInput, i: Int) : Int = match m {
+  ShaVec(v) -> vec_get(v, i)
+  ShaArray(a) -> byte_to_int(a[i])
+  ShaString(s) -> string_byte_at_int(s, i)
+}
+
+fn sha_push_range(v: Vec[Int], m: ShaInput, i: Int, end: Int) : Vec[Int] =
+  if i == end { v } else { sha_push_range(vec_push(v, sha_byte_at(m, i)), m, i + 1, end) }
+
+fn sha_push_zeros(v: Vec[Int], n: Int) : Vec[Int] =
+  if n == 0 { v } else { sha_push_zeros(vec_push(v, 0), n - 1) }
+
+fn sha_push_bits_be(v: Vec[Int], bits: Int, shift: Int) : Vec[Int] =
+  if shift < 0 {
+    v
+  } else {
+    sha_push_bits_be(vec_push(v, bit_and(bit_ushr(bits, shift), 255)), bits, shift - 8)
+  }
+
+# The bytes after the last full block, padded to one or two blocks: 0x80,
+# zeros, then the message bit length in a `block / 8`-byte big-endian field
+# whose high bytes stay zero. Only this tail is copied out of the message.
+fn sha_padded_tail(m: ShaInput, n: Int, block: Int) : Vec[Int] {
+  let rest = n % block
+  let len_field = block / 8
+  let zeros = (2 * block - len_field - (rest + 1) % block) % block
+  let v = sha_push_range(vec_empty(), m, n - rest, n)
+  let v1 = sha_push_zeros(vec_push(v, 128), zeros + len_field - 8)
+  sha_push_bits_be(v1, n * 8, 56)
+}
+
+# Encode a 32-bit word as 4 big-endian bytes, prepending to `acc_rev`.
+fn sha_word32_to_bytes_be(w: Int, acc_rev: [Int]) : [Int] {
+  let b0 = sha_mask32(bit_ushr(w, 24)) % 256
+  let b1 = bit_and(bit_ushr(w, 16), 255)
+  let b2 = bit_and(bit_ushr(w, 8), 255)
+  let b3 = bit_and(w, 255)
+  [b3, b2, b1, b0, ...acc_rev]
+}
+
+# ---- 64-bit helpers (SHA-512 only) -------------------------------
+
+# Width split: `xhi = x >>> 32`, `xlo = x AND 0xFFFFFFFF`. Each
+# half lives in [0, 2^32-1] and stays comfortably positive when
+# stored back as `int64_t`, so subsequent shifts of `xhi`/`xlo`
+# never trip the sign-bit overflow that direct `bit_shl(x, k)` on
+# the full 64-bit value would.
+fn sha_lo32(x: Int) : Int = bit_and(x, 4294967295)
+
+fn sha_hi32(x: Int) : Int = bit_ushr(x, 32)
+
+# Rebuild a 64-bit value from two 32-bit halves. The naive
+# `bit_or(bit_shl(hi, 32), lo)` is undefined when `hi` has bit 31
+# set: shifting that 1 into bit 63 is signed-overflow UB. Strip
+# the top bit of `hi` first; OR it back in via `bit_not(2^63 - 1)`,
+# which lights bit 63 without ever performing a shift that crosses it.
+fn sha_top64() : Int = bit_not(9223372036854775807)
+
+fn sha_combine64(hi: Int, lo: Int) : Int {
+  let hi_top = bit_and(hi, 2147483648)  # bit 31 of hi (= bit 63 of result)
+  let hi_lo = bit_and(hi, 2147483647)  # remaining bits 0..30
+  let mid = bit_or(bit_shl(hi_lo, 32), lo)  # safe: hi_lo < 2^31, hi_lo << 32 < 2^63
+  if hi_top == 0 { mid } else { bit_or(mid, sha_top64()) }
+}
+
+# 64-bit modular addition. C `int64_t + int64_t` wraps under
+# two's-complement on every mainstream target, but UBSan will
+# flag signed-overflow. Decompose into a 32-bit sum (which fits
+# in 33 bits, well below the sign bit) plus a carry-propagated
+# 32-bit sum to keep both intermediates in safe ranges.
+fn sha_add64(a: Int, b: Int) : Int {
+  let alo = sha_lo32(a)
+  let ahi = sha_hi32(a)
+  let blo = sha_lo32(b)
+  let bhi = sha_hi32(b)
+  let lo_full = alo + blo  # max ≈ 2^33, safe
+  let new_lo = sha_lo32(lo_full)
+  let carry = bit_ushr(lo_full, 32)
+  let new_hi = sha_lo32(ahi + bhi + carry)  # max ≈ 2^33 + 1, safe
+  sha_combine64(new_hi, new_lo)
+}
+
+# Three-, four-, five-, and six-operand wrappers. The chain of
+# `sha_add64`s is what the compression step needs the most often;
+# inlining the boilerplate at every call site obscured the math.
+fn sha_add64_3(a: Int, b: Int, c: Int) : Int = sha_add64(sha_add64(a, b), c)
+
+fn sha_add64_4(a: Int, b: Int, c: Int, d: Int) : Int =
+  sha_add64(sha_add64(a, b), sha_add64(c, d))
+
+fn sha_add64_5(a: Int, b: Int, c: Int, d: Int, e: Int) : Int =
+  sha_add64(sha_add64_4(a, b, c, d), e)
+
+# 64-bit unsigned left shift, modulo 2^64. `n` in [1, 63]. Avoids
+# any direct `bit_shl` of a 64-bit value whose top bit might be
+# set; instead splits into 32-bit halves and recombines.
+fn sha_shl64(x: Int, n: Int) : Int {
+  let xlo = sha_lo32(x)
+  let xhi = sha_hi32(x)
+  if n == 0 {
+    x
+  } else {
+    if n < 32 {
+      let new_lo = sha_lo32(bit_shl(xlo, n))
+      let new_hi = sha_lo32(bit_or(bit_shl(xhi, n), bit_ushr(xlo, 32 - n)))
+      sha_combine64(new_hi, new_lo)
+    } else {
+      if n == 32 {
+        sha_combine64(xlo, 0)
+      } else {
+        let k = n - 32
+        let new_hi = sha_lo32(bit_shl(xlo, k))
+        sha_combine64(new_hi, 0)
+      }
+    }
+  }
+}
+
+# 64-bit logical right shift. `bit_ushr` already gives unsigned
+# semantics, so this is a thin alias for naming consistency.
+fn sha_shr64(x: Int, n: Int) : Int = bit_ushr(x, n)
+
+# 64-bit right rotation. `n` in [1, 63].
+fn sha_rotr64(x: Int, n: Int) : Int =
+  bit_or(sha_shr64(x, n), sha_shl64(x, 64 - n))
+
+# Encode a 64-bit word as 8 big-endian bytes, prepending to `acc_rev`.
+fn sha_word64_to_bytes_be(w: Int, acc_rev: [Int]) : [Int] {
+  let hi = sha_hi32(w)
+  let lo = sha_lo32(w)
+  let b0 = bit_and(bit_ushr(hi, 24), 255)
+  let b1 = bit_and(bit_ushr(hi, 16), 255)
+  let b2 = bit_and(bit_ushr(hi, 8), 255)
+  let b3 = bit_and(hi, 255)
+  let b4 = bit_and(bit_ushr(lo, 24), 255)
+  let b5 = bit_and(bit_ushr(lo, 16), 255)
+  let b6 = bit_and(bit_ushr(lo, 8), 255)
+  let b7 = bit_and(lo, 255)
+  [b7, b6, b5, b4, b3, b2, b1, b0, ...acc_rev]
+}
+
+# ====================================================================
+# SHA-256 (FIPS 180-4 §6.2)
+# ====================================================================
+
+type Sha256State = {
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+  f: Int,
+  g: Int,
+  h: Int
+}
+
+# H^(0) per §5.3.3.
+fn sha256_initial() : Sha256State = Sha256State {
+  a: 0x6a09e667,
+  b: 0xbb67ae85,
+  c: 0x3c6ef372,
+  d: 0xa54ff53a,
+  e: 0x510e527f,
+  f: 0x9b05688c,
+  g: 0x1f83d9ab,
+  h: 0x5be0cd19
+}
+
+# Round constants, one row of the FIPS table per line.
+const SHA256_K : Vec[Int] = [
+  1116352408, 1899447441, 3049323471, 3921009573,
+  961987163, 1508970993, 2453635748, 2870763221,
+  3624381080, 310598401, 607225278, 1426881987,
+  1925078388, 2162078206, 2614888103, 3248222580,
+  3835390401, 4022224774, 264347078, 604807628,
+  770255983, 1249150122, 1555081692, 1996064986,
+  2554220882, 2821834349, 2952996808, 3210313671,
+  3336571891, 3584528711, 113926993, 338241895,
+  666307205, 773529912, 1294757372, 1396182291,
+  1695183700, 1986661051, 2177026350, 2456956037,
+  2730485921, 2820302411, 3259730800, 3345764771,
+  3516065817, 3600352804, 4094571909, 275423344,
+  430227734, 506948616, 659060556, 883997877,
+  958139571, 1322822218, 1537002063, 1747873779,
+  1955562222, 2024104815, 2227730452, 2361852424,
+  2428436474, 2756734187, 3204031479, 3329325298
+]
+
+fn sha256_big_sigma0(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr32(x, 2), sha_rotr32(x, 13)), sha_rotr32(x, 22))
+
+fn sha256_big_sigma1(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr32(x, 6), sha_rotr32(x, 11)), sha_rotr32(x, 25))
+
+fn sha256_small_sigma0(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr32(x, 7), sha_rotr32(x, 18)), sha_shr32(x, 3))
+
+fn sha256_small_sigma1(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr32(x, 17), sha_rotr32(x, 19)), sha_shr32(x, 10))
+
+# Big-endian word of the 4 bytes at `p`.
+fn sha_word32_at(m: ShaInput, p: Int) : Int =
+  bit_or(
+    bit_or(bit_shl(sha_byte_at(m, p), 24), bit_shl(sha_byte_at(m, p + 1), 16)),
+    bit_or(bit_shl(sha_byte_at(m, p + 2), 8), sha_byte_at(m, p + 3))
+  )
+
+fn sha256_load(w: Vec[Int], m: ShaInput, off: Int, i: Int) : Vec[Int] =
+  if i == 16 { w } else { sha256_load(vec_set(w, i, sha_word32_at(m, off + 4 * i)), m, off, i + 1) }
+
+# Fills W[16..63] of the schedule in place.
+fn sha256_extend(w: Vec[Int], i: Int) : Vec[Int] {
+  if i == 64 {
+    w
+  } else {
+    let wt = sha_mask32(
+      sha256_small_sigma1(vec_get(w, i - 2))
+        + vec_get(w, i - 7)
+        + sha256_small_sigma0(vec_get(w, i - 15))
+        + vec_get(w, i - 16)
+    )
+    sha256_extend(vec_set(w, i, wt), i + 1)
+  }
+}
+
+# One compression round: a..h ← f(a..h, k_t, w_t) per §6.2.2.
+fn sha256_round(s: Sha256State, k: Int, w: Int) : Sha256State {
+  let t1 = sha_mask32(s.h + sha256_big_sigma1(s.e) + sha_ch(s.e, s.f, s.g) + k + w)
+  let t2 = sha_mask32(sha256_big_sigma0(s.a) + sha_maj(s.a, s.b, s.c))
+  Sha256State {
+    a: sha_mask32(t1 + t2),
+    b: s.a,
+    c: s.b,
+    d: s.c,
+    e: sha_mask32(s.d + t1),
+    f: s.e,
+    g: s.f,
+    h: s.g
+  }
+}
+
+fn sha256_rounds(s: Sha256State, w: Vec[Int], i: Int) : Sha256State =
+  if i == 64 {
+    s
+  } else {
+    sha256_rounds(sha256_round(s, vec_get(SHA256_K, i), vec_get(w, i)), w, i + 1)
+  }
+
+fn sha256_compress_block(s: Sha256State, w: Vec[Int], m: ShaInput, off: Int) : Sha256State {
+  let w2 = sha256_extend(sha256_load(w, m, off, 0), 16)
+  let s2 = sha256_rounds(s, w2, 0)
+  Sha256State {
+    a: sha_mask32(s.a + s2.a),
+    b: sha_mask32(s.b + s2.b),
+    c: sha_mask32(s.c + s2.c),
+    d: sha_mask32(s.d + s2.d),
+    e: sha_mask32(s.e + s2.e),
+    f: sha_mask32(s.f + s2.f),
+    g: sha_mask32(s.g + s2.g),
+    h: sha_mask32(s.h + s2.h)
+  }
+}
+
+# Compresses the blocks of `m` in [off, end); `end - off` is a multiple of 64.
+fn sha256_drive(s: Sha256State, w: Vec[Int], m: ShaInput, off: Int, end: Int) : Sha256State =
+  if off >= end {
+    s
+  } else {
+    sha256_drive(sha256_compress_block(s, w, m, off), w, m, off + 64, end)
+  }
+
+# Pack the final state into a 32-byte big-endian digest.
+fn sha256_pack_digest(s: Sha256State) : [Int] {
+  let r0 = sha_word32_to_bytes_be(s.a, [])
+  let r1 = sha_word32_to_bytes_be(s.b, r0)
+  let r2 = sha_word32_to_bytes_be(s.c, r1)
+  let r3 = sha_word32_to_bytes_be(s.d, r2)
+  let r4 = sha_word32_to_bytes_be(s.e, r3)
+  let r5 = sha_word32_to_bytes_be(s.f, r4)
+  let r6 = sha_word32_to_bytes_be(s.g, r5)
+  let r7 = sha_word32_to_bytes_be(s.h, r6)
+  list_reverse(r7)
+}
+
+fn sha256_digest(m: ShaInput) : [Int] {
+  let n = sha_input_length(m)
+  let w = vec_make(64, 0)
+  let body = sha256_drive(sha256_initial(), w, m, 0, n - n % 64)
+  let tail = sha_padded_tail(m, n, 64)
+  let len = vec_length(tail)
+  sha256_pack_digest(sha256_drive(body, w, ShaVec(tail), 0, len))
+}
+
+#[doc("Computes the SHA-256 digest of `bytes`, returning the 32 raw digest bytes.")]
+pub fn sha256(bytes: [Int]) : [Int] = sha256_digest(ShaVec(vec_from_list(bytes)))
+
+#[doc("Computes the SHA-256 digest of the buffer `data` without copying it, returning the 32 raw digest bytes.")]
+pub fn sha256_bytes(data: Array[Byte]) : [Int] = sha256_digest(ShaArray(data))
+
+#[doc("Computes the SHA-256 digest of the bytes of `s` without copying them, returning the 32 raw digest bytes.")]
+pub fn sha256_string(s: String) : [Int] = sha256_digest(ShaString(s))
+
+# ====================================================================
+# SHA-512 (FIPS 180-4 §6.4)
+# ====================================================================
+
+type Sha512State = {
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+  f: Int,
+  g: Int,
+  h: Int
+}
+
+# H^(0) per §5.3.5. Constants exceed `INT64_MAX` when interpreted
+# unsigned, so values whose top bit is set parse as negative
+# decimals — the bit pattern is what the algorithm consumes.
+fn sha512_initial() : Sha512State = Sha512State {
+  a: 0x6a09e667f3bcc908,
+  b: 0xbb67ae8584caa73b,
+  c: 0x3c6ef372fe94f82b,
+  d: 0xa54ff53a5f1d36f1,
+  e: 0x510e527fade682d1,
+  f: 0x9b05688c2b3e6c1f,
+  g: 0x1f83d9abfb41bd6b,
+  h: 0x5be0cd19137e2179
+}
+
+# K_0..79 per §4.2.3 (decimal, as above).
+const SHA512_K : Vec[Int] = [
+  4794697086780616226,
+  8158064640168781261,
+  -5349999486874862801,
+  -1606136188198331460,
+  4131703408338449720,
+  6480981068601479193,
+  -7908458776815382629,
+  -6116909921290321640,
+  -2880145864133508542,
+  1334009975649890238,
+  2608012711638119052,
+  6128411473006802146,
+  8268148722764581231,
+  -9160688886553864527,
+  -7215885187991268811,
+  -4495734319001033068,
+  -1973867731355612462,
+  -1171420211273849373,
+  1135362057144423861,
+  2597628984639134821,
+  3308224258029322869,
+  5365058923640841347,
+  6679025012923562964,
+  8573033837759648693,
+  -7476448914759557205,
+  -6327057829258317296,
+  -5763719355590565569,
+  -4658551843659510044,
+  -4116276920077217854,
+  -3051310485924567259,
+  489312712824947311,
+  1452737877330783856,
+  2861767655752347644,
+  3322285676063803686,
+  5560940570517711597,
+  5996557281743188959,
+  7280758554555802590,
+  8532644243296465576,
+  -9096487096722542874,
+  -7894198246740708037,
+  -6719396339535248540,
+  -6333637450476146687,
+  -4446306890439682159,
+  -4076793802049405392,
+  -3345356375505022440,
+  -2983346525034927856,
+  -860691631967231958,
+  1182934255886127544,
+  1847814050463011016,
+  2177327727835720531,
+  2830643537854262169,
+  3796741975233480872,
+  4115178125766777443,
+  5681478168544905931,
+  6601373596472566643,
+  7507060721942968483,
+  8399075790359081724,
+  8693463985226723168,
+  -8878714635349349518,
+  -8302665154208450068,
+  -8016688836872298968,
+  -6606660893046293015,
+  -4685533653050689259,
+  -4147400797238176981,
+  -3880063495543823972,
+  -3348786107499101689,
+  -1523767162380948706,
+  -757361751448694408,
+  500013540394364858,
+  748580250866718886,
+  1242879168328830382,
+  1977374033974150939,
+  2944078676154940804,
+  3659926193048069267,
+  4368137639120453308,
+  4836135668995329356,
+  5532061633213252278,
+  6448918945643986474,
+  6902733635092675308,
+  7801388544844847127
+]
+
+fn sha512_big_sigma0(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr64(x, 28), sha_rotr64(x, 34)), sha_rotr64(x, 39))
+
+fn sha512_big_sigma1(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr64(x, 14), sha_rotr64(x, 18)), sha_rotr64(x, 41))
+
+fn sha512_small_sigma0(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr64(x, 1), sha_rotr64(x, 8)), sha_shr64(x, 7))
+
+fn sha512_small_sigma1(x: Int) : Int =
+  bit_xor(bit_xor(sha_rotr64(x, 19), sha_rotr64(x, 61)), sha_shr64(x, 6))
+
+fn sha512_round(s: Sha512State, k: Int, w: Int) : Sha512State {
+  let t1 = sha_add64_5(
+    s.h,
+    sha512_big_sigma1(s.e),
+    sha_ch(s.e, s.f, s.g),
+    k,
+    w
+  )
+  let t2 = sha_add64(sha512_big_sigma0(s.a), sha_maj(s.a, s.b, s.c))
+  Sha512State {
+    a: sha_add64(t1, t2),
+    b: s.a,
+    c: s.b,
+    d: s.c,
+    e: sha_add64(s.d, t1),
+    f: s.e,
+    g: s.f,
+    h: s.g
+  }
+}
+
+fn sha512_load(w: Vec[Int], m: ShaInput, off: Int, i: Int) : Vec[Int] =
+  if i == 16 {
+    w
+  } else {
+    let p = off + 8 * i
+    sha512_load(
+      vec_set(w, i, sha_combine64(sha_word32_at(m, p), sha_word32_at(m, p + 4))),
+      m,
+      off,
+      i + 1
+    )
+  }
+
+fn sha512_extend(w: Vec[Int], i: Int) : Vec[Int] {
+  if i == 80 {
+    w
+  } else {
+    let wt = sha_add64_4(
+      sha512_small_sigma1(vec_get(w, i - 2)),
+      vec_get(w, i - 7),
+      sha512_small_sigma0(vec_get(w, i - 15)),
+      vec_get(w, i - 16)
+    )
+    sha512_extend(vec_set(w, i, wt), i + 1)
+  }
+}
+
+fn sha512_rounds(s: Sha512State, w: Vec[Int], i: Int) : Sha512State =
+  if i == 80 {
+    s
+  } else {
+    sha512_rounds(sha512_round(s, vec_get(SHA512_K, i), vec_get(w, i)), w, i + 1)
+  }
+
+fn sha512_compress_block(s: Sha512State, w: Vec[Int], m: ShaInput, off: Int) : Sha512State {
+  let w2 = sha512_extend(sha512_load(w, m, off, 0), 16)
+  let s2 = sha512_rounds(s, w2, 0)
+  Sha512State {
+    a: sha_add64(s.a, s2.a),
+    b: sha_add64(s.b, s2.b),
+    c: sha_add64(s.c, s2.c),
+    d: sha_add64(s.d, s2.d),
+    e: sha_add64(s.e, s2.e),
+    f: sha_add64(s.f, s2.f),
+    g: sha_add64(s.g, s2.g),
+    h: sha_add64(s.h, s2.h)
+  }
+}
+
+# Compresses the blocks of `m` in [off, end); `end - off` is a multiple of 128.
+fn sha512_drive(s: Sha512State, w: Vec[Int], m: ShaInput, off: Int, end: Int) : Sha512State =
+  if off >= end {
+    s
+  } else {
+    sha512_drive(sha512_compress_block(s, w, m, off), w, m, off + 128, end)
+  }
+
+fn sha512_pack_digest(s: Sha512State) : [Int] {
+  let r0 = sha_word64_to_bytes_be(s.a, [])
+  let r1 = sha_word64_to_bytes_be(s.b, r0)
+  let r2 = sha_word64_to_bytes_be(s.c, r1)
+  let r3 = sha_word64_to_bytes_be(s.d, r2)
+  let r4 = sha_word64_to_bytes_be(s.e, r3)
+  let r5 = sha_word64_to_bytes_be(s.f, r4)
+  let r6 = sha_word64_to_bytes_be(s.g, r5)
+  let r7 = sha_word64_to_bytes_be(s.h, r6)
+  list_reverse(r7)
+}
+
+fn sha512_digest(m: ShaInput) : [Int] {
+  let n = sha_input_length(m)
+  let w = vec_make(80, 0)
+  let body = sha512_drive(sha512_initial(), w, m, 0, n - n % 128)
+  let tail = sha_padded_tail(m, n, 128)
+  let len = vec_length(tail)
+  sha512_pack_digest(sha512_drive(body, w, ShaVec(tail), 0, len))
+}
+
+#[doc("Computes the SHA-512 digest of `bytes`, returning the 64 raw digest bytes.")]
+pub fn sha512(bytes: [Int]) : [Int] = sha512_digest(ShaVec(vec_from_list(bytes)))
+
+#[doc("Computes the SHA-512 digest of the buffer `data` without copying it, returning the 64 raw digest bytes.")]
+pub fn sha512_bytes(data: Array[Byte]) : [Int] = sha512_digest(ShaArray(data))
+
+#[doc("Computes the SHA-512 digest of the bytes of `s` without copying them, returning the 64 raw digest bytes.")]
+pub fn sha512_string(s: String) : [Int] = sha512_digest(ShaString(s))

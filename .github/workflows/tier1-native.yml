@@ -1,0 +1,1065 @@
+name: tier1-native
+
+# tier1-native (KIR Lane 1.2, docs/kir-design.md §"Lane 1.2") gates the
+# in-process libLLVM NATIVE backend (`kaic2 --emit=native`,
+# docs/kir-design.md §7.2): it builds kaic2 with `KAI_LLVM=1`, then for
+# every entry-point fixture emits a native object IN MEMORY via the LLVM C
+# API, links it against the effects runtime, runs it, and diffs stdout +
+# exit code against the C-direct backend (the oracle).
+#
+# Why this is an ALWAYS-ON PR gate (not path-gated): since the Lane 1.5 flip
+# the in-process libLLVM native backend is the DEFAULT of `kai build` /
+# `kai run`, so any change can regress it.
+#
+# Structure (docs/ci-time-analysis.md §7): a single `build-native` job
+# builds the libLLVM kaic2 + P2 bitcode ONCE and publishes them; the corpus
+# ratchet (~620 fixtures, the dominant cost) is sharded across three runners
+# by file via $BACKEND_PARITY_SHARD (disjoint parts whose union is the corpus),
+# and the native self-host gate runs as a fourth parallel consumer of the same
+# artifact — nothing downstream depends on its output, so keeping it inside
+# build-native would only delay the artifact upload (~13 min off the critical
+# path). The M:N corpus gate and the RC detector consume the same artifact
+# (see their jobs below). native is the DEFAULT backend and deserves equal-or-better coverage
+# than the C oracle — sharding cuts wall-clock without dropping a fixture.
+on:
+  pull_request:
+  # merge_group makes this required check run inside a GitHub merge queue
+  # (harmless while the queue is not enabled in repo settings).
+  merge_group:
+  push:
+    branches: [main]
+    # A push only builds what feeds main's caches. Doc-only pushes and `cz
+    # bump` release commits change nothing built (no status is required on
+    # main pushes); the PR side uses the `changes` job instead because the
+    # required check must always report a status.
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'VERSION'
+      - '.cz.toml'
+  # The whole suite on main: `changes` skips it when main has nothing new.
+  schedule:
+    - cron: '47 */4 * * *'
+  workflow_dispatch:
+
+# Cancel a superseded PR run; never cancel a main run, and keep full runs
+# of main in a group of their own (see tier1.yml).
+concurrency:
+  group: tier1-native-${{ github.ref }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '-full' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# The boot of stage2.c (docs/build-system.md §KAIC_BOOT). Workflow-wide: a
+# job whose mode disagrees with the artifact's stage2.c.id rebuilds stage2.c.
+# The shared artifact takes one hop; `bootstrap-native` proves the two-hop
+# chain builds natively.
+env:
+  KAIC_BOOT: release
+  KAIC_BOOT_HOPS: 1
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      doc-only: ${{ steps.doc-only.outputs.skip }}
+      nscol: ${{ steps.nscol.outputs.run }}
+      rcdet: ${{ steps.rcdet.outputs.run }}
+      wasm: ${{ steps.wasm.outputs.run }}
+      pkgcost: ${{ steps.pkgcost.outputs.run }}
+      mn-matrix: ${{ steps.mn-plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # `full`, `caches` (a push to main) or `none` (see the script).
+      - name: What does this event run?
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scope="$(tools/ci-run-scope.sh tier1-native.yml)"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "scope: $scope"
+      - name: Detect doc-only diff
+        id: doc-only
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          if [ -z "$CHANGED" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          NON_DOC=$(echo "$CHANGED" | grep -Ev '^(docs/|[^/]+\.md$|LICENSE$)' || true)
+          if [ -z "$NON_DOC" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Doc-only PR; skipping tier1-native."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The namespace-collision corpus builds, links and RUNS every fixture on
+      # the native backend. It proves homonymous
+      # names across modules, effects, types and constructors still resolve, so
+      # a diff that cannot reach name resolution cannot break it. Gated on the
+      # paths that can, the way rc-detector gates its own corpus. `stdlib/` is
+      # in the list because a new stdlib name can contest a user's, and
+      # `runtime.h` because effect dispatch resolves by bare name there.
+      - name: Does this diff reach name resolution?
+        id: nscol
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          CHANGED=$(git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}")
+          if echo "$CHANGED" | grep -qE '^stage2/compiler/(resolve|name_|scope|sym|qual|modules|import|fnreg|proto|effect_scope|type_scope|infer|parse|kind_resolve|cache|closure_spec|emit_shared|emit_c|emit_native|kir_lower)|^stage2/compiler/(monomorph|driver)\.kai$|^examples/namespace-collisions/|^tests/namespace_matrix|^tools/nscol-|^tools/baselines/nscol/|^stage2/runtime\.h$|^stage2/Makefile$|^\.github/workflows/tier1-native\.yml$|^stdlib/'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Diff does not reach name resolution; skipping the namespace-collision corpus."
+          fi
+
+      - name: Does this diff reach the native WebAssembly surface?
+        id: wasm
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          CHANGED=$(git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}")
+          if echo "$CHANGED" | grep -qE '^(stage0/runtime_llvm\.c|stage2/runtime\.h|stage2/runtime/|stage2/llvm/|stage2/compiler/emit_native|stage2/Makefile|tools/(gen-runtime-bc|test-backend-parity|lib/parity-reference)\.sh|tools/(wasi|wasm)-native-parity-baseline\.txt|tools/kai/|\.github/workflows/tier1-native\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Diff does not reach the native WebAssembly surface; native-wasm skipped."
+          fi
+
+      - name: Does this diff reach a native package build?
+        id: pkgcost
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          CHANGED=$(git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}")
+          if echo "$CHANGED" | grep -qE '^(stage0/runtime_llvm\.c|stage2/(compiler|llvm|runtime)/|stage2/runtime\.h|tools/kai/|tools/pkg-cost-ab\.py|stdlib/|\.github/workflows/tier1-native\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Diff does not reach a native package build; pkg-cost-ab skipped."
+          fi
+
+      # The RC detector runs only on PRs that can introduce an RC regression;
+      # its daily cron lives in rc-detector.yml.
+      - name: Does this diff reach the RC surface?
+        id: rcdet
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          CHANGED=$(git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}")
+          if echo "$CHANGED" | grep -qE '^(stage0/runtime\.h|stage0/runtime_llvm\.c|stage2/compiler/perceus[^/]*\.kai|stage2/compiler/emit_c[^/]*\.kai|stage2/compiler/kir_lower_[^/]*\.kai|stage2/compiler/emit_native[^/]*\.kai|examples/perceus/.*|tools/rc-selfhost-detector\.sh|tools/rc-detector-corpus\.txt|tools/kaic2-native-capable\.sh|\.github/workflows/(rc-detector|tier1-native)\.yml)$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Diff does not reach the RC surface; skipping the RC detector."
+          fi
+
+      # The shard matrix of mn-corpus. Planned here because a job of its own
+      # would send the shards to the end of the runner queue.
+      - name: Plan the M:N corpus shards
+        id: mn-plan
+        if: steps.doc-only.outputs.skip != 'true' && steps.scope.outputs.scope == 'full'
+        run: tools/mn-corpus-plan.sh
+
+  # Build the libLLVM-capable kaic2 + P2 runtime bitcode once, assert P2 is
+  # active (a dropped matching clang is a red build, not a silent perf
+  # regression), and publish for the shards. Every shard runs on identical
+  # ubuntu-latest with the same pinned libLLVM, so the dynamically-linked
+  # libLLVM kaic2 is ABI-compatible across them.
+  build-native:
+    needs: changes
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope != 'none'
+    runs-on: ubuntu-latest
+    # A release boot compiles the whole compiler twice; keep equal to
+    # tier1-mn-corpus's scheduled build-native.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      # Exact-match cache of the native bootstrap chain (same discipline as
+      # tier1's build job: no restore-keys — a near-miss chain plus the mtime
+      # touch would present a stale kaic2 as fresh). The key folds the clang
+      # AND libLLVM identities so a runner-image LLVM bump misses cleanly.
+      - name: Fingerprint toolchain for cache key
+        id: cc-fp
+        run: echo "id=$( (clang --version | head -1; "$LLVM_CONFIG" --version) | tr -c 'A-Za-z0-9' '-')" >> "$GITHUB_OUTPUT"
+      # The boot is part of the chain's identity: the key names the release it resolves to.
+      - name: Resolve the release boot
+        id: boot
+        run: |
+          id="$(tools/kaic-boot.sh release-id)"
+          echo "id=$(printf '%s' "$id" | tr -c 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache native bootstrap chain (exact source match only)
+        id: bootstrap-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            stage0/*.o
+            stage0/kaic0
+            stage1/kaic1
+            stage1/build/stage1.c
+            stage2/kaic2
+            stage2/build/stage2.c
+            stage2/build/stage2.c.id
+            stage2/build/kaic2.id
+            stage0/runtime_llvm.bc
+            stage0/runtime_llvm.bc.stamp
+            stage0/runtime_inline.bc
+          key: kaic2-native-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.boot.outputs.id }}-${{ hashFiles('Makefile', 'EDITION', 'stage0/**', 'stage1/**', 'stage2/**', 'stdlib/**', 'tools/ci-touch-build.sh', 'tools/kaic-boot.sh', 'tools/kaic-link.sh', 'tools/assert-runtime-bc.sh', 'tools/gen-runtime-bc.sh') }}
+      # Both hops are linked from one translation unit per module, compiled on
+      # every core (tools/kaic-link.sh). Each object is keyed by everything
+      # cc reads for it, so a near-miss restore is sound here: an object whose
+      # inputs changed is not found, and is compiled. Saved from main only: a
+      # PR restores main's objects and compiles the modules it touches.
+      - name: Restore boot objects
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: stage2/build/obj-cache
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ github.sha }}
+          restore-keys: |
+            kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-
+      # kaic1 is not the boot; it ships because the consumers' chain carries it.
+      # The log is shown only on failure, bar the lines that time each hop.
+      - name: Build kaic1 and the release-booted native kaic2
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        env:
+          KAIC_BOOT_MODULAR: 1
+        run: |
+          set -o pipefail
+          rm -f stage2/kaic2
+          make kaic1
+          make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 2>&1 \
+            | tee "$RUNNER_TEMP/kaic2.log" | grep --line-buffered -E '^(kaic-boot|kaic-link|building stage2):' \
+            || { tail -n 40 "$RUNNER_TEMP/kaic2.log"; exit 1; }
+      - name: Save boot objects
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: stage2/build/obj-cache
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ github.sha }}
+      - name: Mark cached chain fresh (no rebuild)
+        if: steps.bootstrap-cache.outputs.cache-hit == 'true'
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: Assert P2 bitcode
+        run: tools/assert-runtime-bc.sh
+      - name: Build bin/kai (shipped in the artifact so no consumer rebuilds it)
+        run: make -s CC=clang -C tools/kai kai
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaic2-native
+          path: |
+            bin/kai
+            stage0/*.o
+            stage0/kaic0
+            stage1/kaic1
+            stage1/build/stage1.c
+            stage2/kaic2
+            stage2/build/stage2.c
+            stage2/build/stage2.c.id
+            stage2/build/kaic2.id
+            stage0/runtime_llvm.bc
+            stage0/runtime_llvm.bc.stamp
+            stage0/runtime_inline.bc
+          retention-days: 1
+          if-no-files-found: error
+
+  # The two-hop native chain: the release compiles this tree's compiler, and
+  # that compiler compiles it again. Required through the aggregator.
+  bootstrap-native:
+    needs: changes
+    env:
+      KAIC_BOOT_HOPS: 2
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope != 'none'
+    runs-on: ubuntu-latest
+    # A release boot compiles the whole compiler twice; keep equal to
+    # tier1-mn-corpus's scheduled build-native.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      # Exact-match cache of the native bootstrap chain (same discipline as
+      # tier1's build job: no restore-keys — a near-miss chain plus the mtime
+      # touch would present a stale kaic2 as fresh). The key folds the clang
+      # AND libLLVM identities so a runner-image LLVM bump misses cleanly.
+      - name: Fingerprint toolchain for cache key
+        id: cc-fp
+        run: echo "id=$( (clang --version | head -1; "$LLVM_CONFIG" --version) | tr -c 'A-Za-z0-9' '-')" >> "$GITHUB_OUTPUT"
+      # The boot is part of the chain's identity: the key names the release it resolves to.
+      - name: Resolve the release boot
+        id: boot
+        run: |
+          id="$(tools/kaic-boot.sh release-id)"
+          echo "id=$(printf '%s' "$id" | tr -c 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache native bootstrap chain (exact source match only)
+        id: bootstrap-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            stage0/*.o
+            stage0/kaic0
+            stage1/kaic1
+            stage1/build/stage1.c
+            stage2/kaic2
+            stage2/build/stage2.c
+            stage2/build/stage2.c.id
+            stage2/build/kaic2.id
+            stage0/runtime_llvm.bc
+            stage0/runtime_llvm.bc.stamp
+            stage0/runtime_inline.bc
+          key: kaic2-native-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.boot.outputs.id }}-${{ hashFiles('Makefile', 'EDITION', 'stage0/**', 'stage1/**', 'stage2/**', 'stdlib/**', 'tools/ci-touch-build.sh', 'tools/kaic-boot.sh', 'tools/kaic-link.sh', 'tools/assert-runtime-bc.sh', 'tools/gen-runtime-bc.sh') }}
+      # Both hops are linked from one translation unit per module, compiled on
+      # every core (tools/kaic-link.sh). Each object is keyed by everything
+      # cc reads for it, so a near-miss restore is sound here: an object whose
+      # inputs changed is not found, and is compiled. Saved from main only: a
+      # PR restores main's objects and compiles the modules it touches.
+      - name: Restore boot objects
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: stage2/build/obj-cache
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ github.sha }}
+          restore-keys: |
+            kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-
+      # kaic1 is not the boot; it ships because the consumers' chain carries it.
+      # The log is shown only on failure, bar the lines that time each hop.
+      - name: Build kaic1 and the release-booted native kaic2
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        env:
+          KAIC_BOOT_MODULAR: 1
+        run: |
+          set -o pipefail
+          rm -f stage2/kaic2
+          make kaic1
+          make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 2>&1 \
+            | tee "$RUNNER_TEMP/kaic2.log" | grep --line-buffered -E '^(kaic-boot|kaic-link|building stage2):' \
+            || { tail -n 40 "$RUNNER_TEMP/kaic2.log"; exit 1; }
+      - name: Save boot objects
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: stage2/build/obj-cache
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ github.sha }}
+      - name: Mark cached chain fresh (no rebuild)
+        if: steps.bootstrap-cache.outputs.cache-hit == 'true'
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: Assert P2 bitcode
+        run: tools/assert-runtime-bc.sh
+
+  # Native self-host gate: compile the compiler itself with the native
+  # backend and ratchet the `unbound register` subset-gap count against
+  # tools/native-selfhost-baseline.txt — green at baseline, red only on
+  # regression (count rises). Also asserts byte-identical C for a
+  # Layout-bearing program. Native-only — does not touch the C bootstrap.
+  # Its subject is the one-hop compiler: the emit is single-threaded and long,
+  # and waiting for the two-hop chain put it past every other job.
+  # Runs parallel to the shards on the shared artifact: nothing consumes its
+  # output, and the aggregator (a Required check) gates on it. The gate
+  # script runs the artifact's kaic2 as published — build-native already
+  # linked it against libLLVM — and probes that binary for the native
+  # backend before self-compiling.
+  native-selfhost-gate:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "Native self-host gate (ratchet — fails only on regression)"
+        run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-selfhost-gate.sh
+      # A job killed for memory keeps no log, so the sample series the gate
+      # writes is the only record of how the self-compile died.
+      - name: Memory samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-memory-samples
+          path: selfhost-memory-samples.txt
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Working tree clean check
+        run: |
+          rm -f selfhost-memory-samples.txt
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-selfhost-gate"; git status; exit 1
+          fi
+
+  # The user and core cache fixtures on the native driver paths, the curated
+  # smoke (examples/native, a separate corpus from the ratchet dirs) and the
+  # use-after-free ASAN fixtures. The ASAN step hides the runtime bitcode in
+  # stage0/ while it runs, so no other step may run beside it.
+  native-fixtures:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "User + core cache fixtures engage on the native driver paths (KAI_CACHE=1 writes blobs)"
+        run: KAI_EXPECT_LTO=1 make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-user-cache test-core-cache
+      - name: "Smoke: every examples/native fixture (emit -> link -> run -> diff)"
+        if: ${{ !cancelled() }}
+        run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-parity.sh
+      - name: "tier1-native Perceus use-after-free fixtures (ASAN + no cell pool)"
+        if: ${{ !cancelled() }}
+        env:
+          KAI_NATIVE_OPT: "0"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-asan-native
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-fixtures"; git status; exit 1
+          fi
+
+  # The native-vs-C parity ratchet over the whole corpus, sharded by file
+  # (BACKEND_PARITY_SHARD=I/3): disjoint parts whose union is the corpus.
+  native-parity:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: native-parity (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    env:
+      KAI_NATIVE_OPT: "0"
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      # native-wasm compares against the same oracle, so its results are stored
+      # when that job is in scope.
+      - name: "Ratchet part ${{ matrix.shard }}/3 (native vs C-direct)"
+        env:
+          BACKEND_PARITY_REFERENCE_OUT: ${{ needs.changes.outputs.wasm == 'true' && format('{0}/c-reference', runner.temp) || '' }}
+        run: |
+          CC=clang LLVM_CONFIG="$LLVM_CONFIG" \
+            TARGET_BACKEND=native ORACLE_BACKEND=c NATIVE_PARITY_RATCHET=1 \
+            BACKEND_PARITY_SHARD="${{ matrix.shard }}/3" \
+            tools/test-backend-parity.sh
+      - name: Upload the C reference
+        if: ${{ !cancelled() && needs.changes.outputs.wasm == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: c-reference-${{ matrix.shard }}
+          path: ${{ runner.temp }}/c-reference
+          retention-days: 1
+          if-no-files-found: error
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-parity"; git status; exit 1
+          fi
+
+  # Shard 1 — the targets that drive bin/kai with KAI_BACKEND=native, in two
+  # slices planned by measured cost; the M:N soundness gates and the
+  # native-gates-1 list, slice 2's `base` in tools/native-wrapper-costs.txt, on
+  # the second.
+  native-shard-1:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2]
+    name: native-shard-1 (${{ matrix.slice }})
+    runs-on: ubuntu-latest
+    env:
+      KAI_NATIVE_OPT: "0"
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "tier1-native #1234 M:N work-steal soundness (native cross-thread stress, KAI_THREADS=4/8, zero crashes)"
+        if: matrix.slice == 2
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-mn-native-soundness
+      - name: "tier1-native #1238 M:N C-backend soundness under clang (kai single-TU + modular + ownerless -O2 cross-thread stress, KAI_THREADS=4/8, zero crashes)"
+        if: matrix.slice == 2
+        run: CC=clang make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-mn-c-clang-soundness
+      - name: "Targets that drive bin/kai with KAI_BACKEND=native (slice ${{ matrix.slice }}/2)"
+        if: ${{ !cancelled() }}
+        run: >-
+          make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-wrapper
+          NATIVE_WRAPPER_SHARD=${{ matrix.slice }} NATIVE_WRAPPER_SHARDS=2
+      - name: "Single-fixture native gates (the native-gates-1 rows of stage2/test-registry.txt, under make -j)"
+        if: ${{ !cancelled() && matrix.slice == 2 }}
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-gates-1
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-shard-1"; git status; exit 1
+          fi
+
+  # Shard 1b — the second half of the native leak ledger and the native axis of
+  # the namespace-collision corpus (fanned out over the runner's cores). The
+  # other axes ride native-rc-leak-gate.
+  native-shard-1b:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    env:
+      KAI_NATIVE_OPT: "0"
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "tier1-native namespace-collision corpus, native axis (ratchet: tools/baselines/nscol/)"
+        if: needs.changes.outputs.nscol == 'true'
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-native
+      # The second half of the native leak ledger; native-rc-leak-gate runs
+      # the first. Both halves run wherever this workflow runs.
+      - name: "Perceus RC leak ledger, native column, second half (tools/baselines/rc-leak/)"
+        run: |
+          set -o pipefail
+          command -v "$LLVM_CONFIG" >/dev/null || { echo "::error::LLVM_CONFIG does not resolve; the native leak gate would skip"; exit 1; }
+          KAI_LEAK_SHARD=2/2 ./tools/ci-bounded-step.sh 1800 "rc-leak-gate (native)" make -C stage2 CC=clang KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" rc-leak-gate-native 2>&1 | tee "$RUNNER_TEMP/rc-leak-native.log"
+          grep -q '^rc-leak-gate: PASS — [1-9]' "$RUNNER_TEMP/rc-leak-native.log" || { echo "::error::the native leak gate reported no PASS; nothing was measured"; exit 1; }
+      - name: "tier1-native trap landing pads release each frame's references (ASAN + LeakSanitizer)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-trap-pads-asan-native
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-shard-1b"; git status; exit 1
+          fi
+
+  # Shard 2 — the native-gates-2 list of stage2/test-registry.txt (one
+  # `make -j`), the cache scripts and ASAN fixtures.
+  native-shard-2:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    env:
+      KAI_NATIVE_OPT: "0"
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: "HTTP redirect credentials on the wire (native)"
+        run: make test-http-redirects KAI_TEST_BACKEND=native
+      - name: "The test blocks of tests/stdlib (native)"
+        run: make test-stdlib-values KAI_TEST_BACKEND=native
+      - name: "Native diagnostics name the user's source, from a path full of metacharacters"
+        run: tests/native_diag_path.sh
+      - name: "Native module objects are identical for any KAI_NATIVE_JOBS"
+        run: tests/native_emit_jobs.sh
+      - name: "A native partition declares only what it defines or names"
+        run: tests/native_partition_decls.sh
+      - name: "A grouped native kai test over an empty cache builds"
+        run: tests/native_cold_cache.sh
+      - name: "Native builds racing a trimmed shared cache still build and run"
+        run: tests/native_cache_eviction.sh
+      - name: "A native link survives every cached core object being trimmed after the emit"
+        run: tests/native_cache_hold.sh
+      - name: "A native build that retries after a failed hold links only objects it owns"
+        run: tests/native_cache_retry.sh
+      - name: "A broken imported module fails the build on every build path"
+        run: tests/broken_import_paths.sh
+      - name: "Single-fixture native gates (the native-gates-2 rows of stage2/test-registry.txt, under make -j)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-gates-2
+      # These hide the runtime bitcode in stage0/ while they run, so they
+      # stay out of the parallel gate list.
+      - name: "tier1-native #1641 core-object key folds the runtime-bitcode state (warm cache + hidden bitcodes still links)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-native-core-obj-bc-state
+      - name: "tier1-native #747 variant Real-slot UAF (ASAN clean + parity)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-747-native-real-slot-uaf
+      - name: "tier1-native monitor ref owns its pid reference (ASAN + no cell pool, clean + parity)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-monitor-ref-asan-native
+      - name: "tier1-native declared core builtins own their args and result (ASAN + LeakSanitizer)"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-kai-builtins-asan-native
+      - name: "tier1-native reference-count budget (native counts; seeds its baseline when absent)"
+        run: KAI_NATIVE_OPT=2 RC_BUDGET_BACKEND=native tools/rc-budget-gate.sh
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-shard-2"; git status; exit 1
+          fi
+
+  # M:N corpus determinism on the shared native build. The shards live in
+  # tier1-mn-corpus.yml, which also carries the nightly deep sweep; the
+  # REQUIRED `tier1-mn-corpus` check is the aggregator below, because a
+  # called workflow's jobs report under a `caller / job` name.
+  mn-corpus:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    uses: ./.github/workflows/tier1-mn-corpus.yml
+    with:
+      artifact: kaic2-native
+      matrix: ${{ needs.changes.outputs.mn-matrix }}
+
+  # Aggregator. Green iff the coverage plan held and every shard passed; a
+  # doc-only PR reports SUCCESS without running them.
+  tier1-mn-corpus:
+    needs: [changes, mn-corpus]
+    if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Gate on the plan and all shards
+        run: |
+          if [ "${{ needs.changes.outputs.doc-only }}" = "true" ]; then
+            echo "tier1-mn-corpus OK — doc-only PR, shards skipped"; exit 0
+          fi
+          r='${{ needs.mn-corpus.result }}'
+          echo "mn-corpus: $r"
+          if [ "$r" = "success" ]; then
+            echo "tier1-mn-corpus OK — the corpus reproduces its N=1 behaviour at N=4 on both backends"
+          else
+            echo "::error::tier1-mn-corpus FAIL — the coverage plan or a shard did not succeed"; exit 1
+          fi
+
+  # The Perceus leak ledger's native column, on the shared native build.
+  # tier1 checks the C column; this job is the only one that reads the other.
+  # It also carries the effects goldens, two namespace-collision axes and an
+  # ASAN fixture: the ledger alone leaves most of a runner idle.
+  native-rc-leak-gate:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      # The make target skips with status 0 when libLLVM is missing; here a
+      # skip must fail, so the step requires the gate's own PASS line over a non-empty corpus.
+      - name: "Perceus RC leak ledger, native column, first half (tools/baselines/rc-leak/)"
+        run: |
+          set -o pipefail
+          command -v "$LLVM_CONFIG" >/dev/null || { echo "::error::LLVM_CONFIG does not resolve; the native leak gate would skip"; exit 1; }
+          KAI_LEAK_SHARD=1/2 ./tools/ci-bounded-step.sh 1800 "rc-leak-gate (native)" make -C stage2 CC=clang KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" rc-leak-gate-native 2>&1 | tee "$RUNNER_TEMP/rc-leak-native.log"
+          grep -q '^rc-leak-gate: PASS — [1-9]' "$RUNNER_TEMP/rc-leak-native.log" || { echo "::error::the native leak gate reported no PASS; nothing was measured"; exit 1; }
+      - name: "Effects goldens (native stdout vs .out.expected — parity is blind to shared drift)"
+        run: |
+          CC=clang LLVM_CONFIG="$LLVM_CONFIG" \
+            TARGET_BACKEND=native tools/test-effects-goldens.sh
+      - name: "tier1-native namespace-collision corpus, native-modular axis (ratchet: tools/baselines/nscol/)"
+        if: ${{ !cancelled() && needs.changes.outputs.nscol == 'true' }}
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-native-modular
+      - name: "tier1-native namespace-collision corpus, neg-native axis (ratchet: tools/baselines/nscol/)"
+        if: ${{ !cancelled() && needs.changes.outputs.nscol == 'true' }}
+        env:
+          KAI_NATIVE_OPT: "0"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-namespace-collisions-neg-native
+      - name: "tier1-native #1636 nested-rotation reuse (ASAN + no cell pool, clean + parity)"
+        env:
+          KAI_NATIVE_OPT: "0"
+        run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-nested-reuse-asan-native
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after native-rc-leak-gate"; git status; exit 1
+          fi
+
+  # RC self-host detector on the shared native build, path-gated; the
+  # `tier1-native` aggregator gates on it when it runs. Its daily cron
+  # lives in rc-detector.yml.
+  rc-detector:
+    needs: [changes, build-native]
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.rcdet == 'true' && needs.changes.outputs.scope == 'full'
+    uses: ./.github/workflows/rc-detector.yml
+    with:
+      artifact: kaic2-native
+
+  # The base's native chain and `kai`, built beside `build-native` so the
+  # measurement does not wait for it. The cache key is build-native's: main's
+  # build saved it, and a miss is built here, in parallel.
+  pkg-cost-ab-base:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.pkgcost == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Pick the base commit
+        id: base-sha
+        run: |
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            sha="$(git rev-parse HEAD^1)"
+          else
+            sha="${{ github.event.pull_request.base.sha }}"
+            git fetch --depth=1 origin "$sha"
+          fi
+          git checkout -q --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - name: Fingerprint toolchain for cache key
+        id: cc-fp
+        run: echo "id=$( (clang --version | head -1; "$LLVM_CONFIG" --version) | tr -c 'A-Za-z0-9' '-')" >> "$GITHUB_OUTPUT"
+      - name: Resolve the release boot
+        id: boot
+        run: |
+          id="$(tools/kaic-boot.sh release-id)"
+          echo "id=$(printf '%s' "$id" | tr -c 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
+      - name: Restore the base native bootstrap chain
+        id: base-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            stage0/*.o
+            stage0/kaic0
+            stage1/kaic1
+            stage1/build/stage1.c
+            stage2/kaic2
+            stage2/build/stage2.c
+            stage2/build/stage2.c.id
+            stage2/build/kaic2.id
+            stage0/runtime_llvm.bc
+            stage0/runtime_llvm.bc.stamp
+            stage0/runtime_inline.bc
+          key: kaic2-native-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.boot.outputs.id }}-${{ hashFiles('Makefile', 'EDITION', 'stage0/**', 'stage1/**', 'stage2/**', 'stdlib/**', 'tools/ci-touch-build.sh', 'tools/kaic-boot.sh', 'tools/kaic-link.sh', 'tools/assert-runtime-bc.sh', 'tools/gen-runtime-bc.sh') }}
+      - name: Restore boot objects
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: stage2/build/obj-cache
+          key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ steps.base-sha.outputs.sha }}
+          restore-keys: |
+            kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-
+      - name: Build the base compiler
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        env:
+          KAIC_BOOT_MODULAR: 1
+        run: |
+          rm -f stage2/kaic2
+          make kaic1
+          make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2
+      - name: Mark the base chain fresh (no rebuild)
+        if: steps.base-cache.outputs.cache-hit == 'true'
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: Build the base bin/kai
+        run: make -s CC=clang -C tools/kai kai
+      - name: Upload the base native build
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-cost-ab-base
+          path: |
+            bin/kai
+            stage0/*.o
+            stage0/kaic0
+            stage1/kaic1
+            stage1/build/stage1.c
+            stage2/kaic2
+            stage2/build/stage2.c
+            stage2/build/stage2.c.id
+            stage2/build/kaic2.id
+            stage0/runtime_llvm.bc
+            stage0/runtime_llvm.bc.stamp
+            stage0/runtime_inline.bc
+          retention-days: 1
+          if-no-files-found: error
+
+  # Wall time of a generated 41-module package build under the base's and the
+  # PR's `kai` (native, each side with its own warm cache): the per-module work
+  # of the wrapper that cost-ab's self-compile and empty program never reach.
+  # Required through the aggregator when the diff reaches a native package
+  # build; fails when both the median and the min are up by more than 3%
+  # (tools/pkg-cost-ab.py). The base chain comes from main's exact-match cache.
+  pkg-cost-ab:
+    needs: [changes, build-native, pkg-cost-ab-base]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.pkgcost == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Pick the base commit
+        id: base-sha
+        run: |
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            sha="$(git rev-parse HEAD^1)"
+          else
+            sha="${{ github.event.pull_request.base.sha }}"
+            git fetch --depth=1 origin "$sha"
+          fi
+          git checkout -q --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          fetch-depth: 2
+      - name: Install toolchain (clang + libLLVM)
+        working-directory: head
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-cost-ab-base
+      - name: Restore the base artifact's mtimes (no rebuild)
+        run: |
+          chmod +x bin/kai stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+          path: head
+      - name: Restore the PR artifact's mtimes (no rebuild)
+        working-directory: head
+        run: |
+          chmod +x bin/kai stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          rc=0
+          start=$SECONDS
+          python3 -I head/tools/pkg-cost-ab.py --markdown --fail-above 3 "$PWD" "$PWD/head" > pkg-cost-ab.md || rc=$?
+          cat pkg-cost-ab.md
+          echo "pkg-cost-ab: measurement took $((SECONDS - start)) s"
+          {
+            echo '<!-- pkg-cost-ab -->'
+            echo "### Package build cost vs \`${GITHUB_BASE_REF}\` (\`${{ steps.base-sha.outputs.sha }}\`)"
+            echo
+            cat pkg-cost-ab.md
+            echo
+            echo '_`tools/pkg-cost-ab.py --fail-above 3`: the median wall time of a generated 41-module native `kai build` up by more than 3% fails this check._'
+          } > comment.md
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- pkg-cost-ab -->")) | .id' | head -1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@comment.md >/dev/null
+          fi
+          exit $rc
+
+  # Aggregator (mirrors tier1's). This is the Required check branch
+  # protection gates on: one tidy `tier1-native` status, green iff all
+  # shards, the self-host gate, the native RC leak ledger and, when the diff
+  # reaches its paths, the RC detector and pkg-cost-ab pass.
+  tier1-native:
+    needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-selfhost-gate, native-fixtures, native-rc-leak-gate, rc-detector, pkg-cost-ab]
+    if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Gate on all native shards + self-host gate
+        run: |
+          if [ "${{ needs.changes.outputs.doc-only }}" = "true" ]; then
+            echo "tier1-native OK — doc-only PR, shards skipped"; exit 0
+          fi
+          rp='${{ needs.native-parity.result }}'
+          rb='${{ needs.bootstrap-native.result }}'
+          r1='${{ needs.native-shard-1.result }}'
+          r1b='${{ needs.native-shard-1b.result }}'
+          r2='${{ needs.native-shard-2.result }}'
+          r3='${{ needs.native-selfhost-gate.result }}'
+          r4='${{ needs.native-rc-leak-gate.result }}'
+          rf='${{ needs.native-fixtures.result }}'
+          r5='${{ needs.rc-detector.result }}'
+          rcdet='${{ needs.changes.outputs.rcdet }}'
+          r6='${{ needs.pkg-cost-ab.result }}'
+          pkgcost='${{ needs.changes.outputs.pkgcost }}'
+          echo "native results: bootstrap=$rb parity=$rp shard1=$r1 shard1b=$r1b shard2=$r2 selfhost-gate=$r3 fixtures=$rf rc-leak-gate=$r4 rc-detector=$r5 (in scope: $rcdet) pkg-cost-ab=$r6 (in scope: $pkgcost)"
+          if [ "$rb" = "success" ] && [ "$rp" = "success" ] && [ "$r1" = "success" ] && [ "$r1b" = "success" ] && [ "$r2" = "success" ] && [ "$r3" = "success" ] && [ "$rf" = "success" ] && [ "$r4" = "success" ]; then
+            :
+          else
+            echo "::error::tier1-native FAIL — the two-hop bootstrap, a shard, the parity ratchet, the self-host gate, the native fixtures or the native RC leak ledger did not succeed"; exit 1
+          fi
+          if [ "$rcdet" = "true" ] && [ "$r5" != "success" ]; then
+            echo "::error::tier1-native FAIL — the RC detector did not succeed"; exit 1
+          fi
+          if [ "$pkgcost" = "true" ] && [ "$r6" != "success" ]; then
+            echo "::error::tier1-native FAIL — the package build cost gate (pkg-cost-ab) did not succeed"; exit 1
+          fi
+          echo "tier1-native OK — all three shards + self-host gate + native fixtures + native RC leak ledger (+ RC detector and pkg-cost-ab when in scope) green"
+
+  # The parity corpus built natively for the WebAssembly targets, against the C
+  # oracle, as ratchets (tools/{wasi,wasm}-native-parity-baseline.txt). Reports
+  # "skipped" when this kaic2 has no WebAssembly target. Not a required check;
+  # it is created after the jobs that wait on the bootstrap, which would
+  # otherwise queue behind it for a runner. The oracle's results come from
+  # native-parity; a red parity shard still stores them, so it does not skip
+  # these legs.
+  native-wasm:
+    needs: [changes, build-native, bootstrap-native, native-parity]
+    if: ${{ !cancelled() && needs.build-native.result == 'success' && needs.bootstrap-native.result == 'success' && needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.wasm == 'true' && needs.changes.outputs.scope == 'full' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [wasi-1, wasi-2, wasi-3, wasi-4, wasm-1, wasm-2, wasm-3, wasm-4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      WASI_SDK_VERSION: "34.0"
+      WASI_SDK_SHA256: "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
+      WASMTIME_VERSION: "49.0.2"
+      WASMTIME_SHA256: "a4d6e9e3a5a60f527cf7793d674c48930c80c2e8977995b8a275cad3254b9322"
+      BINARYEN_VERSION: "133"
+      BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (clang + libLLVM)
+        run: ./tools/ci-install-toolchain.sh llvm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+      - name: Fetch wasi-sdk (pinned, checksum verified)
+        run: |
+          url="https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/wasi-sdk.tar.gz" "$url"
+          echo "${WASI_SDK_SHA256}  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "KAI_WASI_SDK=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+      - name: Fetch wasmtime (pinned, checksum verified)
+        run: |
+          url="https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/wasmtime.tar.xz" "$url"
+          echo "${WASMTIME_SHA256}  $RUNNER_TEMP/wasmtime.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasmtime"
+          tar xJf "$RUNNER_TEMP/wasmtime.tar.xz" -C "$RUNNER_TEMP/wasmtime" --strip-components=1
+          echo "$RUNNER_TEMP/wasmtime" >> "$GITHUB_PATH"
+      - name: Fetch binaryen (pinned, checksum verified)
+        run: |
+          url="https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" "$url"
+          echo "${BINARYEN_SHA256}  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+      - name: Restore artifact mtimes (no rebuild)
+        run: |
+          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
+          ./tools/ci-touch-build.sh
+      - name: Generate the WebAssembly runtime bitcode
+        run: LLVM_CONFIG="$LLVM_CONFIG" tools/gen-runtime-bc.sh
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: c-reference-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/c-reference
+      - name: native ${{ matrix.leg }} (corpus vs the C oracle)
+        run: |
+          . tools/lib/corpus.sh
+          leg="${{ matrix.leg }}"
+          target="${leg%-*}"; shard="${leg#*-}"
+          dirs="$KAI_CORPUS_DEFAULT_DIRS examples/$([ "$target" = wasi ] && echo wasi || echo web)"
+          TARGET_BACKEND="$target" WASM_BACKEND=native NATIVE_PARITY_RATCHET=1 \
+            BACKEND_PARITY_REFERENCE_IN="$RUNNER_TEMP/c-reference" \
+            BACKEND_PARITY_DIRS="$dirs" BACKEND_PARITY_SHARD="$shard/4" \
+            ./tools/ci-bounded-step.sh 2400 "native-${{ matrix.leg }}" tools/test-backend-parity.sh

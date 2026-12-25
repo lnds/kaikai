@@ -1,0 +1,605 @@
+# compiler/emit_native_proto.kai — protocol impl-table registration for
+# the in-process libLLVM native backend.
+#
+# Single-dispatch protocols resolve at RUNTIME: `kai_lookup_impl(proto_id,
+# head_tag)` returns the impl fn-ptr, then the dispatcher indirect-calls it
+# (the dispatcher body is lowered to `kaix_proto_dispatch<N>` in kir_lower_
+# fns). The runtime table (`kai_register_impls` / `kai_lookup_impl`) and the
+# C-API register shims (`kaix_register_one_impl` / `kaix_register_one_
+# variant_head`, runtime_llvm.c) are complete and shared C<->native. The
+# only gap this module closes: the native backend left `_kai_proto_init_llvm`
+# an empty `void ()`, so the table stayed EMPTY and every dispatch panicked
+# "no impl" (hashmap/hashset/crypto).
+#
+# We fill that hook with a REAL body, mirroring the C-direct oracle
+# (`_kai_register_proto_tables`, emit_c.kai):
+#   - one `kaix_register_one_variant_head(i32 variant_tag, i32 head_tag)`
+#     per variant (the constructor-tag -> sum-head-tag map);
+#   - one `kaix_register_one_impl(i32 proto_id, i32 head_tag, ptr fn)` per
+#     `__pimpl_*` row.
+#
+# Boxed shims for RAW impls (P3). Before P3 the native backend emitted every
+# fn — impls included — `ptr (ptr, ...)` (boxed in/out), WHICH IS ALREADY the
+# `kaix_proto_dispatch<N>` ABI (`KaiValue*(KaiValue*,...)`), so the impl was
+# registered verbatim. P3 gives a scalar-param/return impl (e.g.
+# `Hash_String_hash(String) : Int` → `i64 (ptr)`) a RAW signature; the
+# dispatcher would then cast a `i64(ptr)` fn to `ptr(ptr)` and deref the raw
+# `i64` return as a pointer (SIGSEGV — the hashmap/hashset tier1-native FAIL).
+# So a raw impl (`pimpl_row_is_unboxed`) is registered through a
+# `_kaiu_<csym>__boxed(ptr × arity)` adapter that unbox-borrows each masked
+# arg, calls the raw impl, and re-boxes the raw return — the dispatch ABI the
+# runtime casts to. Boxed impls still register verbatim (no shim). Mirror of
+# the C-direct oracle's `kaiu_<csym>__boxed` + `pimpl_row_is_unboxed` gate
+# (emit_c `emit_impl_table_array_loop`).
+#
+# The DECISION logic (head/proto tags, the variant->head map) is shared —
+# `collect_pimpl_rows` / `collect_variant_to_head` / `impl_head_tag` /
+# `stdlib_proto_id_int` all live in `emit_shared`.
+#
+# SOUNDNESS (handle discipline): no helper here returns a
+# `Handle` that Perceus could decref — every fn-ptr is
+# consumed inside the register call in the same statement it is declared.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.effect_instance
+import compiler.emit_native_fn
+import compiler.emit_shared_proto
+import compiler.emit_shared_syms
+import compiler.fn_index
+import compiler.fnreg
+import compiler.rec_stamp
+import compiler.symtab
+import compiler.util
+
+#[doc("Which raw impls a TU defines boxed adapters for: every row (whole-program, modular root), or only the rows whose impl symbol is in the given set (a split partition — its sibling defines the rest, referenced extern at registration).")]
+pub type NAdapters = NAdaptAll | NAdaptOnly([FnId])
+
+fn nadapt_allows(a: NAdapters, impl_fn: FnId) : Bool = match a {
+  NAdaptAll -> true
+  NAdaptOnly(fns) -> any(fns, f => fnid_eq(f, impl_fn))
+}
+
+# Build `void _kai_proto_init_llvm()` with a real body: the variant-head +
+# impl-table register calls, then `ret void`. Called from `native_build_
+# runtime_hooks` in place of the old no-op. `decls`/`variants`/`fns` are the
+# post-perceus AST tables the driver already builds for the KIR lowering.
+# Registration always covers EVERY row; `adapters` only restricts which
+# adapter DEFINITIONS this TU emits (`nproto_impl_fnptr` get-or-declares, so
+# a row whose adapter lives in the sibling partition resolves at link).
+pub fn nproto_build_init(
+  ctx: Handle,
+  decls: [Decl],
+  tab: SymTab,
+  impls: NImpls,
+  variants: [VariantEntry],
+  adapters: NAdapters,
+  reuse_tags: [Int]
+) : Unit / Console {
+  let NImpls { fx, rows } = impls
+  let v2h = collect_variant_to_head(variants, decls)
+  # P3: emit every raw impl's `_kaiu_<csym>__boxed` adapter FIRST, each as a
+  # complete standalone fn (its own entry block, no shared builder state), so
+  # `_kai_proto_init_llvm` below can take each adapter's address by symbol.
+  # Emitting them inside the init hook would need a save/restore of the
+  # builder's insert point; a separate up-front pass is cleaner.
+  nproto_emit_adapters(ctx, rows, fx, decls, adapters)
+  nproto_open_init(ctx)
+  nproto_register_variants(ctx, v2h)
+  nproto_register_impls(ctx, rows, fx, decls)
+  nproto_register_payload_ctors(ctx, tab, variants)
+  nproto_register_reusable_tags(ctx, reuse_tags)
+  nproto_seed_nullary(ctx, tab, variants)
+  llvm_build_ret_void(native_ctx_b(ctx))
+}
+
+#[doc("What `nproto_build_init` emits for these tables, as text: each value it registers and each adapter it defines, read with the accessors the registration reads them with.")]
+pub fn nproto_init_text(
+  decls: [Decl],
+  tab: SymTab,
+  ids: ProtoIds,
+  variants: [VariantEntry],
+  fns: [EFn],
+  reuse_tags: [Int]
+) : String {
+  let fx = fnx_build(fns)
+  concat_all([
+    "impls\n",
+    concat_all(map(collect_pimpl_rows(decls, fx, ids, []), pr => nproto_row_text(pr, fx, decls))),
+    "heads ",
+    nproto_ints_text(collect_variant_to_head(variants, decls)),
+    "\n",
+    "variants\n",
+    concat_all(map(variants, v => nproto_variant_text(tab, v))),
+    "reuse ",
+    nproto_ints_text(reuse_tags),
+    "\n"
+  ])
+}
+
+#[doc("The impls the startup table registers, and the registry that spells them.")]
+pub type NImpls = { fx: FnIndex, rows: [PimplRow] }
+
+#[doc("The impls of the program `decls` and `fns` describe.")]
+pub fn nproto_impls(decls: [Decl], ids: ProtoIds, fns: [EFn]) : NImpls {
+  let fx = fnx_build(fns)
+  NImpls { fx: fx, rows: collect_pimpl_rows(decls, fx, ids, []) }
+}
+
+#[doc("The symbol of every impl of `t`.")]
+pub fn nproto_impl_syms(t: NImpls) : [String] = map(t.rows, pr => pimpl_csym(t.fx, pr))
+
+fn nproto_ints_text(xs: [Int]) : String = string_join(map(xs, x => int_to_string(x)), " ")
+
+fn nproto_row_text(pr: PimplRow, fx: FnIndex, decls: [Decl]) : String = match pr {
+  PR(_, p, t, arity, sig, op, lent) -> concat_all([
+    int_to_string(stdlib_proto_id_int(p)),
+    " ",
+    int_to_string(op),
+    " ",
+    int_to_string(impl_head_tag(t, decls)),
+    " ",
+    pimpl_fnptr_sym(fx, pr),
+    " ",
+    int_to_string(arity),
+    " ",
+    nproto_sig_text(sig),
+    " lent ",
+    nproto_ints_text(lent),
+    "\n"
+  ])
+}
+
+fn nproto_sig_text(sig: Option[UFnSig]) : String = match sig {
+  None -> "boxed"
+  Some(US(pts, rt, mask)) -> concat_all([
+    string_join(map(pts, t => ty_text(t)), ","),
+    "->",
+    ty_text(rt),
+    " raw ",
+    string_join(map(mask, b => if b { "1" } else { "0" }), "")
+  ])
+}
+
+fn nproto_variant_text(tab: SymTab, v: VariantEntry) : String = match v {
+  EV(arity, ks, tag, c) -> concat_all([
+    int_to_string(tag),
+    " ",
+    ctor_cell_name(tab, c),
+    " ",
+    int_to_string(arity),
+    " ",
+    nproto_ints_text(ks),
+    "\n"
+  ])
+}
+
+#[doc("Emit ONLY the boxed adapters whose impl symbol is in `only` — the split-core partition's share of the P3 shims. No init hook, no registration: the split root registers every row and resolves these definitions extern at link.")]
+pub fn nproto_emit_adapters_of(
+  ctx: Handle,
+  decls: [Decl],
+  tab: SymTab,
+  ids: ProtoIds,
+  fns: [EFn],
+  only: [FnId]
+) : Unit / Console {
+  let fx = fnx_build(fns)
+  nproto_emit_adapters(ctx, collect_pimpl_rows(decls, fx, ids, []), fx, decls, NAdaptOnly(only))
+}
+
+# Seed every USER nullary ctor's immortal singleton at startup, so the steady-
+# state `kaix_nullary_fast` array load always hits (Red/Black/RBLeaf) and a
+# direct enum-slot tag store stays sound regardless of construction order.
+#
+# BUILTIN nullary (tag < user base: None, Sig*) are NOT seeded: they are never
+# an i64-inline enum slot, and `kaix_nullary_fast` self-installs them on first
+# use. Seeding them would mint immortal singletons even in a program that never
+# touches them, so a trivial run (the test runner) reports `leaked` = the
+# seed count instead of 0. Leaving them lazy keeps the pre-lane RC accounting.
+fn nproto_seed_nullary(ctx: Handle, tab: SymTab, variants: [VariantEntry]) : Unit / Console =
+  match variants {
+    [] -> ()
+    [EV(ar, _, tag, c), ...rest] -> {
+      if ar == 0 and tag >= user_variant_tag_base() {
+        nproto_seed_one_nullary(ctx, tag, ctor_cell_name(tab, c))
+      } else {
+        ()
+      }
+      nproto_seed_nullary(ctx, tab, rest)
+    }
+  }
+
+# One `kaix_seed_nullary(i32 tag, i8* name)`.
+fn nproto_seed_one_nullary(ctx: Handle, tag: Int, nm: String) : Unit / Console {
+  let i32t = native_ctx_i32t(ctx)
+  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
+  let _r = ncall_sig2(
+    ctx,
+    "kaix_seed_nullary",
+    native_ctx_voidt(ctx),
+    i32t,
+    native_ctx_ptrt(ctx),
+    llvm_const_i32(i32t, tag),
+    gname
+  )
+  ()
+}
+
+# Stamp tag→name AND the full slot mask for every USER ctor with a typed
+# (Int / Real / enum) slot — the SAME `variant_slot_mask` (`ctor_lay`)
+# construction, reuse and the KProj read consult. The drop walker reads this
+# mask off the tag and skips RC on the raw slots (a raw word carries no
+# refcount), so a reused and a fresh cell of the tag drop identically.
+# Mirror of the C `kai_register_payload_ctors`.
+#
+# BUILTINS (tag < user base) are EXCLUDED: the C runtime mints Exited(Int) /
+# Signaled(Int) with its OWN raw i64 slot mask, and the match reads it via that.
+# Re-stamping their tag here would fight the runtime's own layout. The emitter
+# never builds a builtin through the masked path, so leave it untouched.
+fn nproto_register_payload_ctors(
+  ctx: Handle,
+  tab: SymTab,
+  variants: [VariantEntry]
+) : Unit / Console = match variants {
+  [] -> ()
+  [EV(_, ks, tag, c), ...rest] -> {
+    let mask = variant_slot_mask(ks)
+    if tag >= user_variant_tag_base() and mask != 0 {
+      nproto_register_one_payload_ctor(ctx, tag, ctor_cell_name(tab, c), mask)
+    } else {
+      ()
+    }
+    nproto_register_payload_ctors(ctx, tab, rest)
+  }
+}
+
+# One `kaix_register_one_payload_ctor(i32 tag, i8* name, i32 mask)`.
+fn nproto_register_one_payload_ctor(ctx: Handle, tag: Int, nm: String, mask: Int) : Unit / Console {
+  let i32t = native_ctx_i32t(ctx)
+  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
+  let _r = ncall_sig3(
+    ctx,
+    "kaix_register_one_payload_ctor",
+    native_ctx_voidt(ctx),
+    i32t,
+    native_ctx_ptrt(ctx),
+    i32t,
+    llvm_const_i32(i32t, tag),
+    gname,
+    llvm_const_i32(i32t, mask)
+  )
+  ()
+}
+
+# One `kaix_register_one_reusable_tag(i32 tag)` per Perceus reuse target, so
+# construction never interns a cell a reuse arm must rewrite in place.
+fn nproto_register_reusable_tags(ctx: Handle, tags: [Int]) : Unit / Console = match tags {
+  [] -> ()
+  [tag, ...rest] -> {
+    let i32t = native_ctx_i32t(ctx)
+    let _r = ncall_sig1(
+      ctx,
+      "kaix_register_one_reusable_tag",
+      native_ctx_voidt(ctx),
+      i32t,
+      llvm_const_i32(i32t, tag)
+    )
+    nproto_register_reusable_tags(ctx, rest)
+  }
+}
+
+# Emit an adapter for each impl that needs one (skip unknown-head rows and
+# rows outside this TU's adapter share). Done before the init hook
+# opens, so each adapter owns the builder while it is filled.
+fn nproto_emit_adapters(
+  ctx: Handle,
+  rows: [PimplRow],
+  fx: FnIndex,
+  decls: [Decl],
+  adapters: NAdapters
+) : Unit / Console =
+  match rows {
+    [] -> ()
+    [pr, ...rest] -> {
+      match pr {
+        PR(_, _, t, arity, sig, _, lent) ->
+          if impl_head_tag(t, decls) >= 0
+            and pimpl_row_needs_adapter(pr)
+            and nadapt_allows(adapters, pimpl_row_fn(pr)) {
+            nproto_emit_boxed_adapter(ctx, pimpl_csym(fx, pr), sig, arity, lent)
+          } else {
+            ()
+          }
+      }
+      nproto_emit_adapters(ctx, rest, fx, decls, adapters)
+    }
+  }
+
+# Open `void _kai_proto_init_llvm()` and position the ctx builder at its
+# entry. Mirrors `ndef_open_void_fn` (emit_native_def): no reg/block table,
+# the `ncall_*` helpers emit through `native_ctx_b`/`native_ctx_m`.
+fn nproto_open_init(ctx: Handle) : Unit {
+  let m = native_ctx_m(ctx)
+  let void_fn_ty = llvm_fn_type_0(native_ctx_voidt(ctx))
+  let fnval = llvm_add_function(m, "_kai_proto_init_llvm", void_fn_ty)
+  let entry = llvm_append_block(m, fnval, "entry")
+  llvm_position_at_end(native_ctx_b(ctx), entry)
+}
+
+# --- variant-head registration ----------------------------------------
+
+# One `kaix_register_one_variant_head(i32 variant_tag, i32 head_tag)` per
+# (tag, head) pair of the constructor -> sum-head map.
+fn nproto_register_variants(ctx: Handle, v2h: [Int]) : Unit / Console =
+  match v2h {
+    [] -> ()
+    [tag, ...rest1] -> match rest1 {
+      [] -> ()
+      [head, ...rest] -> {
+        let i32t = native_ctx_i32t(ctx)
+        let _r = ncall_sig2(
+          ctx,
+          "kaix_register_one_variant_head",
+          native_ctx_voidt(ctx),
+          i32t,
+          i32t,
+          llvm_const_i32(i32t, tag),
+          llvm_const_i32(i32t, head)
+        )
+        nproto_register_variants(ctx, rest)
+      }
+    }
+  }
+
+# --- impl-table registration ------------------------------------------
+
+# One `kaix_register_one_impl(i32 proto_id, i32 op_id, i32 head_tag, ptr fn)`
+# per pimpl row. Skips rows whose head tag is -1 (genuinely unknown type names
+# the runtime hashmap would never match). An impl that needs an adapter
+# (`pimpl_row_needs_adapter`) registers it; any other registers its bare
+# `c_sym` (= the dispatch ABI).
+fn nproto_register_impls(
+  ctx: Handle,
+  rows: [PimplRow],
+  fx: FnIndex,
+  decls: [Decl]
+) : Unit / Console =
+  match rows {
+    [] -> ()
+    [pr, ...rest] -> match pr {
+      PR(_, p, t, arity, _, op, _) -> {
+        let head_int = impl_head_tag(t, decls)
+        if head_int < 0 {
+          nproto_register_impls(ctx, rest, fx, decls)
+        } else {
+          nproto_register_one(
+            ctx,
+            stdlib_proto_id_int(p),
+            op,
+            head_int,
+            pimpl_fnptr_sym(fx, pr),
+            arity
+          )
+          nproto_register_impls(ctx, rest, fx, decls)
+        }
+      }
+    }
+  }
+
+# Register one impl, through its adapter when it needs one.
+fn nproto_register_one(
+  ctx: Handle,
+  proto_id: Int,
+  op_id: Int,
+  head_int: Int,
+  sym: String,
+  arity: Int
+) : Unit / Console {
+  let p = native_ctx_ptrt(ctx)
+  let i32t = native_ctx_i32t(ctx)
+  let fnv =
+    llvm_get_or_declare_fn(native_ctx_m(ctx), sym, llvm_fn_type_boxed(native_ctx_ptrt(ctx), arity))
+  let _r = ncall_sig4(
+    ctx,
+    "kaix_register_one_impl",
+    native_ctx_voidt(ctx),
+    i32t,
+    i32t,
+    i32t,
+    p,
+    llvm_const_i32(i32t, proto_id),
+    llvm_const_i32(i32t, op_id),
+    llvm_const_i32(i32t, head_int),
+    fnv
+  )
+  ()
+}
+
+# The fn-ptr to register: the adapter emitted in the up-front pass, else
+# the bare `csym` at its boxed dispatch shape.
+fn pimpl_fnptr_sym(fx: FnIndex, pr: PimplRow) : String =
+  if pimpl_row_needs_adapter(pr) {
+    user_boxed_adapter_sym(pimpl_csym(fx, pr))
+  } else {
+    pimpl_csym(fx, pr)
+  }
+
+# Emit `ptr _kaiu_<csym>__boxed(ptr × arity)`, the dispatch ABI the runtime
+# casts to: unbox each scalar-param arg, call `csym` at its LLVM type, re-box
+# a raw return, then drop the args the impl borrows (the table hands every
+# argument owned). Fills its own entry block; no builder state to save.
+fn nproto_emit_boxed_adapter(
+  ctx: Handle,
+  csym: String,
+  sig: Option[UFnSig],
+  arity: Int,
+  lent: [Int]
+) : Unit / Console {
+  let p = native_ctx_ptrt(ctx)
+  let adapter =
+    llvm_add_function(native_ctx_m(ctx), user_boxed_adapter_sym(csym), llvm_fn_type_boxed(p, arity))
+  let entry = llvm_append_block(native_ctx_m(ctx), adapter, "entry")
+  llvm_position_at_end(native_ctx_b(ctx), entry)
+  let abuf = llvm_buf_new()
+  let ptb = llvm_buf_new()
+  let r = match sig {
+    Some(US(pts, rt, mask)) -> {
+      nproto_adapter_args(ctx, adapter, pts, mask, 0, ptb, abuf)
+      nproto_box_ret(ctx, ncall_finish(ctx, csym, nproto_raw_ret_ty(ctx, rt), ptb, abuf), rt)
+    }
+    None -> {
+      nproto_boxed_args(adapter, p, arity, 0, ptb, abuf)
+      ncall_finish(ctx, csym, p, ptb, abuf)
+    }
+  }
+  nproto_drop_lent(ctx, adapter, lent)
+  llvm_build_ret(native_ctx_b(ctx), r)
+  ()
+}
+
+fn nproto_boxed_args(
+  adapter: Handle,
+  p: Handle,
+  arity: Int,
+  i: Int,
+  ptb: Handle,
+  abuf: Handle
+) : Unit =
+  if i >= arity {
+    ()
+  } else {
+    llvm_buf_push(ptb, p)
+    llvm_buf_push(abuf, llvm_get_param(adapter, i))
+    nproto_boxed_args(adapter, p, arity, i + 1, ptb, abuf)
+  }
+
+fn nproto_drop_lent(ctx: Handle, adapter: Handle, lent: [Int]) : Unit / Console = match lent {
+  [] -> ()
+  [i, ...rest] -> {
+    let _r = ncall_sig1(
+      ctx,
+      "kaix_decref",
+      native_ctx_voidt(ctx),
+      native_ctx_ptrt(ctx),
+      llvm_get_param(adapter, i)
+    )
+    nproto_drop_lent(ctx, adapter, rest)
+  }
+}
+
+# Fill the adapter's arg + param-type buffers: LLVM param `i` is boxed; a
+# scalar param-type unbox-borrows it to its raw slot, a non-scalar passes the
+# `ptr` through. Parallel to the raw call-site marshaller, but the source is
+# the adapter's own boxed params, not KIR atoms.
+fn nproto_adapter_args(
+  ctx: Handle,
+  adapter: Handle,
+  pts: [Ty],
+  mask: [Bool],
+  i: Int,
+  ptb: Handle,
+  abuf: Handle
+) : Unit / Console = match pts {
+  [] -> ()
+  [t, ...trest] -> {
+    let boxed = llvm_get_param(adapter, i)
+    let israw = match mask {
+      [m, ..._] -> m
+      [] -> false
+    }
+    llvm_buf_push(ptb, nproto_param_ty(ctx, t, israw))
+    llvm_buf_push(abuf, nproto_unbox_arg(ctx, boxed, t, israw))
+    let mrest = match mask {
+      [_, ...r] -> r
+      [] -> []
+    }
+    nproto_adapter_args(ctx, adapter, trest, mrest, i + 1, ptb, abuf)
+  }
+}
+
+# The raw LLVM param type for a scalar param (else `ptr`).
+fn nproto_param_ty(ctx: Handle, t: Ty, israw: Bool) : Handle =
+  if israw { nproto_scalar_ty(ctx, t) } else { native_ctx_ptrt(ctx) }
+
+# Unbox a boxed adapter param to its raw scalar (else pass the `ptr`).
+fn nproto_unbox_arg(ctx: Handle, boxed: Handle, t: Ty, israw: Bool) : Handle / Console =
+  if israw { nproto_unbox_scalar(ctx, boxed, t) } else { boxed }
+
+# Strip Dim / Refinement wrappers to the underlying scalar Ty. Recursion is
+# isolated HERE (a Ty -> Ty fn — boxed, no raw-signature/TCO-goto hazard) so
+# the scalar-type / unbox / box helpers below can `match` a FLAT ty: those
+# return a raw `Handle` (void*), and a self-tail-call in a raw-return fn
+# generates `_r = (goto-stmt)` C the cc rejects as int->pointer.
+fn nproto_strip_ty(t: Ty) : Ty = match t {
+  TyDimT(inner, _) -> nproto_strip_ty(inner)
+  TyRefineT(inner, _, _) -> nproto_strip_ty(inner)
+  _ -> t
+}
+
+# Unbox a boxed value to the raw scalar of `t` (Int/Real/Bool/Char — the
+# kslot set; Handle never reaches here, gated by `pimpl_row_is_unboxed`'s
+# scalar set agreeing with this). Non-consuming borrow (the field readers).
+fn nproto_unbox_scalar(ctx: Handle, boxed: Handle, t: Ty) : Handle / Console =
+  match nproto_strip_ty(t) {
+    TyInt -> ncall_sig1(ctx, "kaix_int_field", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyReal -> ncall_sig1(ctx, "kaix_real_field", native_ctx_f64t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyBool -> ncall_sig1(ctx, "kaix_bool_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyChar -> ncall_sig1(ctx, "kaix_char_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyByte -> ncall_sig1(ctx, "kaix_byte_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyInt32 ->
+      ncall_sig1(ctx, "kaix_int32_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyUInt32 ->
+      ncall_sig1(ctx, "kaix_uint32_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyUInt64 ->
+      ncall_sig1(ctx, "kaix_uint64_field", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), boxed)
+    TyInt128 ->
+      ncall_sig1(ctx, "kaix_int128_field", native_ctx_i128t(ctx), native_ctx_ptrt(ctx), boxed)
+    _ -> boxed
+  }
+
+# The raw scalar LLVM type for `t` (Int/UInt64→i64, Real→f64,
+# Bool/Char/Byte/Int32/UInt32→i32, Int128→i128, else ptr).
+fn nproto_scalar_ty(ctx: Handle, t: Ty) : Handle = match nproto_strip_ty(t) {
+  TyInt -> native_ctx_i64t(ctx)
+  TyReal -> native_ctx_f64t(ctx)
+  TyBool -> native_ctx_i32t(ctx)
+  TyChar -> native_ctx_i32t(ctx)
+  TyByte -> native_ctx_i32t(ctx)
+  TyInt32 -> native_ctx_i32t(ctx)
+  TyUInt32 -> native_ctx_i32t(ctx)
+  TyUInt64 -> native_ctx_i64t(ctx)
+  TyInt128 -> native_ctx_i128t(ctx)
+  _ -> native_ctx_ptrt(ctx)
+}
+
+# The raw LLVM return type for a (possibly scalar) return ty.
+fn nproto_raw_ret_ty(ctx: Handle, rt: Ty) : Handle =
+  if ty_is_scalar(rt) { nproto_scalar_ty(ctx, rt) } else { native_ctx_ptrt(ctx) }
+
+# Re-box a raw return into the boxed `ptr` the dispatch ABI returns (a
+# non-scalar return passes the `ptr` through).
+fn nproto_box_ret(ctx: Handle, r: Handle, rt: Ty) : Handle / Console = match nproto_strip_ty(rt) {
+  TyInt -> ncall_sig1(ctx, "kaix_int", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), r)
+  TyReal -> ncall_sig1(ctx, "kaix_real", native_ctx_ptrt(ctx), native_ctx_f64t(ctx), r)
+  TyBool -> ncall_sig1(ctx, "kaix_bool", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  TyChar -> ncall_sig1(ctx, "kaix_char", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  TyByte -> ncall_sig1(ctx, "kaix_byte", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  TyInt32 -> ncall_sig1(
+    ctx,
+    "kaix_int32",
+    native_ctx_ptrt(ctx),
+    native_ctx_i64t(ctx),
+    nemit_widen_i32_i64(ctx, r, 1)
+  )
+  TyUInt32 -> ncall_sig1(
+    ctx,
+    "kaix_uint32",
+    native_ctx_ptrt(ctx),
+    native_ctx_i64t(ctx),
+    nemit_widen_i32_i64(ctx, r, 0)
+  )
+  TyUInt64 -> ncall_sig1(ctx, "kaix_uint64", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), r)
+  TyInt128 -> ncall_sig1(ctx, "kaix_int128", native_ctx_ptrt(ctx), native_ctx_i128t(ctx), r)
+  _ -> r
+}

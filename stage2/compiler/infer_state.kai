@@ -1,0 +1,1159 @@
+#[doc("The inference state, its setters and fresh-variable bookkeeping.")]
+
+import compiler.diag
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.written
+import compiler.proto_ids
+import compiler.kind_theory
+import compiler.resolve_names
+import compiler.handler_alias
+import compiler.symtab
+import compiler.unit_walk
+import compiler.type_home
+import compiler.home_dup
+import compiler.effect_alias
+import compiler.type_text
+import compiler.infer_glue
+import compiler.infer_env
+import compiler.infer_row_kinds
+import compiler.infer_unit_tables
+
+# A pure body's `Cont[T, S, e]` shows as the `Cont[T, S]` it is written as.
+pub(pkg) fn cont_shown_args(csym: SymId, tas: [Ty]) : [Ty] = match tas {
+  [a, s, r] -> if core_ty_is(csym, CtCont) {
+    match inf_row_carrier_of(r) {
+      Some(row) -> match row.tail {
+        None -> if labels_empty(row.labels) { [a, s] } else { tas }
+        Some(_) -> tas
+      }
+      None -> tas
+    }
+  } else {
+    tas
+  }
+  _ -> tas
+}
+
+# The pipe `x |> f` APPLIES `f`, so its effect is `f`'s row. When the
+# rhs is a bare function reference (`|> run`), the operand node carries
+# `TyFnT(_, _, row)` and the plain `collect_call_labels` leaf arm sees no
+# call to read — the applied row would be lost from `main`'s inferred row.
+# Read it here. A rhs that is itself a call (`|> f(y)`) carries its return
+# type (not `TyFnT`), so this is inert and the inner ECall arm supplies the
+# row instead.
+pub(pkg) fn collect_pipe_labels(b: Expr, acc: [Label]) : [Label] = match b.ty {
+  Some(t) -> match t {
+    TyFnT(_, _, row) -> append_labels(row.labels, acc)
+    _ -> acc
+  }
+  None -> acc
+}
+
+pub(pkg) fn append_labels(xs: [Label], acc: [Label]) : [Label] = match xs {
+  [] -> acc
+  [h, ...rest] -> if eff_already_in(acc, h) {
+    append_labels(rest, acc)
+  } else {
+    append_labels(rest, [h, ...acc])
+  }
+}
+
+fn eff_already_in(acc: [Label], lab: Label) : Bool = match acc {
+  [] -> false
+  [l, ...rest] -> if label_same(l, lab) { true } else { eff_already_in(rest, lab) }
+}
+
+pub(pkg) fn st_home_view(st: InferState) : TyHomeView = env_home_view(st.env, st_mo(st))
+
+fn st_mo(st: InferState) : Option[String] = st.home
+
+# The module a use in the decl under inference is read from.
+pub(pkg) fn st_reader(st: InferState) : String = match st.home {
+  Some(m) -> m
+  None -> tsh_target(st.env.ty_homes)
+}
+
+# What an unhandled effect is told when its function `f` declares no row:
+# an imported module's `main` gets none of the entry point's.
+pub(pkg) fn unrowed_notes(st: InferState, f: FnId) : [String] =
+  if is_imported_main(tsh_roots(st.env.ty_homes), st_mo(st), f) {
+    [imported_main_note()]
+  } else {
+    []
+  }
+
+pub(pkg) fn append_op_arities(a: [OpEffArity], b: [OpEffArity]) : [OpEffArity] {
+  match a {
+    [] -> b
+    [h, ...rest] -> [h, ...append_op_arities(rest, b)]
+  }
+}
+
+# register each effect op under its effect's id and its own label.
+# When synth_call sees an op call on that effect, it looks the pair up
+# and treats the call as an op invocation.
+#[doc("Typer-internal type `EnvWithArities` shared across the infer modules.")]
+pub(pkg) type EnvWithArities = { env: TyEnv, arities: [OpEffArity] }
+
+#[doc("infer: `BuiltEnv` — driver-facing type.")]
+pub(pkg) type BuiltEnv = {
+  env: TyEnv,
+  core_len: Int,
+  op_eff_arities: [OpEffArity],
+  new_arities: [OpEffArity]
+}
+
+# check the RAW shape of the ty_args (before applying
+# the substitution). A label literally written as `Actor[TyVarT(n)]`
+# was added by an `Actor.self()` call inside the body — the TyVar
+# may have been bound transitively (e.g. through a downstream call's
+# parameter unification), but the label itself was created with a
+# fresh TyVar that the handler's `Msg` is the natural mate for. A
+# label literally written as `Actor[Request]` came from a callee's
+# declared row (e.g. `dual_send`) and is not a candidate for the
+# enclosing handler's instantiation.
+pub(pkg) fn label_args_have_tyvar(args: [Ty], s: Subst) : Bool {
+  match args {
+    [] -> false
+    [h, ...rest] -> match h {
+      TyVarT(_) -> true
+      _ -> label_args_have_tyvar(rest, s)
+    }
+  }
+}
+
+# True iff the label list is empty.
+#[doc("infer: `labels_empty` — typer entry point invoked by the driver.")]
+pub(pkg) fn labels_empty(ls: [Label]) : Bool {
+  match ls {
+    [] -> true
+    _ -> false
+  }
+}
+
+# The one rule deciding whether two rows' leftover labels can be
+# reconciled: a closed side admits none of the other side's leftovers,
+# an open side absorbs them through its tail.
+pub(pkg) fn row_tails_compatible(
+  at: Option[Int],
+  bt: Option[Int],
+  oleft: [Label],
+  oright: [Label]
+) : Bool {
+  let a_admits = match at {
+    Some(_) -> true
+    None -> labels_empty(oright)
+  }
+  let b_admits = match bt {
+    Some(_) -> true
+    None -> labels_empty(oleft)
+  }
+  a_admits and b_admits
+}
+
+pub(pkg) fn rows_label_free(a: Row, b: Row) : Bool =
+  labels_empty(a.labels) and labels_empty(b.labels)
+
+pub(pkg) fn apply_row_tail_only(s: Subst, r: Row) : Row {
+  match r.tail {
+    None -> r
+    Some(v) -> match subst_row_lookup(s, v) {
+      None -> r
+      Some(r2) -> {
+        let r2r = apply_row_tail_only(s, r2)
+        Row {
+          labels: label_union(s, r.labels, r2r.labels),
+          tail: r2r.tail,
+          display_alias: r.display_alias
+        }
+      }
+    }
+  }
+}
+
+# An op's own type parameter is rigid in its clause but unnamed there.
+pub(pkg) fn rigid_binds(rs: [RigidTv]) : [TPBind] = match rs {
+  [] -> []
+  [RigidTv(i, Some(b), _), ...rest] -> [TPB(b, i), ...rigid_binds(rest)]
+  [_, ...rest] -> rigid_binds(rest)
+}
+
+# The declared type-kind parameters among `binds`.
+pub(pkg) fn rigid_tparams(binds: [TPBind], owner: String) : [RigidTv] = match binds {
+  [] -> []
+  [TPB(b, i), ...rest] ->
+    if tb_is_type(b) and (not b.implicit) {
+      [RigidTv(i, Some(b), owner), ...rigid_tparams(rest, owner)]
+    } else {
+      rigid_tparams(rest, owner)
+    }
+}
+
+pub(pkg) fn rigid_name(o: Option[TBinder]) : String = match o {
+  Some(b) -> tb_text(b)
+  None -> ""
+}
+
+pub(pkg) fn subst_with_rigid(s: Subst, rs: [RigidTv]) : Subst =
+  Subst {
+    slots: s.slots,
+    row_slots: s.row_slots,
+    row_fresh: s.row_fresh,
+    unit_slots: s.unit_slots,
+    unit_fresh: s.unit_fresh,
+    kind_theories: s.kind_theories,
+    unit_var_kinds: s.unit_var_kinds,
+    rigid: rs,
+    rigid_rows: s.rigid_rows
+  }
+
+pub(pkg) fn subst_with_rigid_rows(s: Subst, ids: [Int]) : Subst =
+  Subst {
+    slots: s.slots,
+    row_slots: s.row_slots,
+    row_fresh: s.row_fresh,
+    unit_slots: s.unit_slots,
+    unit_fresh: s.unit_fresh,
+    kind_theories: s.kind_theories,
+    unit_var_kinds: s.unit_var_kinds,
+    rigid: s.rigid,
+    rigid_rows: ids
+  }
+
+pub(pkg) fn subst_row_is_rigid(s: Subst, v: Int) : Bool = any(s.rigid_rows, i => i == v)
+
+pub(pkg) fn subst_is_rigid(s: Subst, v: Int) : Bool = match s.rigid {
+  [] -> false
+  rs -> any(
+    rs,
+    r => match r {
+      RigidTv(i, _, _) -> i == v
+    }
+  )
+}
+
+# peel a stack of TyRefineT wrappers down to the base type.
+pub(pkg) fn unwrap_refines(t: Ty) : Ty {
+  match t {
+    TyRefineT(base, _, _) -> unwrap_refines(base)
+    _ -> t
+  }
+}
+
+# The unapplied-constructor witness of a saturated arity-1 type, or None
+# when it is not a single-arg constructor a `Shape` variable may bind to
+# (`Int`, arity-2 `Map`, functions). `List` witnesses as the nullary
+# core `List`; `reapply` maps that head back to `TyListT`.
+#[doc("The nullary constructor witness a `Shape` variable binds to when applied against a saturated arity-1 type.")]
+pub(pkg) fn shape_witness_of(t: Ty) : Option[Ty] = match t {
+  TyListT(_) -> Some(core_ty_con(CtList, []))
+  TyCon(sid, targs) -> match targs {
+    [_one] -> Some(TyCon(sid, []))
+    _ -> None
+  }
+  _ -> None
+}
+
+# The single type argument of a saturated arity-1 type.
+#[doc("The single type argument of a saturated arity-1 type (for shape-app decomposition).")]
+pub(pkg) fn shape_arg_of(t: Ty) : Ty = match t {
+  TyListT(inner) -> inner
+  TyCon(_, [a]) -> a
+  _ -> TyAny
+}
+
+# Reapply a resolved constructor witness to an argument, reversing
+# `shape_witness_of`. INVARIANT: the `List` witness always rebuilds to
+# the dedicated `TyListT` node, never a `TyCon` of the core `List` — those two
+# are distinct in the unifier and must not diverge. A witness that is
+# not a nullary constructor (a stray binding) passes the argument
+# through unchanged.
+#[doc("Reconstruct a concrete applied type from a resolved shape witness and its argument.")]
+pub(pkg) fn shape_reapply(wit: Ty, arg: Ty) : Ty = match wit {
+  TyCon(sid, []) -> if core_ty_is(sid, CtList) { TyListT(arg) } else { TyCon(sid, [arg]) }
+  _ -> wit
+}
+
+pub(pkg) fn fresh_var(env: TyEnv) : TyEnv =
+  TyEnv { ...env, fresh: env.fresh + 1 }
+
+pub(pkg) fn advance_fresh(env: TyEnv, n: Int) : TyEnv =
+  if n <= 0 { env } else { advance_fresh(fresh_var(env), n - 1) }
+
+fn mk_fresh_subst_loop(vars: [Int], start: Int, s: Subst) : Subst / Mutable {
+  match vars {
+    [] -> s
+    [v, ...rest] -> mk_fresh_subst_loop(rest, start + 1, subst_extend(s, v, TyVarT(start)))
+  }
+}
+
+pub(pkg) fn mk_fresh_subst(vars: [Int], start: Int) : Subst / Mutable =
+  mk_fresh_subst_loop(vars, start, subst_empty())
+
+# Turn a TyScheme into a pair `(env-with-advanced-counter, ty)` where
+# every bound var in the scheme has been replaced by a fresh TyVarT
+# drawn from the counter.
+#[doc("Typer-internal type `Instantiated` shared across the infer modules.")]
+pub type Instantiated = { env: TyEnv, ty: Ty }
+
+pub(pkg) fn max_id_loop(vs: [Int], acc: Int) : Int {
+  match vs {
+    [] -> acc
+    [v, ...rest] -> max_id_loop(rest, if v > acc { v } else { acc })
+  }
+}
+
+# Build a temporary substitution that maps each bound row-var id in
+# `rvars` to a fresh row-variable id allocated from `s.row_fresh`.
+# Returns the temp substitution (only used to rewrite the scheme body)
+# and the updated subst with the fresh counter advanced.
+#[doc("Typer-internal type `FreshRowSubst` shared across the infer modules.")]
+pub(pkg) type FreshRowSubst = { temp: Subst, sub: Subst, pairs: [(Int, Int)] }
+
+fn mk_fresh_row_subst_loop(
+  rvars: [Int],
+  temp: Subst,
+  s: Subst,
+  acc: [(Int, Int)]
+) : FreshRowSubst / Mutable {
+  match rvars {
+    [] -> FreshRowSubst { temp: temp, sub: s, pairs: list_reverse(acc) }
+    [v, ...rest] -> {
+      let fr = subst_fresh_row(s)
+      let r = Row { labels: [], tail: Some(fr.id), display_alias: None }
+      let temp1 = subst_row_extend(temp, v, r)
+      mk_fresh_row_subst_loop(rest, temp1, fr.subst, [(v, fr.id), ...acc])
+    }
+  }
+}
+
+pub(pkg) fn mk_fresh_row_subst(rvars: [Int], s: Subst) : FreshRowSubst / Mutable {
+  # Fresh ids must be drawn from a counter strictly greater than any
+  # bound id in `rvars`; otherwise the temp substitution might map a
+  # bound id `v` to a Row whose tail is `v` (when v == row_fresh) and
+  # apply_row would loop forever.
+  let need = if rvars == [] { 0 } else { max_id_loop(rvars, 0) + 1 }
+  let s_seed = if s.row_fresh >= need {
+    s
+  } else {
+    Subst {
+      slots: s.slots,
+      row_slots: s.row_slots,
+      row_fresh: need,
+      unit_slots: s.unit_slots,
+      unit_fresh: s.unit_fresh,
+      kind_theories: s.kind_theories,
+      unit_var_kinds: s.unit_var_kinds,
+      rigid: s.rigid,
+      rigid_rows: s.rigid_rows
+    }
+  }
+  mk_fresh_row_subst_loop(rvars, subst_empty(), s_seed, [])
+}
+
+# parallel to mk_fresh_row_subst — but for unit-vars. Allocates a
+# fresh UVar per bound unit-var id and binds it via subst_unit_extend.
+# also returns the fresh uvar ids in `fresh_ids` so the
+# caller (st_instantiate_report) can record them in the call-site for
+# per-unit specialisation later.
+#[doc("Typer-internal type `FreshUnitSubst` shared across the infer modules.")]
+pub(pkg) type FreshUnitSubst = { temp: Subst, sub: Subst, fresh_ids: [Int] }
+
+fn mk_fresh_unit_subst_loop(
+  uvars: [Int],
+  temp: Subst,
+  s: Subst,
+  fids_acc: [Int]
+) : FreshUnitSubst / Mutable {
+  match uvars {
+    [] -> FreshUnitSubst { temp: temp, sub: s, fresh_ids: list_reverse(fids_acc) }
+    [v, ...rest] -> {
+      let fr = subst_fresh_unit(s)
+      let temp1 = subst_unit_extend(temp, v, UVar(fr.id))
+      mk_fresh_unit_subst_loop(rest, temp1, fr.subst, [fr.id, ...fids_acc])
+    }
+  }
+}
+
+pub(pkg) fn mk_fresh_unit_subst(uvars: [Int], s: Subst) : FreshUnitSubst / Mutable {
+  let need = if uvars == [] { 0 } else { max_id_loop(uvars, 0) + 1 }
+  let s_seed = if s.unit_fresh >= need {
+    s
+  } else {
+    Subst {
+      slots: s.slots,
+      row_slots: s.row_slots,
+      row_fresh: s.row_fresh,
+      unit_slots: s.unit_slots,
+      unit_fresh: need,
+      kind_theories: s.kind_theories,
+      unit_var_kinds: s.unit_var_kinds,
+      rigid: s.rigid,
+      rigid_rows: s.rigid_rows
+    }
+  }
+  mk_fresh_unit_subst_loop(uvars, subst_empty(), s_seed, [])
+}
+
+# bump the row-var fresh counter past `n` reserved ids so a
+# subsequent `subst_fresh_row` returns ids that don't alias them.
+# Used by `infer_decl` to keep its row-poly bound ids out of the
+# inferencer's fresh-row pool.
+pub(pkg) fn advance_row_fresh(st: InferState, n: Int) : InferState {
+  if n <= 0 {
+    st
+  } else {
+    let s1 = Subst {
+      slots: st.sub.slots,
+      row_slots: st.sub.row_slots,
+      row_fresh: st.sub.row_fresh + n,
+      unit_slots: st.sub.unit_slots,
+      unit_fresh: st.sub.unit_fresh,
+      kind_theories: st.sub.kind_theories,
+      unit_var_kinds: st.sub.unit_var_kinds,
+      rigid: st.sub.rigid,
+      rigid_rows: st.sub.rigid_rows
+    }
+    st_set_sub(st, s1)
+  }
+}
+
+# parallel to advance_row_fresh, for unit-vars. Used by
+# infer_decl when reserving bound unit-var ids ahead of synth.
+pub(pkg) fn advance_unit_fresh(st: InferState, n: Int) : InferState {
+  if n <= 0 {
+    st
+  } else {
+    let s1 = Subst {
+      slots: st.sub.slots,
+      row_slots: st.sub.row_slots,
+      row_fresh: st.sub.row_fresh,
+      unit_slots: st.sub.unit_slots,
+      unit_fresh: st.sub.unit_fresh + n,
+      kind_theories: st.sub.kind_theories,
+      unit_var_kinds: st.sub.unit_var_kinds,
+      rigid: st.sub.rigid,
+      rigid_rows: st.sub.rigid_rows
+    }
+    st_set_sub(st, s1)
+  }
+}
+
+# ---- record registry (typer-side helpers) ----
+#
+# `RecInfo`, `rec_find` and `collect_records` live in compiler.ast,
+# since the positional-record desugar also consumes them. These
+# remaining helpers are typer-only.
+# The record a use names: the one `decl` declares.
+pub(pkg) fn rec_pick(rs: [RecInfo], decl: SymId) : Option[RecInfo] = rec_find(rs, decl)
+
+# The records the typer reads fields from: the declared ones, and each
+# `extern "C" type`, whose literal, patterns and reads are a record's.
+pub(pkg) fn typer_records(ds: [Decl], tab: SymTab) : [RecInfo] =
+  list_append(collect_records(ds), extern_records(ds, tab))
+
+#[derive(BinSerialize)]
+pub type SumInfo = SI(SymId, [TBinder], [Variant], Option[String])
+
+# declaration, tparams, variants, module_origin (None = root file)
+
+fn sum_find_loop(ss: [SumInfo], target: Int) : Option[SumInfo] {
+  match ss {
+    [] -> None
+    [s, ...rest] -> match s {
+      SI(ds, _, _, _) -> if sym_raw(ds) == target { Some(s) } else { sum_find_loop(rest, target) }
+    }
+  }
+}
+
+pub(pkg) fn sum_find(ss: [SumInfo], s: SymId) : Option[SumInfo] =
+  if sym_raw(s) < 0 { None } else { sum_find_loop(ss, sym_raw(s)) }
+
+fn collect_sums_loop(ds: [Decl], acc: [SumInfo]) : [SumInfo] {
+  match ds {
+    [] -> list_reverse(acc)
+    [d, ...rest] -> match decl_transparent_inner(d) {
+      Some(inner) -> collect_sums_loop([inner, ...rest], acc)
+      None -> match d {
+        DType(_, dsym, tps, body, _, _, _, _, mo, _) -> match body {
+          TBSum(vs) -> collect_sums_loop(rest, [SI(dsym, tps, vs, mo), ...acc])
+          _ -> collect_sums_loop(rest, acc)
+        }
+        _ -> collect_sums_loop(rest, acc)
+      }
+    }
+  }
+}
+
+pub(pkg) fn collect_sums(ds: [Decl]) : [SumInfo] = collect_sums_loop(ds, [])
+
+# A single call-site that instantiated a polymorphic scheme. `fresh`
+# lists the TyVarT ids minted for that instantiation; running each
+# through the final sub recovers the concrete type arguments. The
+# parallel `unit_fresh` list carries the UVar ids minted for the
+# scheme's unit-kind tparams: without these the impl
+# `Show for Real<u>` cannot be specialised per concrete unit, since
+# the scheme has zero type-vars and the parametric body's
+# `unit_name(x)` reads the impl-level uvar baked into `Expr.ty`.
+# `mo` is the module_origin of the enclosing DFn (None = root file,
+# Some(mod) = imported or auto-loaded module). Hanga Roa: with core
+# auto-loaded into every program, downstream consumers of CallSite
+# (notably `--dump-mono` and the test runner) need to distinguish
+# call-sites authored in the user's root file from those that come
+# through core or other modules.
+#[doc("Typer-internal type `CallSite` shared across the infer modules.")]
+pub(pkg) type CallSite
+  = CS(SymId, Int, Int, [Int], [Int], [(Int, Int)], Option[String])  # declaration, line, col, fresh ty ids, fresh unit ids, (scheme row var, fresh row var), module_origin
+
+# A typed hole site: the kind discriminator (splits `?` /
+# `?name` from `todo!(msg)`), source position, the fresh TyVarT id
+# that stands in for it during inference, the env entries visible at
+# that point (snapshot of the locals stack), and the labels discharged
+# by the handlers enclosing it. After inference the fresh id runs
+# through the final sub to recover the expected type.
+#[doc("Typer-internal type `HoleSite` shared across the infer modules.")]
+pub(pkg) type HoleSite = HS(HoleKind, Int, Int, Int, [TyEntry], Int, [Label])
+
+# hole kinds.
+# - `HKHole(None)`     — anonymous `?`.
+# - `HKHole(Some(n))`  — named `?n`. Same `n` shares one TyVarT.
+# - `HKTodo(msg)`      — `todo!(msg)`. Each occurrence is independent
+#   (no name-based sharing), and reporting flags it under
+#   `"kind": "todo"` in `--holes-json`.
+# - `HKPattern(n, rem)` — `?` / `?n` in pattern position. `rem` is the
+#   value the earlier arms of the enclosing match leave uncovered
+#   (`Some([])`: none); `None` outside a match or when undecidable.
+#[doc("infer: `HoleKind` — driver-facing type.")]
+#[derive(BinSerialize)]
+pub(pkg) type HoleKind
+  = HKHole(Option[String])
+  | HKTodo(String)
+  | HKPattern(Option[String], Option[[String]])
+
+#[doc("A pipe stage lambda's parameter, with the pipe it stages and the container and element types the pipe splits.")]
+pub(pkg) type StageParam = { id: LocalId, pop: PipeOp, container: Ty, elem: Ty }
+
+#[doc("Typer-internal type `InferState` shared across the infer modules.")]
+pub type InferState = {
+  walk: Walker,
+  file: String,
+  env: TyEnv,
+  core_len: Int,
+  sub: Subst,
+  recs: [RecInfo],
+  errs: Int,
+  insts: [CallSite],
+  holes: [HoleSite],
+  # row accumulator carries full Labels (eff
+  # name + ty_args). Op calls add the parametric label
+  # built from the op's instantiation (`inst.fresh`);
+  # `synth_handle` filters by name + ty_args unification
+  # so distinct instantiations of the same effect stay
+  # separate when their ty_args do not unify.
+  row: [Label],
+  eff_uses: [EffUse],  # per-label first-use site for diagnostics
+  inherited_uses: [(Int, Int, String)],  # op uses inside inherited clauses, with their note
+  aliases: [AliasBinding],  # `Eff as log` bindings active in scope
+  # when type-checking a stateful handler's
+  # clause body, a ResumeBind tracks the effect's
+  # answer type and the handler-state type so
+  # `resume(v)` and `resume(v, ns)` calls validate
+  # against the right shape. None outside clauses or
+  # in stateless clauses (in which case the standard
+  # env binding is the source of truth).
+  clause_resume: Option[ResumeBind],
+  # per-op generic schemes quantify over both
+  # effect-level and op-level tparams; the row label
+  # only carries the effect-level ones. This table
+  # records, per effect operation, the effect's
+  # arity so synth_op_call_with_scheme can split
+  # `inst.fresh` correctly. Builds during build_ty_env.
+  op_eff_arities: [OpEffArity],
+  # declared return type of the immediately-
+  # enclosing function. Set by `infer_decl` before it
+  # walks the body; cleared (None) inside lambda
+  # bodies — `e!` propagates from the enclosing
+  # function, not from a closure, so `!` inside a
+  # lambda is rejected with a clear diagnostic.
+  ret_ty: Option[Ty],
+  # type aliases (`type Console =
+  # Stdout + Stderr + Stdin`, `type Io = Console +
+  # Env + File`, ...) carried into the typer so
+  # `try_op_call` can resolve `Aliasname.opname` by
+  # finding which component effect provides the op.
+  # Populated from `alias_res.aliases` at the start
+  # of `infer_program` (or empty).
+  type_aliases: [AliasResult],
+  # per-effect op→eff catalog
+  # consulted alongside `type_aliases` so
+  # `try_op_call` can answer "which component of
+  # this alias declares this op?" in O(n*m).
+  op_to_eff: [OpToEff],
+  # snapshot of the protocol impl table
+  # at lower-protocols time. `synth_binop` consults
+  # it to decide whether a (prim, nonprim) /
+  # (nonprim, prim) / (nonprim, nonprim cross) pair
+  # has a matching `impl P[A] for T` registered.
+  # Empty when no protocols are loaded.
+  protos: ProtoView,
+  # `==` / `!=` / `<` / `>` / `<=` / `>=` as sugar for
+  # Eq.eq / Ord.cmp: `synth_binop` consults the sum-type
+  # registry to decide whether a compound type is
+  # structurally comparable (descend field types, no
+  # custom impl anywhere) or must dispatch to a user
+  # `impl Eq`/`impl Ord`. Records live in `recs`; sum
+  # variants live here. Populated in `infer_program`.
+  sums: [SumInfo],
+  # structured diagnostic collection. T1,
+  # T2, T4, T5 emit-sites push a `Diagnostic` here in
+  # parallel with their existing stderr `diag_*` calls.
+  # Stored in reverse order (most recent first); the
+  # entry point flips it back to source order when
+  # exposing via `TypedProgram.diags`.
+  diags: [Diagnostic],
+  # field accesses on a not-yet-resolved
+  # receiver, drained by `infer_decl` after the body's
+  # tyvars settle (post `check_body_row`). See
+  # `DeferredField`.
+  deferred_fields: [DeferredField],
+  # bare calls whose candidate modules only the
+  # argument's type can tell apart, drained alongside
+  # `deferred_fields`. See `DeferredHom`.
+  deferred_homs: [DeferredHom],
+  # The stage lambdas being walked, innermost first, so a
+  # call-argument mismatch on a stage's parameter can say the
+  # stage was written for the whole container.
+  stage_params: [StageParam],
+  # for every parametric effect op call, the
+  # effect name plus the LIVE tyvar ids of its row
+  # ty_args (`eff_fresh`), captured at the op-call. NOT
+  # the resolved `Ty`s — a frozen `Ty` snapshot taken at
+  # op-call time predates the `match` binder that unifies
+  # the receiver with the op's return payload, so it
+  # would carry a dead representative. Keeping the ids
+  # lets the deferred-field drain resolve them under the
+  # FINAL substitution: a receiver still free after the
+  # body settled is pinned by finding the op whose
+  # payload id shares the receiver's final representative
+  # (the body genuinely connected them) and unifying that
+  # op's label against the enclosing DECLARED row — the
+  # authoritative source of `User`. Read-only after the
+  # body walk; never feeds row-subset checking, so it
+  # cannot perturb the row_mismatch row-mismatch diagnostic.
+  op_payload_labels: [OpPayloadVars],
+  # per effect-op call, the resolution the typer made:
+  # the op name, the effects that declare that op (the
+  # ambiguity set), which effect won, and the call's
+  # alias tag. Recorded at the resolution site
+  # (`try_op_call`) where all three coexist; after that
+  # they fuse into one label or vanish (an interp-buried
+  # `@cap` read leaves no structural op-call). Read-only
+  # — it never changes a resolution decision, only
+  # observes it — so the evidence-obligation
+  # analysis sees the op-name collision where it is
+  # actually decided.
+  op_res: [OpResolution],
+  # The continuation of the op clause under inference,
+  # its last param: legal only in call position, and
+  # not callable from a lambda inside the clause.
+  in_clause: ClauseCont,
+  # The lambda about to be walked is the body of a handle that inherits a default.
+  default_thunk_next: Bool,
+  # The lambda being walked is that body.
+  in_default_thunk: Bool,
+  # The default wrappers this body calls, for the notes of a row error.
+  dflt_calls: [(Bool, [SymId])],
+  # Ops a direct call of which does not enter the row: the body installs their default.
+  skip_ops: [(SymId, [String])],
+  # The type parameters of a fn whose parameters inference may bind: body annotations name them.
+  flex_binds: [TPBind],
+  # The labels of the covered ops left out of the row.
+  skipped_eff: [Label],
+  # the decl a refinement violation names.
+  refine_ctx: String,
+  # module the decl under inference belongs to; `None` for
+  # the root file. A constructor this home declares is
+  # never ambiguous at a use site inside it.
+  home: Option[String],
+  # Row variables the body performs by applying a
+  # function whose row ends in one, with the call site.
+  row_tails: [TailUse],
+  # The row variables of the signature being checked.
+  sig_rows: [RVBind],
+  # True when the signature's row variables are inferred: a handler may close them.
+  sig_open: Bool,
+  # The type binders of the signature being checked, which name its row variables.
+  sig_tps: [TBinder],
+  # The labels the fn being checked declares; [] inside a lambda.
+  decl_row: [Label],
+  # Locals numbered below this are bound outside the lambda being walked; 0 outside any.
+  lam_floor: Int,
+  lam_row_floor: Int
+}
+
+#[doc("Typer-internal type `TailUse` shared across the infer modules.")]
+pub type TailUse = TU(Int, Int, Int)
+
+#[doc("infer: `OpEffArity` — driver-facing type.")]
+#[derive(BinSerialize)]
+pub(pkg) type OpEffArity
+  = OEA(SymId, Written, Int)  # effect, op label, the effect's tparam arity
+
+# a deferred field-access constraint. When `synth_field`
+# meets a receiver whose type is still an unbound tyvar (e.g. the
+# payload of a generic effect op, `Some(b) -> b.id` where `b : ?a`
+# and `?a` is only pinned to `Box` later by `check_body_row` against
+# the declared row), it cannot read the field yet. Instead of
+# an eager guess, it records a `DFd(recv_id, field,
+# result_id, line, col)` and stamps `b.id` with a fresh result tyvar.
+# `infer_decl` drains the worklist AFTER `check_body_row` — by then
+# `?a` is resolved — looking the field up on the now-concrete receiver
+# type and unifying the result. A receiver still unbound at drain time
+# is an "annotation needed" error (OCaml warning-18 shape). This keeps
+# the field read out of the effect-row inference entirely;
+# the bug was a timing problem, not an effect-propagation one.
+#[doc("infer: `DeferredField` — a field access on a not-yet-resolved receiver.")]
+pub(pkg) type DeferredField
+  = DFd(Int, String, Int, Int, Int, Bool)  # recv tyvar id, field name, result tyvar id, line, col, named by a pattern
+  | DLamTail(Int, [Ty], [TailUse], Int, Int)  # lambda row tail, parameter types, body tails, line, col
+
+# a parametric effect op call's row identity: the effect,
+# its cell if any, and the LIVE tyvar ids of its
+# row ty_args, in declaration order. Stashed at the op-call before
+# `st_add_label` dedup can drop the label; resolved under the final sub
+# at drain time so the receiver-to-payload link the `match` binder made
+# is visible.
+#[doc("infer: `OpPayloadVars` — a parametric op call's effect, cell and live row-arg tyvar ids.")]
+pub(pkg) type OpPayloadVars
+  = OPV(SymId, LocalId, [Int])  # effect, cell (`local_none()` for none), row ty_arg tyvar ids
+
+# a single effect-op call's resolution, captured at `try_op_call`.
+# The first slot is the enclosing function (stamped by `infer_decl` once
+# the body is walked — `fnid_none()` at the raw capture); `op` is the op
+# label; `cands` are every effect declaring that op (the ambiguity set);
+# `chosen` is the effect the typer bound; `alias` is the alias binder when
+# the call resolved through a named instance, `None` for a bare/by-name
+# call; `tagged` is whether the dispatch keeps that tag at runtime —
+# false when the call crossed a clause/lambda boundary, where the tag is
+# suppressed and the call falls back to the by-name walk (the
+# value-corruption shape: an aliased `@cap` read that loses its instance
+# identity inside an unrelated handler clause). The evidence
+# analysis reads this to classify each call's supplier and to surface the
+# op-name collision where it is decided — before the op call fuses into a
+# label or vanishes in an interpolation span. The function attributes the
+# resolution without relying on source lines, which an
+# interpolation re-parse rewrites.
+#[doc("infer: `OpResolution` — one op call's resolution: enclosing fn, op label, candidate effects, chosen effect, alias binder, runtime-tagged, site.")]
+#[derive(BinSerialize)]
+pub(pkg) type OpResolution
+  = OPR(FnId, Written, [SymId], SymId, Option[LocalId], Bool, Int, Int, String)
+
+# answer type, handler-state type and handle result type for the
+# currently-walked clause body of a stateful handler.
+#[doc("Typer-internal type `ResumeBind` shared across the infer modules.")]
+pub type ResumeBind = RB(Ty, Ty, Ty)
+
+# first-use record per effect label in the current body.
+# `check_body_row` reads this when it needs to point a diagnostic
+# at the op call that caused the row to widen, instead of pinning
+# the whole error to the function's declaration site.
+#[doc("Typer-internal type `EffUse` shared across the infer modules.")]
+pub(pkg) type EffUse = EU(Label, Int, Int)
+
+# Stack entry for `Eff as log`. The stack is pushed on entering
+# the body of a `handle ... with Eff as log { ... }` and popped
+# on exit. try_op_call consults it when the receiver of `log.print`
+# is the alias binder, and types the call as `Io.print`.
+#
+# The Bool field records whether the binding is "taggable" — when
+# true, an op call through this alias goes through the alias's own
+# handler instance. When false (after we descended into a lambda
+# body), the alias still resolves but the call is ambient: the handle
+# prologue's alias local is not in scope across the lambda boundary.
+#[doc("infer: an effect-alias binding (alias binder, taggable, effect).")]
+pub type AliasBinding = AB(LocalId, Bool, SymId)
+
+# `StTy` is the narrow result returned by pure type operations that
+# don't consume or produce an expression (fresh var, instantiate a
+# scheme, compute a param type). `Inferred` adds the re-built Expr
+# tree with every sub-node carrying its inferred `Ty`, which M4+
+# passes consume without re-running inference.
+#[doc("Typer-internal type `StTy` shared across the infer modules.")]
+pub(pkg) type StTy = { st: InferState, ty: Ty }
+
+#[doc("Typer-internal type `Inferred` shared across the infer modules.")]
+pub(pkg) type Inferred = { st: InferState, ty: Ty, expr: Expr }
+
+#[doc("Typer-internal type `InferredList` shared across the infer modules.")]
+pub(pkg) type InferredList = { st: InferState, tys: [Ty], exprs: [Expr] }
+
+#[doc("Typer-internal type `InferredStmts` shared across the infer modules.")]
+pub(pkg) type InferredStmts = { st: InferState, stmts: [Stmt] }
+
+#[doc("The typed arms of a match, and whether any arm's pattern reported an error.")]
+pub(pkg) type InferredArms = { st: InferState, arms: [Arm], pat_failed: Bool, joined: Option[Ty] }
+
+#[doc("Typer-internal type `InferredElems` shared across the infer modules.")]
+pub(pkg) type InferredElems = { st: InferState, elems: [ListElem] }
+
+#[doc("Typer-internal type `InferredFInits` shared across the infer modules.")]
+pub(pkg) type InferredFInits = { st: InferState, fis: [FieldInit] }
+
+# variant carrying type aliases + op-to-eff catalog
+# so `try_op_call` can resolve `Aliasname.opname` against alias
+# components. Older callers (no alias context) use the empty form.
+#[doc("The recursion entry points of the expression walker, so the modules that sit below it in the import graph can recurse into it. `infer_synth` installs them.")]
+pub(pkg) type Walker = {
+  synth: (InferState, Expr) -> Inferred / Stdout + Stderr + Stdin + File + Mutable,
+  synth_stmts: (InferState, [Stmt]) -> InferredStmts / Stdout + Stderr + Stdin + File + Mutable,
+  check_against: (
+    InferState,
+    Expr,
+    Ty,
+    String,
+    Int,
+    Int
+  ) -> Inferred / Stdout + Stderr + Stdin + File + Mutable,
+  check_body: (
+    InferState,
+    Expr,
+    Ty,
+    String,
+    Int,
+    Int
+  ) -> Inferred / Stdout + Stderr + Stdin + File + Mutable,
+  check_elems: (
+    InferState,
+    [ListElem],
+    Ty,
+    Int,
+    Int
+  ) -> Inferred / Stdout + Stderr + Stdin + File + Mutable
+}
+
+#[doc("Walk an expression and return its type and typed form.")]
+pub(pkg) fn w_synth(st: InferState, e: Expr) : Inferred / Console + File + Mutable =
+  st.walk.synth(st, e)
+
+#[doc("Walk a statement list.")]
+pub(pkg) fn w_synth_stmts(
+  st: InferState,
+  stmts: [Stmt]
+) : InferredStmts / Console + File + Mutable = st.walk.synth_stmts(st, stmts)
+
+#[doc("Check an expression against an expected type.")]
+pub(pkg) fn w_check_against(
+  st: InferState,
+  e: Expr,
+  expected: Ty,
+  what: String,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
+  st.walk.check_against(st, e, expected, what, line, col)
+
+#[doc("Check a function body against its declared return type.")]
+pub(pkg) fn w_check_body(
+  st: InferState,
+  body: Expr,
+  expected: Ty,
+  what: String,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
+  st.walk.check_body(st, body, expected, what, line, col)
+
+#[doc("Check list elements against an element type.")]
+pub(pkg) fn w_check_elems(
+  st: InferState,
+  els: [ListElem],
+  elem_ty: Ty,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
+  st.walk.check_elems(st, els, elem_ty, line, col)
+
+fn walker_unset() : Walker = Walker {
+  synth: (st: InferState, e: Expr) => panic("the walker is not installed"),
+  synth_stmts: (st: InferState, stmts: [Stmt]) => panic("the walker is not installed"),
+  check_against: (st: InferState, e: Expr, expected: Ty, what: String, line: Int, col: Int) => panic(
+    "the walker is not installed"
+  ),
+  check_body: (st: InferState, body: Expr, expected: Ty, what: String, line: Int, col: Int) => panic(
+    "the walker is not installed"
+  ),
+  check_elems: (st: InferState, els: [ListElem], elem_ty: Ty, line: Int, col: Int) => panic(
+    "the walker is not installed"
+  )
+}
+
+#[doc("The state with the walker the inference modules recurse through.")]
+pub(pkg) fn st_set_walker(st: InferState, w: Walker) : InferState = InferState { ...st, walk: w }
+
+pub(pkg) fn infer_state_new_full_aliases(
+  file: String,
+  env: TyEnv,
+  core_len: Int,
+  recs: [RecInfo],
+  op_eff_arities: [OpEffArity],
+  type_aliases: [AliasResult],
+  op_to_eff: [OpToEff],
+  kind_theories: [KindTheory]
+) : InferState =
+  InferState {
+    walk: walker_unset(),
+    file: file,
+    env: env,
+    core_len: core_len,
+    sub: subst_seed_kind_theories(subst_empty(), kind_theories),
+    recs: recs,
+    errs: 0,
+    insts: [],
+    holes: [],
+    row: [],
+    eff_uses: [],
+    inherited_uses: [],
+    aliases: [],
+    clause_resume: None,
+    op_eff_arities: op_eff_arities,
+    ret_ty: None,
+    type_aliases: type_aliases,
+    op_to_eff: op_to_eff,
+    protos: pv_empty(),
+    sums: [],
+    diags: [],
+    deferred_fields: [],
+    deferred_homs: [],
+    stage_params: [],
+    op_payload_labels: [],
+    op_res: [],
+    in_clause: CcNone,
+    default_thunk_next: false,
+    in_default_thunk: false,
+    dflt_calls: [],
+    skip_ops: [],
+    flex_binds: [],
+    skipped_eff: [],
+    refine_ctx: "",
+    home: None,
+    row_tails: [],
+    sig_rows: [],
+    sig_open: false,
+    sig_tps: [],
+    decl_row: [],
+    lam_floor: 0,
+    lam_row_floor: -1
+  }
+
+pub(pkg) fn st_set_protos(st: InferState, pis: ProtoView) : InferState =
+  InferState { ...st, protos: pis }
+
+pub(pkg) fn st_set_sums(st: InferState, ss: [SumInfo]) : InferState =
+  InferState { ...st, sums: ss }
+
+pub(pkg) fn st_set_env(st: InferState, new_env: TyEnv) : InferState =
+  InferState { ...st, env: new_env }
+
+pub(pkg) fn st_set_sub(st: InferState, new_sub: Subst) : InferState =
+  InferState { ...st, sub: new_sub }
+
+pub(pkg) fn st_bump_err(st: InferState) : InferState =
+  InferState { ...st, errs: st.errs + 1 }
+
+# Diagnostics are only collected here; the phase renders them once at its end.
+pub(pkg) fn st_push_diag(st: InferState, d: Diagnostic) : InferState =
+  InferState { ...st, diags: [d, ...st.diags] }
+
+pub(pkg) fn st_note(st: InferState, msg: String) : InferState = st_relate(st, msg, ri_note)
+
+pub(pkg) fn st_help(st: InferState, msg: String) : InferState = st_relate(st, msg, ri_help)
+
+pub(pkg) fn st_relate_all(st: InferState, rs: [RelatedInfo]) : InferState = match st.diags {
+  [D(sev, file, line, col, m, related, rule), ...rest] ->
+    InferState {
+      ...st,
+      diags: [D(sev, file, line, col, m, list_append(related, rs), rule), ...rest]
+    }
+  [] -> st
+}
+
+fn st_relate(
+  st: InferState,
+  msg: String,
+  mk: (String, Int, Int, String) -> RelatedInfo
+) : InferState = match st.diags {
+  [D(sev, file, line, col, m, related, rule), ...rest] ->
+    InferState {
+      ...st,
+      diags: [
+        D(sev, file, line, col, m, list_append(related, [mk(file, line, col, msg)]), rule),
+        ...rest
+      ]
+    }
+  [] -> st
+}
+
+# Replace the most recent diagnostic with a richer one for the same error.
+pub(pkg) fn st_refine_diag(st: InferState, d: Diagnostic) : InferState = match st.diags {
+  [_, ...rest] -> InferState { ...st, diags: [d, ...rest] }
+  [] -> st_push_diag(st, d)
+}
+
+# Record one op-call resolution. Read-only side data for
+# evidence analysis: the effect the typer chose, every effect that
+# declares this op (the by-name ambiguity set), and the alias tag.
+# Never read by inference itself, so it cannot perturb a decision.
+fn st_record_op_res(
+  st: InferState,
+  op: Written,
+  chosen: SymId,
+  alias_opt: Option[LocalId],
+  tagged: Bool,
+  line: Int,
+  col: Int
+) : InferState {
+  let cands = effs_declaring_op(st.op_to_eff, op)
+  # The function is filled in by `infer_decl` once it is known.
+  let opr = OPR(fnid_none(), op, cands, chosen, alias_opt, tagged, line, col, st.file)
+  InferState { ...st, op_res: [opr, ...st.op_res] }
+}
+
+# every effect declaring `op`, deduped — the ambiguity set.
+fn effs_declaring_op(oe: [OpToEff], op: Written) : [SymId] {
+  let declaring = flat_map(
+    oe,
+    p => match p {
+      OEFP(o, eff) -> if written_text(o) == written_text(op) { [eff] } else { [] }
+    }
+  )
+  foldl(
+    list_reverse(declaring),
+    [],
+    (acc, eff) => if any(acc, m => sym_same(m, eff)) { acc } else { [eff, ...acc] }
+  )
+}
+
+# stamp the op-call resolution onto a just-inferred op call. `r` is the
+# result of a `synth_op_call_*`; the record rides its `st` so it is not
+# lost.
+pub(pkg) fn record_op_res(
+  r: Inferred,
+  eff: SymId,
+  op: Written,
+  alias_opt: Option[LocalId],
+  tagged: Bool,
+  line: Int,
+  col: Int
+) : Inferred =
+  Inferred {
+    st: st_record_op_res(r.st, op, eff, alias_opt, tagged, line, col),
+    ty: r.ty,
+    expr: r.expr
+  }
+
+# A label reached through a `with .. as` alias belongs to that alias's cell.
+pub(pkg) fn label_is_aliased_cell(l: Label) : Bool = local_raw(label_cell(l)) != 0
+
+pub(pkg) fn st_add_row_tail(st: InferState, tail: Option[Int], line: Int, col: Int) : InferState =
+  match tail {
+    Some(t) -> if tail_uses_have(st.row_tails, t) {
+      st
+    } else {
+      InferState { ...st, row_tails: [TU(t, line, col), ...st.row_tails] }
+    }
+    None -> st
+  }
+
+pub(pkg) fn tail_uses_have(us: [TailUse], t: Int) : Bool = match us {
+  [] -> false
+  [TU(u, _, _), ...rest] -> u == t or tail_uses_have(rest, t)
+}
+
+# full transitive propagation of every callee effect
+# label to the caller's row. No `Ffi`-only filter — honest
+# signatures, no hardcoded filters.
+pub(pkg) fn capability_labels_only(labels: [Label]) : [Label] = labels
+
+# Two labels are one effect instance: one declaration, and one cell when
+# a `with .. as` alias tells two instances of it apart. Two labels no
+# declaration answered are the same error placeholder.
+pub(pkg) fn label_same(a: Label, b: Label) : Bool =
+  sym_same(a.sym, b.sym) and label_cells_same(a, b)
+
+pub(pkg) fn label_same_id(a: Label, b: Label) : Bool =
+  sym_raw(a.sym) >= 0 and label_same(a, b)
+
+# Rows are sets: a label the tail's binding repeats is kept once.
+#[doc("The labels of `own` followed by those of `extra` that `own` does not already hold.")]
+pub(pkg) fn label_union(s: Subst, own: [Label], extra: [Label]) : [Label] = match (own, extra) {
+  ([], _) -> extra
+  (_, []) -> own
+  _ -> label_concat(
+    own,
+    filter(
+      extra,
+      l => not any(own, o => label_same(o, l) and label_args_same(s, o.ty_args, l.ty_args))
+    )
+  )
+}
+
+# Identical resolved type arguments; a function type is never identical.
+fn label_args_same(s: Subst, a: [Ty], b: [Ty]) : Bool = match (a, b) {
+  ([], []) -> true
+  ([x, ...xs], [y, ...ys]) -> label_arg_same(s, x, y) and label_args_same(s, xs, ys)
+  _ -> false
+}
+
+fn label_arg_same(s: Subst, x: Ty, y: Ty) : Bool = match (
+  arg_representative(s, x),
+  arg_representative(s, y)
+) {
+  (TyListT(p), TyListT(q)) -> label_arg_same(s, p, q)
+  (TyVarT(i), TyVarT(j)) -> i == j
+  (TyCon(sa, aa), TyCon(sb, ab)) -> sym_same(sa, sb) and label_args_same(s, aa, ab)
+  (rx, ry) -> scalar_rank(rx) >= 0 and scalar_rank(rx) == scalar_rank(ry)
+}
+
+fn arg_representative(s: Subst, t: Ty) : Ty = match unwrap_refines(t) {
+  TyVarT(n) -> match subst_lookup(s, n) {
+    Some(t2) -> arg_representative(s, t2)
+    None -> TyVarT(n)
+  }
+  t1 -> t1
+}
+
+# Most labels are in no cell; those all agree.
+fn label_cells_same(a: Label, b: Label) : Bool =
+  local_raw(label_cell(a)) == local_raw(label_cell(b))
+
+#[doc("The id of the extern struct module `mo` (`None` = the root file) declares as `name`, or None when the table holds no such declaration.")]
+pub(pkg) fn extern_struct_sym(tab: SymTab, name: String, mo: Option[String]) : Option[SymId] =
+  find(
+    st_candidates(tab, NCExternType, name),
+    s => match mo {
+      Some(m) -> sym_same(sym_owner(tab, s), st_module_id(m))
+      None -> sym_in_root(tab, s)
+    }
+  )
+
+#[doc("A record entry for every `extern \"C\" type` of the decl stream; `tab` holds their declarations.")]
+fn extern_records(ds: [Decl], tab: SymTab) : [RecInfo] = extern_records_loop(ds, tab, [])
+
+fn extern_records_loop(ds: [Decl], tab: SymTab, acc: [RecInfo]) : [RecInfo] = match ds {
+  [] -> acc
+  [d, ...rest] -> match decl_transparent_inner(d) {
+    Some(inner) -> extern_records_loop([inner, ...rest], tab, acc)
+    None -> extern_records_loop(rest, tab, extern_record(d, tab, acc))
+  }
+}
+
+fn extern_record(d: Decl, tab: SymTab, acc: [RecInfo]) : [RecInfo] = match d {
+  DExternType(_, name, ETStruct(fields, _), _, _, mo) -> match extern_struct_sym(tab, name, mo) {
+    Some(s) -> [RI(s, [], fields, mo), ...acc]
+    None -> acc
+  }
+  _ -> acc
+}

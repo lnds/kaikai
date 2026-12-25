@@ -1,0 +1,799 @@
+#[doc("""
+compiler.emit_native_ffi — `extern "C" fn` shim synthesis for the in-process
+libLLVM native backend.
+
+A `KFnFfi` carries NO lowered body: the native shim is synthesised here. The
+KIR already resolved `c_symbol`, so this module never re-reads the tag.
+
+Shape:
+  1. pass each C parameter: a scalar unboxed from its box (which stays
+     owned), a struct by value per the platform ABI, a pointer built by
+     `runtime/ffi_marshal.h`, or a fresh out slot;
+  2. call the raw extern symbol;
+  3. copy the return and every out value out of C memory;
+  4. release the slots, then decref each boxed input.
+
+The order of 3 and 4 is load-bearing: a returned pointer may point into an
+argument.
+
+Struct-by-value crosses with the classification of `emit_native_abi`
+(AAPCS64 and x86-64 SysV); any other target is rejected.
+""")]
+
+import compiler.emit_native_abi
+import compiler.emit_native_ffi_ptr
+import compiler.emit_native_fn
+import compiler.emit_native_ops_calls.{nemit_declare_thunk, nemit_ptr_array}
+import compiler.emit_native_struct
+import compiler.emit_shared_syms
+import compiler.kir
+import compiler.util
+
+#[doc("The box of a raw C value of kind `k` received by `c_symbol`.")]
+pub fn ffi_box_raw(ctx: Handle, k: KFfiKind, raw: Handle, c_symbol: String) : Handle / Console =
+  ffi_ret_value(ctx, k, raw, c_symbol)
+
+# A pointer C hands over is checked for NULL before it becomes a value.
+fn ffi_ret_value(ctx: Handle, k: KFfiKind, raw: Handle, c_symbol: String) : Handle / Console =
+  match k {
+    KFfiString -> nffi_checked_ret(ctx, "t", raw, c_symbol)
+    KFfiPtr(d) -> nffi_checked_ret(ctx, d, raw, c_symbol)
+    _ -> ffi_rebox_ret(ctx, k, raw)
+  }
+
+#[doc("The raw C scalar of kind `k` read from a box, which stays owned by the caller.")]
+pub fn ffi_unbox_raw(ctx: Handle, k: KFfiKind, boxed: Handle) : Handle / Console =
+  ffi_unbox_one(ctx, k, boxed)
+
+#[doc("Synthesise the whole `kai_<name>` wrapper for an `extern \"C\" fn`.")]
+pub fn nemit_ffi_fn(ctx: Handle, sym: String, f: KFn, sh: KFfiShim) : Unit / Console {
+  let arity = list_length(f.params)
+  let fnty = llvm_fn_type_boxed(native_ctx_ptrt(ctx), arity)
+  let wrapper = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, fnty)
+  if sh.native_stack {
+    let inner = llvm_get_or_declare_fn(native_ctx_m(ctx), cat2(sym, "$ns"), fnty)
+    let _il = llvm_set_internal_linkage(inner)
+    nemit_ffi_define(ctx, inner, sh)
+    nemit_native_stack_forward(ctx, sym, wrapper, inner, fnty, arity)
+  } else {
+    nemit_ffi_define(ctx, wrapper, sh)
+  }
+}
+
+#[doc("The C entry of the export `e`, declared under its C symbol with its raw C type.")]
+pub fn nffi_export_entry(ctx: Handle, e: KExport) : Handle {
+  let ptb = llvm_buf_new()
+  each(e.params, k => llvm_buf_push(ptb, ffi_scalar_type(ctx, k)))
+  let fnty = llvm_fn_type_n(ffi_scalar_type(ctx, e.ret), ptb)
+  llvm_buf_free(ptb)
+  llvm_get_or_declare_fn(native_ctx_m(ctx), e.csym, fnty)
+}
+
+fn nemit_ffi_define(ctx: Handle, wrapper: Handle, sh: KFfiShim) : Unit / Console {
+  let c_symbol = sh.csym
+  let param_kinds = sh.params
+  let ret_kind = sh.ret
+  let saved_fnval = native_ctx_fnval(ctx)
+  native_ctx_set_fnval(ctx, wrapper)
+  let entry = llvm_append_block(native_ctx_m(ctx), wrapper, "entry")
+  llvm_position_at_end(native_ctx_b(ctx), entry)
+  let plat = abi_plat_of_code(native_target_abi())
+  if ffi_any_unknown(param_kinds, ret_kind) {
+    nemit_unsupported(ctx, cat2("unsupported FFI boundary type in ", c_symbol))
+    llvm_build_ret(native_ctx_b(ctx), nemit_call0(ctx, "kaix_unit"))
+    ()
+  } else if ffi_uses_struct(param_kinds, ret_kind)
+    and (not ffi_abi_ok(param_kinds, ret_kind, plat)) {
+    ffi_reject_struct(ctx, c_symbol)
+    llvm_build_ret(native_ctx_b(ctx), nemit_call0(ctx, "kaix_unit"))
+    ()
+  } else if ffi_is_js(c_symbol) {
+    ffi_emit_js_shim(ctx, wrapper, c_symbol, param_kinds, ret_kind)
+  } else {
+    ffi_emit_shim(ctx, wrapper, sh, plat)
+    ()
+  }
+  native_ctx_set_fnval(ctx, saved_fnval)
+  ()
+}
+
+# The kaikai-visible symbol of a `#[native_stack]` extern: hands the shim and
+# its boxed arguments to the runtime, which runs it on the thread's own stack.
+fn nemit_native_stack_forward(
+  ctx: Handle,
+  sym: String,
+  wrapper: Handle,
+  inner: Handle,
+  fnty: Handle,
+  arity: Int
+) : Unit / Console {
+  let p = native_ctx_ptrt(ctx)
+  let unpack =
+    llvm_get_or_declare_fn(native_ctx_m(ctx), cat2(sym, "$nsa"), llvm_fn_type_boxed(p, 1))
+  let _il = llvm_set_internal_linkage(unpack)
+  nemit_native_stack_unpack(ctx, unpack, inner, fnty, arity)
+  let saved_fnval = native_ctx_fnval(ctx)
+  native_ctx_set_fnval(ctx, wrapper)
+  llvm_position_at_end(native_ctx_b(ctx), llvm_append_block(native_ctx_m(ctx), wrapper, "entry"))
+  let boxed = llvm_buf_new()
+  collect_boxed_params(wrapper, 0, arity, boxed)
+  let arr = nemit_ptr_array(ctx, boxed)
+  llvm_buf_free(boxed)
+  let r = ncall_sig2(ctx, "kaix_native_stack_call", p, p, p, unpack, arr)
+  llvm_build_ret(native_ctx_b(ctx), r)
+  native_ctx_set_fnval(ctx, saved_fnval)
+  ()
+}
+
+# `ptr unpack(ptr args)`: the one signature the runtime calls, reading the
+# boxed arguments of `inner` out of the array.
+fn nemit_native_stack_unpack(
+  ctx: Handle,
+  unpack: Handle,
+  inner: Handle,
+  fnty: Handle,
+  arity: Int
+) : Unit / Console {
+  let saved_fnval = native_ctx_fnval(ctx)
+  native_ctx_set_fnval(ctx, unpack)
+  let b = native_ctx_b(ctx)
+  llvm_position_at_end(b, llvm_append_block(native_ctx_m(ctx), unpack, "entry"))
+  let args = llvm_get_param(unpack, 0)
+  let ab = llvm_buf_new()
+  let arrty = llvm_array_type(native_ctx_ptrt(ctx), arity)
+  load_unpacked(ctx, args, arrty, 0, arity, ab)
+  let call = native_build_call(ctx, inner, fnty, ab)
+  llvm_buf_free(ab)
+  llvm_build_ret(b, call)
+  native_ctx_set_fnval(ctx, saved_fnval)
+  ()
+}
+
+fn load_unpacked(ctx: Handle, args: Handle, arrty: Handle, i: Int, n: Int, ab: Handle) : Unit =
+  if i >= n {
+    ()
+  } else {
+    let b = native_ctx_b(ctx)
+    let slot = llvm_build_array_gep(b, arrty, args, llvm_const_i32(native_ctx_i32t(ctx), i))
+    llvm_buf_push(ab, llvm_build_load(b, native_ctx_ptrt(ctx), slot))
+    load_unpacked(ctx, args, arrty, i + 1, n, ab)
+  }
+
+fn collect_boxed_params(wrapper: Handle, i: Int, n: Int, boxed: Handle) : Unit =
+  if i >= n {
+    ()
+  } else {
+    llvm_buf_push(boxed, llvm_get_param(wrapper, i))
+    collect_boxed_params(wrapper, i + 1, n, boxed)
+  }
+
+# --- extern "js": a WebAssembly import the page host resolves ----------
+#
+# The symbol is `kai_js:<path>`. The import is declared as `kai_js:<letters>`
+# and the object emitter turns that name into the `wasm-import-module` /
+# `wasm-import-name` attributes. A String crosses as pointer and length, a
+# handle as the host table's index, as in the C shims.
+
+#[doc("Whether the C symbol of an FFI binding names a JavaScript import (`kai_js:<path>`).")]
+pub(pkg) fn ffi_is_js(sym: String) : Bool =
+  string_length(sym) > 7 and string_slice(sym, 0, 7) == "kai_js:"
+
+#[doc("The letter a boundary kind takes in a JavaScript import name.")]
+pub(pkg) fn js_letter(k: KFfiKind) : String = match k {
+  KFfiString -> "S"
+  KFfiForeign -> "H"
+  KFfiUnit -> "U"
+  KFfiBool -> "B"
+  KFfiInt -> "I"
+  KFfiFixed(bits, _, isf) -> if bits == 64 and (not isf) { "I" } else { "N" }
+  KFfiSize(_) -> "I"
+  KFfiFixedVal(bits, _) -> if bits == 64 { "I" } else { "N" }
+  _ -> "N"
+}
+
+#[doc("Whether a boundary kind is Unit, which crosses to JavaScript as nothing.")]
+pub(pkg) fn js_is_unit(k: KFfiKind) : Bool = match k {
+  KFfiUnit -> true
+  _ -> false
+}
+
+#[doc("The letters of the non-Unit parameters of a JavaScript import, in order.")]
+pub(pkg) fn js_params_letters(ks: [KFfiKind]) : String =
+  join_with(map(filter(ks, k => not js_is_unit(k)), k => js_letter(k)), "")
+
+fn js_marshal_params(
+  ctx: Handle,
+  wrapper: Handle,
+  kinds: [KFfiKind],
+  i: Int,
+  ptb: Handle,
+  ab: Handle,
+  boxbuf: Handle
+) : Unit / Console = match kinds {
+  [] -> ()
+  [KFfiUnit, ...rest] -> js_marshal_params(ctx, wrapper, rest, i + 1, ptb, ab, boxbuf)
+  [k, ...rest] -> {
+    let boxed = llvm_get_param(wrapper, i)
+    llvm_buf_push(boxbuf, boxed)
+    llvm_buf_push(ab, ffi_unbox_one(ctx, k, boxed))
+    llvm_buf_push(ptb, ffi_scalar_type(ctx, k))
+    match k {
+      KFfiString -> {
+        let n = ncall_sig1(ctx, "kaix_str_len32", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+        llvm_buf_push(ab, n)
+        llvm_buf_push(ptb, native_ctx_i32t(ctx))
+      }
+      _ -> ()
+    }
+    js_marshal_params(ctx, wrapper, rest, i + 1, ptb, ab, boxbuf)
+  }
+}
+
+fn js_rebox(ctx: Handle, k: KFfiKind, raw: Handle) : Handle / Console = match k {
+  KFfiString -> ncall_sig1(ctx, "kaix_js_take_str", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), raw)
+  KFfiForeign -> ncall_sig1(ctx, "kaix_foreign_js", native_ctx_ptrt(ctx), native_ctx_ptrt(ctx), raw)
+  _ -> ffi_rebox_ret(ctx, k, raw)
+}
+
+fn ffi_emit_js_shim(
+  ctx: Handle,
+  wrapper: Handle,
+  c_symbol: String,
+  kinds: [KFfiKind],
+  ret_kind: KFfiKind
+) : Unit / Console {
+  let path = string_slice(c_symbol, 7, string_length(c_symbol))
+  let imp = concat_all([js_params_letters(kinds), ":", js_letter(ret_kind), ":", path])
+  let boxbuf = llvm_buf_new()
+  let ptb = llvm_buf_new()
+  let ab = llvm_buf_new()
+  js_marshal_params(ctx, wrapper, kinds, 0, ptb, ab, boxbuf)
+  let ret_ty = match ret_kind {
+    KFfiString -> native_ctx_i32t(ctx)
+    _ -> ffi_scalar_type(ctx, ret_kind)
+  }
+  let fnty = llvm_fn_type_n(ret_ty, ptb)
+  let fnv = llvm_get_or_declare_fn(native_ctx_m(ctx), cat2("kai_js:", imp), fnty)
+  let call = native_build_call(ctx, fnv, fnty, ab)
+  llvm_buf_free(ptb)
+  llvm_buf_free(ab)
+  ffi_decref_inputs(ctx, boxbuf, 0)
+  llvm_buf_free(boxbuf)
+  llvm_build_ret(native_ctx_b(ctx), js_rebox(ctx, ret_kind, call))
+  ()
+}
+
+# The shim body. A struct return is already a record when `ffi_build_call`
+# hands it over.
+fn ffi_emit_shim(ctx: Handle, wrapper: Handle, sh: KFfiShim, plat: AbiPlat) : Unit / Console {
+  let c_symbol = sh.csym
+  let param_kinds = sh.params
+  let ret_kind = sh.ret
+  let boxbuf = llvm_buf_new()
+  let slots = llvm_buf_new()
+  let values = llvm_buf_new()
+  let raw = ffi_build_call(ctx, wrapper, c_symbol, param_kinds, ret_kind, plat, boxbuf, slots)
+  match ret_kind {
+    KFfiUnit -> ()
+    _ -> llvm_buf_push(values, ffi_ret_value(ctx, ret_kind, raw, c_symbol))
+  }
+  nffi_load_outs(ctx, param_kinds, c_symbol, slots, 0, values)
+  each(sh.drops, d => ffi_own(ctx, d, values))
+  nffi_release(ctx, param_kinds, slots, 0)
+  ffi_decref_inputs(ctx, boxbuf, 0)
+  llvm_buf_free(boxbuf)
+  llvm_buf_free(slots)
+  let result = ffi_result(ctx, values, any(param_kinds, ffi_is_out))
+  llvm_buf_free(values)
+  llvm_build_ret(native_ctx_b(ctx), result)
+  ()
+}
+
+# The handle `values[i]` owns is dropped with the C destructor `sym`.
+fn ffi_own(ctx: Handle, d: KFfiDrop, values: Handle) : Unit / Console = match d {
+  KFfiDrop(i, sym) -> {
+    let p = native_ctx_ptrt(ctx)
+    let tb = llvm_buf_new()
+    llvm_buf_push(tb, p)
+    let dropty = llvm_fn_type_n(native_ctx_voidt(ctx), tb)
+    llvm_buf_free(tb)
+    let drop = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, dropty)
+    let _r =
+      ncall_sig2(ctx, "kaix_ffi_own", native_ctx_voidt(ctx), p, p, llvm_buf_get(values, i), drop)
+    ()
+  }
+}
+
+# The C entry of the export the boxed function value is, found by its thunk.
+fn ffi_callback_arg(
+  ctx: Handle,
+  es: [KExport],
+  boxed: Handle,
+  c_symbol: String
+) : Handle / Console {
+  let p = native_ctx_ptrt(ctx)
+  let pairs = llvm_buf_new()
+  each(
+    es,
+    e => {
+      llvm_buf_push(pairs, nemit_declare_thunk(ctx, c_user_thunk_sym(e.sym)))
+      llvm_buf_push(pairs, nffi_export_entry(ctx, e))
+    }
+  )
+  let arr = nemit_ptr_array(ctx, pairs)
+  llvm_buf_free(pairs)
+  let n = llvm_const_i32(native_ctx_i32t(ctx), list_length(es))
+  let sym = llvm_build_global_string(native_ctx_b(ctx), c_symbol)
+  ncall_sig4(ctx, "kaix_ffi_callback", p, p, p, native_ctx_i32t(ctx), p, boxed, arr, n, sym)
+}
+
+fn ffi_is_out(k: KFfiKind) : Bool = match k {
+  KFfiOut(_) -> true
+  _ -> false
+}
+
+fn ffi_result(ctx: Handle, values: Handle, has_outs: Bool) : Handle / Console =
+  if llvm_buf_len(values) == 0 {
+    nemit_call0(ctx, "kaix_unit")
+  } else if has_outs {
+    let i32t = native_ctx_i32t(ctx)
+    let p = native_ctx_ptrt(ctx)
+    let n = llvm_const_i32(i32t, llvm_buf_len(values))
+    let arr = nemit_ptr_array(ctx, values)
+    ncall_sig2(ctx, "kaix_ffi_results", p, i32t, p, n, arr)
+  } else {
+    llvm_buf_get(values, 0)
+  }
+
+# Build the extern declaration + call, applying the struct-by-value ABI on
+# both. Returns the raw result the re-box consumes: a scalar value, or —
+# for a struct return — the finished KAI_RECORD (sret / coerce both re-box
+# inside, so the caller re-boxes trivially).
+fn ffi_build_call(
+  ctx: Handle,
+  wrapper: Handle,
+  sym: String,
+  kinds: [KFfiKind],
+  ret_kind: KFfiKind,
+  plat: AbiPlat,
+  boxbuf: Handle,
+  slots: Handle
+) : Handle / Console {
+  let ptb = llvm_buf_new()  # extern param types
+  let ab = llvm_buf_new()  # extern call args
+  let m = native_ctx_m(ctx)
+  # A struct return classified indirect prepends the hidden sret pointer.
+  let sret = ffi_struct_ret_sret(ctx, ret_kind, plat)
+  ffi_push_sret_arg(ctx, sret, ptb, ab)
+  ffi_marshal_params(ctx, wrapper, sym, kinds, plat, 0, ptb, ab, boxbuf, slots)
+  let ret_ty = ffi_extern_ret_type(ctx, ret_kind, plat)
+  let fnty = llvm_fn_type_n(ret_ty, ptb)
+  let fnv = llvm_get_or_declare_fn(m, sym, fnty)
+  ffi_stamp_byval(ctx, m, fnv, sret, ret_kind, kinds, plat, ffi_sret_offset(sret), true)
+  let call = native_build_call(ctx, fnv, fnty, ab)
+  ffi_stamp_byval(ctx, m, call, sret, ret_kind, kinds, plat, ffi_sret_offset(sret), false)
+  llvm_buf_free(ptb)
+  llvm_buf_free(ab)
+  nffi_check(ctx, kinds, sym, slots, 0)
+  ffi_finish_ret(ctx, ret_kind, plat, sret, call)
+}
+
+# --- struct return: sret alloca (or null when not indirect) ----------
+
+# When the return classifies MEMORY (AbiSret), alloca the struct and return
+# its pointer; else a genuinely-NULL handle (no sret). The `nemit_null`
+# helper yields an LLVM `ConstantPointerNull` VALUE — a non-NULL C handle —
+# so it CANNOT signal "no sret"; a missing named global gives a real NULL C
+# handle instead, which `llvm_handle_is_null` reads as 1.
+fn ffi_struct_ret_sret(ctx: Handle, ret_kind: KFfiKind, plat: AbiPlat) : Handle / Console =
+  match ret_kind {
+    KFfiStruct(fields) -> match abi_classify_ret(fields, plat) {
+      AbiSret -> {
+        let sty = nstruct_llvm_type(ctx, fields)
+        llvm_build_alloca_entry(ctx, sty, "ffi.sret")
+      }
+      _ -> ffi_null_handle(ctx)
+    }
+    _ -> ffi_null_handle(ctx)
+  }
+
+# A genuinely NULL C handle (not an LLVM null value): probing a global that
+# was never defined returns a real NULL pointer.
+fn ffi_null_handle(ctx: Handle) : Handle =
+  llvm_get_named_global(native_ctx_m(ctx), "__kai_ffi_absent_sret")
+
+fn ffi_sret_offset(sret: Handle) : Int = if llvm_handle_is_null(sret) == 1 { 0 } else { 1 }
+
+fn ffi_push_sret_arg(ctx: Handle, sret: Handle, ptb: Handle, ab: Handle) : Unit =
+  if llvm_handle_is_null(sret) == 1 {
+    ()
+  } else {
+    llvm_buf_push(ptb, native_ctx_ptrt(ctx))
+    llvm_buf_push(ab, sret)
+  }
+
+# --- param marshalling -----------------------------------------------
+
+# `b` is the next wrapper param, which an out-parameter does not consume.
+fn ffi_marshal_params(
+  ctx: Handle,
+  wrapper: Handle,
+  c_symbol: String,
+  kinds: [KFfiKind],
+  plat: AbiPlat,
+  b: Int,
+  ptb: Handle,
+  ab: Handle,
+  boxbuf: Handle,
+  slots: Handle
+) : Unit / Console = match kinds {
+  [] -> ()
+  [k, ...rest] -> {
+    let next = match k {
+      KFfiOut(d) -> {
+        let slot = nffi_out(ctx, d)
+        llvm_buf_push(slots, slot)
+        ffi_push_pointer(ctx, slot, ptb, ab)
+        b
+      }
+      KFfiUnit -> b + 1
+      _ -> {
+        let boxed = llvm_get_param(wrapper, b)
+        llvm_buf_push(boxbuf, boxed)
+        match k {
+          KFfiStruct(fields) -> ffi_marshal_struct_param(ctx, fields, plat, boxed, ptb, ab)
+          KFfiPtr(d) -> {
+            let slot = nffi_arg(ctx, d, boxed, c_symbol)
+            llvm_buf_push(slots, slot)
+            ffi_push_pointer(ctx, slot, ptb, ab)
+          }
+          KFfiCallback(es) ->
+            ffi_push_pointer(ctx, ffi_callback_arg(ctx, es, boxed, c_symbol), ptb, ab)
+          _ -> {
+            llvm_buf_push(ab, ffi_unbox_one(ctx, k, boxed))
+            llvm_buf_push(ptb, ffi_scalar_type(ctx, k))
+          }
+        }
+        b + 1
+      }
+    }
+    ffi_marshal_params(ctx, wrapper, c_symbol, rest, plat, next, ptb, ab, boxbuf, slots)
+  }
+}
+
+fn ffi_push_pointer(ctx: Handle, p: Handle, ptb: Handle, ab: Handle) : Unit {
+  llvm_buf_push(ab, p)
+  llvm_buf_push(ptb, native_ctx_ptrt(ctx))
+}
+
+# A struct param: fill an alloca, then pass it per its ABI class — the
+# coerce-loaded register value, or the pointer (byval stamped later).
+fn ffi_marshal_struct_param(
+  ctx: Handle,
+  fields: [KFfiField],
+  plat: AbiPlat,
+  boxed: Handle,
+  ptb: Handle,
+  ab: Handle
+) : Unit / Console {
+  let slot = nstruct_fill_arg(ctx, fields, boxed)
+  match abi_classify_param(fields, plat) {
+    AbiCoerce(slots, as_array) -> {
+      let cty = nabi_coerce_type(ctx, slots, as_array)
+      let loaded = nstruct_load_coerced(ctx, slot, cty)
+      llvm_buf_push(ab, loaded)
+      llvm_buf_push(ptb, cty)
+    }
+    _ -> {
+      llvm_buf_push(ab, slot)
+      llvm_buf_push(ptb, native_ctx_ptrt(ctx))
+    }
+  }
+}
+
+# --- byval stamping ---------------------------------------------------
+
+# Stamp the aggregate ABI attributes: `sret(<struct>)` on the hidden
+# return pointer (when indirect) + `byval(<struct>)` on each indirect
+# struct param. `cpos` counts value-carrying params from the sret offset.
+fn ffi_stamp_byval(
+  ctx: Handle,
+  m: Handle,
+  target: Handle,
+  sret: Handle,
+  ret_kind: KFfiKind,
+  kinds: [KFfiKind],
+  plat: AbiPlat,
+  cpos: Int,
+  is_decl: Bool
+) : Unit / Console {
+  ffi_stamp_sret(ctx, m, target, sret, ret_kind, is_decl)
+  ffi_stamp_byval_params(ctx, m, target, kinds, plat, cpos, is_decl)
+}
+
+# Stamp `sret(<struct>)` when the return crosses indirectly. The struct
+# type is recreated from `ret_kind` (LLVM dedups it with the alloca type).
+fn ffi_stamp_sret(
+  ctx: Handle,
+  m: Handle,
+  target: Handle,
+  sret: Handle,
+  ret_kind: KFfiKind,
+  is_decl: Bool
+) : Unit / Console =
+  if llvm_handle_is_null(sret) == 1 {
+    ()
+  } else {
+    match ret_kind {
+      KFfiStruct(fields) -> {
+        let sty = nstruct_llvm_type(ctx, fields)
+        if is_decl {
+          llvm_add_sret_decl(m, target, sty)
+          ()
+        } else {
+          llvm_add_sret_call(m, target, sty)
+          ()
+        }
+      }
+      _ -> ()
+    }
+  }
+
+fn ffi_stamp_byval_params(
+  ctx: Handle,
+  m: Handle,
+  target: Handle,
+  kinds: [KFfiKind],
+  plat: AbiPlat,
+  cpos: Int,
+  is_decl: Bool
+) : Unit / Console = match kinds {
+  [] -> ()
+  [KFfiUnit, ...rest] -> ffi_stamp_byval_params(ctx, m, target, rest, plat, cpos, is_decl)
+  [KFfiStruct(fields), ...rest] -> {
+    ffi_stamp_one_byval(ctx, m, target, fields, plat, cpos, is_decl)
+    ffi_stamp_byval_params(ctx, m, target, rest, plat, cpos + 1, is_decl)
+  }
+  [_, ...rest] -> ffi_stamp_byval_params(ctx, m, target, rest, plat, cpos + 1, is_decl)
+}
+
+fn ffi_stamp_one_byval(
+  ctx: Handle,
+  m: Handle,
+  target: Handle,
+  fields: [KFfiField],
+  plat: AbiPlat,
+  cpos: Int,
+  is_decl: Bool
+) : Unit / Console = match abi_classify_param(fields, plat) {
+  AbiIndirect(true) -> {
+    let sty = nstruct_llvm_type(ctx, fields)
+    if is_decl {
+      llvm_add_byval_decl(m, target, cpos, sty)
+      ()
+    } else {
+      llvm_add_byval_call(m, target, cpos, sty)
+      ()
+    }
+  }
+  _ -> ()
+}
+
+# --- return handling --------------------------------------------------
+
+# The raw extern return type: the coerce type for a coerced struct return,
+# void for an sret return, else the scalar type.
+fn ffi_extern_ret_type(ctx: Handle, ret_kind: KFfiKind, plat: AbiPlat) : Handle = match ret_kind {
+  KFfiStruct(fields) -> match abi_classify_ret(fields, plat) {
+    AbiCoerce(slots, as_array) -> nabi_coerce_type(ctx, slots, as_array)
+    _ -> native_ctx_voidt(ctx)
+  }
+  _ -> ffi_scalar_type(ctx, ret_kind)
+}
+
+# Turn the raw call result into what the re-box consumes. A struct return
+# builds the record here (sret: reload the alloca; coerce: stash then
+# reload); a scalar passes through untouched.
+fn ffi_finish_ret(
+  ctx: Handle,
+  ret_kind: KFfiKind,
+  plat: AbiPlat,
+  sret: Handle,
+  call: Handle
+) : Handle / Console = match ret_kind {
+  KFfiStruct(fields) -> match abi_classify_ret(fields, plat) {
+    AbiSret -> {
+      let sty = nstruct_llvm_type(ctx, fields)
+      nstruct_rebox_from_slot(ctx, fields, sty, sret)
+    }
+    AbiCoerce(slots, as_array) -> {
+      let sty = nstruct_llvm_type(ctx, fields)
+      let slot = nstruct_stash_coerced(ctx, sty, nabi_coerce_type(ctx, slots, as_array), call)
+      nstruct_rebox_from_slot(ctx, fields, sty, slot)
+    }
+    _ -> nemit_call0(ctx, "kaix_unit")
+  }
+  _ -> call
+}
+
+# --- scalar unbox / rebox (v1 + fixed-width, unchanged) --------------
+
+fn ffi_unbox_one(ctx: Handle, k: KFfiKind, boxed: Handle) : Handle / Console = match k {
+  KFfiInt -> ncall_sig1(ctx, "kaix_int_field", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiReal -> ncall_sig1(ctx, "kaix_real_field", native_ctx_f64t(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiBool -> ncall_sig1(ctx, "kaix_bool_field", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiChar -> ncall_sig1(ctx, "kaix_to_char", native_ctx_i32t(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiString -> ncall_sig1(ctx, "kaix_str_bytes", native_ctx_ptrt(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiForeign ->
+    ncall_sig1(ctx, "kaix_foreign_ptr", native_ctx_ptrt(ctx), native_ctx_ptrt(ctx), boxed)
+  KFfiFixed(bits, _, isf) -> ffi_unbox_fixed(ctx, bits, isf, boxed)
+  KFfiFixedVal(bits, _) -> ffi_unbox_fixed_val(ctx, bits, boxed)
+  KFfiSize(_) -> ffi_unbox_one(ctx, KFfiInt, boxed)
+  KFfiUnit -> nemit_null(ctx)
+  KFfiStruct(_) -> ffi_unsupported("a struct argument outside a struct-capable boundary")
+  KFfiPtr(_) -> ffi_unsupported("a pointer argument outside an imported function")
+  KFfiOut(_) -> ffi_unsupported("an out-parameter outside an imported function")
+  KFfiCallback(_) -> ffi_unsupported("a callback outside an imported function")
+  KFfiUnknown(t) -> ffi_unsupported(t)
+}
+
+fn ffi_unbox_fixed_val(ctx: Handle, bits: Int, boxed: Handle) : Handle / Console {
+  let i = ncall_sig1(ctx, "kaix_fixed_val_field", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), boxed)
+  llvm_build_trunc(native_ctx_b(ctx), i, llvm_int_type(native_ctx_m(ctx), bits))
+}
+
+fn ffi_unbox_fixed(ctx: Handle, bits: Int, isf: Bool, boxed: Handle) : Handle / Console =
+  if isf {
+    let r = ncall_sig1(ctx, "kaix_real_field", native_ctx_f64t(ctx), native_ctx_ptrt(ctx), boxed)
+    llvm_build_fpcast(native_ctx_b(ctx), r, llvm_float_type(native_ctx_m(ctx)))
+  } else {
+    let i = ncall_sig1(ctx, "kaix_int_field", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), boxed)
+    llvm_build_trunc(native_ctx_b(ctx), i, llvm_int_type(native_ctx_m(ctx), bits))
+  }
+
+# The raw LLVM type of a NON-struct FFI kind at its exact C width.
+fn ffi_scalar_type(ctx: Handle, k: KFfiKind) : Handle = match k {
+  KFfiUnit -> native_ctx_voidt(ctx)
+  KFfiInt -> native_ctx_i64t(ctx)
+  KFfiReal -> native_ctx_f64t(ctx)
+  KFfiBool -> native_ctx_i32t(ctx)
+  KFfiChar -> native_ctx_i32t(ctx)
+  KFfiString -> native_ctx_ptrt(ctx)
+  KFfiForeign -> native_ctx_ptrt(ctx)
+  KFfiFixed(bits, _, isf) ->
+    if isf {
+      llvm_float_type(native_ctx_m(ctx))
+    } else {
+      llvm_int_type(native_ctx_m(ctx), bits)
+    }
+  KFfiFixedVal(bits, _) -> llvm_int_type(native_ctx_m(ctx), bits)
+  KFfiStruct(_) -> native_ctx_ptrt(ctx)
+  KFfiSize(_) -> native_ctx_i64t(ctx)
+  KFfiPtr(_) -> native_ctx_ptrt(ctx)
+  KFfiOut(_) -> native_ctx_ptrt(ctx)
+  KFfiCallback(_) -> native_ctx_ptrt(ctx)
+  KFfiUnknown(t) -> ffi_unsupported(t)
+}
+
+# Re-box the raw scalar extern return. A struct return is already a record
+# (built in `ffi_finish_ret`); it flows through untouched here.
+fn ffi_rebox_ret(ctx: Handle, k: KFfiKind, raw: Handle) : Handle / Console =
+  match k {
+    KFfiUnit -> nemit_call0(ctx, "kaix_unit")
+    KFfiInt -> ncall_sig1(ctx, "kaix_int", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), raw)
+    KFfiReal -> ncall_sig1(ctx, "kaix_real", native_ctx_ptrt(ctx), native_ctx_f64t(ctx), raw)
+    KFfiBool -> ncall_sig1(ctx, "kaix_bool", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), raw)
+    KFfiChar -> ncall_sig1(ctx, "kaix_char", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), raw)
+    KFfiString -> ncall_sig1(ctx, "kaix_str", native_ctx_ptrt(ctx), native_ctx_ptrt(ctx), raw)
+    KFfiForeign -> ncall_sig1(ctx, "kaix_foreign", native_ctx_ptrt(ctx), native_ctx_ptrt(ctx), raw)
+    KFfiFixed(_, signed, isf) -> ffi_rebox_fixed(ctx, signed, isf, raw)
+    KFfiFixedVal(bits, signed) -> ffi_rebox_fixed_val(ctx, bits, signed, raw)
+    KFfiStruct(_) -> raw  # already a record
+    KFfiSize(_) -> ffi_rebox_ret(ctx, KFfiInt, raw)
+    KFfiPtr(_) -> ffi_unsupported("an unchecked pointer return")
+    KFfiOut(_) -> ffi_unsupported("an out-parameter as a return")
+    KFfiCallback(_) -> ffi_unsupported("a callback as a return")
+    KFfiUnknown(t) -> ffi_unsupported(t)
+  }
+
+fn ffi_rebox_fixed_val(ctx: Handle, bits: Int, signed: Bool, raw: Handle) : Handle / Console {
+  let w = if signed {
+    llvm_build_sext(native_ctx_b(ctx), raw, native_ctx_i64t(ctx))
+  } else {
+    llvm_build_zext(native_ctx_b(ctx), raw, native_ctx_i64t(ctx))
+  }
+  let ctor =
+    if bits == 32 { if signed { "kaix_int32" } else { "kaix_uint32" } } else { "kaix_uint64" }
+  ncall_sig1(ctx, ctor, native_ctx_ptrt(ctx), native_ctx_i64t(ctx), w)
+}
+
+fn ffi_rebox_fixed(ctx: Handle, signed: Bool, isf: Bool, raw: Handle) : Handle / Console =
+  if isf {
+    let w = llvm_build_fpcast(native_ctx_b(ctx), raw, native_ctx_f64t(ctx))
+    ncall_sig1(ctx, "kaix_real", native_ctx_ptrt(ctx), native_ctx_f64t(ctx), w)
+  } else {
+    let w = if signed {
+      llvm_build_sext(native_ctx_b(ctx), raw, native_ctx_i64t(ctx))
+    } else {
+      llvm_build_zext(native_ctx_b(ctx), raw, native_ctx_i64t(ctx))
+    }
+    ncall_sig1(ctx, "kaix_int", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), w)
+  }
+
+# Decref each boxed input recorded during marshalling (post-call).
+fn ffi_decref_inputs(ctx: Handle, boxbuf: Handle, i: Int) : Unit / Console =
+  if i >= llvm_buf_len(boxbuf) {
+    ()
+  } else {
+    let _r = ncall_sig1(
+      ctx,
+      "kaix_decref",
+      native_ctx_voidt(ctx),
+      native_ctx_ptrt(ctx),
+      llvm_buf_get(boxbuf, i)
+    )
+    ffi_decref_inputs(ctx, boxbuf, i + 1)
+  }
+
+# --- struct-by-value gates -------------------------------------------
+
+# Struct-by-value rejection: kept for a target the classifier does not
+# model (`AbiNoAbi`). A small struct's C ABI is frontend classification;
+# where it is unknown, reject loudly instead of corrupting silently.
+fn ffi_reject_struct(ctx: Handle, c_symbol: String) : Unit / Console {
+  eprint(
+    concat_all([
+      "native FFI: extern \"C\" fn `", c_symbol,
+      "` passes or returns a struct by value, not yet supported on the native backend — rebuild with --backend=c"
+    ])
+  )
+  native_ctx_fail(ctx)
+}
+
+# True when the platform classifies EVERY struct param + the struct return
+# (`AbiNoAbi` anywhere aborts to the reject).
+fn ffi_abi_ok(param_kinds: [KFfiKind], ret_kind: KFfiKind, plat: AbiPlat) : Bool =
+  ffi_ret_abi_ok(ret_kind, plat) and ffi_params_abi_ok(param_kinds, plat)
+
+fn ffi_ret_abi_ok(k: KFfiKind, plat: AbiPlat) : Bool = match k {
+  KFfiStruct(fields) -> ffi_pass_ok(abi_classify_ret(fields, plat))
+  _ -> true
+}
+
+fn ffi_params_abi_ok(ks: [KFfiKind], plat: AbiPlat) : Bool = match ks {
+  [] -> true
+  [KFfiStruct(fields), ...rest] ->
+    ffi_pass_ok(abi_classify_param(fields, plat)) and ffi_params_abi_ok(rest, plat)
+  [_, ...rest] -> ffi_params_abi_ok(rest, plat)
+}
+
+fn ffi_pass_ok(p: AbiPass) : Bool = match p {
+  AbiNoAbi(_) -> false
+  _ -> true
+}
+
+fn ffi_uses_struct(param_kinds: [KFfiKind], ret_kind: KFfiKind) : Bool =
+  ffi_is_struct(ret_kind) or ffi_params_any_struct(param_kinds)
+
+fn ffi_params_any_struct(ks: [KFfiKind]) : Bool = match ks {
+  [] -> false
+  [k, ...rest] -> if ffi_is_struct(k) { true } else { ffi_params_any_struct(rest) }
+}
+
+fn ffi_is_struct(k: KFfiKind) : Bool = match k {
+  KFfiStruct(_) -> true
+  _ -> false
+}
+
+fn ffi_any_unknown(param_kinds: [KFfiKind], ret_kind: KFfiKind) : Bool =
+  ffi_is_unknown(ret_kind) or ffi_params_any_unknown(param_kinds)
+
+fn ffi_params_any_unknown(ks: [KFfiKind]) : Bool = match ks {
+  [] -> false
+  [k, ...rest] -> if ffi_is_unknown(k) { true } else { ffi_params_any_unknown(rest) }
+}
+
+fn ffi_is_unknown(k: KFfiKind) : Bool = match k {
+  KFfiUnknown(_) -> true
+  _ -> false
+}

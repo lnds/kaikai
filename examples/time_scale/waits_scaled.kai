@@ -1,0 +1,73 @@
+# Under KAI_TIME_SCALE every wait a program asks for is divided by the factor,
+# in a spawned fiber as much as in `main`, and `monotonic()` advances by the
+# whole budget across it. `now()` stays real, which is what bounds the run.
+
+import actor
+import net.tcp
+import spawn
+import time
+
+type Msg = | Ping
+
+fn budget() : Duration = seconds(600)
+
+fn report(name: String, start: Instant) : Unit / Clock + Stdout {
+  let spent = elapsed_since(start, monotonic())
+  Stdout.print("#{name}: scaled clock advanced the budget = #{spent.secs >= budget().secs}")
+}
+
+fn sleeps() : Unit / Clock + Stdout {
+  let start = monotonic()
+  sleep(budget())
+  report("sleep", start)
+}
+
+fn receives() : Unit / Actor[Msg] + Clock + Stdout {
+  let start = monotonic()
+  match receive_timeout(budget()) {
+    None -> report("receive_timeout", start)
+    Some(Ping) -> Stdout.print("receive_timeout: unexpected message")
+  }
+}
+
+fn reads(server: Conn) : Unit / NetTcp + Clock + Stdout {
+  let start = monotonic()
+  match NetTcp.recv_timeout(server, 64, duration_to_nanos(budget())) {
+    None -> report("recv_timeout", start)
+    Some(_) -> Stdout.print("recv_timeout: unexpected read")
+  }
+  let again = monotonic()
+  match NetTcp.recv_bytes_timeout(server, 64, duration_to_nanos(budget())) {
+    None -> report("recv_bytes_timeout", again)
+    Some(_) -> Stdout.print("recv_bytes_timeout: unexpected read")
+  }
+}
+
+fn idle_peer(l: Listener) : Unit / NetTcp + Clock + Stdout =
+  match NetTcp.connect("127.0.0.1", local_port(l)) {
+    Err(e) -> Stdout.print("connect: #{e}")
+    Ok(client) -> match NetTcp.accept(l) {
+      Err(e) -> Stdout.print("accept: #{e}")
+      Ok(server) -> {
+        reads(server)
+        NetTcp.close(server)
+        NetTcp.close(client)
+      }
+    }
+  }
+
+fn main() : Unit / Spawn + Cancel + NetTcp + Clock + Stdout {
+  let began = now()
+  nursery { n ->
+    let child = n.spawn(() => {
+      sleeps()
+      with_mailbox { receives() }
+    })
+    n.await(child)
+  }
+  match NetTcp.listen("127.0.0.1", 0) {
+    Err(e) -> Stdout.print("listen: #{e}")
+    Ok(l) -> idle_peer(l)
+  }
+  Stdout.print("real time stayed far below one budget = #{now().secs - began.secs < 300}")
+}

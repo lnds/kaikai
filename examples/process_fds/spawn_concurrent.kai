@@ -1,0 +1,93 @@
+# Children started from several fibers while others allocate: no fork
+# handler runs, every exit status reaches its own `wait`, and the stdio,
+# group and signal setup hold in a parent with stdin closed and SIGPIPE
+# ignored.
+
+import spawn
+import os.process
+
+extern "C" fn spawn_probe_watch_forks() : Int / Ffi
+
+extern "C" fn spawn_probe_forks() : Int / Ffi
+
+extern "C" fn spawn_probe_hostile_parent() : Int / Ffi
+
+fn churn(rounds: Int, acc: Int) : Int =
+  if rounds <= 0 {
+    acc
+  } else {
+    churn(rounds - 1, acc + ([1..500] | (. * 2) |> sum()) % 7)
+  }
+
+fn exit_code(code: Int) : Int / Process =
+  match process.start("/bin/sh", ["-c", "exit #{code}"]) {
+    Err(_) -> -1000
+    Ok(c) -> match process.wait(c) {
+      Ok(Exited(n)) -> n
+      _ -> -1000
+    }
+  }
+
+fn spawner(base: Int, left: Int, acc: Int) : Int / Process =
+  if left <= 0 {
+    acc
+  } else {
+    spawner(base, left - 1, acc + exit_code(base + left))
+  }
+
+fn round_trip() : String / Process =
+  match process.start_piped("/bin/cat", []) {
+    Err(e) -> "start FAIL: #{e}"
+    Ok(c) -> {
+      let _ = process.write_stdin(c, "through cat")
+      let _ = process.close_stdin(c)
+      let out = match process.read_all(c) {
+        Ok(s) -> s
+        Err(e) -> "read FAIL: #{e}"
+      }
+      let _ = process.wait(c)
+      out
+    }
+  }
+
+fn grouped() : String / Process =
+  match process.start_in_group("/bin/sh", ["-c", "read line"], true, false, false) {
+    Err(e) -> "start FAIL: #{e}"
+    Ok(c) -> {
+      let probe = match process.kill_group(c, 0) {
+        Ok(_) -> "own group"
+        Err(e) -> "no group: #{e}"
+      }
+      let _ = process.close_stdin(c)
+      let _ = process.wait(c)
+      probe
+    }
+  }
+
+fn sigpipe() : String / Process =
+  match process.start("/bin/sh", ["-c", "kill -PIPE $$; exit 0"]) {
+    Err(e) -> "start FAIL: #{e}"
+    Ok(c) -> match process.wait(c) {
+      Ok(Signaled(13)) -> "default"
+      Ok(Exited(n)) -> "survived with #{n}"
+      Ok(Signaled(s)) -> "signal #{s}"
+      Err(e) -> "wait FAIL: #{e}"
+    }
+  }
+
+fn main() : Unit / Ffi + Process + Spawn + Stdout {
+  let watching = spawn_probe_watch_forks()
+  let hostile = spawn_probe_hostile_parent()
+  let statuses = nursery { n ->
+    let churners = [1..4] | (i => n.spawn(() => churn(2000 * i, 0)))
+    let spawners = [0, 10, 20, 30] | (b => n.spawn(() => spawner(b, 10, 0)))
+    let _ = churners | (f => n.await(f))
+    spawners | (f => n.await(f)) |> sum()
+  }
+  Stdout.print("setup: #{watching} #{hostile}")
+  Stdout.print("exit statuses: #{statuses}")
+  Stdout.print("piped: #{round_trip()}")
+  Stdout.print("start_in_group: #{grouped()}")
+  Stdout.print("sigpipe: #{sigpipe()}")
+  Stdout.print("forks: #{spawn_probe_forks()}")
+}
