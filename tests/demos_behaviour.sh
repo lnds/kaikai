@@ -24,18 +24,19 @@ printf 'one\ttwo three\n\n' > "$OUT/tabs.txt"
 got="$("$OUT/wc" "$OUT/tabs.txt")"
 [ "$got" = "2 3 15 $OUT/tabs.txt" ] || fail "wc counted '$got' in a tab-separated file"
 
-# reports_missing <binary> [args]: exits 1, names the file on stderr, prints nothing.
+# reports_missing <file> <binary> [args]: exits 1, names the file on stderr, prints nothing.
 reports_missing() {
+  file="$1"; shift
   rc=0
   "$@" > "$OUT/out" 2> "$OUT/err" || rc=$?
   [ "$rc" -eq 1 ] || fail "$(basename "$1") exits $rc on a file it cannot open"
   [ ! -s "$OUT/out" ] || fail "$(basename "$1") prints a result for a file it cannot open"
-  grep -q "No such file" "$OUT/err" || fail "$(basename "$1") does not say why it failed"
+  grep -qF "$file" "$OUT/err" || fail "$(basename "$1") does not name the file it cannot open"
 }
-reports_missing "$OUT/wc" "$OUT/absent.txt"
+reports_missing absent.txt "$OUT/wc" "$OUT/absent.txt"
 
 "$KAI" build --backend=c demos/9d9l/vectores/main.kai -o "$OUT/vectores" > "$OUT/log" 2>&1 \
   || { cat "$OUT/log"; fail "demos/9d9l/vectores does not build"; }
-reports_missing "$OUT/vectores"
+reports_missing vectores/tests/input.txt "$OUT/vectores"
 
 echo "demos-behaviour: OK"
