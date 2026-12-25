@@ -50,6 +50,23 @@ case_for cflags -O1 KAI_C_OPT=0 "CFLAGS=-std=c99 -O1"
   || { echo "c-opt FAIL (debug): build failed"; fail=1; }
 [ "$(levels)" = -O0 ] || { echo "c-opt FAIL (debug): --debug compiled at '$(levels)'"; fail=1; }
 
+# The profile holds wherever its flag sits, and the last one wins.
+# $1 the wanted level, $2.. the command line.
+profile_for() {
+  want="$1"; shift
+  : > "$work/cc.log"
+  (cd "$work" && env CC="$work/fakecc" KAI_MODULAR=1 KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-$(echo "$*" | tr -c 'a-z0-9\n' '_')" \
+    "$KAI" "$@" >/dev/null) || { echo "c-opt FAIL ($*): kai failed"; fail=1; }
+  [ "$(levels)" = "$want" ] || { echo "c-opt FAIL ($*): compiled at '$(levels)', wanted '$want'"; fail=1; }
+}
+profile_for -O0 build hello.kai --backend=c --debug -o out1
+profile_for -O0 build -o out2 --debug hello.kai --backend=c
+profile_for -O0 build --backend c --debug -o out3 hello.kai
+profile_for -O2 build --backend=c --debug --release hello.kai -o out4
+profile_for -O0 run --backend c --debug hello.kai
+profile_for -O2 run --backend c --release hello.kai
+profile_for -O1 run --backend c hello.kai --debug
+
 # `kai test` defaults the level to -O0 for the program it builds.
 : > "$work/cc.log"
 (cd "$work" && env CC="$work/fakecc" KAI_BIN_MEMO=0 KAI_BACKEND=c XDG_CACHE_HOME="$work/cache-test" \

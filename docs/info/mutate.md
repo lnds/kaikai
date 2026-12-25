@@ -98,6 +98,8 @@ src/parse.kai   141  22  compare
 37 mutants in 41s: 31 killed, 5 did not compile, 1 survived
 ```
 
+The exit status is 1 when a mutant survived, with or without `--json`.
+
 Compile-failures are counted separately. They are kills — the mutant
 was caught — but the least interesting kind, since a type error catches
 them rather than a test. Folding them into the total would inflate the

@@ -13,6 +13,7 @@ import cli_info_json
 import cli_io
 import cli_mutate_driver
 import cli_proc
+import cli_runners
 import cli_sys
 import cli_toolchain
 import cli_tool_help
@@ -24,7 +25,7 @@ type MutateOpts = {
   oracle: String,
   module: String,
   ops: [String],
-  limit: String,
+  limit: Option[String],
   apply: Option[String],
   list_only: Bool,
   json: Bool,
@@ -63,7 +64,7 @@ fn set(o: MutateOpts, v: Valued) : MutateOpts =
   } else if v.flag == "--apply" {
     MutateOpts { ...o, apply: Some(v.value) }
   } else {
-    MutateOpts { ...o, limit: v.value }
+    MutateOpts { ...o, limit: Some(v.value) }
   }
 
 fn parse(args: [String], o: MutateOpts) : Result[MutateOpts, Int] / Stderr =
@@ -98,7 +99,7 @@ fn validate_apply(o: MutateOpts, id: String) : Result[Unit, Int] / Stderr =
     cli_err.die("--apply requires --module: a site id numbers the sites of one module")
   } else if o.spec != ""
     or o.oracle != ""
-    or o.limit != ""
+    or is_some(o.limit)
     or o.list_only
     or o.json
     or (not list.is_empty(o.ops)) {
@@ -108,8 +109,8 @@ fn validate_apply(o: MutateOpts, id: String) : Result[Unit, Int] / Stderr =
   }
 
 fn validate(o: MutateOpts) : Result[Unit, Int] / Stderr =
-  if not digits(o.limit) {
-    cli_err.die("--limit takes a positive integer, got '#{o.limit}'")
+  if not cli_runners.positive(o.limit ?? "1") {
+    cli_err.die("--limit takes a positive integer, got '#{o.limit ?? ""}'")
   } else {
     match o.ops |> list.find(op => not (OPERATORS |> contains(op))) {
       Some(op) -> cli_err.die("unknown operator: #{op} (see 'kai mutate --help')")
@@ -143,8 +144,9 @@ type Tally = {
 
 fn selected(r: Run, op: String) : Bool = list.is_empty(r.o.ops) or (r.o.ops |> contains(op))
 
-fn full(r: Run, n: Tally) : Bool =
-  r.o.limit != "" and n.total >= (string.to_int(r.o.limit) ?? 0)
+fn limit(r: Run) : Option[Int] = r.o.limit || string.to_int
+
+fn full(r: Run, n: Tally) : Bool = (limit(r) | (most => n.total >= most)) ?? false
 
 # An entry `<file>:<line>:<op>`, then blanks, then a `#` reason or nothing.
 fn entry_for(key: String, e: String) : Bool =
@@ -192,28 +194,43 @@ fn typechecks(r: Run, f: String) : Bool / Ffi =
   cli_proc.run([r.gen, ...r.front] ++ ["--check", f], quiet()) == 0
 
 # The mutant is generated from the pristine copy by the pinned compiler: an oracle may rebuild the live one.
-fn judge(r: Run, f: String, s: Site) : Verdict / Stderr + File + Ffi {
+fn judge(r: Run, f: String, s: Site) : Result[Verdict, Int] / Stderr + Env + File + Ffi {
   let orig = "#{r.tmp}/orig.kai"
   let paths = ["--path", cli_fs.dirname(f), "--path", r.t.layout.stdlib]
   let apply = [r.gen, ...paths] ++ ["--mutate-apply", s.id, orig]
   if cli_proc.run(apply, cli_mutate_driver.gen_spawn("#{r.tmp}/mutant.kai", "/dev/null")) != 0 {
-    Uncompiled
+    Ok(Uncompiled)
+  } else if not cli_fs.copy("#{r.tmp}/mutant.kai", f) {
+    restore(orig, f)!
+    cli_err.die("cannot write a mutant over #{f}")
   } else {
-    let _ = cli_fs.copy("#{r.tmp}/mutant.kai", f)
     let checks = typechecks(r, f)
     let rc = if checks { cli_proc.run(["sh", "-c", r.oracle], quiet()) } else { 1 }
-    let _ = cli_fs.copy(orig, f)
+    restore(orig, f)!
     if not checks {
-      Uncompiled
+      Ok(Uncompiled)
     } else if rc == 0 {
       Stderr.eprint("SURVIVED  #{f}:#{s.line}  #{s.op}")
-      Survived(survivor(r, f, s))
+      Ok(Survived(survivor(r, f, s)))
     } else {
       Stderr.eprint("killed    #{f}:#{s.line}  #{s.op}")
-      Killed
+      Ok(Killed)
     }
   }
 }
+
+# Put the pristine `orig` back over `f`. When that fails the user still gets it, in a directory nothing removes.
+fn restore(orig: String, f: String) : Result[Unit, Int] / Stderr + Env + File + Ffi =
+  if cli_sys.same_bytes(orig, f) or cli_fs.copy(orig, f) {
+    Ok(())
+  } else {
+    let kept = "#{cli_fs.scratch_dir()}/#{cli_fs.basename(f)}"
+    if cli_fs.copy(orig, kept) {
+      cli_err.die("cannot restore #{f}, which holds a mutant; the original is in #{kept}")
+    } else {
+      cli_err.die("cannot restore #{f}, which holds a mutant, nor keep a copy of the original")
+    }
+  }
 
 fn tally(n: Tally, v: Verdict) : Tally {
   let counted = Tally { ...n, total: n.total + 1 }
@@ -233,7 +250,7 @@ fn interrupted(f: String, n: Tally) : Tally / Stderr + Ffi =
     n
   }
 
-fn site(r: Run, f: String, n: Tally, s: Site) : Result[Tally, Int] / Stderr + File + Ffi =
+fn site(r: Run, f: String, n: Tally, s: Site) : Result[Tally, Int] / Stderr + Env + File + Ffi =
   if n.stop or (not selected(r, s.op)) {
     Ok(n)
   } else if full(r, n) {
@@ -241,10 +258,15 @@ fn site(r: Run, f: String, n: Tally, s: Site) : Result[Tally, Int] / Stderr + Fi
   } else if equivalent(r, f, s)! {
     Ok(Tally { ...n, equiv: n.equiv + 1 })
   } else {
-    Ok(interrupted(f, tally(n, judge(r, f, s))))
+    Ok(interrupted(f, tally(n, judge(r, f, s)!)))
   }
 
-fn fold_sites(r: Run, f: String, ss: [Site], n: Tally) : Result[Tally, Int] / Stderr + File + Ffi =
+fn fold_sites(
+  r: Run,
+  f: String,
+  ss: [Site],
+  n: Tally
+) : Result[Tally, Int] / Stderr + Env + File + Ffi =
   match ss {
     [] -> Ok(n)
     [s, ...rest] -> {
@@ -254,23 +276,34 @@ fn fold_sites(r: Run, f: String, ss: [Site], n: Tally) : Result[Tally, Int] / St
   }
 
 # The JSON records come in catalogue order, so the text listing's operators select them.
-fn listing(r: Run, f: String, ss: [Site]) : [Pair[Site, String]] / File + Ffi =
-  if r.o.json {
-    list.zip(ss, cli_mutate_driver.site_records(r.t, f, r.tmp))
+fn listing(
+  r: Run,
+  f: String,
+  ss: [Site]
+) : Result[[Pair[Site, String]], Int] / Stderr + File + Ffi =
+  if not r.o.json {
+    Ok(list.zip(ss, ss | (s => "#{s.op}\t#{f}\t#{s.line}:#{s.col}\t#{s.desc}")))
   } else {
-    list.zip(ss, ss | (s => "#{s.op}\t#{f}\t#{s.line}:#{s.col}\t#{s.desc}"))
+    match cli_mutate_driver.site_records(r.t, f, r.tmp) {
+      Some(records) if list.length(records) == list.length(ss) -> Ok(list.zip(ss, records))
+      _ -> cli_err.fail("mutate: the compiler could not describe the sites of #{f}", 1)
+    }
   }
 
-fn room(r: Run, n: Tally, all: Int) : Int =
-  if r.o.limit == "" { all } else { (string.to_int(r.o.limit) ?? 0) - n.total }
+fn room(r: Run, n: Tally, all: Int) : Int = (limit(r) | (most => most - n.total)) ?? all
 
 # A listing counts its sites as a run counts its mutants, so `--limit` spans modules alike.
-fn list_sites(r: Run, f: String, ss: [Site], n: Tally) : Tally / Stdout + File + Ffi {
-  let shown =
-    list.take(listing(r, f, ss) |? (p => selected(r, p.fst.op)), room(r, n, list.length(ss)))
+fn list_sites(
+  r: Run,
+  f: String,
+  ss: [Site],
+  n: Tally
+) : Result[Tally, Int] / Stdout + Stderr + File + Ffi {
+  let all = listing(r, f, ss)!
+  let shown = list.take(all |? (p => selected(r, p.fst.op)), room(r, n, list.length(ss)))
   shown |> foreach(p => Stdout.print(p.snd))
   let after = Tally { ...n, total: n.total + list.length(shown) }
-  Tally { ...after, stop: full(r, after) }
+  Ok(Tally { ...after, stop: full(r, after) })
 }
 
 # A module that does not check unmutated would bank every mutant as a compile failure.
@@ -284,10 +317,10 @@ fn mutate_module(
   if not typechecks(rf, f) {
     Stderr.eprint("kai: mutate: #{f} does not typecheck as it stands; skipped")
     Ok(n)
+  } else if not cli_fs.copy(f, "#{r.tmp}/orig.kai") {
+    cli_err.die("cannot keep a copy of #{f} to restore it from")
   } else {
-    let _ = cli_fs.copy(f, "#{r.tmp}/orig.kai")
     let after = fold_sites(rf, f, ss, n)!
-    let _ = cli_fs.copy("#{r.tmp}/orig.kai", f)
     Ok(if full(r, after) { Tally { ...after, stop: true } } else { after })
   }
 }
@@ -299,7 +332,7 @@ fn listed(
   n: Tally
 ) : Result[Tally, Int] / Stdout + Stderr + Env + File + Ffi =
   if r.o.list_only {
-    Ok(list_sites(r, f, ss, n))
+    list_sites(r, f, ss, n)
   } else if list.is_empty(ss) {
     Ok(n)
   } else {
@@ -332,12 +365,11 @@ fn fold_modules(
     }
   }
 
-fn report(n: Tally, secs: Int, json: Bool) : Int / Stdout =
+fn report(n: Tally, secs: Int, json: Bool) : Int / Stdout {
   if json {
     Stdout.print(
       "{\"mutants\": #{n.total}, \"killed\": #{n.killed}, \"compile_failed\": #{n.compile}, \"survived\": #{n.survived}, \"known_equivalent\": #{n.equiv}, \"seconds\": #{secs}}"
     )
-    0
   } else {
     Stdout.print("")
     if n.survived > 0 {
@@ -350,8 +382,9 @@ fn report(n: Tally, secs: Int, json: Bool) : Int / Stdout =
     Stdout.print(
       "#{n.total} mutants in #{secs}s: #{n.killed} killed, #{n.compile} did not compile, #{n.survived} survived#{equiv}"
     )
-    if n.survived == 0 { 0 } else { 1 }
   }
+  if n.survived == 0 { 0 } else { 1 }
+}
 
 fn modules(o: MutateOpts, root: String) : Result[[String], Int] / Stderr + File + Ffi =
   if o.module != "" {
@@ -375,7 +408,9 @@ fn sweep(
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
   let files = modules(o, root)!
   let gen = "#{tmp}/kaic2-pinned"
-  let _ = cli_io.copy_exec(t.layout.kaic2, gen)
+  if not cli_io.copy_exec(t.layout.kaic2, gen) {
+    cli_err.die("cannot copy the compiler to #{gen}")!
+  }
   let oracle = if o.oracle == "" { "#{t.layout.root}/bin/kai test" } else { o.oracle }
   let db = string.split(cli_fs.read_or_empty("#{root}/tools/mutate-known-equivalent.txt"), "\n")
   let r = Run { t, o, root, oracle, gen, tmp, db, front: [] }
@@ -406,7 +441,7 @@ pub fn mutate_verb(
     oracle: "",
     module: "",
     ops: [],
-    limit: "",
+    limit: None,
     apply: None,
     list_only: false,
     json: false,

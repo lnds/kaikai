@@ -891,6 +891,9 @@ test-kai-cli: kaic2
 	@tests/native_includes.sh
 	@tests/path_specs.sh
 	@tests/no_llvm_probe.sh
+	@tests/kai_cli_args.sh
+	@tests/kai_cli_writes.sh
+	@tests/kai_cli_stale.sh
 
 # Operand evaluation order under gcc on x86_64, which evaluates call
 # arguments right to left. The script refuses any other host.

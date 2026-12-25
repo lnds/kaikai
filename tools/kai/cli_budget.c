@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define MAX_HELD 256
@@ -104,14 +105,34 @@ static int64_t record(int fd, char tok) {
     return -1;
 }
 
+static void on_alarm(int sig) { (void) sig; }
+
+/* One token without waiting for it. The pipe may be a blocking one shared with
+   make, so its flags are not ours to change, and another client can take the
+   token between the poll and the read: a repeating alarm then ends the read. */
+static int read_token(char *c) {
+    struct pollfd pf = { jr, POLLIN, 0 };
+    if (poll(&pf, 1, 0) <= 0) return 0;
+    struct sigaction act, old_act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = on_alarm;
+    sigemptyset(&act.sa_mask);
+    struct itimerval tick = { { 0, 20 * 1000 }, { 0, 20 * 1000 } }, old_tick;
+    sigaction(SIGALRM, &act, &old_act);
+    setitimer(ITIMER_REAL, &tick, &old_tick);
+    int got = read(jr, c, 1) == 1;
+    setitimer(ITIMER_REAL, &old_tick, NULL);
+    sigaction(SIGALRM, &old_act, NULL);
+    return got;
+}
+
 static int64_t try_jobserver(void) {
     if (!implicit_taken) {
         implicit_taken = 1;
         return record(-1, 0);
     }
-    struct pollfd pf = { jr, POLLIN, 0 };
     char c;
-    if (poll(&pf, 1, 0) > 0 && read(jr, &c, 1) == 1) return record(-1, c);
+    if (read_token(&c)) return record(-1, c);
     return -1;
 }
 

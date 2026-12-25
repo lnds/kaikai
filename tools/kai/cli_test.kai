@@ -46,6 +46,8 @@ fn with_backend(o: TestOpts, v: String) : Result[TestOpts, Int] / Stderr =
 
 const LIST_ENV : String = "KAI_TEST_LIST"
 
+const ONLY_ENV : String = "KAI_TEST_ONLY"
+
 const DEPS_ENV : String = "KAI_TEST_DEPS"
 
 const VALUED : [String] = ["--only", "--backend", "-j", "--jobs"]
@@ -72,23 +74,28 @@ fn valued(o: TestOpts, flag: String, v: String) : Result[TestOpts, Int] / Stderr
     _ -> with_jobs(o, v)
   }
 
-fn parse(args: [String], o: TestOpts) : Result[(TestOpts, [String]), Int] / Stderr =
+# The options, wherever they sit, and the specs; what follows `--` is all specs.
+fn parse(
+  args: [String],
+  o: TestOpts,
+  specs: [String]
+) : Result[(TestOpts, [String]), Int] / Stderr =
   match args {
-    [] -> Ok((o, []))
+    [] -> Ok((o, specs))
     [a, ..._] if a == "-h" or a == "--help" -> Ok((TestOpts { ...o, help: true }, []))
-    ["--json", ...rest] -> parse(rest, TestOpts { ...o, json: true })
-    ["--coverage", ...rest] -> parse(rest, TestOpts { ...o, coverage: true })
-    ["--list", ...rest] -> parse(rest, TestOpts { ...o, list: true })
-    ["--deps", ...rest] -> parse(rest, TestOpts { ...o, deps: true })
+    ["--json", ...rest] -> parse(rest, TestOpts { ...o, json: true }, specs)
+    ["--coverage", ...rest] -> parse(rest, TestOpts { ...o, coverage: true }, specs)
+    ["--list", ...rest] -> parse(rest, TestOpts { ...o, list: true }, specs)
+    ["--deps", ...rest] -> parse(rest, TestOpts { ...o, deps: true }, specs)
     [a] if VALUED |> contains(a) -> cli_err.die(missing(a))
-    [a, v, ...rest] if VALUED |> contains(a) -> parse(rest, valued(o, a, v)!)
-    ["--", ...rest] -> Ok((o, rest))
-    [a, ...rest] if split_valued(a) != [a] -> parse(split_valued(a) ++ rest, o)
+    [a, v, ...rest] if VALUED |> contains(a) -> parse(rest, valued(o, a, v)!, specs)
+    ["--", ...rest] -> Ok((o, specs ++ rest))
+    [a, ...rest] if split_valued(a) != [a] -> parse(split_valued(a) ++ rest, o, specs)
     [a, ...rest] if string.starts_with(a, "-j") and string_length(a) > 2 ->
-      parse(["-j", string_slice(a, 2, string_length(a) - 2), ...rest], o)
+      parse(["-j", string_slice(a, 2, string_length(a) - 2), ...rest], o, specs)
     [a, ...rest] if string.starts_with(a, "-") ->
-      parse(rest, TestOpts { ...o, extra: o.extra ++ [a] })
-    _ -> Ok((o, args))
+      parse(rest, TestOpts { ...o, extra: o.extra ++ [a] }, specs)
+    [a, ...rest] -> parse(rest, o, specs ++ [a])
   }
 
 fn label_of(dir: String) : String / File + Ffi =
@@ -114,11 +121,12 @@ fn visit(
   } else {
     Stderr.eprint("== kai test #{label}")
     let pkg = string.drop_prefix(dir, "./") ?? dir
+    let here = if pkg == "." { cli_sys.cwd() } else { "#{cli_sys.cwd()}/#{pkg}" }
     # `PWD` keeps the walk's spelling of the cwd, so absolute paths the run reports strip as the walk's do.
     let rc = cli_proc.run(["#{t.layout.root}/bin/kai", "test", ...flags], cli_proc.Spawn {
       ...cli_proc.inherit(),
       dir: dir,
-      set: [("KAI_TEST_PACKAGE", pkg), ("PWD", "#{cli_sys.cwd()}/#{pkg}")]
+      set: [("KAI_TEST_PACKAGE", pkg), ("PWD", here)]
     })
     if rc != 0 { Stderr.eprint("== FAIL #{label}") }
     let next = (acc.fst + 1, acc.snd or rc != 0)
@@ -198,7 +206,7 @@ fn jobs_flag(o: TestOpts) : [String] =
 fn tests_dir_step(o: TestOpts, tmp: String, tf: String) : Step =
   cli_blocks.Build(cli_blocks.Runner {
     src: tf,
-    out: "#{tmp}/#{cli_fs.stem(tf)}-t",
+    out: cli_blocks.runner_out(tmp, tf),
     header: if o.json { "" } else { "== kai test #{tf}" }
   })
 
@@ -252,7 +260,9 @@ fn list_all(
   let steps = runner_steps(o, pass, src, root, tmp)
   warn_steps(steps)
   cli_toolchain.ensure_built(t)!
-  cli_test_query.append(t, runner_srcs(src, steps), o.list, o.deps, o.only, tmp) | (u => 0)
+  # A walk hands its packages the selection through the environment.
+  let only = string.split(cli_caches.env_or(ONLY_ENV, ""), "\n") |? (id => id != "")
+  cli_test_query.append(t, runner_srcs(src, steps), o.list, o.deps, only, tmp) | (u => 0)
 }
 
 # The entry, then its `tests/` sibling, then the package's unreachable test files.
@@ -282,7 +292,7 @@ fn run_all(t: Toolchain, b: Backend, o: TestOpts, src: String, root: String, tmp
   let entry_status = if src == "" {
     0
   } else {
-    let entry = cli_blocks.Runner { src, out: "#{tmp}/#{cli_fs.stem(src)}-t", header: "" }
+    let entry = cli_blocks.Runner { src, out: cli_blocks.runner_out(tmp, src), header: "" }
     cli_compile.compile(t, b, cli_blocks.runner_job(pass, entry, tmp))!
     cli_blocks.run_binary(src, entry.out, tmp)
   }
@@ -342,7 +352,8 @@ fn run_suite(
   cli_caches.default_native_jobs(jobs_of(o))
   let rec = (if o.backend == "" { [] } else { ["--backend", o.backend] }) ++ jobs_flag(o)
   match rest {
-    [s, ..._] if s == "./..." or s == "..." -> Ok(recursive(t, o, rec ++ o.extra, logs, tmp))
+    [_, extra, ..._] -> cli_blocks.one_spec("test", extra)
+    [s] if s == "./..." or s == "..." -> Ok(recursive(t, o, rec ++ o.extra, logs, tmp))
     _ -> {
       let target = cli_blocks.target(rest, "test")!
       let status = if o.list {
@@ -373,7 +384,7 @@ fn suite(
   } else {
     # A package run inside a `./...` walk keeps the walk's selection.
     if cli_caches.env_or("KAI_TEST_PACKAGE", "") == "" {
-      let _ = env.set("KAI_TEST_ONLY", string.join(o.only, "\n"))
+      let _ = env.set(ONLY_ENV, string.join(o.only, "\n"))
     }
     if o.json { let _ = env.set("KAI_TEST_JSON", "1") }
     if o.list { let _ = env.set(LIST_ENV, "1") }
@@ -400,7 +411,8 @@ pub fn test_verb(
         jobs: 0,
         extra: [],
         help: false
-      }
+      },
+      []
     )!
   let o = parsed.fst
   if o.coverage and (not o.json) { cli_err.die("--coverage needs --json")! }

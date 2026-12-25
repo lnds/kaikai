@@ -11,11 +11,13 @@ import cli_sys
 import cli_toolchain
 import cli_tool_help
 
-# `kaic2 --doc-json`, its stderr dropped: its status and the dump.
+# `kaic2 --doc-json`: its status and the dump; its stderr goes to `doc_err`.
 fn doc_json(t: Toolchain, flags: [String], file: String, tmp: String) : (Int, String) / File + Ffi {
-  let sp = cli_proc.Spawn { ...cli_proc.inherit(), err: "/dev/null" }
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), err: doc_err(tmp) }
   cli_proc.capture([t.layout.kaic2, ...flags] ++ ["--doc-json", file], sp, "#{tmp}/doc.json")
 }
+
+fn doc_err(tmp: String) : String = "#{tmp}/doc.err"
 
 fn stdlib_modules(root: String) : [String] / File =
   dir_walk(root)
@@ -51,20 +53,20 @@ fn stdlib_module(root: String, name: String) : Option[String] / File + Ffi =
     stdlib_modules(root) |> list.find(rel => cli_fs.basename(rel) == "#{name}.kai")
   }
 
-# The package's search flags, as run/build would inject them; quiet, as an auto-install may run.
-fn package_flags(t: Toolchain, tmp: String) : [String] / Stderr + Env + File + Ffi =
+# The package's search flags, as run/build would inject them. An auto-install
+# may run: what it says goes to `resolve_err`, to be shown only if it fails.
+fn package_flags(t: Toolchain, tmp: String) : Result[[String], Int] / Stderr + Env + File + Ffi =
   match cli_manifest.find_dir(cli_sys.cwd()) {
-    None -> []
+    None -> Ok([])
     Some(dir) -> {
-      let saved = cli_io.stderr_to("/dev/null")
+      let saved = cli_io.stderr_to(resolve_err(tmp))
       let flags = cli_pkg.path_flags(t, dir, tmp)
       cli_io.stderr_restore(saved)
-      match flags {
-        Ok(fs) -> fs
-        Err(_) -> []
-      }
+      flags
     }
   }
+
+fn resolve_err(tmp: String) : String = "#{tmp}/resolve.err"
 
 fn search_dirs(fs: [String]) : [String] = match fs {
   ["--path", d, ...rest] -> [d, ...search_dirs(rest)]
@@ -165,18 +167,17 @@ fn not_a_module(m: String) : Result[Int, Int] / Stderr {
 fn core_effect(
   t: Toolchain,
   parts: [String],
-  m: String,
   tmp: String
-) : Result[Int, Int] / Stdout + Stderr + Ffi + File {
-  let eff = list.head(parts) ?? m
+) : Option[Result[Int, Int]] / Stdout + Stderr + Ffi + File {
+  let eff = list.head(parts) ?? ""
   let std = t.layout.stdlib
   let json = doc_json(t, ["--path", std], "#{std}/effects.kai", tmp)
   let known =
     cli_docjson.items(json.snd) |> list.any(i => (cli_docjson.name(i) | (n => n == eff)) ?? false)
   if json.fst == 0 and known {
-    symbol_view("effects", eff, "effects.kai", json.snd)
+    Some(symbol_view("effects", eff, "effects.kai", json.snd))
   } else {
-    not_a_module(m)
+    None
   }
 }
 
@@ -195,18 +196,21 @@ fn document(
   let sym = if dotted { list.last(parts) ?? "" } else { "" }
   let std = t.layout.stdlib
   let found = match stdlib_module(std, m) {
-    Some(rel) -> Some(Module { rel, file: "#{std}/#{rel}", flags: [] })
-    None -> {
-      let flags = package_flags(t, tmp)
-      package_module(search_dirs(flags), m)
-        | (f => Module { rel: f, file: f, flags })
-    }
+    Some(rel) -> Ok(Some(Module { rel, file: "#{std}/#{rel}", flags: [] }))
+    None -> package_flags(t, tmp)
+      | (flags => (package_module(search_dirs(flags), m) | (f => Module { rel: f, file: f, flags })))
   }
   match found {
-    None -> core_effect(t, parts, m, tmp)
-    Some(hit) -> {
+    Err(rc) -> core_effect(t, parts, tmp)
+      |> unwrap_or_else(() => {
+        cli_sys.copy_to_stderr(resolve_err(tmp))
+        Err(rc)
+      })
+    Ok(None) -> core_effect(t, parts, tmp) |> unwrap_or_else(() => not_a_module(m))
+    Ok(Some(hit)) -> {
       let dump = doc_json(t, ["--path", std, ...hit.flags], hit.file, tmp)
       if dump.fst != 0 {
+        cli_sys.copy_to_stderr(doc_err(tmp))
         Ok(dump.fst)
       } else if sym == "" {
         module_view(m, hit.rel, dump.snd)

@@ -114,12 +114,36 @@ fn from_dir(
     let _ = file.delete(part)
     cli_err.die("failed to build package '#{name}'")
   } else {
-    let _ = file.rename(part, dest)
-    cli_ledger.record(l, name, source, ref)
+    settle(l, part, dest, name, source, ref)!
     Stderr.eprint("kai: installed '#{name}' to #{dest}")
     cli_completions.install(dir, name, cli_layout.home(l))
     Ok(0)
   }
+}
+
+# The ledger first: a binary it does not record is not the user's to replace. Neither changes unless both do.
+fn settle(
+  l: Layout,
+  part: String,
+  dest: String,
+  name: String,
+  source: String,
+  ref: String
+) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+  let before = cli_ledger.lines(l)
+  let recorded = cli_ledger.record(l, name, source, ref)
+  let moved = recorded
+    || (u => match file.rename(part, dest) {
+      Ok(_) -> Ok(())
+      Err(why) -> {
+        let _ = cli_ledger.save(l, before)
+        cli_err.die("cannot install #{dest}: #{why}")
+      }
+    })
+  if is_err(moved) {
+    let _ = file.delete(part)
+  }
+  moved
 }
 
 # Bare host/owner/repo gets https://; a URL or an absolute path passes through, as kai-pkg's own does.
@@ -156,19 +180,32 @@ fn from_git(
   }
 }
 
-# `@<ref>` splits off first: a path may itself contain '@', and a ref means a clone.
+# How much of a git source names the host and its user: `scheme://user@host/` or `git@host:`.
+fn authority(spec: String) : Int {
+  let scheme = string.index_of(spec, "://") | (i => i + 3)
+  let from = scheme ?? 0
+  let mark = if scheme |> is_some() { "/" } else { ":" }
+  let rest = string_slice(spec, from, string_length(spec) - from)
+  if is_some(scheme) or string.starts_with(spec, "git@") {
+    (string.index_of(rest, mark) | (i => from + i)) ?? string_length(spec)
+  } else {
+    0
+  }
+}
+
+# `@<ref>` splits off at the last '@' past the host: a path may itself contain one.
 fn split_spec(spec: String) : (String, String) =
-  match string.split(spec, "@") {
-    [only] -> (only, "")
-    parts -> (string.join(list.init(parts) ?? [], "@"), list.last(parts) ?? "")
+  match string.last_index_of(spec, "@") {
+    Some(i) if i >= authority(spec) ->
+      (string_slice(spec, 0, i), string_slice(spec, i + 1, string_length(spec) - i - 1))
+    _ -> (spec, "")
   }
 
 fn install_spec(l: Layout, o: InstallOpts) : Result[Int, Int] / Stderr + Env + File + Ffi {
   let s = split_spec(o.spec)
-  let local = s.snd == "" and cli_sys.is_dir(s.fst)
   let pathy = o.spec == "." or string.starts_with(o.spec, "./") or string.starts_with(o.spec, "../")
-  if local {
-    let dir = cli_fs.absolute(s.fst)
+  if cli_sys.is_dir(o.spec) {
+    let dir = cli_fs.absolute(o.spec)
     from_dir(l, dir, dir, "local", o.force)
   } else if pathy {
     cli_err.die("#{o.spec} is not a directory")
