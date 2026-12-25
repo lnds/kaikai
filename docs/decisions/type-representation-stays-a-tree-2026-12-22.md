@@ -76,7 +76,8 @@ to every reader, and rows to keep alive.
 
 - Checking function bodies in parallel, where a table per body is a way to share
   nothing between threads. That is an argument about concurrency, not about the
-  cost measured here.
+  cost measured here. Bodies are now typed in parallel without it, over frozen
+  tables: [the note](function-bodies-typed-in-parallel-2026-12-25.md).
 - A profile in which the share of types is several times larger.
 
 Nothing here measures a flat expression tree.
