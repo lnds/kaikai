@@ -158,6 +158,69 @@ sha256_of() {
   fi
 }
 
+# ---- swapping a release in -------------------------------------------------
+# Replace what release $1 ships in prefix $2 and nothing else: what `kai
+# install` or the user keeps there is never moved. The release is copied
+# beside its destination first, so a failed copy leaves the prefix as it was;
+# the swap is then renames alone, with signals ignored and undone if one fails.
+# install.sh and kai-upgrade carry the same text; tests/install_upgrade.sh
+# compares them.
+swap_release() {
+  swap_dir="$(mktemp -d "$2/.kai-swap.XXXXXX")" || return 1
+  if ! mkdir "$swap_dir/new" "$swap_dir/old" || ! cp -Rp "$1/." "$swap_dir/new/"; then
+    echo "cannot copy the release into $2; nothing was replaced" >&2
+    return 1
+  fi
+  trap '' HUP INT TERM
+  swap_done=""
+  for swap_path in "$swap_dir/new"/* "$swap_dir/new"/*/*; do
+    swap_entry="${swap_path#"$swap_dir/new/"}"
+    case "$swap_entry" in
+      */*) ;;
+      *) [ -f "$swap_path" ] || continue ;;
+    esac
+    [ -e "$swap_path" ] || continue
+    swap_done="$swap_entry $swap_done"
+    if ! swap_one "$2"; then
+      swap_undo "$2"
+      return 1
+    fi
+  done
+  rm -rf "$swap_dir"
+  swap_dir=""
+  swap_signals
+}
+
+swap_one() {
+  mkdir -p "$1/$(dirname "$swap_entry")" "$swap_dir/old/$(dirname "$swap_entry")" || return 1
+  if [ -e "$1/$swap_entry" ] || [ -L "$1/$swap_entry" ]; then
+    mv "$1/$swap_entry" "$swap_dir/old/$swap_entry" || return 1
+  fi
+  mv "$swap_path" "$1/$swap_entry"
+}
+
+# Drop what was moved in, then put back what was moved out.
+swap_undo() {
+  for swap_entry in $swap_done; do
+    [ -e "$swap_dir/new/$swap_entry" ] || rm -rf "$1/$swap_entry"
+    [ -e "$swap_dir/old/$swap_entry" ] || [ -L "$swap_dir/old/$swap_entry" ] || continue
+    if ! mv "$swap_dir/old/$swap_entry" "$1/$swap_entry"; then
+      echo "cannot put $1/$swap_entry back; the previous version is in $swap_dir/old" >&2
+      swap_dir=""
+      return
+    fi
+  done
+  echo "cannot replace the files in $1; the previous version was put back" >&2
+}
+
+# An interrupted run stops with the signal's status; the EXIT trap cleans up.
+swap_signals() {
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+# ---- end of the swap -------------------------------------------------------
+
 main() {
   need curl
   need tar
@@ -166,7 +229,9 @@ main() {
   detect_platform
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/kaikai-install.XXXXXX")"
-  trap 'rm -rf "$tmp"' EXIT INT TERM
+  swap_dir=""
+  trap 'rm -rf "$tmp" ${swap_dir:+"$swap_dir"}' EXIT
+  swap_signals
 
   info "==> resolving latest kaikai release"
   tarball_url=""
@@ -215,7 +280,7 @@ The download is corrupt or tampered — aborting."
 
   # The tarball holds a single top-level dir (kaikai-<tag>-<platform>/);
   # unpack and check it in a scratch dir, then swap its contents into
-  # $PREFIX so a re-run replaces a prior install cleanly.
+  # $PREFIX, over a prior install when there is one.
   mkdir -p "$tmp/unpack"
   tar -xzf "$tmp/$tarball" -C "$tmp/unpack"
   top="$tmp/unpack/kaikai-$tag-$PLATFORM"
@@ -225,10 +290,8 @@ The download is corrupt or tampered — aborting."
   check_requires "$top"
 
   info "==> extracting to $PREFIX"
-  rm -rf "$PREFIX"
   mkdir -p "$PREFIX"
-  # Move every entry (including dotfiles) from the unpacked top dir.
-  (cd "$top" && tar -cf - .) | (cd "$PREFIX" && tar -xf -)
+  swap_release "$top" "$PREFIX" || err "cannot install into $PREFIX"
 
   [ -x "$BIN_DIR/kai" ] || err "install failed: $BIN_DIR/kai not executable"
 
@@ -239,44 +302,51 @@ The download is corrupt or tampered — aborting."
 
   info ""
   info "kaikai is installed. To use it in this shell now:"
-  info "    export PATH=\"$BIN_DIR:\$PATH\""
+  info "    $path_line"
   info "Open a new terminal (or source your profile) for it to persist."
   info "Upgrade later with: kai upgrade"
 }
 
 # ---- PATH wiring -----------------------------------------------------------
-# Append an idempotent PATH line to the user's shell profile. We mark
-# the block with a sentinel comment so a re-run never duplicates it.
-# If we cannot identify a profile, we print the line for the user.
+# The line after the last `$1` marker in file $2: what the newest run wired.
+wired_line() {
+  [ -f "$2" ] || return 0
+  awk -v marker="$1" 'found { last = $0; found = 0 } $0 == marker { found = 1 } END { print last }' "$2"
+}
+
+# Append a PATH line, under a marker comment, to the file the user's shell
+# reads at startup. A re-run into the same prefix adds nothing; one into
+# another prefix adds a line that goes ahead of the old one.
 add_to_path() {
-  line="export PATH=\"$BIN_DIR:\$PATH\""
+  path_line="export PATH=\"$BIN_DIR:\$PATH\""
   marker="# added by kaikai install.sh"
 
-  profile=""
   shell_name="$(basename "${SHELL:-}")"
   case "$shell_name" in
     zsh)  profile="${ZDOTDIR:-$HOME}/.zprofile" ;;
     bash)
       if [ -f "$HOME/.bash_profile" ]; then profile="$HOME/.bash_profile";
       else profile="$HOME/.profile"; fi ;;
+    fish)
+      profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/kaikai.fish"
+      path_line="set -gx PATH \"$BIN_DIR\" \$PATH" ;;
     *)    profile="$HOME/.profile" ;;
   esac
 
-  if [ -z "$profile" ]; then
-    info "Could not determine a shell profile. Add this line manually:"
-    info "    $line"
-    return 0
-  fi
-
-  if [ -f "$profile" ] && grep -Fq "$marker" "$profile" 2>/dev/null; then
+  if [ "$(wired_line "$marker" "$profile")" = "$path_line" ]; then
     info "    PATH already configured in $profile"
     return 0
   fi
 
+  mkdir -p "$(dirname "$profile")" 2>/dev/null || :
   {
     printf '\n%s\n' "$marker"
-    printf '%s\n' "$line"
-  } >> "$profile"
+    printf '%s\n' "$path_line"
+  } >> "$profile" || {
+    info "Could not write $profile. Add this line manually:"
+    info "    $path_line"
+    return 0
+  }
   info "    added $BIN_DIR to PATH in $profile"
 }
 
@@ -309,7 +379,7 @@ add_completion_path() {
       return 0 ;;
   esac
 
-  if [ -f "$rc" ] && grep -Fq "$marker" "$rc" 2>/dev/null; then
+  if [ "$(wired_line "$marker" "$rc")" = "$line" ]; then
     info "    completions already configured in $rc"
     return 0
   fi

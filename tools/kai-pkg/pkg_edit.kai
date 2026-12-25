@@ -1,0 +1,94 @@
+#[doc("Edits to the text of a `kai.toml` that keep the user's comments and layout.")]
+
+import encoding.toml
+
+# The table a header line opens, as written between its brackets.
+fn header(line: String) : Option[String] {
+  let t = string.trim(line)
+  if string.starts_with(t, "[") {
+    string.split_once(t, "]") | (p => string.trim(string.drop_prefix(p.fst, "[") ?? ""))
+  } else {
+    None
+  }
+}
+
+# True when the line reads `KEY =`.
+fn assigns(line: String, key: String) : Bool =
+  match string.split_once(line, "=") {
+    Some(p) -> string.trim(p.fst) == key
+    None -> false
+  }
+
+fn is_entry(line: String) : Bool {
+  let t = string.trim(line)
+  t != "" and (not string.starts_with(t, "#"))
+}
+
+# `ls` cut before, at and after the body of table `name`; `None` when no header opens it.
+fn section(ls: [String], name: String) : Option[([String], [String], [String])] =
+  list.index_of(ls, l => header(l) == Some(name))
+    | (i => {
+      let below = list.drop(ls, i + 1)
+      let body = list.take_while(below, l => (header(l) |> is_none()))
+      (list.take(ls, i + 1), body, list.drop(below, list.length(body)))
+    })
+
+# The entries of a body end where its trailing blank and comment lines start.
+fn after_entries(body: [String], line: String) : [String] {
+  let tail = list.reverse(body) |> list.take_while(l => not is_entry(l))
+  let kept = list.length(body) - list.length(tail)
+  list.take(body, kept) ++ [line] ++ list.drop(body, kept)
+}
+
+fn set_entry(body: [String], name: String, line: String) : [String] =
+  if body |> list.any(l => assigns(l, name)) {
+    body | (l => if assigns(l, name) { line } else { l })
+  } else {
+    after_entries(body, line)
+  }
+
+fn text(value: String) : String = toml.encode(TStr(value))
+
+# `[dependencies.<name>]`: its entries give way to the new ones, its comments stay.
+fn set_table(
+  s: ([String], [String], [String]),
+  source: String,
+  ref: String
+) : [String] = match s {
+  (before, body, after) ->
+    before
+      ++ ["source = #{text(source)}", "ref = #{text(ref)}"]
+      ++ (body |? (l => not is_entry(l)))
+      ++ after
+}
+
+# The root table's `dependencies = { ... }` rewritten as a `[dependencies]` table of `deps`.
+fn unfolded(ls: [String], deps: [Pair[String, TomlValue]]) : [String] {
+  let root = list.length(list.take_while(ls, l => (header(l) |> is_none())))
+  let kept = list.take(ls, root) |? (l => not assigns(l, "dependencies"))
+  let entries = deps | (d => "#{d.fst} = #{toml.encode(d.snd)}")
+  kept ++ list.drop(ls, root) ++ ["", "[dependencies]"] ++ entries
+}
+
+#[doc("The manifest `src`, whose dependencies are `deps`, with `name` set to `source` at `ref` and every other line as it was.")]
+pub fn with_dependency(
+  src: String,
+  deps: [Pair[String, TomlValue]],
+  name: String,
+  source: String,
+  ref: String
+) : String {
+  let ls = string.lines(src)
+  let line = "#{name} = { source = #{text(source)}, ref = #{text(ref)} }"
+  let edited = match section(ls, "dependencies.#{name}") {
+    Some(s) -> set_table(s, source, ref)
+    None -> {
+      let open = if section(ls, "dependencies") |> is_some() { ls } else { unfolded(ls, deps) }
+      match section(open, "dependencies") {
+        Some((before, body, after)) -> before ++ set_entry(body, name, line) ++ after
+        None -> open
+      }
+    }
+  }
+  "#{string.join(edited, "\n")}\n"
+}

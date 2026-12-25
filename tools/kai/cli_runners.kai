@@ -10,9 +10,9 @@ import cli_test_help
 import cli_tool_help
 import cli_toolchain
 
-type RunnerOpts = { iters: String, backend: String, help: Bool }
+type RunnerOpts = { iters: Option[String], backend: String, help: Bool }
 
-const NO_OPTS : RunnerOpts = RunnerOpts { iters: "", backend: "", help: false }
+const NO_OPTS : RunnerOpts = RunnerOpts { iters: None, backend: "", help: false }
 
 fn with_backend(
   o: RunnerOpts,
@@ -33,42 +33,52 @@ fn backend_flag(
     _ -> None
   }
 
-fn parse_bench(args: [String], o: RunnerOpts) : Result[(RunnerOpts, [String]), Int] / Stderr =
+# Options may sit on either side of the spec; what follows `--` is all specs.
+fn parse_bench(
+  args: [String],
+  o: RunnerOpts,
+  specs: [String]
+) : Result[(RunnerOpts, [String]), Int] / Stderr =
   match args {
-    [] -> Ok((o, []))
+    [] -> Ok((o, specs))
     [a, ..._] if a == "-h" or a == "--help" -> Ok((RunnerOpts { ...o, help: true }, []))
     ["--iters"] -> cli_err.die("--iters requires a value (see 'kai bench --help')")
-    ["--iters", v, ...rest] -> parse_bench(rest, RunnerOpts { ...o, iters: v })
+    ["--iters", v, ...rest] -> parse_bench(rest, RunnerOpts { ...o, iters: Some(v) }, specs)
     [a, ...rest] if string.starts_with(a, "--iters=") ->
-      parse_bench(rest, RunnerOpts { ...o, iters: string.drop_prefix(a, "--iters=") ?? "" })
-    ["--", ...rest] -> Ok((o, rest))
+      parse_bench(rest, RunnerOpts { ...o, iters: string.drop_prefix(a, "--iters=") }, specs)
+    ["--", ...rest] -> Ok((o, specs ++ rest))
     [a, ..._] if string.starts_with(a, "-") -> match backend_flag(args, o) {
       Some(r) -> {
         let next = r!
-        parse_bench(next.snd, next.fst)
+        parse_bench(next.snd, next.fst, specs)
       }
       None -> cli_err.die("unknown option: #{a} (see 'kai bench --help')")
     }
-    _ -> Ok((o, args))
+    [a, ...rest] -> parse_bench(rest, o, specs ++ [a])
   }
 
-fn parse_check(args: [String], o: RunnerOpts) : Result[(RunnerOpts, [String]), Int] / Stderr =
+fn parse_check(
+  args: [String],
+  o: RunnerOpts,
+  specs: [String]
+) : Result[(RunnerOpts, [String]), Int] / Stderr =
   match args {
-    [] -> Ok((o, []))
+    [] -> Ok((o, specs))
     [a, ..._] if a == "-h" or a == "--help" -> Ok((RunnerOpts { ...o, help: true }, []))
-    ["--", ...rest] -> Ok((o, rest))
+    ["--", ...rest] -> Ok((o, specs ++ rest))
     [a, ..._] if string.starts_with(a, "-") -> match backend_flag(args, o) {
       Some(r) -> {
         let next = r!
-        parse_check(next.snd, next.fst)
+        parse_check(next.snd, next.fst, specs)
       }
       None -> cli_err.die("unknown flag: #{a} (see 'kai check --help')")
     }
-    _ -> Ok((o, args))
+    [a, ...rest] -> parse_check(rest, o, specs ++ [a])
   }
 
 # `[1-9]` somewhere among nothing but digits: `test "$n" -gt 0` on a digit string.
-fn positive(n: String) : Bool {
+#[doc("Whether `n` is a positive integer in plain digits.")]
+pub fn positive(n: String) : Bool {
   let cs = string.chars(n)
   (not list.is_empty(cs)) and list.all(cs, c => char.is_digit(c)) and list.any(cs, c => c != '0')
 }
@@ -78,7 +88,12 @@ fn bench_suite(t: Toolchain, o: RunnerOpts, target: (String, String), tmp: Strin
   Int
 ] / Stderr + Env + File + Ffi {
   let b = cli_compile.resolve_backend(o.backend)!
-  if o.iters != "" { let _ = env.set("KAI_BENCH_ITERS", o.iters) }
+  match o.iters {
+    Some(n) -> {
+      let _ = env.set("KAI_BENCH_ITERS", n)
+    }
+    None -> ()
+  }
   cli_blocks.run_entry(
     t,
     b,
@@ -94,17 +109,17 @@ pub fn bench_verb(
   t: Toolchain,
   args: [String]
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
-  let parsed = parse_bench(args, NO_OPTS)!
+  let parsed = parse_bench(args, NO_OPTS, [])!
   let o = parsed.fst
   if o.help {
     Stdout.print(cli_test_help.bench_text())
     Ok(0)
   } else {
     let target = cli_blocks.target(parsed.snd, "bench")!
-    if o.iters != "" and (not positive(o.iters)) {
-      cli_err.die("--iters value must be a positive integer (got: #{o.iters})")
-    } else {
-      cli_fs.with_scratch(tmp => bench_suite(t, o, target, tmp))
+    match o.iters {
+      Some(n) if not positive(n) ->
+        cli_err.die("--iters value must be a positive integer (got: #{n})")
+      _ -> cli_fs.with_scratch(tmp => bench_suite(t, o, target, tmp))
     }
   }
 }
@@ -114,7 +129,7 @@ pub fn check_verb(
   t: Toolchain,
   args: [String]
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
-  let parsed = parse_check(args, NO_OPTS)!
+  let parsed = parse_check(args, NO_OPTS, [])!
   let o = parsed.fst
   if o.help {
     Stdout.print(cli_test_help.check_text())

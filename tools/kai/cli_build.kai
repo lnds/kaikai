@@ -152,15 +152,21 @@ fn parse_run(args: [String], o: Opts) : Result[(Opts, [String]), Int] / Stderr =
 
 fn strict_flag(o: Opts) : [String] = if o.strict { ["--strict-holes"] } else { [] }
 
-fn export_profile(o: Opts) : Unit / Env + Ffi {
+# Settle the profile both backends build at, `level` unless a flag or the
+# environment says otherwise; the toolchain comes back with its C level.
+fn export_profile(t: Toolchain, o: Opts, level: String) : Toolchain / Env + Ffi {
   cli_caches.default_native_jobs(cli_sys.ncpu())
-  let _ = env.set("KAI_NATIVE_OPT", if o.opt == "" {
-    cli_caches.env_or("KAI_NATIVE_OPT", "2")
-  } else {
-    o.opt
-  })
+  let asked = if o.opt == "" { level } else { o.opt }
+  let native = if o.opt == "" { cli_caches.env_or("KAI_NATIVE_OPT", level) } else { o.opt }
+  let _ = env.set("KAI_NATIVE_OPT", native)
+  let _ = env.set("KAI_C_OPT", cli_caches.env_or("KAI_C_OPT", asked))
   let _ = env.set("KAI_BUILD_MODE", if o.mode == "" { "default" } else { o.mode })
+  cli_toolchain.releveled(t)
 }
+
+const BUILD_LEVEL : String = "2"
+
+const RUN_LEVEL : String = "1"
 
 # Named after the package (Go-style), placed in a sub-package's own dir.
 fn default_out(src: String) : String / File + Ffi {
@@ -188,6 +194,8 @@ fn report(
     cli_err.die("#{o.report} does not produce a binary; drop -o <out>")
   } else if o.backend != "" {
     cli_err.die("#{o.report} is independent of --backend; drop the flag")
+  } else if o.target != "" {
+    cli_err.die("#{o.report} reports on the host target; drop --target")
   } else {
     cli_fs.with_scratch(tmp => cli_compile.report(t, src, [o.report, ...strict_flag(o)], tmp))
   }
@@ -201,9 +209,13 @@ fn ensure_out_dir(out: String) : Result[Unit, Int] / Stderr + File + Ffi {
   }
 }
 
-fn build_binary(t: Toolchain, src: String, o: Opts) : Result[Int, Int] / Stderr + Env + File + Ffi {
+fn build_binary(
+  t0: Toolchain,
+  src: String,
+  o: Opts
+) : Result[Int, Int] / Stderr + Env + File + Ffi {
   let b = cli_compile.resolve_backend(o.backend)!
-  export_profile(o)
+  let t = export_profile(t0, o, BUILD_LEVEL)
   check_manifest_name(src)!
   let out = if o.out == "" { default_out(src) } else { o.out }
   ensure_out_dir(out)!
@@ -330,8 +342,7 @@ pub fn build(t: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr 
     let src = entry(o.spec, "build")!
     if o.report != "" {
       let _ = cli_compile.resolve_backend(o.backend)!
-      export_profile(o)
-      report(t, src, o)
+      report(export_profile(t, o, BUILD_LEVEL), src, o)
     } else {
       build_binary(t, src, o)
     }
@@ -370,25 +381,12 @@ fn run_wasi(
   let base = cli_fs.basename(src)
   let wasm = "#{tmp}/#{string.drop_suffix(base, ".kai") ?? base}.wasm"
   let switching = (build_wasm(t, src, wasm, Opts { ...o, out: wasm })!) == SWITCHING
-  if switching { cli_wasi.require_switching(runtime)! }
+  if switching { cli_wasi.require_switching(runtime, tmp)! }
   Ok(cli_wasi.run_module(runtime, wasm, args, switching))
 }
 
-fn profile_opt_level(args: [String], default: String) : String = match args {
-  ["--debug", ..._] -> "0"
-  ["--release", ..._] -> "2"
-  [a, ...rest] if string.starts_with(a, "-") and a != "--" -> profile_opt_level(rest, default)
-  _ -> default
-}
-
-#[doc("The optimisation level `kai run` builds at on both backends: 0 with `--debug`, 2 with `--release`, else 1.")]
-pub fn run_opt_level(args: [String]) : String = profile_opt_level(args, "1")
-
-#[doc("The optimisation level `kai build` compiles C at: 0 with `--debug`, else 2.")]
-pub fn build_opt_level(args: [String]) : String = profile_opt_level(args, "2")
-
 #[doc("`kai run [flags] [<spec>] [args...]`: build to a scratch binary, run it with the args, and return its status.")]
-pub fn run(t: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
+pub fn run(t0: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
   let parsed = parse_run(args, no_opts())!
   let o = parsed.fst
   if o.help {
@@ -397,7 +395,7 @@ pub fn run(t: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr + 
   } else {
     let spec = run_spec(parsed.snd)!
     let b = cli_compile.resolve_backend(o.backend)!
-    export_profile(o)
+    let t = export_profile(t0, o, RUN_LEVEL)
     if o.target == cli_wasm.WASI {
       cli_fs.with_scratch(tmp => run_wasi(t, spec.fst, spec.snd, o, tmp))
     } else if o.target != "" {

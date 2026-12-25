@@ -3,6 +3,7 @@ import os.args
 import os.env
 import os.process
 import encoding.toml
+import pkg_edit
 
 # tools/kai-pkg/main.kai — package manager CLI for kaikai (#405).
 #
@@ -45,7 +46,7 @@ fn dispatch(sub: String, rest: [String]) : Unit / Stdout + Stderr + Env + File +
       }
     }
   } else if sub == "install" {
-    cmd_install()
+    cmd_install([])
   } else if sub == "add" {
     match rest {
       [src] -> cmd_add(src)
@@ -300,7 +301,7 @@ type Dep = {
 
 fn parse_dep(name: String, v: TomlValue) : Dep {
   match v {
-    TStr(s) -> match split_at_char(s, '@') {
+    TStr(s) -> match split_ref(s) {
       Some(p) -> Dep { name: name, kind: DepGit(p.fst, p.snd) }
       None -> Dep {
         name: name,
@@ -370,48 +371,49 @@ fn join_keys(ps: [Pair[String, TomlValue]]) : String {
   }
 }
 
-# Split `s` at the FIRST occurrence of `c`. Returns Some(before, after)
-# on a hit, None if `c` does not appear.
-fn split_at_char(s: String, c: Char) : Option[Pair[String, String]] {
-  split_at_char_loop(s, c, 0)
-}
-
-fn split_at_char_loop(s: String, c: Char, i: Int) : Option[Pair[String, String]] {
-  if i >= string_length(s) {
-    None
-  } else {
-    match char_at(s, i) {
-      None -> None
-      Some(ch) -> {
-        if ch == c {
-          Some(Pair {
-            fst: string_slice(s, 0, i),
-            snd: string_slice(s, i + 1, string_length(s) - i - 1)
-          })
-        } else {
-          split_at_char_loop(s, c, i + 1)
-        }
-      }
-    }
+# Where the path of a git source starts: past `scheme://user@host/` or `user@host:`.
+fn path_start(spec: String) : Int =
+  match string.index_of(spec, "://") {
+    Some(i) -> after_from(spec, "/", i + 3)
+    None -> if string.starts_with(spec, "git@") { after_from(spec, ":", 0) } else { 0 }
   }
+
+fn after_from(s: String, mark: String, from: Int) : Int =
+  match string.index_of(string_slice(s, from, string_length(s) - from), mark) {
+    Some(i) -> from + i + 1
+    None -> string_length(s)
+  }
+
+# `<source>@<ref>`: an `@` before the path names the user of an SSH or HTTP source, not a ref.
+fn split_ref(spec: String) : Option[Pair[String, String]] {
+  let at = path_start(spec)
+  string.split_once(string_slice(spec, at, string_length(spec) - at), "@")
+    | (p => Pair { fst: "#{string_slice(spec, 0, at)}#{p.fst}", snd: p.snd })
 }
 
 # Read kai.toml from the cwd and pull out the dependency list.
 # Returns [] if the manifest has no [dependencies] table.
 # Bails (exit 2) on parse error — see `read_manifest_or_exit`.
 fn read_deps() : [Dep] / Stderr + File + Process {
-  let v = read_manifest_or_exit("kai.toml")
-  match v {
+  deps_from_pairs(dependency_pairs(read_manifest_or_exit("kai.toml"), "kai.toml"))
+}
+
+# The entries of the manifest's `dependencies` table; any other value there is a manifest error.
+fn dependency_pairs(manifest: TomlValue, path: String) : [Pair[
+  String,
+  TomlValue
+]] / Stderr + Process =
+  match manifest {
     TTbl(ps) -> match toml.pairs_get(ps, "dependencies") {
-      Some(dv) -> match dv {
-        TTbl(deps) -> deps_from_pairs(deps)
-        _ -> []
+      Some(TTbl(deps)) -> deps
+      Some(_) -> {
+        Stderr.eprint("kai-pkg: #{path}: `dependencies` must be a table")
+        process.exit(2)
       }
       None -> []
     }
     _ -> []
   }
-}
 
 fn deps_from_pairs(ps: [Pair[String, TomlValue]]) : [Dep] {
   match ps {
@@ -429,7 +431,10 @@ fn deps_from_pairs(ps: [Pair[String, TomlValue]]) : [Dep] {
 #   source = "github.com/lnds/manutara"
 #   ref = "v0.1.0"
 #   sha = "abc123..."
-#   cache = "/abs/path/to/cache/dir"
+#   wanted = "v0.0.9"
+#
+# `wanted` is the ref kai.toml names, written only when another package
+# of the graph raised `ref` above it.
 #
 # Local-path deps are NOT written to the lock (they have no SHA
 # and resolve through the manifest directly).
@@ -439,6 +444,7 @@ type Pkg = {
   source: String,
   ref: String,
   sha: String,
+  wanted: String,
   cache: String  # derived from KAIKAI_CACHE_ROOT + source + sha
 }
 
@@ -447,12 +453,15 @@ type Pkg = {
 # different cache roots.
 
 fn pkg_to_toml(p: Pkg) : TomlValue =
-  TTbl([
-    Pair { fst: "name", snd: TStr(p.name) },
-    Pair { fst: "source", snd: TStr(p.source) },
-    Pair { fst: "ref", snd: TStr(p.ref) },
-    Pair { fst: "sha", snd: TStr(p.sha) }
-  ])
+  TTbl(
+    [
+      Pair { fst: "name", snd: TStr(p.name) },
+      Pair { fst: "source", snd: TStr(p.source) },
+      Pair { fst: "ref", snd: TStr(p.ref) },
+      Pair { fst: "sha", snd: TStr(p.sha) }
+    ]
+      ++ (if p.wanted == p.ref { [] } else { [Pair { fst: "wanted", snd: TStr(p.wanted) }] })
+  )
 
 fn pkgs_to_toml(pkgs: [Pkg]) : TomlValue =
   TTbl([
@@ -473,10 +482,9 @@ fn read_lockfile() : [Pkg] / Stderr + Env + File + Process {
   match file.read("kai.lock") {
     Err(_) -> []
     Ok(src) -> {
-      # Empty lock is normal (created by `kai install` with zero deps
-      # or by `kai update` to force a refresh); only a non-empty body
-      # that fails to parse is fatal.
-      if string_length(string_trim(src)) == 0 {
+      # Empty lock is normal (created by `kai install` with zero deps);
+      # only a non-empty body that fails to parse is fatal.
+      if string.is_blank(src) {
         []
       } else {
         match toml.decode(src) {
@@ -526,6 +534,7 @@ fn pkg_from_toml(v: TomlValue) : Option[Pkg] / Env {
                 source: s,
                 ref: r,
                 sha: h,
+                wanted: toml_str_get(ps, "wanted") ?? r,
                 cache: cache_dir_for(s, h)
               })
               None -> None
@@ -632,94 +641,98 @@ fn slugify_loop(s: String, i: Int, acc: String, keep_slash: Bool) : String {
 }
 
 # ---- Git operations ----------------------------------------------
-#
-# Shell-out to `git` via `sh -c`, which lets us redirect output to
-# /tmp files we then read back. Plain `process.start("git", ...)`
-# inherits stdio from the parent and gives us no way to capture
-# `git rev-parse HEAD`.
 
-# Clone <source> at <ref> into <dest>. Returns Some(sha) on success
-# (40-char hex), None on failure.
-fn git_clone_to(
-  source: String,
-  ref: String,
-  dest: String
-) : Option[String] / Stderr + File + Process + Env {
-  # Skip if dest already exists with a .git inside (idempotent).
-  let git_dir = string_concat(dest, "/.git")
-  if git_dir_exists(git_dir) {
-    git_head_sha(dest)
-  } else {
-    # Make parent dirs, then clone.
-    let parent = path_parent(dest)
-    let pid = "#{int_to_string(time_now_unix())}-clone"
-    let log_path = "/tmp/kaikai-pkg-#{pid}.log"
-    let qparent = quote_shell(parent)
-    let qref = quote_shell(ref)
-    let qurl = quote_shell(git_url(source))
-    let qdest = quote_shell(dest)
-    let qlog = quote_shell(log_path)
-    let cmd = if is_sha_like(ref) {
-      clone_at_sha_cmd(qparent, qref, qurl, qdest, qlog)
-    } else {
-      "mkdir -p #{qparent} && git clone --depth 1 --branch #{qref} #{qurl} #{qdest} >#{qlog} 2>&1"
+# Run `argv`: whether it succeeded, and its stdout. `errs` is where the
+# shell sends its stderr: `&1` joins it to that text, a path takes it away.
+fn capture(argv: [String], errs: String) : (Bool, String) / Process =
+  match process.pipe_from("sh", ["-c", "exec \"$@\" 2>#{errs}", "sh", ...argv]) {
+    Err(e) -> (false, e)
+    Ok(child) -> {
+      let out = process.read_all(child) |> unwrap_or("")
+      let done = match process.wait(child) {
+        Ok(Exited(0)) -> true
+        _ -> false
+      }
+      (done, out)
     }
-    if run_shell(cmd) {
-      git_head_sha(dest)
-    } else {
+  }
+
+fn runs(argv: [String]) : Bool / Process = capture(argv, "/dev/null").fst
+
+# Clone <source> at <ref> into the cache entry <dest>. The clone is made
+# beside it and renamed once complete, so an entry that exists is whole.
+fn git_clone_to(source: String, ref: String, dest: String) : Bool / Stderr + File + Process {
+  let parent = path_parent(dest)
+  let made = runs(["mkdir", "-p", parent])
+  let stage = capture(["mktemp", "-d", "#{parent}/.clone.XXXXXX"], "&1")
+  if made and stage.fst {
+    let dir = string.trim(stage.snd)
+    let tree = "#{dir}/tree"
+    let cloned = clone_tree(source, ref, tree)
+    let placed = cloned.fst and place(tree, dest)
+    let _ = dir_remove_all(dir)
+    if not placed {
       Stderr.eprint("kai-pkg: git clone failed: #{source} @ #{ref}")
-      Stderr.eprint("kai-pkg: see log at #{log_path}")
-      None
+      Stderr.eprint(string.trim_right(cloned.snd))
+    }
+    placed
+  } else {
+    Stderr.eprint("kai-pkg: cannot write to the package cache: #{string.trim(stage.snd)}")
+    false
+  }
+}
+
+# Another run may have placed the same commit first; anything else at <dest> is a broken entry.
+fn place(tree: String, dest: String) : Bool / File + Process =
+  (file.rename(tree, dest) |> is_ok())
+    or is_checkout(dest)
+    or ((dir_remove_all(dest) |> is_ok()) and (file.rename(tree, dest) |> is_ok()))
+
+# `git clone --branch` takes no commit, so a SHA ref fetches that one
+# commit, falling back to a full clone when the server refuses a want by id.
+fn clone_tree(source: String, ref: String, tree: String) : (Bool, String) / File + Process {
+  let url = git_url(source)
+  if not is_sha_like(ref) {
+    git_steps([["clone", "-q", "--depth", "1", "--branch", ref, url, tree]])
+  } else {
+    let shallow = git_steps([
+      ["init", "-q", tree],
+      ["-C", tree, "fetch", "-q", "--depth", "1", url, ref],
+      ["-C", tree, "checkout", "-q", "FETCH_HEAD"]
+    ])
+    if shallow.fst {
+      shallow
+    } else {
+      let _ = dir_remove_all(tree)
+      git_steps([
+        ["clone", "-q", "--no-checkout", url, tree],
+        ["-C", tree, "checkout", "-q", ref]
+      ])
     }
   }
 }
 
-# `git clone --branch` takes no commit, so a SHA ref fetches that one
-# commit, falling back to a full clone when the server refuses a want by id.
-fn clone_at_sha_cmd(
-  qparent: String,
-  qsha: String,
-  qurl: String,
-  qdest: String,
-  qlog: String
-) : String {
-  let shallow =
-    "git init -q #{qdest} && git -C #{qdest} fetch -q --depth 1 #{qurl} #{qsha} && git -C #{qdest} checkout -q FETCH_HEAD"
-  let full =
-    "rm -rf #{qdest} && git clone -q --no-checkout #{qurl} #{qdest} && git -C #{qdest} checkout -q #{qsha}"
-  "mkdir -p #{qparent} && { { #{shallow}; } || { #{full}; }; } >#{qlog} 2>&1"
-}
+# Run git commands in order up to the first that fails, whose output is returned.
+fn git_steps(steps: [[String]]) : (Bool, String) / Process =
+  match steps {
+    [] -> (true, "")
+    [step, ...rest] -> {
+      let r = capture(["git", ...step], "&1")
+      if r.fst { git_steps(rest) } else { r }
+    }
+  }
 
 # Resolve <ref> to a commit SHA on <source> without downloading
 # objects. If <ref> already looks like a 40-char hex SHA, return it
 # unchanged. Otherwise run `git ls-remote <url> <ref>` and read the
 # 40-char prefix of the first line.
-fn git_resolve_sha(source: String, ref: String) : Option[String] / File + Process + Env {
+fn git_resolve_sha(source: String, ref: String) : Option[String] / Process {
   if is_sha_like(ref) {
     Some(ref)
   } else {
-    let pid = "#{int_to_string(time_now_unix())}-lsr"
-    let out_path = "/tmp/kaikai-pkg-#{pid}.lsr"
-    let qurl = quote_shell(git_url(source))
-    let qref = quote_shell(ref)
-    let qout = quote_shell(out_path)
-    let cmd = "git ls-remote #{qurl} #{qref} >#{qout} 2>/dev/null"
-    if run_shell(cmd) {
-      match file.read(out_path) {
-        Ok(s) -> {
-          let trimmed = string_trim(s)
-          if string_length(trimmed) >= 40 {
-            let head = string_slice(trimmed, 0, 40)
-            if is_sha_like(head) { Some(head) } else { None }
-          } else {
-            None
-          }
-        }
-        Err(_) -> None
-      }
-    } else {
-      None
-    }
+    let listed = capture(["git", "ls-remote", git_url(source), ref], "/dev/null")
+    let head = string_slice(listed.snd, 0, min(40, string_length(listed.snd)))
+    if listed.fst and is_sha_like(head) { Some(head) } else { None }
   }
 }
 
@@ -745,73 +758,9 @@ fn is_sha_like_loop(s: String, i: Int) : Bool {
   }
 }
 
-# Read HEAD sha by running `git rev-parse HEAD` in <dir>. Returns
-# Some(40-char-sha) or None.
-fn git_head_sha(dir: String) : Option[String] / File + Process + Env {
-  let pid = "#{int_to_string(time_now_unix())}-sha"
-  let out_path = "/tmp/kaikai-pkg-#{pid}.sha"
-  let qdir = quote_shell(dir)
-  let qout = quote_shell(out_path)
-  let cmd = "git -C #{qdir} rev-parse HEAD >#{qout} 2>/dev/null"
-  if run_shell(cmd) {
-    match file.read(out_path) {
-      Ok(s) -> Some(string_trim(s))
-      Err(_) -> None
-    }
-  } else {
-    None
-  }
-}
-
-# `read_file` refuses directories, so probe a file every valid git
-# dir contains: HEAD. Callers only ever ask about `.git` dirs.
-fn git_dir_exists(path: String) : Bool / File {
-  match file.read(string_concat(path, "/HEAD")) {
-    Ok(_) -> true
-    Err(_) -> false
-  }
-}
-
-fn run_shell(cmd: String) : Bool / Process {
-  match process.start("sh", ["-c", cmd]) {
-    Err(_) -> false
-    Ok(child) -> match process.wait(child) {
-      Ok(status) -> match status {
-        Exited(code) -> code == 0
-        Signaled(_) -> false
-      }
-      Err(_) -> false
-    }
-  }
-}
-
-fn time_now_unix() : Int {
-  # Best-effort: kaikai's prelude doesn't expose `time` here, so use
-  # a per-process counter via env var (incremented on each call). For
-  # path uniqueness we just need a non-colliding token.
-  string_length("kaikai-pkg")  # cheap deterministic stub; uniqueness
-  # in practice is via $RANDOM in shell
-  # (we add a random byte below).
-}
-
-fn quote_shell(s: String) : String {
-  # Single-quote the string; escape any embedded `'` per POSIX.
-  string_concat("'", string_concat(quote_shell_loop(s, 0, ""), "'"))
-}
-
-fn quote_shell_loop(s: String, i: Int, acc: String) : String {
-  if i >= string_length(s) {
-    acc
-  } else {
-    match char_at(s, i) {
-      None -> acc
-      Some(c) -> {
-        let chunk = if c == '\'' { "'\"'\"'" } else { string_slice(s, i, 1) }
-        quote_shell_loop(s, i + 1, string_concat(acc, chunk))
-      }
-    }
-  }
-}
+# True when <dir> is a clone with a commit checked out.
+fn is_checkout(dir: String) : Bool / File + Process =
+  file.exists("#{dir}/.git") and runs(["git", "-C", dir, "rev-parse", "-q", "--verify", "HEAD"])
 
 # Convert source like `github.com/lnds/manutara` into the URL
 # `git` understands. Absolute paths and SSH/HTTP(S) URLs pass
@@ -839,28 +788,6 @@ fn string_starts_with_str(s: String, p: String) : Bool {
     false
   } else {
     string_slice(s, 0, string_length(p)) == p
-  }
-}
-
-fn string_trim(s: String) : String {
-  let n = string_length(s)
-  string_trim_right(s, n)
-}
-
-fn string_trim_right(s: String, n: Int) : String {
-  if n <= 0 {
-    ""
-  } else {
-    match char_at(s, n - 1) {
-      None -> s
-      Some(c) -> {
-        if c == '\n' or c == '\r' or c == ' ' or c == '\t' {
-          string_trim_right(s, n - 1)
-        } else {
-          string_slice(s, 0, n)
-        }
-      }
-    }
   }
 }
 
@@ -892,63 +819,53 @@ fn path_parent_loop(p: String, i: Int) : String {
 # resolution. Apply minimum-version selection (Go MVS): for each
 # (source) the resolved ref is the maximum of all minimums declared.
 
-fn resolve_all(deps: [Dep]) : [Pkg] / Stdout + Stderr + File + Process + Env {
-  resolve_loop(deps, [])
-}
+# `pins` are the lock entries that keep their commit: a dependency on
+# the same source at the same ref resolves to it without asking upstream.
+fn resolve_all(deps: [Dep], pins: [Pkg]) : [Pkg] / Stdout + Stderr + File + Process + Env =
+  resolve_loop(deps, [], pins) | (p => Pkg { ...p, wanted: wanted_ref(deps, p) })
 
-fn resolve_loop(pending: [Dep], acc: [Pkg]) : [Pkg] / Stdout + Stderr + File + Process + Env {
+# The ref the root manifest names for a resolved package, which may have been raised above it.
+fn wanted_ref(deps: [Dep], p: Pkg) : String =
+  (deps
+    |> list.find_map(
+      d => match d.kind {
+        DepGit(source, ref) if source == p.source and d.name == p.name -> Some(ref)
+        _ -> None
+      }
+    )) ?? p.ref
+
+fn resolve_loop(
+  pending: [Dep],
+  acc: [Pkg],
+  pins: [Pkg]
+) : [Pkg] / Stdout + Stderr + File + Process + Env =
   match pending {
     [] -> acc
-    [d, ...rest] -> {
-      match d.kind {
-        DepLocal(_) -> resolve_loop(rest, acc)  # local deps not in lock
-        # An unrecognised dependency table is a manifest error, not a
-        # no-op: silently locking it out turns a typo into a confusing
-        # `cannot open module` failure two commands later.
-        DepUnknown(why) -> {
-          Stderr.eprint("kai-pkg: dependency '#{d.name}': unrecognised form #{why}")
-          Stderr.eprint(
-            "kai-pkg: expected { path = \"...\" } or { source = \"...\", ref = \"...\" } (git/tag also accepted)"
-          )
-          process.exit(2)
-        }
-        DepGit(source, ref) -> {
-          # MVS: if we already resolved a pkg from the same source,
-          # keep the larger ref (lexicographic — semver-aware
-          # comparison would need a full semver parser; this matches
-          # Go MVS for tag-style refs in practice).
-          match find_pkg(acc, source) {
-            Some(existing) -> {
-              if ref_lt(existing.ref, ref) {
-                let pkg = fetch_pkg(d.name, source, ref)
-                match pkg {
-                  Some(p) -> {
-                    let new_acc = replace_pkg(acc, p)
-                    let trans = transitive_deps(p)
-                    resolve_loop(list_append(rest, trans), new_acc)
-                  }
-                  None -> fetch_failed(d.name)
-                }
-              } else {
-                resolve_loop(rest, acc)
-              }
-            }
-            None -> {
-              let pkg = fetch_pkg(d.name, source, ref)
-              match pkg {
-                Some(p) -> {
-                  let trans = transitive_deps(p)
-                  resolve_loop(list_append(rest, trans), list_append(acc, [p]))
-                }
-                None -> fetch_failed(d.name)
-              }
-            }
+    [d, ...rest] -> match d.kind {
+      DepLocal(_) -> resolve_loop(rest, acc, pins)  # local deps not in lock
+      # An unrecognised dependency table is a manifest error, not a
+      # no-op: silently locking it out turns a typo into a confusing
+      # `cannot open module` failure two commands later.
+      DepUnknown(why) -> {
+        Stderr.eprint("kai-pkg: dependency '#{d.name}': unrecognised form #{why}")
+        Stderr.eprint(
+          "kai-pkg: expected { path = \"...\" } or { source = \"...\", ref = \"...\" } (git/tag also accepted)"
+        )
+        process.exit(2)
+      }
+      # MVS: one package per source, at the largest ref asked for.
+      DepGit(source, ref) -> {
+        let known = find_pkg(acc, source)
+        match known {
+          Some(k) if not ref_lt(k.ref, ref) -> resolve_loop(rest, acc, pins)
+          _ -> match fetch_pkg((known | (k => k.name)) ?? d.name, source, ref, pins) {
+            Some(p) -> resolve_loop(rest ++ transitive_deps(p), replace_pkg(acc, p), pins)
+            None -> fetch_failed(d.name)
           }
         }
       }
     }
   }
-}
 
 # A dependency that cannot be fetched fails the command before kai.lock is
 # written: a lock missing it would pass now and fail at the first import.
@@ -975,76 +892,57 @@ fn replace_pkg(pkgs: [Pkg], new_p: Pkg) : [Pkg] {
   }
 }
 
-fn ref_lt(a: String, b: String) : Bool {
-  # Lexicographic; semver tags `v0.1.0 < v0.2.0` works correctly when
-  # the prefix and zero-padding line up (which is the convention).
-  let na = string_length(a)
-  let nb = string_length(b)
-  ref_lt_loop(a, b, 0, na, nb)
+# Refs order as versions do: a run of digits compares as a number, the rest byte by byte.
+fn ref_lt(a: String, b: String) : Bool = chars_lt(string.chars(a), string.chars(b))
+
+fn chars_lt(a: [Char], b: [Char]) : Bool =
+  match a, b {
+    _, [] -> false
+    [], _ -> true
+    [x, ..._], [y, ..._] if char.is_digit(x) and char.is_digit(y) -> {
+      let m = number(a)
+      let n = number(b)
+      if m.fst == n.fst { chars_lt(m.snd, n.snd) } else { number_lt(m.fst, n.fst) }
+    }
+    [x, ...xs], [y, ...ys] -> if x == y { chars_lt(xs, ys) } else { x < y }
+  }
+
+# The leading digits of `cs`, without the zeros that pad them, and what follows.
+fn number(cs: [Char]) : (String, [Char]) {
+  let digits = list.take_while(cs, c => char.is_digit(c))
+  (
+    string.from_chars(list.drop_while(digits, c => c == '0')),
+    list.drop(cs, list.length(digits))
+  )
 }
 
-fn ref_lt_loop(a: String, b: String, i: Int, na: Int, nb: Int) : Bool {
-  if i >= na and i >= nb {
-    false
-  } else if i >= na {
-    true
-  } else if i >= nb {
-    false
-  } else {
-    match char_at(a, i) {
-      None -> false
-      Some(ca) -> match char_at(b, i) {
-        None -> false
-        Some(cb) -> {
-          if ca == cb {
-            ref_lt_loop(a, b, i + 1, na, nb)
-          } else {
-            char_to_int(ca) < char_to_int(cb)
-          }
-        }
-      }
-    }
-  }
-}
+fn number_lt(a: String, b: String) : Bool =
+  if string_length(a) == string_length(b) { a < b } else { string_length(a) < string_length(b) }
 
 fn fetch_pkg(
   name: String,
   source: String,
-  ref: String
+  ref: String,
+  pins: [Pkg]
 ) : Option[Pkg] / Stdout + Stderr + File + Process + Env {
-  # Resolve ref -> SHA upfront (issue #421). The cache leaf is the
-  # SHA, so we need it before deciding whether to clone. `git
-  # ls-remote` is one round-trip and tells us the current commit a
-  # branch/tag points at without downloading any objects.
-  match git_resolve_sha(source, ref) {
+  let pin = pins |> list.find(p => p.source == source and p.ref == ref)
+  # The cache leaf is the SHA, so the ref resolves before deciding
+  # whether to clone.
+  match pin | (p => p.sha) |> or_else(() => git_resolve_sha(source, ref)) {
     None -> {
       Stderr.eprint("kai-pkg: cannot resolve #{source} @ #{ref}")
       None
     }
     Some(sha) -> {
       let dest = cache_dir_for(source, sha)
-      let cached = git_dir_exists("#{dest}/.git")
+      let cached = is_checkout(dest)
       let action = if cached { "cached" } else { "fetching" }
       Stdout.print("  #{action} #{name} (#{source} @ #{ref} -> #{sha_short(sha)})")
-      if cached {
-        Some(Pkg {
-          name: name,
-          source: source,
-          ref: ref,
-          sha: sha,
-          cache: dest
-        })
+      let at = if pin |> is_some() { sha } else { ref }
+      if cached or git_clone_to(source, at, dest) {
+        Some(Pkg { name, source, ref, sha, wanted: ref, cache: dest })
       } else {
-        match git_clone_to(source, ref, dest) {
-          None -> None
-          Some(_) -> Some(Pkg {
-            name: name,
-            source: source,
-            ref: ref,
-            sha: sha,
-            cache: dest
-          })
-        }
+        None
       }
     }
   }
@@ -1073,23 +971,14 @@ fn transitive_deps(p: Pkg) : [Dep] / Stderr + File + Process {
         )
         process.exit(2)
       }
-      Some(v) -> match v {
-        TTbl(ps) -> match toml.pairs_get(ps, "dependencies") {
-          Some(dv) -> match dv {
-            TTbl(dps) -> deps_from_pairs(dps)
-            _ -> []
-          }
-          None -> []
-        }
-        _ -> []
-      }
+      Some(v) -> deps_from_pairs(dependency_pairs(v, manifest))
     }
   }
 }
 
 # ---- install / add / update / paths ------------------------------
 
-fn cmd_install() : Unit / Stdout + Stderr + Env + File + Process {
+fn cmd_install(pins: [Pkg]) : Unit / Stdout + Stderr + Env + File + Process {
   let deps = read_deps()
   match deps {
     [] -> {
@@ -1103,7 +992,7 @@ fn cmd_install() : Unit / Stdout + Stderr + Env + File + Process {
           string_concat(int_to_string(list_length(deps)), " dependency(ies)")
         )
       )
-      let pkgs = resolve_all(deps)
+      let pkgs = resolve_all(deps, pins)
       install_each_local(deps)
       write_lockfile(pkgs)
       Stdout.print(
@@ -1136,10 +1025,7 @@ fn install_each_local(ds: [Dep]) : Unit / Stdout {
 
 fn cmd_add(spec: String) : Unit / Stdout + Stderr + Env + File + Process {
   # Parse spec: <source>@<ref> | <source> (default ref "main") | path-form
-  let parsed = match split_at_char(spec, '@') {
-    Some(p) -> Pair { fst: p.fst, snd: p.snd }
-    None -> Pair { fst: spec, snd: "main" }
-  }
+  let parsed = split_ref(spec) ?? Pair { fst: spec, snd: "main" }
   let source = parsed.fst
   let ref = parsed.snd
   let name = pkg_name_from_source(source)
@@ -1162,7 +1048,7 @@ fn cmd_add(spec: String) : Unit / Stdout + Stderr + Env + File + Process {
   # Probe-then-commit: clone first, mutate kai.toml only on success.
   # Issue #418: a failed clone must leave the manifest untouched and
   # exit non-zero, otherwise kai.lock and kai.toml drift apart.
-  match fetch_pkg(name, source, ref) {
+  match fetch_pkg(name, source, ref, []) {
     None -> {
       Stderr.eprint(
         string_concat(
@@ -1175,12 +1061,12 @@ fn cmd_add(spec: String) : Unit / Stdout + Stderr + Env + File + Process {
     Some(_) -> {
       append_dep_to_manifest(name, source, ref)
       # Re-run install to refresh transitive resolution + write lock.
-      cmd_install()
+      cmd_install([])
     }
   }
 }
 
-# Last `/`-separated segment of the source URL.
+# Last segment of the source URL; `git@host:repo` has only the one after its `:`.
 fn pkg_name_from_source(s: String) : String {
   pkg_name_loop(s, string_length(s) - 1, string_length(s))
 }
@@ -1191,7 +1077,7 @@ fn pkg_name_loop(s: String, i: Int, n: Int) : String {
   } else {
     match char_at(s, i) {
       None -> string_slice(s, 0, n)
-      Some(c) -> if c == '/' {
+      Some(c) -> if c == '/' or c == ':' {
         string_slice(s, i + 1, n - i - 1)
       } else {
         pkg_name_loop(s, i - 1, n)
@@ -1200,76 +1086,50 @@ fn pkg_name_loop(s: String, i: Int, n: Int) : String {
   }
 }
 
-# Read kai.toml, append `<name> = { source = "...", ref = "..." }`
-# under [dependencies], rewrite the file. Round-trips via the
-# parser so formatting normalises but content is preserved.
+# Set `<name> = { source = "...", ref = "..." }` under [dependencies]
+# in the text of kai.toml. The result must decode to the manifest with
+# that dependency and nothing else changed, or the file is left alone.
 fn append_dep_to_manifest(
   name: String,
   source: String,
   ref: String
 ) : Unit / Stderr + File + Process {
-  let v = read_manifest_or_exit("kai.toml")
-  match v {
-    TTbl(ps) -> {
-      let new_dep = TTbl([
-        Pair { fst: "source", snd: TStr(source) },
-        Pair { fst: "ref", snd: TStr(ref) }
-      ])
-      let new_root = update_dependencies(ps, name, new_dep)
-      write_or_exit("kai.toml", toml.encode(TTbl(new_root)))
-    }
-    _ -> ()
+  let before = read_manifest_or_exit("kai.toml")
+  let deps = dependency_pairs(before, "kai.toml")
+  let dep = TTbl([
+    Pair { fst: "source", snd: TStr(source) },
+    Pair { fst: "ref", snd: TStr(ref) }
+  ])
+  let text = file.read("kai.toml") |> unwrap_or("")
+  let edited = pkg_edit.with_dependency(text, deps, name, source, ref)
+  let decoded = toml.decode(edited) | (v => dependency_pairs(v, "kai.toml"))
+  if decoded | (ps => same_entries(ps, toml.pairs_set(deps, name, dep))) |> unwrap_or(false) {
+    write_or_exit("kai.toml", edited)
+  } else {
+    Stderr.eprint("kai-pkg: cannot add '#{name}' to this kai.toml; add it by hand:")
+    Stderr.eprint("  #{name} = { source = \"#{source}\", ref = \"#{ref}\" }")
+    process.exit(2)
   }
 }
 
-fn update_dependencies(
-  ps: [Pair[String, TomlValue]],
-  name: String,
-  new_dep: TomlValue
-) : [Pair[String, TomlValue]] {
-  match toml.pairs_get(ps, "dependencies") {
-    Some(dv) -> match dv {
-      TTbl(deps) -> {
-        let new_deps = toml.pairs_set(deps, name, new_dep)
-        toml.pairs_set(ps, "dependencies", TTbl(new_deps))
-      }
-      _ -> toml.pairs_set(
-        ps,
-        "dependencies",
-        TTbl([Pair { fst: name, snd: new_dep }])
-      )
-    }
-    None -> toml.pairs_set(
-      ps,
-      "dependencies",
-      TTbl([Pair { fst: name, snd: new_dep }])
-    )
-  }
-}
+fn same_entries(xs: [Pair[String, TomlValue]], ys: [Pair[String, TomlValue]]) : Bool =
+  list.all(xs, x => (toml.pairs_get(ys, x.fst) | toml.encode) == Some(toml.encode(x.snd)))
+    and list.length(xs) == list.length(ys)
 
 fn cmd_update_all() : Unit / Stdout + Stderr + Env + File + Process {
   Stdout.print("kai-pkg: refreshing all deps")
-  # Drop the lock so install re-fetches.
-  write_or_exit("kai.lock", "")
-  cmd_install()
+  cmd_install([])
 }
 
+# Every other package keeps the commit kai.lock pins.
 fn cmd_update_one(name: String) : Unit / Stdout + Stderr + Env + File + Process {
-  Stdout.print(string_concat("kai-pkg: refreshing ", name))
   let pkgs = read_lockfile()
-  let kept = filter_out_named(pkgs, name)
-  write_lockfile(kept)
-  cmd_install()
-}
-
-fn filter_out_named(pkgs: [Pkg], name: String) : [Pkg] {
-  match pkgs {
-    [] -> []
-    [p, ...rest] -> if p.name == name {
-      filter_out_named(rest, name)
-    } else {
-      [p, ...filter_out_named(rest, name)]
-    }
+  if (pkgs |> list.any(p => p.name == name)) or (read_deps() |> list.any(d => d.name == name)) {
+    Stdout.print("kai-pkg: refreshing #{name}")
+    cmd_install(pkgs |? (p => p.name != name))
+  } else {
+    Stderr.eprint("kai-pkg: no dependency named '#{name}'; kai.lock unchanged")
+    process.exit(2)
   }
 }
 
@@ -1287,7 +1147,7 @@ fn cmd_paths() : Unit / Stdout + Stderr + Env + File + Process {
 }
 
 # A lock entry is stale when the manifest names the same package by
-# path, from another source, or at a newer ref. An entry the manifest
+# path, from another source, or at another ref than it did. An entry the manifest
 # does not name is a transitive pin and stays.
 fn lock_stale(deps: [Dep], p: Pkg) : Bool {
   match deps {
@@ -1300,7 +1160,7 @@ fn lock_stale(deps: [Dep], p: Pkg) : Bool {
 fn dep_disagrees(d: Dep, p: Pkg) : Bool {
   match d.kind {
     DepLocal(_) -> true
-    DepGit(source, ref) -> source != p.source or ref_lt(p.ref, ref)
+    DepGit(source, ref) -> source != p.source or ref != p.wanted
     DepUnknown(_) -> false
   }
 }

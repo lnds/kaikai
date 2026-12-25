@@ -10,6 +10,7 @@ import compiler.expr_positions
 import compiler.file_ops
 import compiler.migrate
 import compiler.migrate_tparams
+import compiler.modules
 import compiler.resolve_names
 import compiler.parse_naming
 import compiler.scope_view
@@ -31,6 +32,53 @@ fn is_unbound_file_op(msg: String, names: [String]) : Bool = match names {
   [] -> false
   [n, ...rest] -> if msg == unbound_msg(n) { true } else { is_unbound_file_op(msg, rest) }
 }
+
+#[doc("The stdlib names the rule set renames, under every qualifier `own`, the file as parsed, imports their module by.")]
+pub(pkg) fn renames_in(own: [Decl]) : [((String, String), String)] =
+  list_append(migrate_renames(), flat_map(own, aliased_renames))
+
+fn aliased_renames(d: Decl) : [((String, String), String)] = match d {
+  DImport(IkAlias(path, alias), _, _) -> flat_map(
+    migrate_renames(),
+    r => match r {
+      ((m, old), new) ->
+        if path == m or string.ends_with(path, ".#{m}") { [((alias, old), new)] } else { [] }
+    }
+  )
+  _ -> []
+}
+
+#[doc("Whether a missing-export error names one of `renames`: the read is migrated, not refused.")]
+pub(pkg) fn is_renamed_read(renames: [((String, String), String)], d: Diagnostic) : Bool =
+  is_some(renamed_read(renames, d))
+
+# The old and new names of the renamed function the diagnostic is about.
+fn renamed_read(renames: [((String, String), String)], d: Diagnostic) : Option[(String, String)] =
+  match d {
+    D(_, _, _, _, msg, _, _) -> list.find_map(
+      renames,
+      r => match r {
+        ((m, old), new) ->
+          if string.starts_with(msg, missing_export_head(m, old)) { Some((old, new)) } else { None }
+      }
+    )
+  }
+
+#[doc("The respellings of the renamed stdlib functions `file` reads through an import.")]
+pub(pkg) fn renamed_read_spans(
+  renames: [((String, String), String)],
+  diags: [Diagnostic],
+  file: String,
+  src: String
+) : [Located] =
+  flat_map(
+    diags,
+    d => match (d, renamed_read(renames, d)) {
+      (D(_, f, l, c, _, _, _), Some((old, new))) ->
+        if f == file { [locate_ident(src, l, c, old, new)] } else { [] }
+      _ -> []
+    }
+  )
 
 #[doc("A place the root file names a constant spelled against the naming convention: its line, column and name. A declaration and every use the resolver bound to it are sites.")]
 pub(pkg) type ConstSite = ConstSite(Int, Int, String)
@@ -187,7 +235,8 @@ fn header_located(src: String, renames: [(String, String)], t: TypeExpr) : [Loca
     TyDim(base, _) -> header_located(src, renames, base)
     TyRefine(base, _, _) -> header_located(src, renames, base)
     TyRow(_) -> []
-    TySurface(_) -> []
+    TySurface(TsTuple(tys)) -> flat_map(tys, a => header_located(src, renames, a))
+    TySurface(TsUnitSpan(_, inner)) -> header_located(src, renames, inner)
     TyParam(_, args) -> flat_map(args, a => header_located(src, renames, a))
   }
 

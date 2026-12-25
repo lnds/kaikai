@@ -121,6 +121,26 @@ if [ "$(cat "$work/edit-one-closure-memo.n")" -ne 1 ]; then
   fail=$((fail + 1))
 fi
 
+# A warning of an imported file whose path ends in the entry's, as a sub-package
+# spells it, is not the entry's own: it goes when that file's body changes, though
+# no interface did.
+twin="$pkg/twin/lib/twin/tests/b_test.kai"
+mkdir -p "$pkg/twin/tests" "$pkg/twin/lib/twin/tests"
+printf 'name = "twin"\n' > "$pkg/twin/kai.toml"
+printf 'fn main() : Int = 0\n' > "$pkg/twin/main.kai"
+printf 'fn mk() : Result[Int, String] = Ok(1)\n\n#[doc("T.")]\npub fn ft() : Int {\n  mk()\n  2\n}\n' > "$twin"
+printf 'test "alone" {\n  assert true\n}\n' > "$pkg/twin/tests/a_test.kai"
+printf 'import lib.twin.tests.b_test as twin\n\ntest "twin" {\n  assert twin.ft() == 2\n}\n' \
+  > "$pkg/twin/tests/b_test.kai"
+extra="./twin"
+scenario twin-warns 1
+grep -q 'lib/twin/tests/b_test.kai:5' "$work/twin-warns-memo.out" \
+  || { echo "  FAIL twin-warns: the imported file does not warn"; fail=$((fail + 1)); }
+printf 'fn mk() : Result[Int, String] = Ok(1)\n\n#[doc("T.")]\npub fn ft() : Int {\n  let _ = mk()\n  2\n}\n' > "$twin"
+scenario twin-edited 1
+extra=""
+rm -rf "${pkg:?}/twin"
+
 scenario env-changed 1 KAI_MEMO_PROBE=1
 
 extra="--strict-holes"

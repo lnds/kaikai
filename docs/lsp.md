@@ -48,6 +48,8 @@ $ kai lsp        # block on stdio; reads JSON-RPC frames
   checks). `tools/diags-json-parity-baseline.txt` lists the negative
   fixtures whose errors still print to stderr only; it is empty. An empty array
   publishes on a clean buffer so previous markers clear.
+  When the compiler itself fails, the markers stay as they are and a
+  `window/showMessage` error says so.
 * **documentSymbol** walks the file's own declarations and emits the
   outline panel content: functions, constants, types, effects,
   protocols, units, tests and benches.

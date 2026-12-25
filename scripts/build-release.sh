@@ -30,7 +30,7 @@
 #       web/kai_host.mjs           # the browser host `kai build --target=wasm32-browser` copies
 #       REQUIRES                   # Linux: the glibc and libstdc++ it needs
 #     README.md
-#     LICENSE
+#     LICENSE-APACHE, LICENSE-MIT
 
 set -eu
 
@@ -283,7 +283,8 @@ cp stage2/wasi/switch.wat "$STAGE/share/kaikai/wasi/switch.wat"
 
 # User-visible docs.
 cp README.md           "$STAGE/README.md"
-cp LICENSE             "$STAGE/LICENSE" 2>/dev/null || true
+cp LICENSE-APACHE      "$STAGE/LICENSE-APACHE"
+cp LICENSE-MIT         "$STAGE/LICENSE-MIT"
 
 # The newest glibc and libstdc++ symbol versions the staged binaries bind,
 # read from the binaries: the oldest system this tarball starts on.

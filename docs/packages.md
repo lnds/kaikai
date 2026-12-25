@@ -219,10 +219,9 @@ package does not ship is skipped with a warning; the binary still
 installs, because a manifest typo is not a reason to withhold a
 working command.
 
-`kai upgrade` replaces `share/` wholesale so a file dropped by the old
-release does not linger, and carries these three directories across
-that wipe — the toolchain ships none of them, so everything there is
-what an installed package put there.
+`kai upgrade` and a re-run of `install.sh` replace `share/kaikai/` and
+leave these three directories alone: the toolchain ships none of them,
+so everything there is what an installed package put there.
 
 `[completions]` is an additive `kai.toml` schema change: no edition
 bump, and a manifest without it installs exactly as before.
@@ -319,12 +318,12 @@ toolchain, which is not true of `~/.cargo/bin`:
   `libexec/kaikai/`, so a binary added to a future release is
   reserved the day it ships instead of when someone remembers to
   update a list.
-- **`kai upgrade` preserves installed binaries.** The upgrade
-  replaces `bin/`, `libexec/` and `share/` wholesale so a file
-  dropped by the new release does not linger. Binaries recorded in
-  the install ledger are carried across that wipe; a name the new
-  toolchain has since claimed is not restored, and the conflict is
-  reported.
+- **`kai upgrade` and `install.sh` preserve installed binaries.** Both
+  replace what the release ships and leave the rest of the prefix in
+  place. A name the new toolchain has since claimed becomes the
+  toolchain's; `kai upgrade` reports that conflict, and removes a
+  `bin/` file that is neither shipped nor in the install ledger. A
+  failure or an interrupt leaves one whole version, never a mix.
 
 A package that declares `[completions]` also gets its completion
 scripts installed under `$KAIKAI_HOME/share`, with the line the user's
@@ -357,11 +356,14 @@ one step. Source forms:
 ```sh
 kai add github.com/lnds/manutara@v0.1
 kai add github.com/lnds/kohau                # ref defaults to "main"
+kai add git@github.com:lnds/kohau@v0.2       # SSH; also ssh://git@host/path
 kai add /abs/path/to/local-bare-repo@v1.0    # local clone for testing
 ```
 
-The package name is derived from the last `/`-separated segment
-of the source URL.
+The ref follows the first `@` of the path: one before the host names
+the user of an SSH or HTTP source. The package name is derived from
+the last segment of the source URL. The rest of `kai.toml`, comments
+included, stays as it was written.
 
 `kai add` is atomic with respect to manifest mutation: the source
 is cloned first, and `kai.toml` is only updated if the clone
@@ -373,7 +375,8 @@ the working tree never drifts into an inconsistent state.
 
 Re-fetch dependencies and refresh `kai.lock`. With no argument,
 all deps are refreshed; with one argument, only that package is
-dropped from the lock and re-resolved.
+re-resolved and every other one keeps the commit the lock pins. A
+failed update leaves `kai.lock` as it was.
 
 ### `kai show`
 
@@ -585,6 +588,9 @@ filesystem-unfriendly characters become `_`. Path separators
 inside the source are kept so the cache mirrors upstream
 structure (`github.com/lnds/manutara/abc123def456.../`).
 
+A clone is made beside its entry and renamed into place once it is
+complete, so a failed or interrupted fetch leaves no entry.
+
 The leaf is the resolved commit SHA, not the user-facing ref
 (issue #421). Content addressing means each entry's name matches
 its contents: branch refs that move upstream do not overwrite
@@ -623,11 +629,14 @@ For each unique `source`, the resolver picks the **maximum** of
 all declared `ref` values (Go MVS). This handles diamond deps
 where two transitive deps require different versions of the
 same module: the resolution promotes everyone to the higher
-version. Comparison is lexicographic — for semver tags
-(`v0.1.0` < `v0.2.0` < `v0.10.0` ⚠️) this matches semver order
-when zero-padding is consistent (`v0.10.0` would lose to
-`v0.2.0` lexicographically; bump the minor before the tag is
-double-digit if you care). A full semver parser is a follow-up.
+version. A run of digits compares as a number and the rest byte by
+byte, so `v0.1.0` < `v0.2.0` < `v0.10.0`. Pre-release tags have no
+rule of their own: `v1.0.0-rc1` is above `v1.0.0`.
+
+When another package raises a dependency above the ref your manifest
+names, its lock entry also records that ref as `wanted`. Changing the
+ref in `kai.toml`, up or down, makes the entry stale, and the next
+build resolves again.
 
 ## Reference fixtures
 
@@ -669,8 +678,8 @@ bin/kai run examples/packages/transitive/main.kai
 - **Pre-`kai fetch` SHA-256 of the cloned tree** for tamper
   detection — the git SHA already pins the content, but a
   post-clone hash would catch local cache corruption.
-- **Semver-aware ref comparison**. Current MVS is lexicographic
-  on the ref string.
+- **Full semver ref comparison**: pre-release and build-metadata
+  precedence, version ranges.
 
 ## Publishing a package — migration guide
 
@@ -783,7 +792,7 @@ the resolution with your team.
 
 If `uira` depends on `kupenga`, your project pulls both
 automatically. Minimum-version selection picks the highest
-required ref string lexicographically across the graph. Pin
+required ref across the graph. Pin
 specific versions in your own manifest to override.
 
 ## See also

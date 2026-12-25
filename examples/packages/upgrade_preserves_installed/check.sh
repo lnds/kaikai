@@ -50,13 +50,16 @@ printf 'new\n' > "$top/share/kaikai/VERSION"
 swap="$TMP/swap.sh"
 awk '/^  # Swap contents in place\./{f=1} f{print} /^  done$/{if(f&&++d==2)exit}' \
   "$ROOT/tools/kai/plugins/kai-upgrade" > "$swap.body"
-if [ ! -s "$swap.body" ]; then
+{ sed -n '/^# ---- swapping a release in/,/^# ---- end of the swap/p' "$ROOT/tools/kai/plugins/kai-upgrade"
+  sed -n '/^upgrade_ledger_has() {/,/^}/p' "$ROOT/tools/kai/plugins/kai-upgrade"
+} > "$swap.fns"
+if [ ! -s "$swap.body" ] || [ ! -s "$swap.fns" ]; then
   note "could not extract the swap block from tools/kai/plugins/kai-upgrade — markers moved"
   exit 1
 fi
 {
   printf 'set -eu\nprefix="$1"\ntop="$2"\ntmp="$3"\n'
-  cat "$swap.body"
+  cat "$swap.fns" "$swap.body"
 } > "$swap"
 
 sh "$swap" "$prefix" "$top" "$TMP" >"$TMP/.out" 2>"$TMP/.err" || {

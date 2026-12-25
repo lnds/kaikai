@@ -1,5 +1,6 @@
 import fs.file
 import os.process
+import lsp_json
 
 # tools/kai-lsp/main.kai — Language Server v1 (hover-only).
 #
@@ -151,63 +152,7 @@ fn extract_first_string_field(blob: String, marker: String) : Option[String] {
     None
   } else {
     let start = i + string_length(marker)
-    let n = string_length(blob)
-    extract_string_at(blob, start, n, "")
-  }
-}
-
-fn extract_string_at(blob: String, i: Int, n: Int, acc: String) : Option[String] {
-  if i >= n {
-    None
-  } else {
-    let code = string_byte_at_int(blob, i)
-    if code == 34 {
-      # closing quote
-      Some(acc)
-    } else if code == 92 {
-      # backslash escape
-      if i + 1 >= n {
-        None
-      } else {
-        let nx = string_byte_at_int(blob, i + 1)
-        let decoded = json_decode_escape(nx)
-        if decoded == 0 - 1 {
-          # Unsupported escape (\uXXXX et al.) — copy literal.
-          extract_string_at(blob, i + 2, n, string_concat(acc, int_to_byte_string(nx)))
-        } else {
-          extract_string_at(blob, i + 2, n, string_concat(acc, int_to_byte_string(decoded)))
-        }
-      }
-    } else {
-      extract_string_at(blob, i + 1, n, string_concat(acc, int_to_byte_string(code)))
-    }
-  }
-}
-
-# Map JSON simple escapes (after the leading backslash) to their
-# byte value. Returns -1 for unknown escapes (e.g. \uXXXX), letting
-# the caller pass through. v1 does not decode \uXXXX — LSP clients
-# encode source text as JSON strings and \u escapes are limited
-# to control characters and surrogate pairs we'd reject anyway.
-fn json_decode_escape(b: Int) : Int {
-  if b == 110 {
-    10  # n -> LF
-  } else if b == 114 {
-    13  # r -> CR
-  } else if b == 116 {
-    9  # t -> TAB
-  } else if b == 98 {
-    8  # b -> BS
-  } else if b == 102 {
-    12  # f -> FF
-  } else if b == 34 {
-    34  # " -> "
-  } else if b == 92 {
-    92  # \ -> \
-  } else if b == 47 {
-    47  # / -> /
-  } else {
-    0 - 1  # unknown
+    lsp_json.string_at(blob, start)
   }
 }
 
@@ -417,6 +362,9 @@ fn cons_reverse_loop[a](acc: [a], tail: [a]) : [a] {
 # Section 4 — Compiler probe (subprocess wrapper)
 # ============================================================
 
+# The compiler, and the directory of this server that holds its inputs and outputs.
+type Compiler = { bin: String, dir: String }
+
 # `KAILSP_KAIC2` overrides the compiler `kai lsp` exports as `KAI_KAIC2`; bare, `kaic2` on PATH.
 fn resolve_kaic2() : String / Env {
   match Env.get("KAILSP_KAIC2") {
@@ -436,7 +384,12 @@ fn resolve_kaic2() : String / Env {
 # Returns None when the compilation fails (which library-mode
 # treats as best-effort partial typing). Errors in process plumbing
 # also fold to None so the LSP never crashes the client.
-fn probe_type(kaic2: String, text: String, line: Int, col: Int) : Option[String] / File + Process =
+fn probe_type(
+  kaic2: Compiler,
+  text: String,
+  line: Int,
+  col: Int
+) : Option[String] / File + Process =
   match probe_run(kaic2, text, "type", line, col) {
     None -> None
     Some(blob) -> extract_first_type(blob)
@@ -448,7 +401,7 @@ fn probe_type(kaic2: String, text: String, line: Int, col: Int) : Option[String]
 # files were typed in the same compile; in v1 the LSP types just
 # the current file, so cross-file goto-def is best-effort.
 fn probe_def(
-  kaic2: String,
+  kaic2: Compiler,
   text: String,
   line: Int,
   col: Int
@@ -464,7 +417,7 @@ fn probe_def(
 # returns the raw JSON. All probe-specific decoding lives in the
 # callers.
 fn probe_run(
-  kaic2: String,
+  kaic2: Compiler,
   text: String,
   kind: String,
   line: Int,
@@ -477,8 +430,6 @@ fn probe_run(
       string_concat(int_to_string(line), string_concat("_", int_to_string(col)))
     )
   )
-  let tmp = tempfile_path(string_concat("src-", tag))
-  let out = tempfile_path(string_concat("out-", tag))
   let probe = string_concat(
     "\n# @probe ",
     string_concat(
@@ -492,36 +443,41 @@ fn probe_run(
       )
     )
   )
-  match File.write_file(tmp, string_concat(text, probe)) {
+  compiler_output(kaic2, "--library-mode", tag, string_concat(text, probe))
+}
+
+# What `kaic2 <mode>` prints over `text`; `None` when it cannot be run.
+fn compiler_output(
+  kaic2: Compiler,
+  mode: String,
+  tag: String,
+  text: String
+) : Option[String] / File + Process {
+  let src = "#{kaic2.dir}/src-#{tag}.kai"
+  let out = "#{kaic2.dir}/out-#{tag}"
+  let cmd =
+    "#{shell_escape(kaic2.bin)} #{mode} #{shell_escape(src)} > #{shell_escape(out)} 2>/dev/null"
+  let ran = File.write_file(src, text)
+    || (u => process.start("/bin/sh", ["-c", cmd]))
+    || (child => process.wait(child))
+    || (status => File.read_file(out))
+  match ran {
+    Ok(blob) -> Some(blob)
     Err(_) -> None
-    Ok(_) -> {
-      let cmd = string_concat(
-        shell_escape(kaic2),
-        string_concat(
-          " --library-mode ",
-          string_concat(
-            shell_escape(tmp),
-            string_concat(
-              " > ",
-              string_concat(shell_escape(out), " 2>/dev/null")
-            )
-          )
-        )
-      )
-      match process.start("/bin/sh", ["-c", cmd]) {
-        Err(_) -> None
-        Ok(child) -> match process.wait(child) {
-          Err(_) -> None
-          Ok(_) -> {
-            match File.read_file(out) {
-              Err(_) -> None
-              Ok(blob) -> Some(blob)
-            }
-          }
-        }
-      }
-    }
   }
+}
+
+# A JSON report of the compiler; `None` when it left no whole one, whatever its status.
+fn compiler_report(kaic2: Compiler, mode: String, text: String) : Option[String] / File + Process =
+  match compiler_output(kaic2, mode, "report", text) {
+    Some(blob) if is_json_document(blob) -> Some(blob)
+    _ -> None
+  }
+
+fn is_json_document(blob: String) : Bool {
+  let t = string.trim(blob)
+  (string.starts_with(t, "{") or string.starts_with(t, "["))
+    and lsp_json.object_close(t, 1) == string_length(t) - 1
 }
 
 # Decode the `def` probe response: extract {file, line, col} from
@@ -538,7 +494,7 @@ fn extract_def_loc(blob: String) : Option[(String, Int, Int)] {
     # Constrain the search to the substring between `{` and the
     # matching `}` so we don't accidentally grab fields from a
     # sibling object further down the JSON.
-    let close = find_matching_brace(blob, start, n)
+    let close = lsp_json.object_close(blob, start)
     if close < 0 {
       None
     } else {
@@ -554,32 +510,6 @@ fn extract_def_loc(blob: String) : Option[(String, Int, Int)] {
         (Some(f), Some(l), Some(c)) -> Some((f, l, c))
         _ -> None
       }
-    }
-  }
-}
-
-# Brace-matcher for the `def` payload. Starts after the opening
-# `{` (caller passes `i` past the brace) and walks until a balanced
-# `}` is found. Returns the index OF the closing brace, or -1 if
-# the JSON is truncated. v1 ignores strings — kaic2's library-mode
-# output never embeds `{` inside string values, so naive counting
-# is safe.
-fn find_matching_brace(s: String, i: Int, n: Int) : Int =
-  brace_loop(s, i, n, 1)
-
-fn brace_loop(s: String, i: Int, n: Int, depth: Int) : Int {
-  if i >= n {
-    0 - 1
-  } else if depth == 0 {
-    i
-  } else {
-    let c = string_byte_at_int(s, i)
-    if c == 123 {
-      brace_loop(s, i + 1, n, depth + 1)  # {
-    } else if c == 125 {
-      brace_loop(s, i + 1, n, depth - 1)  # }
-    } else {
-      brace_loop(s, i + 1, n, depth)
     }
   }
 }
@@ -601,13 +531,6 @@ fn shell_escape_quotes(s: String, i: Int, n: Int, acc: String) : String {
     shell_escape_quotes(s, i + 1, n, string_concat(acc, chunk))
   }
 }
-
-# Tempfile path. Each LSP session generates a unique tag from a
-# counter threaded by the caller; here we use a per-request fresh
-# tag built from the request line/col so collisions are impossible
-# within a single hover.
-fn tempfile_path(tag: String) : String =
-  string_concat("/tmp/kai-lsp-", string_concat(tag, ".kai"))
 
 # ============================================================
 # Section 5 — Method dispatch
@@ -642,7 +565,7 @@ fn ss_set_shutdown(s: ServerState) : ServerState =
 # server state plus an optional response body to write back.
 fn dispatch(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String
 ) : (ServerState, Option[String]) / File + Process {
   let method_opt = extract_first_string_field(msg, "\"method\":\"")
@@ -651,7 +574,7 @@ fn dispatch(
       Some(m) -> Some(m)
       None -> extract_first_string_field(msg, "\"method\": \"")
     }
-  let id_opt = extract_int_field(msg, "\"id\":")
+  let id_opt = lsp_json.message_id(msg)
   match method_opt2 {
     None -> (state, None)
     Some(method) -> {
@@ -697,7 +620,7 @@ fn dispatch(
   }
 }
 
-fn reply_initialize(id: Option[Int]) : String {
+fn reply_initialize(id: Option[String]) : String {
   let completion_options = json_obj([
     ("triggerCharacters", "[\".\"]"),
     ("resolveProvider", json_bool(false))
@@ -725,24 +648,20 @@ fn reply_initialize(id: Option[Int]) : String {
   envelope_result(id, result)
 }
 
-fn reply_null(id: Option[Int]) : String =
+fn reply_null(id: Option[String]) : String =
   envelope_result(id, json_null())
 
-fn envelope_result(id: Option[Int], result: String) : String {
-  let id_field = match id {
-    Some(n) -> json_num(n)
-    None -> json_null()
-  }
+fn envelope_result(id: Option[String], result: String) : String {
   json_obj([
     ("jsonrpc", json_str("2.0")),
-    ("id", id_field),
+    ("id", id ?? json_null()),
     ("result", result)
   ])
 }
 
 fn handle_did_open(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String
 ) : (ServerState, Option[String]) / File + Process {
   match parse_uri_and_text(msg) {
@@ -757,7 +676,7 @@ fn handle_did_open(
 
 fn handle_did_change(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String
 ) : (ServerState, Option[String]) / File + Process {
   match extract_uri(msg) {
@@ -786,25 +705,47 @@ fn handle_did_change(
 # diagnostic message carries the inferred type so the user sees
 # *what* to fill in without leaving the editor.
 fn publish_diagnostics_notification(
-  kaic2: String,
+  kaic2: Compiler,
   uri: String,
   text: String
 ) : String / File + Process {
-  let diags_json = run_diags_json(kaic2, text)
-  let diags_arr = decode_diagnostics(diags_json)
-  let holes_json = run_holes_json(kaic2, text)
-  let holes_arr = decode_hole_diagnostics(holes_json)
-  let combined = combine_diag_arrays(diags_arr, holes_arr)
-  let params = json_obj([
+  match compiler_report(kaic2, "--diags-json", text) {
+    None -> compiler_failed(kaic2)
+    Some(diags) -> match compiler_report(kaic2, "--holes-json", text) {
+      Some(holes) -> publish(
+        uri,
+        combine_diag_arrays(decode_diagnostics(diags), decode_hole_diagnostics(holes))
+      )
+      # A file with errors has no hole report.
+      None if extract_int_field(diags, "\"status\":") != Some(0) ->
+        publish(uri, decode_diagnostics(diags))
+      None -> compiler_failed(kaic2)
+    }
+  }
+}
+
+fn publish(uri: String, diagnostics: String) : String =
+  notification("textDocument/publishDiagnostics", [
     ("uri", json_str(uri)),
-    ("diagnostics", combined)
+    ("diagnostics", diagnostics)
   ])
+
+# The markers on screen stay: a compiler that says nothing did not say the file is clean.
+fn compiler_failed(kaic2: Compiler) : String =
+  notification("window/showMessage", [
+    ("type", json_num(1)),
+    (
+      "message",
+      json_str("kaikai: the compiler #{kaic2.bin} failed, so diagnostics are out of date")
+    )
+  ])
+
+fn notification(method: String, params: [(String, String)]) : String =
   json_obj([
     ("jsonrpc", json_str("2.0")),
-    ("method", json_str("textDocument/publishDiagnostics")),
-    ("params", params)
+    ("method", json_str(method)),
+    ("params", json_obj(params))
   ])
-}
 
 # Concatenate two JSON array strings of the shape "[...]". Skipping
 # the parse round-trip keeps this O(n) and lets us reuse the
@@ -825,48 +766,6 @@ fn combine_diag_arrays(a: String, b: String) : String {
   string_concat("[", string_concat(a_body, string_concat(sep, string_concat(b_body, "]"))))
 }
 
-# Spawn `kaic2 --holes-json <tmp>` and parse the result into an
-# LSP-compatible warning-Diagnostic array. Each hole becomes one
-# entry with severity=2 (Warning) and a message of the form
-#   unfilled hole [?name] : <expected_type>
-# carrying the same info the runtime panic now reports (kaikai
-# v0.77.1), so the editor surface matches the compile-time and
-# runtime experience.
-fn run_holes_json(kaic2: String, text: String) : String / File + Process {
-  let tmp = tempfile_path("holes-src")
-  let out = tempfile_path("holes-out")
-  match File.write_file(tmp, text) {
-    Err(_) -> "[]"
-    Ok(_) -> {
-      let cmd = string_concat(
-        shell_escape(kaic2),
-        string_concat(
-          " --holes-json ",
-          string_concat(
-            shell_escape(tmp),
-            string_concat(
-              " > ",
-              string_concat(shell_escape(out), " 2>/dev/null")
-            )
-          )
-        )
-      )
-      match process.start("/bin/sh", ["-c", cmd]) {
-        Err(_) -> "[]"
-        Ok(child) -> match process.wait(child) {
-          Err(_) -> "[]"
-          Ok(_) -> {
-            match File.read_file(out) {
-              Err(_) -> "[]"
-              Ok(blob) -> blob
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
 # The holes-json payload is a top-level JSON array of objects.
 # Each object has at least:
 #   {"line": N, "col": N, "name": "..." | null, "expected_type": "..."}
@@ -884,7 +783,7 @@ fn decode_holes_loop(blob: String, start: Int, acc: String) : String {
   if i < 0 {
     acc
   } else {
-    let close = find_matching_brace(blob, i + 1, string_length(blob))
+    let close = lsp_json.object_close(blob, i + 1)
     if close < 0 {
       acc
     } else {
@@ -929,7 +828,7 @@ fn extract_hole_name(entry: String) : Option[String] {
       } else if c == 34 {
         # '"' → string
         # Reuse the standard string extractor starting at p+1.
-        extract_string_at(entry, p + 1, n, "")
+        lsp_json.string_at(entry, p + 1)
       } else {
         None
       }
@@ -990,44 +889,6 @@ fn decode_one_hole(entry: String) : String {
   ])
 }
 
-# Spawn `kaic2 --diags-json <tmp>` and return the JSON blob (or
-# "{}" when the spawn / read fails — empty diagnostics is the safe
-# fallback for the LSP).
-fn run_diags_json(kaic2: String, text: String) : String / File + Process {
-  let tmp = tempfile_path("diags-src")
-  let out = tempfile_path("diags-out")
-  match File.write_file(tmp, text) {
-    Err(_) -> "{}"
-    Ok(_) -> {
-      let cmd = string_concat(
-        shell_escape(kaic2),
-        string_concat(
-          " --diags-json ",
-          string_concat(
-            shell_escape(tmp),
-            string_concat(
-              " > ",
-              string_concat(shell_escape(out), " 2>/dev/null")
-            )
-          )
-        )
-      )
-      match process.start("/bin/sh", ["-c", cmd]) {
-        Err(_) -> "{}"
-        Ok(child) -> match process.wait(child) {
-          Err(_) -> "{}"
-          Ok(_) -> {
-            match File.read_file(out) {
-              Err(_) -> "{}"
-              Ok(blob) -> blob
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
 # Walk the diagnostics array and re-emit each entry as an LSP
 # Diagnostic. The library-mode payload looks like:
 #   {"diagnostics": [{"severity": "error", "file": ..., "line": N,
@@ -1046,7 +907,7 @@ fn decode_diagnostics_loop(blob: String, start: Int, acc: String) : String {
   if i < 0 {
     acc
   } else {
-    let close = find_matching_brace(blob, i + 1, string_length(blob))
+    let close = lsp_json.object_close(blob, i + 1)
     if close < 0 {
       acc
     } else {
@@ -1133,9 +994,9 @@ fn handle_did_close(state: ServerState, msg: String) : ServerState / File {
 
 fn handle_hover(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String,
-  id: Option[Int]
+  id: Option[String]
 ) : String / File + Process {
   match extract_uri(msg) {
     None -> reply_null(id)
@@ -1161,9 +1022,9 @@ fn handle_hover(
 
 fn handle_definition(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String,
-  id: Option[Int]
+  id: Option[String]
 ) : String / File + Process {
   match extract_uri(msg) {
     None -> reply_null(id)
@@ -1176,7 +1037,7 @@ fn handle_definition(
           match (line0, col0) {
             (Some(l), Some(c)) -> {
               let res = probe_def(kaic2, text, l + 1, c + 1)
-              definition_reply(id, uri, res)
+              definition_reply(kaic2.dir, id, uri, res)
             }
             _ -> reply_null(id)
           }
@@ -1191,7 +1052,8 @@ fn handle_definition(
 # clients accept both and the array form simplifies the future
 # disambiguation case (e.g. ambiguous protocol impls).
 fn definition_reply(
-  id: Option[Int],
+  dir: String,
+  id: Option[String],
   uri: String,
   loc: Option[(String, Int, Int)]
 ) : String {
@@ -1203,10 +1065,9 @@ fn definition_reply(
       let c0 = col - 1
       # Map the definition's file. If the probe reported the same
       # tempfile we generated for the probe, swap it back for the
-      # caller's URI so the editor opens the user's buffer, not
-      # /tmp/kai-lsp-src-*.
+      # caller's URI so the editor opens the user's buffer.
       let mapped_uri =
-        if string_starts_with(file, "/tmp/kai-lsp-src-") {
+        if string_starts_with(file, dir) {
           uri
         } else {
           string_concat("file://", file)
@@ -1240,9 +1101,9 @@ fn string_starts_with(s: String, prefix: String) : Bool {
 
 fn handle_document_symbol(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String,
-  id: Option[Int]
+  id: Option[String]
 ) : String / File + Process {
   match extract_uri(msg) {
     None -> reply_null(id)
@@ -1289,7 +1150,7 @@ fn decode_symbols_loop(blob: String, start: Int, acc: String) : String {
   if i < 0 {
     acc
   } else {
-    let close = find_matching_brace(blob, i + 1, string_length(blob))
+    let close = lsp_json.object_close(blob, i + 1)
     if close < 0 {
       acc
     } else {
@@ -1415,9 +1276,9 @@ fn symbol_kind_code(k: String) : Int {
 # typed before the cursor (case-insensitive).
 fn handle_completion(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String,
-  id: Option[Int]
+  id: Option[String]
 ) : String / File + Process {
   match extract_uri(msg) {
     None -> reply_null(id)
@@ -1490,7 +1351,7 @@ fn decode_completions_loop(blob: String, start: Int, prefix: String, acc: String
   if i < 0 {
     acc
   } else {
-    let close = find_matching_brace(blob, i + 1, string_length(blob))
+    let close = lsp_json.object_close(blob, i + 1)
     if close < 0 {
       acc
     } else {
@@ -1590,9 +1451,9 @@ fn completion_kind_code(k: String) : Int {
 # SignatureHelp with a single signature.
 fn handle_signature_help(
   state: ServerState,
-  kaic2: String,
+  kaic2: Compiler,
   msg: String,
-  id: Option[Int]
+  id: Option[String]
 ) : String / File + Process {
   match extract_uri(msg) {
     None -> reply_null(id)
@@ -1638,7 +1499,7 @@ fn decode_signature_help(blob: String) : String {
         json_null()  # 'n' of null
       } else {
         # Object: extract name + type fields and wrap as SignatureHelp.
-        let close = find_matching_brace(blob, p + 1, n)
+        let close = lsp_json.object_close(blob, p + 1)
         if close < 0 {
           json_null()
         } else {
@@ -1687,7 +1548,7 @@ fn skip_ws(s: String, i: Int, n: Int) : Int {
   }
 }
 
-fn hover_reply(id: Option[Int], type_opt: Option[String]) : String {
+fn hover_reply(id: Option[String], type_opt: Option[String]) : String {
   match type_opt {
     None -> reply_null(id)
     Some(ty) -> {
@@ -1779,12 +1640,38 @@ fn extract_int_for_key(msg: String, marker: String) : Option[Int] =
 # Section 6 — Main loop
 # ============================================================
 
+# Two servers never share a file: each keeps its own in a directory of its own.
 fn serve() : Unit / Stdin + Stdout + Stderr + File + Process + Env {
-  let kaic2 = resolve_kaic2()
-  serve_loop(ss_init(), kaic2)
+  match private_dir() {
+    Some(dir) -> {
+      serve_loop(ss_init(), Compiler { bin: resolve_kaic2(), dir: dir })
+      dir_remove_all(dir) |> ignore
+    }
+    None -> {
+      Stderr.eprint("kai-lsp: cannot create a temporary directory")
+      process.exit(1)
+    }
+  }
 }
 
-fn serve_loop(state: ServerState, kaic2: String) : Unit / Stdin + Stdout + Stderr + File + Process {
+fn private_dir() : Option[String] / File + Process {
+  let template = "#{dir_temp_dir()}/kai-lsp.XXXXXX"
+  match process.pipe_from("mktemp", ["-d", template]) {
+    Err(_) -> None
+    Ok(child) -> {
+      let dir = string.trim(process.read_all(child) |> unwrap_or(""))
+      match process.wait(child) {
+        Ok(Exited(0)) if dir != "" -> Some(abspath(dir))
+        _ -> None
+      }
+    }
+  }
+}
+
+fn serve_loop(
+  state: ServerState,
+  kaic2: Compiler
+) : Unit / Stdin + Stdout + Stderr + File + Process {
   match read_message() {
     None -> {
       # EOF on stdin — client closed the pipe.

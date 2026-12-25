@@ -150,7 +150,7 @@ suppresses even file completion when MH is absent).
 Declarative only, like `[native]`: three shells, a fixed destination
 each, no hooks. A path escaping the package or naming a missing file
 is skipped with a warning and the binary still installs. `kai upgrade`
-carries these directories across its `share/` wipe.
+and the installer leave these directories alone.
 
 ## Migrating across an edition
 
