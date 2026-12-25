@@ -88,6 +88,7 @@ FIXTURES=(
   "examples/effects/mn_deep_stack_migration.kai"
   "examples/effects/mn_cross_thread_scalar_share.kai"
   "examples/effects/mn_await_result_share.kai"
+  "examples/effects/mn_par_map.kai"
   "examples/effects/mn_str_intern_race.kai"
   "examples/effects/mn_send_to_ended_mailbox_race.kai"
   "examples/effects/mn_first_variant_on_many_fibers.kai"

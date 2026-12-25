@@ -4,6 +4,7 @@
 #include <runtime.h>
 KaiValue *kaix___deep_apply1_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix___deep_apply2_thunk(KaiValue *s, KaiValue **a, int n);
+KaiValue *kaix___par_map_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_abspath_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_add(KaiValue *a, KaiValue *b);
 static inline KaiValue *kaix_and(KaiValue *a, KaiValue *b);
@@ -106,6 +107,7 @@ KaiValue *kaix_core___file_rename(KaiValue *f, KaiValue *t);
 KaiValue *kaix_core___file_set_mode(KaiValue *p, KaiValue *m);
 KaiValue *kaix_core___file_write(KaiValue *p, KaiValue *c);
 KaiValue *kaix_core___file_write_bytes(KaiValue *p, KaiValue *b);
+KaiValue *kaix_core___par_map(KaiValue *xs, KaiValue *f);
 KaiValue *kaix_core_abspath(KaiValue *p);
 KaiValue *kaix_core_args(void);
 KaiValue *kaix_core_array_empty(void);

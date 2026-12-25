@@ -635,10 +635,12 @@ static void kai_install_fiber_sigsegv_handler(void) {
     sigaction(SIGSEGV, &sa, &kai_prev_segv);
     sigaction(SIGBUS,  &sa, &kai_prev_bus);
 }
-#elif defined(__wasm__)
+#else
 static size_t kai_main_fiber_stack_size(void) { return kai_fiber_stack_size(); }
+#if defined(__wasm__)
 static void kai_install_thread_sigaltstack(KaiWorker *w) { (void) w; }
 static void kai_install_fiber_sigsegv_handler(void) {}
+#endif
 #endif
 
 /* =================================================================

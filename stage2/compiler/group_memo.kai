@@ -27,22 +27,42 @@ import compiler.symtab
 import compiler.util
 import compiler.written
 
-#[doc("How the bodies of a module are typed: `typed` answers for one declaration, running its last argument when it must; `fresh` picks, among a module's typed declarations, those no earlier build checked; `clean` says of each of them whether its checks found nothing.")]
+#[doc("A group to look up: its form and place, its key, and the file its diagnostics name.")]
+pub(pkg) type GroupAsk = { form: SiteForm, row: GroupRow, file: String }
+
+#[doc("A typed declaration and the group it makes, when a memo asked for one.")]
+pub(pkg) type GroupMet = { typed: TypedDecl, out: Option[GroupOut] }
+
+#[doc("A typed declaration no earlier build checked, and the number of its group.")]
+pub(pkg) type FreshBody = { decl: Decl, ord: Int }
+
+#[doc("""
+What an earlier build remembers of a module's bodies.
+
+`old` is the only part threads may share. The functions read and write the
+tables of the build, so they run on the thread that folds the modules, and no
+closure or value given to `__par_map` may reach them: `ask` before a body is
+typed, `note` after it, in source order for the blocks of a module. `fresh`
+picks, among a module's typed declarations, those no earlier build checked;
+`soil` names the groups a check found something in.
+""")]
 pub(pkg) type BodyMemo = {
-  typed: (
-    TyEnv,
-    Decl,
-    () -> TypedDecl / Console + File + Mutable
-  ) -> TypedDecl / Console + File + Mutable,
-  fresh: ([Decl]) -> [Decl] / Mutable,
-  clean: ([Bool]) -> Unit / Mutable
+  live: Bool,
+  old: Option[OpenBlob],
+  ask: (TyEnv, Decl) -> Option[GroupAsk] / Mutable,
+  note: ([GroupMet]) -> Unit / Mutable,
+  fresh: ([Decl]) -> [FreshBody] / Mutable,
+  soil: ([Int]) -> Unit / Mutable
 }
 
 #[doc("The memo that remembers nothing: every body is typed.")]
 pub(pkg) fn memo_none() : BodyMemo = BodyMemo {
-  typed: (env, d, run) => run(),
-  fresh: ds => ds,
-  clean: oks => ()
+  live: false,
+  old: None,
+  ask: (env, d) => None,
+  note: ms => (),
+  fresh: ds => map(ds, d => FreshBody { decl: d, ord: 0 }),
+  soil: ords => ()
 }
 
 #[doc("A group met in this build, the `ord`-th; `bytes` is the stored encoding when the result is it, unmoved.")]
@@ -55,11 +75,10 @@ pub(pkg) type GroupOut = {
   again: Bool
 }
 
-#[doc("The groups an earlier build stored; those this one met, newest first; the ones handed out for checking; and those a check found something in.")]
+#[doc("The groups an earlier build stored; those this one met, newest first; and those a check found something in.")]
 pub(pkg) type GroupStore = {
   old: Option[OpenBlob],
   outs: Array[[GroupOut]],
-  checked: Array[[Int]],
   soiled: Array[NameIndex[Bool]]
 }
 
@@ -67,71 +86,86 @@ pub(pkg) type GroupStore = {
 pub(pkg) fn store_new(old: Option[OpenBlob]) : GroupStore = GroupStore {
   old: old,
   outs: array_make(1, []),
-  checked: array_make(1, []),
   soiled: array_make(1, idx_empty())
 }
 
 #[doc("The memo that reads and fills `st`, for the declarations of a file whose scope renders as `view`.")]
 pub(pkg) fn memo_of(st: GroupStore, ix: DepIndex, df: DiagFiles, view: String) : BodyMemo =
   BodyMemo {
-    typed: (env, d, run) => match decl_body(d) {
-      None -> run()
+    live: true,
+    old: st.old,
+    ask: (env, d) => match decl_body(d) {
+      None -> None
       Some(_) -> {
         let form = site_form(d)
         let key = dep_key(ix, env, view, d, form)
-        let row =
-          GroupRow { key: key, line: form.line, local: form.local, len: 0, main: false }
-        let ord = match st.outs[0] {
-          [last, ..._] -> last.ord + 1
-          [] -> 0
-        }
-        let out = match group_stored(st, form, row, decl_diag_file(d, df), ord) {
-          Some(o) -> o
-          None -> {
-            let t = run()
-            GroupOut { ord: ord, sym: group_sym(d), row: row, typed: t, bytes: None, again: true }
-          }
-        }
-        st.outs[0] := [out, ...st.outs[0]]
-        out.typed
+        let row = GroupRow { key: key, line: form.line, local: form.local, len: 0, main: false }
+        Some(GroupAsk { form: form, row: row, file: decl_diag_file(d, df) })
       }
     },
-    fresh: ds => {
-      let again = flat_map(
-        main_outs(st, ds),
-        p => match p.snd {
-          Some(o) -> if o.again { [(p.fst, o.ord)] } else { [] }
-          None -> []
+    note: ms => foreach(
+      ms,
+      m => match m.out {
+        Some(o) -> {
+          let ord = match st.outs[0] {
+            [last, ..._] -> last.ord + 1
+            [] -> 0
+          }
+          st.outs[0] := [GroupOut { ...o, ord: ord }, ...st.outs[0]]
         }
-      )
-      st.checked[0] := map(again, .snd)
-      map(again, .fst)
-    },
-    clean: oks => foreach(
-      zip(st.checked[0], oks),
-      p => if not p.snd {
-        st.soiled[0] := idx_prepend_sym(st.soiled[0], SymId(p.fst), true)
+        None -> ()
+      }
+    ),
+    fresh: ds => flat_map(
+      main_outs(st, ds),
+      p => match p.snd {
+        Some(o) -> if o.again { [FreshBody { decl: p.fst, ord: o.ord }] } else { [] }
+        None -> []
+      }
+    ),
+    soil: ords => foreach(
+      ords,
+      n => {
+        st.soiled[0] := idx_prepend_sym(st.soiled[0], SymId(n), true)
       }
     )
   }
 
+#[doc("The group `ask` names as `old` stored it, else `d` typed by `run`. It writes no shared table, so any thread may call it.")]
+pub(pkg) fn group_met(
+  old: Option[OpenBlob],
+  ask: Option[GroupAsk],
+  d: Decl,
+  run: () -> TypedDecl / Console + File + Mutable
+) : GroupMet / Console + File + Mutable = match ask {
+  None -> GroupMet { typed: run(), out: None }
+  Some(a) -> {
+    let out = match group_stored(old, a) {
+      Some(o) -> o
+      None -> GroupOut {
+        ord: 0,
+        sym: group_sym(d),
+        row: a.row,
+        typed: run(),
+        bytes: None,
+        again: true
+      }
+    }
+    GroupMet { typed: out.typed, out: Some(out) }
+  }
+}
+
 fn group_sym(d: Decl) : SymId = dep_decl_sym(d, "")
 
-# The stored result of the group of `row`, at the place of `form`.
-fn group_stored(
-  st: GroupStore,
-  form: SiteForm,
-  row: GroupRow,
-  file: String,
-  ord: Int
-) : Option[GroupOut] / Mutable =
-  st.old
-    || (b => blob_group(b, row.key))
-    || (g => group_placed(g, form, file))
+# The stored result of the group `a` asks for, at its place.
+fn group_stored(old: Option[OpenBlob], a: GroupAsk) : Option[GroupOut] / Mutable =
+  old
+    || (b => blob_group(b, a.row.key))
+    || (g => group_placed(g, a.form, a.file))
     | (g => GroupOut {
-      ord: ord,
+      ord: 0,
       sym: group_sym(g.typed.decl),
-      row: row,
+      row: a.row,
       typed: g.typed,
       bytes: g.bytes,
       again: false

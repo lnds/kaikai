@@ -73,6 +73,8 @@ The genuinely hard cases: state that is logically process-global, mutated at run
 - **Reactor registration tables** (waiter lists, timer wheel): see §4 — owned by the reactor thread, mutated via message, not shared.
 - **Signal-installed flags** (`kai_sigsegv_installed`, `kai_signal_subscribed_init`): process-wide, set once under a `pthread_once`. Class B-ish with an init barrier.
 
+- **The input of `__par_map`** (`stage2/runtime/par_map.h`): a value the caller freezes, every cell reachable from it marked `rc = INT32_MAX` before a helper fiber exists, so the threads read it in place where `spawn` would copy it. A frozen value is never freed. Its results cross back by pointer too: the fibers that built them have ended when the caller reads them, so they have one owner.
+
 ### The audit — the treacherous axis stdout-diff cannot catch
 
 A missed global that *should* be TLS but stays shared is a data race: it passes every functional test under `KAI_THREADS=1` (single thread, no contention) and corrupts silently under load. stdout-diff is blind to it because the corruption is nondeterministic and often benign until it isn't. **Four independent gates, because no single one is sufficient:**

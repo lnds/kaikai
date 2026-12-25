@@ -41,7 +41,7 @@ import compiler.infer_instantiate
 import compiler.infer_env_schemes
 import compiler.infer_decl_check
 import compiler.infer_union_dispatch
-import compiler.infer_row_scc
+import compiler.infer_waves
 import compiler.group_memo
 
 fn check_default_coverage(
@@ -546,46 +546,35 @@ pub fn typecheck_module(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
-  memo: BodyMemo,
   verbose: Bool
 ) : TypecheckedModule / Console + File + Mutable {
   let fr = module_front(file, mod, inherited, head_owners, tab, sh)
-  module_bodies(file, df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, memo, verbose)
+  let job = body_job(df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, verbose)
+  match type_bodies([job], [memo_none()]) {
+    [tm, ..._] -> tm
+    [] -> panic("a module's bodies were not typed")
+  }
 }
 
-#[doc("infer: typecheck the modules of one import cycle, in order, each through its own memo. Every member's declarations are in the environment before any body is typed, so a body resolves against all of them.")]
-pub fn typecheck_unit(
+#[doc("infer: a member of an import cycle with what it inherits and its front, over the declarations of every other member.")]
+pub type UnitFront = {
+  mod: ModuleDecls,
+  inherited: ModuleEnvDelta,
+  sh: TcShared,
+  front: ModuleFront
+}
+
+#[doc("infer: the fronts of the modules of one import cycle, in order. Every member's declarations are in the environment of each, so a body resolves against all of them.")]
+pub fn unit_fronts(
   file: String,
-  df: DiagFiles,
   ms: [ModuleDecls],
   inherited: ModuleEnvDelta,
-  all_program_decls: [Decl],
-  protos: ProtoView,
   head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
   tab: SymTab,
-  sh: TcShared,
-  memos: [BodyMemo],
-  verbose: Bool
-) : [TypecheckedModule] / Console + File + Mutable {
+  sh: TcShared
+) : [UnitFront] / Console + File + Mutable {
   let deltas = unit_deltas(file, ms, inherited, head_owners, tab, sh, [])
-  unit_members(
-    file,
-    df,
-    ms,
-    deltas,
-    [],
-    [],
-    inherited,
-    all_program_decls,
-    protos,
-    head_owners,
-    kind_theories,
-    tab,
-    sh,
-    memos,
-    verbose
-  )
+  unit_fronts_loop(file, ms, deltas, [], inherited, head_owners, tab, sh, [])
 }
 
 fn unit_deltas(
@@ -612,64 +601,36 @@ fn unit_deltas(
   }
 }
 
-fn unit_members(
+fn unit_fronts_loop(
   file: String,
-  df: DiagFiles,
   ms: [ModuleDecls],
   after: [ModuleEnvDelta],
   before: [ModuleEnvDelta],
-  done: [TypecheckedModule],
   inherited: ModuleEnvDelta,
-  all_program_decls: [Decl],
-  protos: ProtoView,
   head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
-  memos: [BodyMemo],
-  verbose: Bool
-) : [TypecheckedModule] / Console + File + Mutable = match ms {
-  [] -> list_reverse(done)
-  [m, ...rest] -> match (after, memos) {
-    ([own, ...later], [memo, ...more_memos]) -> {
-      let others = list_append(list_reverse(before), later)
-      let inh = foldl(others, inherited, (a, d) => merge_env_deltas(a, d))
-      let shm = foldl(others, sh, (s, d) => tc_shared_extend(s, d))
-      let fr = module_front(file, m, inh, head_owners, tab, shm)
-      let tm =
-        module_bodies(
-          file,
-          df,
-          m,
-          fr,
-          all_program_decls,
-          protos,
-          kind_theories,
-          tab,
-          shm,
-          memo,
-          verbose
-        )
-      unit_members(
-        file,
-        df,
-        rest,
-        later,
-        [own, ...before],
-        [tm, ...done],
-        inherited,
-        all_program_decls,
-        protos,
-        head_owners,
-        kind_theories,
-        tab,
-        sh,
-        more_memos,
-        verbose
-      )
-    }
-    _ -> list_reverse(done)
+  acc: [UnitFront]
+) : [UnitFront] / Console + File + Mutable = match (ms, after) {
+  ([m, ...rest], [own, ...later]) -> {
+    let others = list_append(list_reverse(before), later)
+    let inh = foldl(others, inherited, (a, d) => merge_env_deltas(a, d))
+    let shm = foldl(others, sh, (s, d) => tc_shared_extend(s, d))
+    let fr = module_front(file, m, inh, head_owners, tab, shm)
+    let uf = UnitFront { mod: m, inherited: inh, sh: shm, front: fr }
+    unit_fronts_loop(
+      file,
+      rest,
+      later,
+      [own, ...before],
+      inherited,
+      head_owners,
+      tab,
+      sh,
+      [uf, ...acc]
+    )
   }
+  _ -> list_reverse(acc)
 }
 
 #[doc("infer: the spawn-boundary check over a whole typed program, so a call is held to the marks of every function it reaches however and whenever that function was typed.")]
@@ -685,12 +646,26 @@ pub fn spawn_check_program(
   TypedProgram { ...tp, errs: tp.errs + list_length(ds), diags: list_append(tp.diags, ds) }
 }
 
-# What the checks over one typed body found.
-type BodyChecks = { cover: [Diagnostic], priv_reads: [Diagnostic] }
+#[doc("infer: true when what a module gives its importers waits for its bodies: the row of a default wrapper is its body's.")]
+pub fn front_delta_waits(fr: ModuleFront) : Bool = declares_kaikai_default(fr.data.decls_a)
 
-#[doc("infer: the body half of `typecheck_module`, over the front the module's declarations gave.")]
-pub fn module_bodies(
-  file: String,
+#[doc("infer: the body half of `typecheck_module`: a module's front and all its bodies are typed against.")]
+pub type BodyJob = {
+  df: DiagFiles,
+  mod: ModuleDecls,
+  front: ModuleFront,
+  # Every declaration a default block may come from, whichever module has it.
+  decls_all: [Decl],
+  whole: Bool,
+  protos: ProtoView,
+  kind_theories: [KindTheory],
+  tab: SymTab,
+  sh: TcShared,
+  verbose: Bool
+}
+
+#[doc("infer: the job of typing the bodies of `mod` over its front.")]
+pub fn body_job(
   df: DiagFiles,
   mod: ModuleDecls,
   fr: ModuleFront,
@@ -699,28 +674,57 @@ pub fn module_bodies(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
-  memo: BodyMemo,
   verbose: Bool
-) : TypecheckedModule / Console + File + Mutable {
-  let data = fr.data
-  let n_inh = match sh.inh {
-    TEP(_, _, _, n) -> n
+) : BodyJob {
+  let whole = not list_is_empty(all_program_decls)
+  BodyJob {
+    df: df,
+    mod: mod,
+    front: fr,
+    decls_all: if whole { all_program_decls } else { fr.data.decls_a },
+    whole: whole,
+    protos: protos,
+    kind_theories: kind_theories,
+    tab: tab,
+    sh: sh,
+    verbose: verbose
   }
-  # `infer_all_loop` and the coverage checks look up `DEffect default`
-  # blocks from any module, so they see the whole program's decls.
-  let all_decls_for_typer = if not list_is_empty(all_program_decls) {
-    all_program_decls
-  } else {
-    data.decls_a
-  }
-  let env0 = data.built.env
-  # A decl's diagnostics name the file that declares it, not the root:
-  # each one's line and column belong to its own source.
-  let typeit = (env: TyEnv, d: Decl) => memo.typed(
-    env,
-    d,
-    () => infer_decl(
-      decl_diag_file(d, df),
+}
+
+#[doc("infer: the modules of `jobs` typed, in order, each through its own memo. Their bodies share the threads, so pass every module whose front is known at once.")]
+pub fn type_bodies(
+  jobs: [BodyJob],
+  memos: [BodyMemo]
+) : [TypecheckedModule] / Console + File + Mutable {
+  let bodies = foldl(jobs, 0, (n, j) => n + list_length(j.front.data.decls_a))
+  let todo = map(
+    zip(zip(jobs, type_waves(map(jobs, body_waves), memos)), memos),
+    p => {
+      let (job, wave) = p.fst
+      FinishJob { job: job, wave: wave, fresh: p.snd.fresh(map(wave.typed, .decl)) }
+    }
+  )
+  let ends = map_bodies(bodies, todo, finish_module)
+  foreach(zip(memos, ends), p => p.fst.soil(p.snd.soiled))
+  map(ends, .done)
+}
+
+# A module's typed bodies, and those of them no earlier build checked.
+type FinishJob = { job: BodyJob, wave: WaveOut, fresh: [FreshBody] }
+
+# The module, and the groups of the bodies its checks found something in.
+type Finished = { done: TypecheckedModule, soiled: [Int] }
+
+# What the checks over one typed body found.
+type BodyChecks = { ord: Int, cover: [Diagnostic], priv_reads: [Diagnostic] }
+
+fn body_waves(j: BodyJob) : WaveIn {
+  let data = j.front.data
+  WaveIn {
+    # A decl's diagnostics name the file that declares it, not the root:
+    # each one's line and column belong to its own source.
+    typeit: (env, d) => infer_decl(
+      decl_diag_file(d, j.df),
       env,
       data.built.core_len,
       data.recs,
@@ -728,56 +732,46 @@ pub fn module_bodies(
       data.alias_res.aliases,
       data.op_to_eff,
       data.sums,
-      handle_tab_of(fr.holds),
-      protos,
-      all_decls_for_typer,
-      kind_theories,
+      handle_tab_of(j.front.holds),
+      j.protos,
+      j.decls_all,
+      j.kind_theories,
       d,
-      verbose
-    )
-  )
-  let first = type_rowless_first(
-    typeit,
-    sh.rk_table,
-    sh.homes,
-    env0,
-    filter(data.decls_a, d => decl_row_inferred(env0, d))
-  )
-  let tp = infer_all_loop(
-    d => typeit(first.env, d),
-    data.built.core_len,
-    data.decls_a,
-    [],
-    0,
-    [],
-    [],
-    [],
-    [],
-    [],
-    first.done
-  )
-  let effs = if not list_is_empty(all_program_decls) {
-    sh.effs
-  } else {
-    build_effect_default_op_map(all_decls_for_typer)
+      j.verbose
+    ),
+    rk: j.sh.rk_table,
+    homes: j.sh.homes,
+    env: data.built.env,
+    decls: data.decls_a
   }
-  let recs = if not list_is_empty(all_program_decls) {
-    sh.field_recs
-  } else {
-    field_recs_of(data.decls_a)
+}
+
+# The checks that read a module's typed bodies whole.
+fn finish_module(fj: FinishJob) : Finished / Console + File + Mutable {
+  let j = fj.job
+  let w = fj.wave
+  let data = j.front.data
+  let df = j.df
+  let tab = j.tab
+  let sh = j.sh
+  let n_inh = match sh.inh {
+    TEP(_, _, _, n) -> n
   }
+  let tp = typed_program_of(data.built.core_len, w.typed)
+  let effs = if j.whole { sh.effs } else { build_effect_default_op_map(j.decls_all) }
+  let recs = if j.whole { sh.field_recs } else { field_recs_of(data.decls_a) }
   let checks = map(
-    memo.fresh(tp.decls),
-    d => BodyChecks {
-      cover: check_default_coverage(df, tab, [d], all_decls_for_typer, effs, sh.homes),
-      priv_reads: check_field_privacy(df, tab, tsh_view(sh.homes, mod.name), [d], recs)
+    fj.fresh,
+    b => BodyChecks {
+      ord: b.ord,
+      cover: check_default_coverage(df, tab, [b.decl], j.decls_all, effs, sh.homes),
+      priv_reads: check_field_privacy(df, tab, tsh_view(sh.homes, j.mod.name), [b.decl], recs)
     }
   )
-  memo.clean(map(checks, c => list_is_empty(c.cover) and list_is_empty(c.priv_reads)))
   let cov_diags = flat_map(checks, .cover)
   let priv_diags = flat_map(checks, .priv_reads)
-  let union_diags = union_impl_diags(df, data.built.env, protos, data.decls_a)
-  let root_diags = default_root_diags(df, tab, first.env.entries, all_decls_for_typer, data.decls_a)
+  let union_diags = union_impl_diags(df, data.built.env, j.protos, data.decls_a)
+  let root_diags = default_root_diags(df, tab, w.env.entries, j.decls_all, data.decls_a)
   let typed = TypedProgram {
     decls: tp.decls,
     errs: tp.errs
@@ -797,15 +791,19 @@ pub fn module_bodies(
     ),
     op_res: tp.op_res
   }
-  let delta = if declares_kaikai_default(data.decls_a) {
+  let delta = if front_delta_waits(j.front) {
     ModuleEnvDelta {
-      ...fr.delta,
-      ty_entries: amend_wrapper_entries(tab, fr.delta.ty_entries, first.env.entries)
+      ...j.front.delta,
+      ty_entries: amend_wrapper_entries(tab, j.front.delta.ty_entries, w.env.entries)
     }
   } else {
-    fr.delta
+    j.front.delta
   }
-  TypecheckedModule { typed: typed, delta: delta }
+  let dirty = filter(checks, c => not (list_is_empty(c.cover) and list_is_empty(c.priv_reads)))
+  Finished {
+    done: TypecheckedModule { typed: typed, delta: delta },
+    soiled: map(dirty, .ord)
+  }
 }
 
 # Fold `typecheck_module` left-to-right across the per-module decl
@@ -915,7 +913,6 @@ fn typecheck_program_loop(
         kind_theories,
         tab,
         sh,
-        memo_none(),
         verbose
       )
       let next_delta = merge_env_deltas(acc_delta, r.delta)

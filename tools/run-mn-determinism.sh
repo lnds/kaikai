@@ -113,6 +113,8 @@ FIXTURES=(
   # Constructor metadata is recorded by whichever thread builds a tag first;
   # here every thread does so at once.
   "examples/effects/mn_first_variant_on_many_fibers.kai"
+  # Input and captures are read in place by every thread, uncounted.
+  "examples/effects/mn_par_map.kai"
   "examples/effects/mn_first_variant_intern_race.kai"
   # Linked and monitored fibers ending on different threads in every order.
   "examples/effects/mn_link_exit_orders.kai"
