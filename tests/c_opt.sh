@@ -8,6 +8,8 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
+# Both outrank the flags under test, and a CI shard exports a level of its own.
+unset KAI_C_OPT CFLAGS
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 
