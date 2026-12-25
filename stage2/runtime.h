@@ -93,6 +93,7 @@
 #include "runtime/reactor_thread.h"
 #include "runtime/mn_worker.h"
 #include "runtime/mn_boot.h"
+#include "runtime/par_map.h"
 #include "runtime/mn_foreign.h"
 #include "runtime/ffi_marshal.h"
 #include "runtime/evidence.h"

@@ -55,6 +55,48 @@ static KaiValue *_kai_net_err_msg(KaiCont *k, const char *msg) {
     return kai_cont_resume(k, err);
 }
 
+static KaiValue *_kai_net_some(KaiValue *v) {
+    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+}
+
+/* `_kai_net_err_msg` for an op that answers Option[Result]. */
+static KaiValue *_kai_net_some_err_msg(KaiCont *k, const char *msg) {
+    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str(msg)}});
+    return kai_cont_resume(k, _kai_net_some(err));
+}
+
+/* `port` in network order into `*out`; 0 when it is no port number. */
+static int _kai_net_port(int64_t port, in_port_t *out) {
+    if (port < 0 || port > 65535) return 0;
+    *out = htons((uint16_t) port);
+    return 1;
+}
+
+static KaiValue *_kai_net_port_err(KaiCont *k, const char *op, int64_t port) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s: port %lld outside 0..65535", op, (long long) port);
+    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str_dyn(msg)}});
+    return kai_cont_resume(k, err);
+}
+
+/* What an op holds while its fiber waits on a socket, released if a cancel
+ * unwinds the wait: the op's arguments, which the call that never returns no
+ * longer releases, a `kai_heap_malloc` buffer, and a connect's socket and addresses. */
+typedef struct {
+    KaiValue        *args[2];
+    void            *buf;
+    int              fd;    /* -1 for none */
+    struct addrinfo *res;
+} KaiNetWait;
+
+static void _kai_net_wait_drop(void *arg) {
+    KaiNetWait *w = (KaiNetWait *) arg;
+    for (int i = 0; i < 2; i++) if (w->args[i]) kai_decref(w->args[i]);
+    kai_heap_free(w->buf);
+    if (w->fd >= 0) close(w->fd);
+    if (w->res) freeaddrinfo(w->res);
+}
+
 static KaiValue *_kai_net_gai_err(KaiCont *k, const char *host, int gai) {
     if (gai == EAI_SYSTEM) return _kai_net_err(k, host, kai_errno());
     const char *why = gai_strerror(gai);
@@ -122,6 +164,8 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, Ka
     char host_buf[KAI_NET_HOST_BUF];
     int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
     if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
+    in_port_t net_port;
+    if (!_kai_net_port(kai_intf(port), &net_port)) return _kai_net_port_err(k, "connect", kai_intf(port));
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%lld", (long long) kai_intf(port));
     char who[KAI_NET_HOST_BUF + 32];
@@ -155,7 +199,11 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, Ka
             /* Park until the kernel marks the fd writable. POLLHUP /
              * POLLERR also wake us — drain treats them as ready and
              * the SO_ERROR check below surfaces the real reason. */
-            kai_reactor_park_socket_write(kai_current_fiber(), fd);
+            KaiNetWait held = { { host, port }, NULL, fd, res };
+            KaiUnwCall undo = { _kai_net_wait_drop, &held };
+            KaiFiber *me = kai_unw_push_call(&undo);
+            kai_reactor_park_socket_write(me, fd);
+            kai_unw_pop(me);
             int so_err = 0;
             socklen_t slen = sizeof(so_err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0) {
@@ -200,6 +248,9 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
     if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
 
+    in_port_t net_port;
+    if (!_kai_net_port(kai_intf(port), &net_port)) return _kai_net_port_err(k, "listen", kai_intf(port));
+
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
     int fd = _kai_socket(AF_INET, SOCK_STREAM, 0);
@@ -216,7 +267,7 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port   = htons((uint16_t) kai_intf(port));
+    addr.sin_port   = net_port;
     if (host_buf[0] == '\0') {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, host_buf, &addr.sin_addr) != 1) {
@@ -295,7 +346,11 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCon
         }
         int e = kai_errno();
         if (e == EAGAIN || e == EWOULDBLOCK) {
-            kai_reactor_park_socket_read(kai_current_fiber(), lfd);
+            KaiNetWait held = { { l, NULL }, NULL, -1, NULL };
+            KaiUnwCall undo = { _kai_net_wait_drop, &held };
+            KaiFiber *me = kai_unw_push_call(&undo);
+            kai_reactor_park_socket_read(me, lfd);
+            kai_unw_pop(me);
             /* On resume, kai_sched_park runs the cancel-yield check
              * for us (issue #679 fix) — a sibling-triggered cancel
              * longjmps to cancel_pad before the retry below. */
@@ -308,14 +363,16 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCon
 #endif
 
 #if !KAI_SCHED_DECL_ONLY
-/* Writes all of buf[0..n) to a non-blocking fd, parking on write-readiness
- * while the kernel buffer is full. Returns the bytes written; `*err` is the
- * errno that ended the loop early, or 0. */
-static size_t _kai_net_send_loop(int fd, const unsigned char *buf, size_t n, int *err) {
+/* Writes all of the `kai_heap_malloc` buffer buf[0..n) to a non-blocking fd and frees it,
+ * parking on write-readiness while the kernel buffer is full. `c` and `data`
+ * are the op's arguments. Returns 0, or the errno that ended the loop early. */
+static int _kai_net_send_all(int fd, unsigned char *buf, size_t n, KaiValue *c, KaiValue *data) {
+    KaiNetWait held = { { c, data }, buf, -1, NULL };
+    KaiUnwCall undo = { _kai_net_wait_drop, &held };
+    int err = 0;
     kai_reactor_init();
     kai_socket_set_nonblock(fd);
     size_t total = 0;
-    *err = 0;
     while (total < n) {
 #ifdef MSG_NOSIGNAL
         ssize_t w = send(fd, buf + total, n - total, MSG_NOSIGNAL);
@@ -328,26 +385,40 @@ static size_t _kai_net_send_loop(int fd, const unsigned char *buf, size_t n, int
         }
         int e = kai_errno();
         if (w < 0 && (e == EAGAIN || e == EWOULDBLOCK)) {
-            kai_reactor_park_socket_write(kai_current_fiber(), fd);
+            KaiFiber *me = kai_unw_push_call(&undo);
+            kai_reactor_park_socket_write(me, fd);
+            kai_unw_pop(me);
             continue;
         }
         if (w < 0 && e == EINTR) continue;
-        *err = e;
+        err = e;
         break;
     }
-    return total;
+    kai_heap_free(buf);
+    return err;
 }
 
-static KaiValue *_kai_net_send_result(KaiCont *k, int fd, size_t total, int err) {
-    if (err != 0 && total == 0) return _kai_net_err_peer(k, fd, err);
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_int((int64_t) total)}});
+/* Ok(n) only when every byte was written: a send the peer broke off is an Err
+ * however much of it went out. */
+static KaiValue *_kai_net_send(KaiCont *k, KaiValue *c, KaiValue *data, unsigned char *buf, size_t n) {
+    int fd = _kai_net_record_fd(c);
+    char who[KAI_NET_HOST_BUF + 16];
+    _kai_net_peer_text(fd, who, sizeof(who));
+    int err = _kai_net_send_all(fd, buf, n, c, data);
+    if (err != 0) return _kai_net_err(k, who, err);
+    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_int((int64_t) n)}});
     return kai_cont_resume(k, ok);
 }
 
-/* One read of up to `cap` bytes, parking on read-readiness while empty.
+/* One read of up to `cap` bytes into the `kai_heap_malloc` buffer `buf`, parking on
+ * read-readiness while empty; a cancel while parked frees it and the op's
+ * arguments `c` and `max`.
  * `deadline_ns` < 0 waits forever. Returns the byte count (0 = peer close),
  * -1 on error with `*err` set, or -2 when the deadline elapsed. */
-static ssize_t _kai_net_recv_some(int fd, unsigned char *buf, size_t cap, int64_t deadline_ns, int *err) {
+static ssize_t _kai_net_recv_some(KaiValue *c, KaiValue *max, unsigned char *buf, size_t cap, int64_t deadline_ns, int *err) {
+    int fd = _kai_net_record_fd(c);
+    KaiNetWait held = { { c, max }, buf, -1, NULL };
+    KaiUnwCall undo = { _kai_net_wait_drop, &held };
     kai_reactor_init();
     kai_socket_set_nonblock(fd);
     for (;;) {
@@ -355,11 +426,12 @@ static ssize_t _kai_net_recv_some(int fd, unsigned char *buf, size_t cap, int64_
         if (got >= 0) return got;
         int e = kai_errno();
         if (e == EAGAIN || e == EWOULDBLOCK) {
-            if (deadline_ns < 0) {
-                kai_reactor_park_socket_read(kai_current_fiber(), fd);
-            } else if (!kai_reactor_park_socket_read_timeout(kai_current_fiber(), fd, (uint64_t) deadline_ns)) {
-                return -2;
-            }
+            KaiFiber *me = kai_unw_push_call(&undo);
+            int ready = 1;
+            if (deadline_ns < 0) kai_reactor_park_socket_read(me, fd);
+            else ready = kai_reactor_park_socket_read_timeout(me, fd, (uint64_t) deadline_ns);
+            kai_unw_pop(me);
+            if (!ready) return -2;
             continue;
         }
         if (e == EINTR) continue;
@@ -393,10 +465,6 @@ static KaiValue *_kai_net_ok(KaiValue *v) {
     return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}});
 }
 
-static KaiValue *_kai_net_some(KaiValue *v) {
-    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = v}});
-}
-
 static KaiValue *_kai_net_some_err(KaiCont *k, int fd, int e) {
     char who[KAI_NET_HOST_BUF + 16];
     _kai_net_peer_text(fd, who, sizeof(who));
@@ -404,12 +472,11 @@ static KaiValue *_kai_net_some_err(KaiCont *k, int fd, int e) {
 }
 #endif
 
-/* The `[Int]` list `data` as a malloc'd buffer of `*n` bytes, each element
- * mod 256; NULL when out of memory. */
+/* The `[Int]` list `data` as a `kai_heap_malloc` buffer of `*n` bytes, each element
+ * mod 256. */
 static unsigned char *_kai_net_list_bytes(KaiValue *data, size_t *n) {
     size_t len = (size_t) kai_list_len(data);
-    unsigned char *buf = (unsigned char *) malloc(len > 0 ? len : 1);
-    if (!buf) return NULL;
+    unsigned char *buf = (unsigned char *) kai_heap_malloc(len > 0 ? len : 1);
     KaiSeqIt it;
     kai_seq_it_init(&it, data);
     size_t i = 0;
@@ -429,10 +496,9 @@ static unsigned char *_kai_net_list_bytes(KaiValue *data, size_t *n) {
  * connect). send() may return fewer bytes than requested when the
  * kernel buffer is partially full, or -1 with EAGAIN when it is
  * completely full. The loop parks on write-readiness on EAGAIN and
- * advances on partial writes. The returned count is the total
- * bytes written — equal to the input length on success. The
- * pre-R2 contract that "callers may have to loop" is honoured
- * internally so user code never sees a short write. */
+ * advances on partial writes, so user code never sees a short write:
+ * the returned count is the input length, and a send that fails part
+ * way is an Err. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_send(void *self, KaiValue *c, KaiValue *data, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -445,12 +511,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_send(void *self, KaiValue *c, KaiValue
 
     size_t n = 0;
     unsigned char *buf = _kai_net_list_bytes(data, &n);
-    if (!buf) return _kai_net_err_msg(k, "send: out of memory");
-
-    int saved_errno = 0;
-    size_t total = _kai_net_send_loop(fd, buf, n, &saved_errno);
-    free(buf);
-    return _kai_net_send_result(k, fd, total, saved_errno);
+    return _kai_net_send(k, c, data, buf, n);
 }
 #endif
 
@@ -468,14 +529,10 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_send_bytes(void *self, KaiValue *c, Ka
     size_t n = (size_t) data->as.arr.len;
     unsigned char *buf = NULL;
     if (n > 0) {
-        buf = (unsigned char *) malloc(n);
-        if (!buf) return _kai_net_err_msg(k, "send_bytes: out of memory");
+        buf = (unsigned char *) kai_heap_malloc(n);
         for (size_t i = 0; i < n; ++i) buf[i] = data->as.arr.items[i]->as.byte_val;
     }
-    int saved_errno = 0;
-    size_t total = _kai_net_send_loop(fd, buf, n, &saved_errno);
-    free(buf);
-    return _kai_net_send_result(k, fd, total, saved_errno);
+    return _kai_net_send(k, c, data, buf, n);
 }
 #endif
 
@@ -504,16 +561,15 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv(void *self, KaiValue *c, KaiValue
         kai_eputs("kai: NetTcp.recv: max must be > 0\n");
         kai_exit(1);
     }
-    unsigned char *buf = (unsigned char *) malloc((size_t) cap);
-    if (!buf) return _kai_net_err_msg(k, "recv: out of memory");
+    unsigned char *buf = (unsigned char *) kai_heap_malloc((size_t) cap);
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, -1, &e);
+    ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, -1, &e);
     if (got < 0) {
-        free(buf);
+        kai_heap_free(buf);
         return _kai_net_err_peer(k, fd, e);
     }
     KaiValue *acc = _kai_net_byte_list(buf, (size_t) got);
-    free(buf);
+    kai_heap_free(buf);
     return kai_cont_resume(k, _kai_net_ok(acc));
 }
 #endif
@@ -533,16 +589,15 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_bytes(void *self, KaiValue *c, Ka
         kai_eputs("kai: NetTcp.recv_bytes: max must be > 0\n");
         kai_exit(1);
     }
-    unsigned char *buf = (unsigned char *) malloc((size_t) cap);
-    if (!buf) return _kai_net_err_msg(k, "recv_bytes: out of memory");
+    unsigned char *buf = (unsigned char *) kai_heap_malloc((size_t) cap);
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, -1, &e);
+    ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, -1, &e);
     if (got < 0) {
-        free(buf);
+        kai_heap_free(buf);
         return _kai_net_err_peer(k, fd, e);
     }
     KaiValue *arr = _kai_net_byte_array(buf, (size_t) got);
-    free(buf);
+    kai_heap_free(buf);
     return kai_cont_resume(k, _kai_net_ok(arr));
 }
 #endif
@@ -562,7 +617,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_timeout(void *self, KaiValue *c,
 {
     (void) self;
     int fd = _kai_net_record_fd(c);
-    if (fd < 0) return _kai_net_err_msg(k, "recv_timeout: invalid conn");
+    if (fd < 0) return _kai_net_some_err_msg(k, "recv_timeout: invalid conn");
     int64_t cap = _kai_net_recv_cap(max);
     if (cap <= 0) {
         kai_eputs("kai: NetTcp.recv_timeout: max must be > 0\n");
@@ -570,21 +625,20 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_timeout(void *self, KaiValue *c,
     }
     int64_t budget = (kai_is_int(ns)) ? kai_intf(ns) : 0;
     if (budget < 0) budget = 0;
-    unsigned char *buf = (unsigned char *) malloc((size_t) cap);
-    if (!buf) return _kai_net_err_msg(k, "recv_timeout: out of memory");
+    unsigned char *buf = (unsigned char *) kai_heap_malloc((size_t) cap);
     kai_reactor_init();
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
+    ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
-        free(buf);
+        kai_heap_free(buf);
         return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
     }
     if (got < 0) {
-        free(buf);
+        kai_heap_free(buf);
         return _kai_net_some_err(k, fd, e);
     }
     KaiValue *acc = _kai_net_byte_list(buf, (size_t) got);
-    free(buf);
+    kai_heap_free(buf);
     return kai_cont_resume(k, _kai_net_some(_kai_net_ok(acc)));
 }
 #endif
@@ -600,7 +654,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_bytes_timeout(void *self, KaiValu
 {
     (void) self;
     int fd = _kai_net_record_fd(c);
-    if (fd < 0) return _kai_net_err_msg(k, "recv_bytes_timeout: invalid conn");
+    if (fd < 0) return _kai_net_some_err_msg(k, "recv_bytes_timeout: invalid conn");
     int64_t cap = _kai_net_recv_cap(max);
     if (cap <= 0) {
         kai_eputs("kai: NetTcp.recv_bytes_timeout: max must be > 0\n");
@@ -608,21 +662,20 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_bytes_timeout(void *self, KaiValu
     }
     int64_t budget = (kai_is_int(ns)) ? kai_intf(ns) : 0;
     if (budget < 0) budget = 0;
-    unsigned char *buf = (unsigned char *) malloc((size_t) cap);
-    if (!buf) return _kai_net_err_msg(k, "recv_bytes_timeout: out of memory");
+    unsigned char *buf = (unsigned char *) kai_heap_malloc((size_t) cap);
     kai_reactor_init();
     int e = 0;
-    ssize_t got = _kai_net_recv_some(fd, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
+    ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
-        free(buf);
+        kai_heap_free(buf);
         return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
     }
     if (got < 0) {
-        free(buf);
+        kai_heap_free(buf);
         return _kai_net_some_err(k, fd, e);
     }
     KaiValue *arr = _kai_net_byte_array(buf, (size_t) got);
-    free(buf);
+    kai_heap_free(buf);
     return kai_cont_resume(k, _kai_net_some(_kai_net_ok(arr)));
 }
 #endif
@@ -800,7 +853,11 @@ KAI_SCHED_FN KaiValue *kai_default_netunix_connect(void *self, KaiValue *path, K
     while (connect(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0 && (e = kai_errno()) != EISCONN) {
         if (e == EINTR) continue;
         if (e == EAGAIN || e == EINPROGRESS || e == EALREADY) {
-            kai_reactor_park_timer(kai_current_fiber(), kai_reactor_now_ns() + 1000000);
+            KaiNetWait held = { { path, NULL }, NULL, fd, NULL };
+            KaiUnwCall undo = { _kai_net_wait_drop, &held };
+            KaiFiber *me = kai_unw_push_call(&undo);
+            kai_reactor_park_timer(me, kai_reactor_now_ns() + 1000000);
+            kai_unw_pop(me);
             continue;
         }
         close(fd);
@@ -959,10 +1016,6 @@ static KaiValue *_kai_net_make_sockaddr(const char *host, int port) {
     return kai_record_w(2, KAI_MASK_SOCKADDR, slots, names);
 }
 
-static int _kai_net_record_port(KaiValue *v) {
-    return (int) _kai_net_record_int(v, KAI_SLOT_SOCKADDR_PORT);
-}
-
 static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *port, KaiCont *k) {
     (void) self;
     if (!host || host->tag != KAI_STR || !kai_is_int(port)) {
@@ -972,6 +1025,9 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
     int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
     if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
 
+    in_port_t net_port;
+    if (!_kai_net_port(kai_intf(port), &net_port)) return _kai_net_port_err(k, "bind", kai_intf(port));
+
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
     int fd = _kai_socket(AF_INET, SOCK_DGRAM, 0);
@@ -980,11 +1036,10 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
-    int64_t port_i = kai_intf(port);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port   = htons((uint16_t) port_i);
+    addr.sin_port   = net_port;
     if (host_buf[0] == '\0') {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, host_buf, &addr.sin_addr) != 1) {
@@ -1009,7 +1064,7 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
 
     struct sockaddr_in bound;
     socklen_t blen = sizeof(bound);
-    int actual_port = (int) port_i;
+    int actual_port = (int) kai_intf(port);
     if (getsockname(fd, (struct sockaddr *) &bound, &blen) == 0) {
         actual_port = (int) ntohs(bound.sin_port);
     }
@@ -1029,20 +1084,20 @@ static KaiValue *kai_default_netudp_send(void *self, KaiValue *sock, KaiValue *d
     if (kai_str_to_cstr(_kai_net_record_slot(dst, KAI_SLOT_SOCKADDR_HOST), dst_host, sizeof(dst_host)) != 0) {
         return _kai_net_err_msg(k, "send: invalid destination address");
     }
-    int dst_port = _kai_net_record_port(dst);
-    if (dst_port < 0) return _kai_net_err_msg(k, "send: invalid destination port");
+    int64_t dst_port = _kai_net_record_int(dst, KAI_SLOT_SOCKADDR_PORT);
+    in_port_t net_port;
+    if (!_kai_net_port(dst_port, &net_port)) return _kai_net_port_err(k, "send", dst_port);
 
     struct sockaddr_in dst_addr;
     memset(&dst_addr, 0, sizeof(dst_addr));
     dst_addr.sin_family = AF_INET;
-    dst_addr.sin_port   = htons((uint16_t) dst_port);
+    dst_addr.sin_port   = net_port;
     if (inet_pton(AF_INET, dst_host, &dst_addr.sin_addr) != 1) {
         return _kai_net_err_msg(k, "send: destination host is not an IPv4 address");
     }
 
     size_t n = 0;
     unsigned char *buf = _kai_net_list_bytes(data, &n);
-    if (!buf) return _kai_net_err_msg(k, "send: out of memory");
 
     ssize_t w;
     int saved_errno = 0;
@@ -1056,7 +1111,7 @@ static KaiValue *kai_default_netudp_send(void *self, KaiValue *sock, KaiValue *d
         if (w < 0 && saved_errno == EINTR) continue;
         break;
     }
-    free(buf);
+    kai_heap_free(buf);
     if (w < 0) {
         char who[KAI_NET_HOST_BUF + 32];
         _kai_net_hostport_text(dst_host, dst_port, who, sizeof(who));

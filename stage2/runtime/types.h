@@ -58,6 +58,7 @@ typedef enum {
                        * computes its step, then the step; `variant_tag`
                        * says which. Never leaves the fiber that made it. */
 } KaiTag;
+#define KAI_TAG_COUNT ((int) KAI_SEQ + 1)
 
 /* The state of a KAI_SEQ, kept in `variant_tag`: its slot is the thunk
  * that computes the step, that thunk while it runs, or the step. */
@@ -732,7 +733,7 @@ KAI_RT_ATOMIC_COUNTER(kai_chosen_exit_plus1);
  * the global into them first. */
 typedef struct {
     int64_t alloc_total, free_total, live_now, live_peak, reuse_total;
-    int64_t alloc_by_tag[16];
+    int64_t alloc_by_tag[KAI_TAG_COUNT];
 } KaiRcHot;
 KAI_RT_COUNTER(KaiRcHot kai_rc_hot, {0});
 /* C emitted by an older compiler (the bootstrap hop) bumps this name directly. */
@@ -781,7 +782,7 @@ KAI_RT_COUNTER(int64_t kai_vec_cow_total, 0);
 static inline void kai_rc_hot_alloc(KaiRcHot *h, int tag) {
     h->alloc_total++;
     if (++h->live_now > h->live_peak) h->live_peak = h->live_now;
-    if (tag >= 0 && tag < 16) h->alloc_by_tag[tag]++;
+    if (tag >= 0 && tag < KAI_TAG_COUNT) h->alloc_by_tag[tag]++;
 }
 static inline void kai_rc_hot_live_inc(KaiRcHot *h) {
     if (++h->live_now > h->live_peak) h->live_peak = h->live_now;
@@ -879,6 +880,6 @@ KAI_RT_ATOMIC_COUNTER(kai_rc_decref_total);
     do { if (__builtin_expect(kai_rc_traffic_on, 0)) KAI_CTR_INC(v); } while (0)
 
 #ifdef KAI_TRACE_RC
-KAI_RT_COUNTER(int64_t kai_rc_free_by_tag[16], {0});
+KAI_RT_COUNTER(int64_t kai_rc_free_by_tag[KAI_TAG_COUNT], {0});
 #endif
 

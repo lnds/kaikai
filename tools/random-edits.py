@@ -37,7 +37,7 @@ RAN = re.compile(r"^kaic2: typed-cut: ran ([^:]*): (.*)$")
 class Mod:
     """A module: the switches its text is written from. `order` is the declarations in place."""
 
-    def __init__(self, i, rng):
+    def __init__(self, i, rng, fns=(2, 4)):
         self.i = i
         self.deps = sorted(rng.sample(range(i), min(i, rng.randint(1, 2)))) if i else []
         self.alias = {d: None for d in self.deps}
@@ -54,7 +54,7 @@ class Mod:
                       "mk", "total", "say", "hush", "even", "odd", "ask", "pick", "narrow", "test"]
         self.next = 0
         self.gaps = {}
-        for _ in range(rng.randint(2, 4)):
+        for _ in range(rng.randint(*fns)):
             self.add(rng)
 
     def add(self, rng, at=None):
@@ -276,10 +276,11 @@ def edition():
         return f.read().strip()
 
 
-def build(src, flags):
+def build(src, flags, threads):
     cmd = [KAIC2, "--edition", edition(), "--path", src, "--path", os.path.join(ROOT, "stdlib"),
            "--package-root", src, *flags, os.path.join(src, "main.kai")]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, KAI_THREADS=str(threads)))
     ran, err = {}, []
     for line in r.stderr.splitlines():
         hit = RAN.match(line)
@@ -320,14 +321,18 @@ def reach_error(edit, built, ran, seen):
 # The edits that reach nothing beyond what they touch, and whether that has a body to type.
 REACH = {"body": True, "gap": False, "move": False}
 OUTPUT_ONLY = False
+# Packages wide enough for the typer to share their bodies among threads.
+WIDE = False
+# The threads of an incremental build; a clean one has a single thread.
+THREADS = 8
 
 
 def compare(src, work, flags):
     """Build `src` clean and over the cache in `work`; say what differs and what was typed."""
     base = ["--core-cache-dir", os.path.join(work, "core"), "--toolchain-id", "random-edits"]
-    clean = build(src, flags + base)
+    clean = build(src, flags + base, 1)
     inc = build(src, flags + base + ["--core-cache-stats", "--user-cache", "--user-cache-dir",
-                                     os.path.join(work, "cache")])
+                                     os.path.join(work, "cache")], THREADS)
     for i, what in enumerate(("exit code", "diagnostics", "emitted C")):
         if clean[i] != inc[i]:
             for name, got in (("clean.out", clean[i]), ("incremental.out", inc[i])):
@@ -371,7 +376,10 @@ def run_seed(seed, steps, verbose=False, deadline=None):
     os.makedirs(src)
     log, texts, ok_before, done = [], set(), False, 0
     try:
-        p = [Mod(i, rng) for i in range(rng.randint(3, 5))]
+        if WIDE:
+            p = [Mod(i, rng, (6, 10)) for i in range(rng.randint(12, 18))]
+        else:
+            p = [Mod(i, rng) for i in range(rng.randint(3, 5))]
         mode = ["--test"] if seed % 4 == 3 else []
         for step in range(steps + 1):
             if deadline and time.monotonic() > deadline:
@@ -409,10 +417,12 @@ def main():
     ap.add_argument("--seed", type=int)
     ap.add_argument("--cases", action="store_true")
     ap.add_argument("--output-only", action="store_true", help="do not check what ran again")
+    ap.add_argument("--wide", action="store_true", help="packages whose bodies are typed on several threads")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
-    global OUTPUT_ONLY
+    global OUTPUT_ONLY, WIDE
     OUTPUT_ONLY = a.output_only
+    WIDE = a.wide
     seeds = range(a.first, a.first + a.count) if a.seed is None else [a.seed]
     deadline = time.monotonic() + a.budget if a.budget else None
     todo = [(run_seed, s, a.steps, a.v, deadline) for s in seeds]
@@ -431,7 +441,7 @@ def main():
                     print(f"  {n:3} {line}")
                 print(f"  kept in {work}")
                 if log:
-                    print(f"  repeat: tools/random-edits.py --seed {who} --steps {len(log) - 1} -v")
+                    print(f"  repeat: tools/random-edits.py{' --wide' if WIDE else ''} --seed {who} --steps {len(log) - 1} -v")
     print(f"random-edits: {len(todo)} runs, {edits} edits compared, {failed} failed")
     return 1 if failed or not edits else 0
 

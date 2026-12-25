@@ -1,6 +1,7 @@
 #!/bin/sh
-# tools/test-runtime-io.sh <c|native> — default Stdin handler byte order
-# when read_line and read_bytes share one buffered stream.
+# tools/test-runtime-io.sh <c|native> — what the runtime does with the streams
+# and limits the host gives a program: stdin byte order, stdout flushing, a
+# write the disk refuses, and the heap cap.
 
 set -eu
 
@@ -18,6 +19,32 @@ build stdin_buffered_mix
 printf 'first\nabcdefgh\n\nlast\r\ntail-no-newline' | "$OUT/stdin_buffered_mix" > "$OUT/stdin_buffered_mix.out"
 diff "$ROOT/examples/runtime/stdin_buffered_mix.out.expected" "$OUT/stdin_buffered_mix.out" \
   || { echo "runtime-io DIFF ($BACKEND): stdin_buffered_mix"; exit 1; }
+
+build stdin_flat_mix
+printf 'h\nabc\ndetail' | "$OUT/stdin_flat_mix" > "$OUT/stdin_flat_mix.out"
+diff "$ROOT/examples/runtime/stdin_flat_mix.out.expected" "$OUT/stdin_flat_mix.out" \
+  || { echo "runtime-io DIFF ($BACKEND): stdin_flat_mix"; exit 1; }
+
+# The limit covers every file the program writes, so its own output goes
+# through a pipe.
+build write_past_limit
+(trap '' XFSZ; ulimit -f 0; KAI_WRITE_TARGET="$OUT/limited.txt" "$OUT/write_past_limit") | cat > "$OUT/write_past_limit.out"
+diff "$ROOT/examples/runtime/write_past_limit.out.expected" "$OUT/write_past_limit.out" \
+  || { echo "runtime-io DIFF ($BACKEND): write_past_limit"; exit 1; }
+
+# Memory the program gave back leaves the cap: many times the cap passes
+# through each program, a fraction of it at once.
+heap_capped() { # <fixture> <cap>
+  build "$1"
+  for threads in 1 4; do
+    KAI_MAX_HEAP="$2" KAI_THREADS=$threads "$OUT/$1" > "$OUT/$1.out" 2>&1 || true
+    diff "$ROOT/examples/runtime/$1.out.expected" "$OUT/$1.out" \
+      || { echo "runtime-io DIFF ($BACKEND, KAI_THREADS=$threads, KAI_MAX_HEAP=$2): $1"; exit 1; }
+  done
+}
+heap_capped heap_cap_regions 48m
+heap_capped heap_cap_idle_pool 16m
+heap_capped cancelled_recv_buffers 16m
 
 # stdout off a TTY is block-buffered but flushed before the process waits.
 build stdout_before_sleep

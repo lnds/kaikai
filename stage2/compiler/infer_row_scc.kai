@@ -1,4 +1,4 @@
-#[doc("Typing order for the private fns that omit their row: a fn is typed after every such fn it calls, so a call reads the row its callee settled on; the members of a recursive group are typed together until their rows stop changing.")]
+#[doc("Typing order for the private fns that omit their row: a fn is typed in a later wave than every such fn it calls, so a call reads the row its callee settled on; the members of a recursive group are typed together until their rows stop changing.")]
 
 import compiler.diag
 import compiler.ast
@@ -17,47 +17,86 @@ import compiler.infer_env_exhaust
 import compiler.infer_env_schemes
 import compiler.diag_type_text
 
-#[doc("infer: the env with the scheme of every fn typed ahead, and those fns' typed declarations by identity.")]
-pub(pkg) type RowFirst = { env: TyEnv, done: NameIndex[TypedDecl] }
+#[doc("infer: a declaration and its position in its module.")]
+pub(pkg) type DeclAt = { at: Int, decl: Decl }
 
-#[doc("infer: types the declarations in `cands` callee-first, binding each component's settled scheme before the next is typed. The members of a component of several fns are re-typed against one another's rows until the rows settle.")]
-pub(pkg) fn type_rowless_first(
-  typeit: (TyEnv, Decl) -> TypedDecl / Console + File + Mutable,
-  rk: [RowKindEntry],
-  homes: TyHomes,
-  env: TyEnv,
-  cands: [Decl]
-) : RowFirst / Console + File + Mutable =
-  match cands {
-    [] -> RowFirst { env: env, done: idx_empty() }
-    [first, ..._] -> {
-      let n = list_length(cands)
-      let ix = foldl(
-        zip_index(cands, 0),
-        idx_empty(),
-        (a, p) => match p {
-          (i, d) -> idx_prepend_sym(a, decl_fn_sym(d), i)
-        }
-      )
-      let es = flat_map(
-        zip_index(cands, 0),
-        p => match p {
-          (i, d) -> map(callee_indices(ix, d), j => (i, j))
-        }
-      )
-      let arr = fill_decls(cands, 0, array_make(n, first))
-      type_components(typeit, rk, homes, arr, scc_components(n, es), env, idx_empty())
-    }
-  }
-
-fn zip_index(ds: [Decl], i: Int) : [(Int, Decl)] = match ds {
+#[doc("infer: the fns in `cands` by the wave they can be typed in: a wave holds the recursive groups, singletons included, whose other callees among `cands` all sit in earlier waves.")]
+pub(pkg) fn row_waves(cands: [DeclAt]) : [[[DeclAt]]] = match cands {
   [] -> []
-  [d, ...rest] -> [(i, d), ...zip_index(rest, i + 1)]
+  [first, ..._] -> {
+    let n = list_length(cands)
+    let ix = foldl(
+      zip_index(cands, 0),
+      idx_empty(),
+      (a, p) => match p {
+        (i, d) -> idx_prepend_sym(a, decl_fn_sym(d.decl), i)
+      }
+    )
+    let callees = map(cands, d => callee_indices(ix, d.decl))
+    let es = flat_map(
+      zip_index(callees, 0),
+      p => match p {
+        (i, js) -> map(js, j => (i, j))
+      }
+    )
+    let comps = scc_components(n, es)
+    let levels =
+      comp_levels(comps, fill_at(callees, 0, array_make(n, [])), array_make(n, 0 - 1), [])
+    let arr = fill_at(cands, 0, array_make(n, first))
+    let depth = foldl(levels, 0, (a, l) => if l >= a { l + 1 } else { a })
+    let waves = bucket_waves(
+      list_reverse(zip(levels, map(comps, c => map(c, i => array_get(arr, i))))),
+      array_make(depth, [])
+    )
+    waves_from(waves, depth - 1, [])
+  }
 }
 
-fn fill_decls(ds: [Decl], i: Int, arr: Array[Decl]) : Array[Decl] / Mutable = match ds {
+# `comps` runs callee-first, so a callee outside the component has its level
+# set; one inside still reads -1 and adds nothing.
+fn comp_levels(
+  comps: [[Int]],
+  callees: Array[[Int]],
+  level: Array[Int],
+  acc: [Int]
+) : [Int] / Mutable = match comps {
+  [] -> list_reverse(acc)
+  [c, ...rest] -> {
+    let l = foldl(
+      c,
+      0,
+      (a, i) => foldl(
+        array_get(callees, i),
+        a,
+        (b, j) => if array_get(level, j) >= b { array_get(level, j) + 1 } else { b }
+      )
+    )
+    comp_levels(rest, callees, set_levels(c, l, level), [l, ...acc])
+  }
+}
+
+fn set_levels(c: [Int], l: Int, level: Array[Int]) : Array[Int] / Mutable = match c {
+  [] -> level
+  [i, ...rest] -> set_levels(rest, l, array_set(level, i, l))
+}
+
+# `groups` comes last first, so a wave keeps its groups in component order.
+fn bucket_waves(
+  groups: [(Int, [DeclAt])],
+  acc: Array[[[DeclAt]]]
+) : Array[[[DeclAt]]] / Mutable = match groups {
+  [] -> acc
+  [(l, g), ...rest] -> bucket_waves(rest, array_set(acc, l, [g, ...array_get(acc, l)]))
+}
+
+fn waves_from(waves: Array[[[DeclAt]]], i: Int, acc: [[[DeclAt]]]) : [[[DeclAt]]] =
+  if i < 0 { acc } else { waves_from(waves, i - 1, [array_get(waves, i), ...acc]) }
+
+fn zip_index[a](xs: [a], i: Int) : [(Int, a)] = zip([i..(i + list_length(xs) - 1)], xs)
+
+fn fill_at[a](xs: [a], i: Int, arr: Array[a]) : Array[a] / Mutable = match xs {
   [] -> arr
-  [d, ...rest] -> fill_decls(rest, i + 1, array_set(arr, i, d))
+  [x, ...rest] -> fill_at(rest, i + 1, array_set(arr, i, x))
 }
 
 fn decl_fn_sym(d: Decl) : SymId = match d {
@@ -84,46 +123,23 @@ fn body_callees(ix: NameIndex[Int], e: Expr, acc: [Int]) : [Int] {
   )
 }
 
-fn type_components(
-  typeit: (TyEnv, Decl) -> TypedDecl / Console + File + Mutable,
+#[doc("infer: `env` with the scheme each fn of `ds` has under the row its typed declaration in `ts` settled on.")]
+pub(pkg) fn bind_settled(
   rk: [RowKindEntry],
   homes: TyHomes,
-  arr: Array[Decl],
-  comps: [[Int]],
   env: TyEnv,
-  done: NameIndex[TypedDecl]
-) : RowFirst / Console + File + Mutable = match comps {
-  [] -> RowFirst { env: env, done: done }
-  [c, ...rest] -> {
-    let ds = map(c, i => array_get(arr, i))
-    let settled = settle_group(typeit, rk, homes, env, ds)
-    let env2 = foldl(
-      zip_decls(ds, settled),
-      env,
-      (e, p) => match p {
-        (d, t) -> match fn_scheme_of_decl(with_row_of(d, t.decl), rk, homes) {
-          Some(sc) -> env_bind_sym(e, decl_fn_sym(d), sc)
-          None -> e
-        }
-      }
-    )
-    type_components(
-      typeit,
-      rk,
-      homes,
-      arr,
-      rest,
-      env2,
-      foldl(
-        zip_decls(ds, settled),
-        done,
-        (ix, p) => match p {
-          (d, t) -> idx_prepend_sym(ix, decl_fn_sym(d), t)
-        }
-      )
-    )
+  ds: [Decl],
+  ts: [TypedDecl]
+) : TyEnv = foldl(
+  zip_decls(ds, ts),
+  env,
+  (e, p) => match p {
+    (d, t) -> match fn_scheme_of_decl(with_row_of(d, t.decl), rk, homes) {
+      Some(sc) -> env_bind_sym(e, decl_fn_sym(d), sc)
+      None -> e
+    }
   }
-}
+)
 
 fn zip_decls(ds: [Decl], ts: [TypedDecl]) : [(Decl, TypedDecl)] = match (ds, ts) {
   ([d, ...dr], [t, ...tr]) -> [(d, t), ...zip_decls(dr, tr)]
@@ -182,7 +198,8 @@ fn rows_same(a: RowExpr, b: RowExpr) : Bool {
 # the callee's labels and the handlers around it discharge them by the typer's
 # own rule. A callee's labels only add to its callers', so each round's rows
 # contain the previous round's, over the finitely many labels of the program.
-fn settle_group(
+#[doc("infer: the fns of one recursive group typed against one another's rows until the rows settle; a single fn is typed once.")]
+pub(pkg) fn settle_group(
   typeit: (TyEnv, Decl) -> TypedDecl / Console + File + Mutable,
   rk: [RowKindEntry],
   homes: TyHomes,

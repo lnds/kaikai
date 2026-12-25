@@ -503,3 +503,93 @@ test "read_request reports a body cut short by the peer closing" {
   assert read_case(["POST /p HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"], 4096)
     == "ERR read_request: peer closed before request complete"
 }
+
+# Answers each request on its own connection and then waits for the client to
+# close first: true for each one that did.
+fn serve_keep_alive(l: Listener, replies: [[String]], acc: [Bool]) : [Bool] / NetTcp + Cancel + Clock =
+  match replies {
+    [] -> list_reverse(acc)
+    [parts, ...rest] -> match NetTcp.accept(l) {
+      Err(_) -> list_reverse(acc)
+      Ok(c) -> {
+        let _ = recv_request(c)
+        send_parts(c, parts)
+        let client_closed = match NetTcp.recv_timeout(c, 1, 5000000000) {
+          None -> false
+          Some(_) -> true
+        }
+        NetTcp.close(c)
+        serve_keep_alive(l, rest, [client_closed, ...acc])
+      }
+    }
+  }
+
+fn send_parts(c: Conn, parts: [String]) : Unit / NetTcp + Clock = match parts {
+  [] -> ()
+  [p, ...rest] -> {
+    let _ = NetTcp.send(c, http.string_to_bytes(p))
+    time.sleep(time.millis(5))
+    send_parts(c, rest)
+  }
+}
+
+test "a response ends at its last byte while the peer keeps the connection open" {
+  match NetTcp.listen("127.0.0.1", 0) {
+    Err(_) -> { assert false }
+    Ok(l) -> {
+      let head = "HTTP/1.1 200 OK\r\n"
+      let replies = [
+        ["#{head}Content-Length: 5\r\n\r\nhello"],
+        [head, "content-length: 5\r\n\r", "\nhel", "lo"],
+        ["#{head}Transfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n"],
+        ["#{head}Transfer-Encoding: chunked\r\n\r\n4", "\r\nwi", "ki\r", "\n5\r\npedia\r\n", "0\r\n\r\n"],
+        ["HTTP/1.1 204 No Content\r\n\r\n"],
+        ["#{head}Content-Length: 5\r\n\r\n"]
+      ]
+      let (closed, bodies) = nursery { n ->
+        let s = n.spawn(() => serve_keep_alive(l, replies, []))
+        let gets = list.map([1, 2, 3, 4, 5], _i => http.get("#{base(l)}/").body)
+        let head_only = http.request(Request { method: "HEAD", url: "#{base(l)}/", headers: [], body: "" })
+        (n.await(s), list_append(gets, [head_only.body]))
+      }
+      assert bodies == ["hello", "hello", "wikipedia", "wikipedia", "", ""]
+      assert closed == [true, true, true, true, true, true]
+    }
+  }
+}
+
+test "read_request waits for a lowercase content-length" {
+  match NetTcp.listen("127.0.0.1", 0) {
+    Err(_) -> { assert false }
+    Ok(l) -> {
+      let body = nursery { n ->
+        let s = n.spawn(() => match NetTcp.accept(l) {
+          Err(e) -> e
+          Ok(c) -> match http.read_request(c, 4096) {
+            Err(e) -> e
+            Ok(r) -> r.body
+          }
+        })
+        match NetTcp.connect("127.0.0.1", l.port) {
+          Err(_) -> ()
+          Ok(c) -> {
+            send_parts(c, ["POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\nabc", "defghij"])
+            NetTcp.close(c)
+          }
+        }
+        n.await(s)
+      }
+      assert body == "abcdefghij"
+    }
+  }
+}
+
+test "a redirect follows a lowercase location" {
+  let (r, seen) = follow_case(
+    ["HTTP/1.1 302 Found\r\nlocation: /ok\r\ncontent-length: 0\r\n\r\n", ok_reply("there")],
+    get_req,
+    http.default_redirect_policy()
+  )
+  assert (r | (x => x.body)) == Ok("there")
+  assert status_line(at(seen, 1)) == "GET /ok HTTP/1.1"
+}

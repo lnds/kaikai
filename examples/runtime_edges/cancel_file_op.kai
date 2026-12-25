@@ -1,0 +1,53 @@
+# A fiber cancelled while a file op runs leaves the op to itself: what the op
+# answers later reaches no other fiber.
+
+import os.process
+import spawn
+import time
+
+fn reader(dir: String, name: String) : Unit / File + Stdout =
+  match File.read_file("#{dir}/#{name}") {
+    Ok(s) -> Stdout.print("#{name} got #{s}")
+    # A pipe has no size to seek to; the message names the file.
+    Err(e) -> Stdout.print("#{name} err on itself: #{string_contains(e, name)}")
+  }
+
+fn cancelled_read(dir: String) : Unit / Spawn + Stdout + File + Clock = nursery { n ->
+  let f = n.spawn(() => reader(dir, "pipe-a"))
+  time.sleep(time.millis(100))
+  n.cancel(f)
+}
+
+fn sh(script: String) : Unit / Process = match process.start("sh", ["-c", script]) {
+  Err(e) -> panic(e)
+  Ok(c) -> {
+    let _ = process.wait(c)
+    ()
+  }
+}
+
+fn temp_dir() : String / Process = match process.pipe_from("mktemp", ["-d"]) {
+  Err(e) -> panic(e)
+  Ok(c) -> {
+    let out = option.unwrap_or(ok(process.read_all(c)), "")
+    let _ = process.wait(c)
+    string.trim(out)
+  }
+}
+
+# `pipe-a` answers its cancelled reader while `pipe-b`'s is still waiting.
+fn main() : Unit / Spawn + Stdout + File + Clock + Process {
+  let dir = temp_dir()
+  sh("mkfifo #{dir}/pipe-a #{dir}/pipe-b && printf C > #{dir}/file-c")
+  cancelled_read(dir)
+  Stdout.print("a cancelled and joined")
+  nursery { n ->
+    let _ = n.spawn(() => reader(dir, "pipe-b"))
+    time.sleep(time.millis(100))
+    sh("printf A > #{dir}/pipe-a")
+    time.sleep(time.millis(100))
+    sh("printf B > #{dir}/pipe-b")
+  }
+  reader(dir, "file-c")
+  sh("rm -rf #{dir}")
+}

@@ -55,18 +55,36 @@ fn checked_raw_add(x: Int128, y: Int128) : Option[Int128] {
   if same_sign and flipped { None } else { Some(r) }
 }
 
-# `x * y` with carrier-overflow detection via the division inverse:
-# when `x != 0` and `r / x != y` the product did not fit. `None` on
-# overflow. The `Int128.MIN * -1` corner also flips through the same
-# inverse check, so no separate guard is needed.
+# `x - y` with carrier-overflow detection: operands of opposite sign
+# whose difference leaves the sign of `x` overflowed.
+fn checked_raw_sub(x: Int128, y: Int128) : Option[Int128] {
+  let r = x - y
+  let opposite = (x < i128z()) != (y < i128z())
+  let flipped = (x < i128z()) != (r < i128z())
+  if opposite and flipped { None } else { Some(r) }
+}
+
+# `x * y` with carrier-overflow detection via the division inverse,
+# taken by both factors: `Int128.MIN / -1` wraps back to `Int128.MIN`,
+# so the inverse by a factor of `-1` proves nothing on its own.
 fn checked_raw_mul(x: Int128, y: Int128) : Option[Int128] {
-  if x == i128z() {
+  if x == i128z() or y == i128z() {
     Some(i128z())
   } else {
     let r = x * y
-    if r / x == y { Some(r) } else { None }
+    if r / x == y and r / y == x { Some(r) } else { None }
   }
 }
+
+# `x * 10^n` for any `n >= 0`, `None` when it leaves the carrier.
+fn checked_raw_scale(x: Int128, n: Int) : Option[Int128] =
+  if x == i128z() {
+    Some(x)
+  } else if n > 38 {
+    None
+  } else {
+    checked_raw_mul(x, pow10(n))
+  }
 
 # Unwrap a checked carrier op, panicking on overflow. Backs the total
 # `add`/`sub`/`mul`: overflow of a 38-digit carrier signals corrupt
@@ -121,25 +139,30 @@ pub fn pow10(n: Int) : Int128 {
 fn pow10_loop(acc: Int128, n: Int) : Int128 =
   if n <= 0 { acc } else { pow10_loop(acc * i128ten(), n - 1) }
 
-# Re-scale a Decimal to a new scale by multiplying or truncating.
-# Scaling UP (new > old) is exact; scaling DOWN (new < old)
-# truncates toward zero. Use `round` if you want rounding. Scaling up
-# panics if the widened magnitude overflows the carrier.
-fn dec_rescale(d: Decimal, new_scale: Int) : Decimal {
-  if new_scale == d.scale {
-    d
-  } else if new_scale > d.scale {
-    let widened = raw_or_panic(checked_raw_mul(d.raw, pow10(new_scale - d.scale)), "rescale")
-    Decimal { raw: widened, scale: new_scale }
-  } else {
-    Decimal { raw: d.raw / pow10(d.scale - new_scale), scale: new_scale }
+# Widen a Decimal to a scale no smaller than its own (exact). Panics if
+# the widened magnitude overflows the carrier.
+fn dec_rescale(d: Decimal, new_scale: Int) : Decimal =
+  Decimal {
+    raw: raw_or_panic(checked_raw_scale(d.raw, new_scale - d.scale), "rescale"),
+    scale: new_scale
   }
+
+# Two raw magnitudes at one scale.
+type Aligned = { a: Int128, b: Int128, scale: Int }
+
+# Two Decimals brought to a common scale (`max` of the two). `None` when
+# widening the coarser one leaves the carrier.
+fn dec_align(a: Decimal, b: Decimal) : Option[Aligned] {
+  let scale = if a.scale > b.scale { a.scale } else { b.scale }
+  checked_raw_scale(a.raw, scale - a.scale)
+    || (ra => (checked_raw_scale(b.raw, scale - b.scale)
+      | (rb => Aligned { a: ra, b: rb, scale: scale })))
 }
 
-# Two Decimals brought to a common scale (`max` of the two).
-fn dec_align(a: Decimal, b: Decimal) : Pair[Decimal, Decimal] {
-  let target = if a.scale > b.scale { a.scale } else { b.scale }
-  Pair { fst: dec_rescale(a, target), snd: dec_rescale(b, target) }
+# Unwrap a checked result for the total operation `what`.
+fn dec_or_panic(o: Option[Decimal], what: String) : Decimal = match o {
+  Some(d) -> d
+  None -> panic(string_concat("decimal.", string_concat(what, ": Int128 overflow")))
 }
 
 # ---- Arithmetic --------------------------------------------------
@@ -148,25 +171,17 @@ fn dec_align(a: Decimal, b: Decimal) : Pair[Decimal, Decimal] {
 Adds two decimals, aligning them to the larger scale (exact). Panics
 on `Int128` carrier overflow; use `checked_add` to handle it.
 """)]
-pub fn add(a: Decimal, b: Decimal) : Decimal {
-  let p = dec_align(a, b)
-  let raw = raw_or_panic(checked_raw_add(p.fst.raw, p.snd.raw), "add")
-  Decimal { raw: raw, scale: p.fst.scale }
-}
+pub fn add(a: Decimal, b: Decimal) : Decimal = dec_or_panic(checked_add(a, b), "add")
 
 #[doc("""
 Subtracts two decimals, aligning them to the larger scale (exact).
 Panics on `Int128` carrier overflow; use `checked_sub` to handle it.
 """)]
-pub fn sub(a: Decimal, b: Decimal) : Decimal {
-  let p = dec_align(a, b)
-  let raw = raw_or_panic(checked_raw_add(p.fst.raw, i128z() - p.snd.raw), "sub")
-  Decimal { raw: raw, scale: p.fst.scale }
-}
+pub fn sub(a: Decimal, b: Decimal) : Decimal = dec_or_panic(checked_sub(a, b), "sub")
 
-#[doc("Negates a decimal.")]
+#[doc("Negates a decimal. Panics on `Int128` carrier overflow.")]
 pub fn neg(d: Decimal) : Decimal =
-  Decimal { raw: i128z() - d.raw, scale: d.scale }
+  Decimal { raw: raw_or_panic(checked_raw_sub(i128z(), d.raw), "neg"), scale: d.scale }
 
 #[doc("""
 Multiply: scales add. `1.23 * 1.5 = 1.845` (scale 3). Panics on
@@ -182,16 +197,14 @@ Like `add` but returns `None` instead of panicking when the result
 overflows the `Int128` carrier. For callers that treat overflow as a
 recoverable domain event rather than a corrupt-input abort.
 """)]
-pub fn checked_add(a: Decimal, b: Decimal) : Option[Decimal] {
-  let p = dec_align(a, b)
-  checked_raw_add(p.fst.raw, p.snd.raw) | (r => Decimal { raw: r, scale: p.fst.scale })
-}
+pub fn checked_add(a: Decimal, b: Decimal) : Option[Decimal] =
+  dec_align(a, b)
+    || (p => (checked_raw_add(p.a, p.b) | (r => Decimal { raw: r, scale: p.scale })))
 
 #[doc("Like `sub` but returns `None` on `Int128` carrier overflow.")]
-pub fn checked_sub(a: Decimal, b: Decimal) : Option[Decimal] {
-  let p = dec_align(a, b)
-  checked_raw_add(p.fst.raw, i128z() - p.snd.raw) | (r => Decimal { raw: r, scale: p.fst.scale })
-}
+pub fn checked_sub(a: Decimal, b: Decimal) : Option[Decimal] =
+  dec_align(a, b)
+    || (p => (checked_raw_sub(p.a, p.b) | (r => Decimal { raw: r, scale: p.scale })))
 
 #[doc("Like `mul` but returns `None` on `Int128` carrier overflow.")]
 pub fn checked_mul(a: Decimal, b: Decimal) : Option[Decimal] =
@@ -244,29 +257,24 @@ pub fn is_zero(d: Decimal) : Bool = d.raw == i128z()
 #[doc("True when the decimal is negative.")]
 pub fn is_negative(d: Decimal) : Bool = d.raw < i128z()
 
-#[doc("Absolute value of a decimal.")]
-pub fn abs(d: Decimal) : Decimal =
-  if d.raw < i128z() { Decimal { raw: i128z() - d.raw, scale: d.scale } } else { d }
+#[doc("Absolute value of a decimal. Panics on `Int128` carrier overflow.")]
+pub fn abs(d: Decimal) : Decimal = if d.raw < i128z() { neg(d) } else { d }
 
 # ---- Comparison --------------------------------------------------
 
 #[doc("True when two decimals are numerically equal, independent of scale.")]
-pub fn eq(a: Decimal, b: Decimal) : Bool {
-  let p = dec_align(a, b)
-  p.fst.raw == p.snd.raw
-}
+pub fn eq(a: Decimal, b: Decimal) : Bool = cmp(a, b) == 0
 
 #[doc("Three-way comparison returning `-1`, `0`, or `1` for `a < b`, `a == b`, `a > b`.")]
-pub fn cmp(a: Decimal, b: Decimal) : Int {
-  let p = dec_align(a, b)
-  if p.fst.raw < p.snd.raw {
-    0 - 1
-  } else if p.fst.raw > p.snd.raw {
-    1
-  } else {
-    0
-  }
+pub fn cmp(a: Decimal, b: Decimal) : Int = match dec_align(a, b) {
+  Some(p) -> raw_cmp(p.a, p.b)
+  # The coarser one, once widened, is past every carrier value: its sign
+  # decides.
+  None -> if a.scale < b.scale { raw_cmp(a.raw, i128z()) } else { raw_cmp(i128z(), b.raw) }
 }
+
+fn raw_cmp(x: Int128, y: Int128) : Int =
+  if x < y { 0 - 1 } else if x > y { 1 } else { 0 }
 
 # ---- Rounding ----------------------------------------------------
 
@@ -318,7 +326,8 @@ pub fn to_string(d: Decimal) : String {
 
 #[doc("""
 Parse a Decimal from a string. Accepts `[+-]?digits[.digits]?`.
-None on any malformed input. The fractional digit count
+None on any malformed input, on a value past the `Int128` carrier and
+on more than 38 fractional digits. The fractional digit count
 determines the resulting `scale`; `"1.5"` → scale 1, `"1.50"` →
 scale 2 (preserves trailing zeros). Magnitudes up to the `Int128`
 carrier (~38 digits) decode.
@@ -362,16 +371,18 @@ fn dec_parse_body(s: String, start: Int, n: Int, neg: Bool) : Option[Decimal] {
 }
 
 # Fold a parsed integer side and the fractional digit string into a
-# signed Decimal. `None` if either side fails to decode.
+# signed Decimal. `None` if either side fails to decode or the result
+# does not fit.
 fn dec_combine(iv_opt: Option[Int128], frac_part: String, neg: Bool) : Option[Decimal] =
-  iv_opt
-    || (iv => (dec_digits_to_i128(frac_part)
-      | (fv => {
-        let scale = string_length(frac_part)
-        let scaled = raw_or_panic(checked_raw_mul(iv, pow10(scale)), "parse")
-        let raw_mag = raw_or_panic(checked_raw_add(scaled, fv), "parse")
-        dec_signed(raw_mag, scale, neg)
-      })))
+  if string_length(frac_part) > 38 {
+    None
+  } else {
+    let scale = string_length(frac_part)
+    iv_opt
+      || (iv => (dec_digits_to_i128(frac_part)
+        || (fv => (checked_raw_scale(iv, scale)
+          || (scaled => (checked_raw_add(scaled, fv) | (mag => dec_signed(mag, scale, neg))))))))
+  }
 
 # Apply a parsed sign to a magnitude carrier.
 fn dec_signed(mag: Int128, scale: Int, neg: Bool) : Decimal =

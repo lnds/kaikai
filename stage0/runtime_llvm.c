@@ -354,6 +354,7 @@ KaiValue *kaix_core_each(KaiValue *xs, KaiValue *f)         { return kai_core_ea
 KaiValue *kaix_core_filter(KaiValue *xs, KaiValue *p)       { return kai_core_filter(xs, p); }
 KaiValue *kaix_core_reduce(KaiValue *xs, KaiValue *i, KaiValue *f) { return kai_core_reduce(xs, i, f); }
 KaiValue *kaix_core___deep_apply1(KaiValue *x, KaiValue *f)             { return kai_core___deep_apply1(x, f); }
+KaiValue *kaix_core___par_map(KaiValue *xs, KaiValue *f)                { return kai_core___par_map(xs, f); }
 KaiValue *kaix_core___deep_apply2(KaiValue *x, KaiValue *p, KaiValue *f) { return kai_core___deep_apply2(x, p, f); }
 
 /* Closure construction. Accepts a KaiFn-compatible function pointer
@@ -392,6 +393,7 @@ KaiValue *kaix_tail_apply(KaiValue *clo, int32_t n, KaiValue **args) {
 KaiValue *kaix_bounce_resolve(KaiValue *r) {
     return kai_bounce_resolve(r);
 }
+KaiValue *kaix_awaited_value(KaiValue *v) { return kai_awaited_value(v); }
 
 KaiValue *kaix_bounce_post(KaiValue *post) {
     return kai_bounce_post(post);
@@ -469,6 +471,7 @@ KAIX_CORE_THUNK2(flat_map)
 KAIX_CORE_THUNK2(filter)
 KAIX_CORE_THUNK3(reduce)
 KAIX_CORE_THUNK2(__deep_apply1)
+KAIX_CORE_THUNK2(__par_map)
 KAIX_CORE_THUNK3(__deep_apply2)
 KAIX_CORE_THUNK2(each)
 KAIX_CORE_THUNK0(args)

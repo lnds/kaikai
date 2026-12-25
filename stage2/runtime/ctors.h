@@ -2,8 +2,8 @@
 #ifdef KAI_TRACE_RC
 #define KAI_RC_RECYCLE_TRACE(_kc) do {                                       \
     int32_t freed_tag = (_kc)->tag;                                          \
-    if (freed_tag >= 0 && freed_tag < 16) kai_rc_free_by_tag[freed_tag]++;   \
-    kai_rc_site_record_free((_kc)->alloc_site);                              \
+    if (freed_tag >= 0 && freed_tag < KAI_TAG_COUNT) kai_rc_free_by_tag[freed_tag]++; \
+    kai_rc_site_record_free((_kc)->alloc_site, freed_tag);                   \
     kai_rc_history_log((_kc), /* op=free */ 3, freed_tag);                   \
     { uint64_t *p64 = (uint64_t *) (_kc);                                    \
       size_t _psz = (freed_tag == (int32_t) KAI_VARIANT || freed_tag == (int32_t) KAI_RECORD)                   \
@@ -27,12 +27,12 @@
     } else if (KAI_REC_IS_BLOCK(_kc)) {                                      \
         kai_heap_free(_kc);                                                  \
     } else if (!kai_cell_pool_push(_kc)) {                                    \
-        free(_kc);                                                           \
+        kai_cell_free(_kc);                                                  \
     }                                                                        \
 } while (0)
 #else
 #define KAI_RC_RECYCLE_POOL(_kc) do {                                        \
-    if (KAI_REC_IS_BLOCK(_kc)) kai_heap_free(_kc); else free(_kc);           \
+    if (KAI_REC_IS_BLOCK(_kc)) kai_heap_free(_kc); else kai_cell_free(_kc);  \
 } while (0)
 #endif
 
@@ -249,6 +249,7 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
                     free(v->as.fib->unw_buf);
                     free(v->as.fib->rframe_buf);
                     free(v->as.fib->free_stack);
+                    free(v->as.fib->trap_msg);
                     free(v->as.fib);
                 }
             }
@@ -647,6 +648,7 @@ static KAI_RC_NOINLINE KaiValue *kai_foreign_js(void *p) {
 
 static KaiValue *kai_js_take_str(uint32_t n) {
     char *buf = (char *) malloc((size_t) n + 1);
+    if (!buf) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
     kai_js_take(buf, n);
     buf[n] = 0;
     KaiValue *v = kai_str_from_bytes(buf, n);

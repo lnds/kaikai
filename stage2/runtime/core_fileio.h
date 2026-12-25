@@ -272,15 +272,19 @@ static KaiValue *kai_core_file_read_bytes(KaiValue *path) {
                  * position. */
                 unsigned char *buf = (unsigned char *) malloc((size_t) n + 1);
                 if (!buf) { fclose(fp); kai_eprintf("kai: out of memory\n"); kai_exit(1); }
-                size_t got = fread(buf, 1, (size_t) n, fp);
-                fclose(fp);
-                KaiValue *arr = kai_alloc(KAI_ARRAY);
-                arr->as.arr.len = (int64_t) got;
-                arr->as.arr.cap = got > 0 ? (int64_t) got : 1;
-                arr->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) arr->as.arr.cap * sizeof(KaiValue *));
-                for (size_t i = 0; i < got; ++i) arr->as.arr.items[i] = kai_byte(buf[i]);
+                size_t got = 0;
+                int err = _kai_fread_close(fp, buf, (size_t) n, &got);
+                if (err) {
+                    r = _kai_fs_path_err(path, err);
+                } else {
+                    KaiValue *arr = kai_alloc(KAI_ARRAY);
+                    arr->as.arr.len = (int64_t) got;
+                    arr->as.arr.cap = got > 0 ? (int64_t) got : 1;
+                    arr->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) arr->as.arr.cap * sizeof(KaiValue *));
+                    for (size_t i = 0; i < got; ++i) arr->as.arr.items[i] = kai_byte(buf[i]);
+                    r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = arr}});
+                }
                 free(buf);
-                r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = arr}});
             }
         }
     }
@@ -310,24 +314,21 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
              * even with stdio buffering, and lets us fail fast on
              * a non-Byte slot before any IO. */
             int64_t n = bytes->as.arr.len;
-            int ok = 1;
-            int werr = EINVAL;
+            int werr = 0;
             unsigned char *out = NULL;
             if (n > 0) {
                 out = (unsigned char *) malloc((size_t) n);
                 if (!out) { fclose(fp); kai_eprintf("kai: out of memory\n"); kai_exit(1); }
                 for (int64_t i = 0; i < n; ++i) {
                     KaiValue *e = bytes->as.arr.items[i];
-                    if (!e || e->tag != KAI_BYTE) { ok = 0; break; }
+                    if (!e || e->tag != KAI_BYTE) { werr = EINVAL; break; }
                     out[i] = e->as.byte_val;
                 }
             }
-            if (ok && n > 0) {
-                if (fwrite(out, 1, (size_t) n, fp) != (size_t) n) { werr = kai_errno(); ok = 0; }
-            }
-            if (out) free(out);
-            if (fclose(fp) != 0 && ok) { werr = kai_errno(); ok = 0; }
-            if (!ok) {
+            if (werr) fclose(fp);
+            else      werr = _kai_fwrite_close(fp, out, (size_t) n);
+            free(out);
+            if (werr) {
                 r = _kai_fs_path_err(path, werr);
             } else {
                 KaiValue *u = kai_unit();
@@ -766,7 +767,7 @@ static KaiValue *kai_core_dir_walk(KaiValue *root) {
     /* Build the cons list in reverse so consumers see files in walk order. */
     for (size_t i = fn; i > 0;) {
         --i;
-        acc = kai_cons(kai_str(files[i]), acc);
+        acc = kai_cons(kai_str_dyn(files[i]), acc);
         free(files[i]);
     }
     free(files);
@@ -775,8 +776,8 @@ static KaiValue *kai_core_dir_walk(KaiValue *root) {
     return acc;
 }
 
-/* Process-wide stdin buffer shared by the Stdin handler's read_line and
- * read_bytes. Bytes read ahead of a consumer stay here, so every
+/* Process-wide stdin buffer shared by read_line and read_bytes, flat and
+ * through the Stdin handler. Bytes read ahead of a consumer stay here, so every
  * consumer drains it before touching the fd. */
 #define KAI_STDIN_BUF_SIZE 65536
 static char kai_stdin_buf[KAI_STDIN_BUF_SIZE];
@@ -830,47 +831,46 @@ static int kai_stdin_take_line(char **acc, size_t *an, size_t *acap, ssize_t *rc
     return nl ? 1 : 0;
 }
 
+/* Whether a read of stdin that failed with `e` is worth repeating. The Stdin
+ * handler leaves fd 0 non-blocking; the flat ops have no fiber to park, so
+ * they wait here until the fd is readable. */
+static int kai_stdin_read_again(int e) {
+    if (e == EINTR) return 1;
+    if (e != EAGAIN && e != EWOULDBLOCK) return 0;
+#if KAI_HOST_REACTOR
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    kai_flush_stdout();
+    return poll(&p, 1, -1) >= 0 || kai_errno() == EINTR;
+#else
+    kai_host_absent("reactor");
+#endif
+}
+
+/* Flat read_line: Ok(line) without its newline, a last line with none
+ * included, or Err at the end of the input. */
 static KaiValue *kai_core_read_line(void) {
     kai_flush_stdout();
-    char stack_buf[512];
-    char *buf = stack_buf;
-    size_t cap = sizeof stack_buf, n = 0;
-    int ch;
-    flockfile(stdin);
-    while ((ch = getc_unlocked(stdin)) != EOF && ch != '\n') {
-        if (n + 1 >= cap) {
-            cap *= 2;
-            char *grown = (char *) (buf == stack_buf ? malloc(cap) : realloc(buf, cap));
-            if (!grown) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
-            if (buf == stack_buf) memcpy(grown, stack_buf, n);
-            buf = grown;
+    char *buf = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        ssize_t r = 0;
+        int st = kai_stdin_take_line(&buf, &n, &cap, &r);
+        if (st > 0) break;
+        if (st < 0 && (r == 0 || !kai_stdin_read_again(kai_errno()))) {
+            if (n > 0) break;
+            free(buf);
+            KaiValue *msg = kai_str("read_line: end of input");
+            return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
         }
-        buf[n++] = (char) ch;
-    }
-    funlockfile(stdin);
-    if (ch == EOF && n == 0) {
-        KaiValue *msg = kai_str("read_line: end of input");
-        return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
     }
     KaiValue *s = kai_str_from_bytes(buf, n);
-    if (buf != stack_buf) free(buf);
+    free(buf);
     return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = s}});
 }
 
-/* Issue #453 + #620: byte-oriented stdin read. Reads up to `n` raw
- * bytes from stdin (including '\n') and returns them as a String.
- * On EOF the returned String is shorter than `n` — possibly empty.
- * Used by LSP-style framed protocols where the body length is known
- * up front and may contain newlines.
- *
- * R3 unification: this core entry and the `Stdin.read_bytes`
- * default handler both go through `read(STDIN_FILENO, …)` so that a
- * program mixing the two forms (flat `read_bytes(n)` and qualified
- * `Stdin.read_bytes(n)`) consumes the input stream byte-for-byte
- * without libc's stdio buffer in the middle. The flat core path
- * stays blocking (it predates the reactor and is reachable from
- * stage 0 binaries that have no fibers); the qualified handler
- * parks the fiber on EAGAIN. */
+/* Byte-oriented stdin read: up to `n` raw bytes, newlines included. At the
+ * end of the input the String is shorter than `n`, possibly empty. Used by
+ * framed protocols whose body length is known up front. */
 static KaiValue *kai_core_read_bytes(KaiValue *n) {
     int64_t want = 0;
     if (n && kai_is_int(n) && kai_intf(n) > 0) want = kai_intf(n);
@@ -886,23 +886,7 @@ static KaiValue *kai_core_read_bytes(KaiValue *n) {
             got += (size_t) r;
         } else if (r == 0) {
             break;  /* EOF */
-        } else if (e == EINTR) {
-            continue;
-        } else if (e == EAGAIN || e == EWOULDBLOCK) {
-            /* fd 0 is O_NONBLOCK because the R3 reactor handler
-             * flipped it earlier in this process. The flat core
-             * has no fiber to park; emulate blocking semantics by
-             * polling until the fd is readable, then retry. */
-#if KAI_HOST_REACTOR
-            struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
-            kai_flush_stdout();
-            int prc = poll(&p, 1, -1);
-            if (prc < 0 && kai_errno() != EINTR) break;
-            continue;
-#else
-            kai_host_absent("reactor");
-#endif
-        } else {
+        } else if (!kai_stdin_read_again(e)) {
             break;  /* I/O error — surface as short read */
         }
     }

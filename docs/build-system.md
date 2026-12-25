@@ -317,6 +317,8 @@ CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1
 
 `KAI_PASS_CLOCK=1 kaic2 …` prints one `pass-clock <pass> <monotonic ns>` line per driver pass to stderr (`core` is the core load, then `open` … `emit`); a pass costs the difference from the previous line. It reads the runtime's monotonic clock (the `PassClock` effect), so it is wall time, not instructions: use it to see which pass a cost sits in, and `cost-ab` to size it. The variable is left out of the native-core pre-key. Without it each pass boundary costs one `Env.get`.
 
+Inference types bodies on `KAI_THREADS` threads (default: every core); every other pass before native emission uses one. The output does not depend on the count: `make -C stage2 test-check-threads` compares the compiler's own C, and the diagnostics and holes of `examples/check_threads`, at 1, 4 and 16. Why the threads share frozen tables: [`docs/decisions/function-bodies-typed-in-parallel-2026-12-25.md`](decisions/function-bodies-typed-in-parallel-2026-12-25.md).
+
 What a native build spends after the front end (lowering, the runtime bitcode, O2, codegen) is broken down in [`docs/native-cold-build-cost.md`](native-cold-build-cost.md).
 
 ## The compile-slot budget

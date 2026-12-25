@@ -132,11 +132,9 @@ static KaiValue *kai_default_signal_on(void *self, KaiValue *sig_v, KaiCont *k) 
         sigemptyset(&one);
         sigaddset(&one, signo);
         sigprocmask(SIG_UNBLOCK, &one, NULL);
-        _kai_signal_install_handler(signo);
-        /* Ensure the reactor self-pipe exists before any handler can
-         * fire — kai_reactor_init is idempotent so paying the call
-         * here costs nothing if the reactor is already up. */
+        /* The handler drops a signal that finds no self-pipe. */
         kai_reactor_init();
+        _kai_signal_install_handler(signo);
     }
     return kai_cont_resume(k, kai_unit());
 }
@@ -184,8 +182,8 @@ KAI_SCHED_FN KaiValue *kai_default_signal_await(void *self, KaiCont *k)
         sigemptyset(&one);
         sigaddset(&one, SIGINT);
         sigprocmask(SIG_UNBLOCK, &one, NULL);
-        _kai_signal_install_handler(SIGINT);
         kai_reactor_init();
+        _kai_signal_install_handler(SIGINT);
     }
     for (;;) {
         KaiFiber *me = kai_current_fiber();
@@ -524,10 +522,11 @@ KAI_SCHED_FN KaiValue *kai_default_process_wait(void *self, KaiValue *child, Kai
             /* Child still running; park on the pid map and let the
              * SIGCHLD drain wake us with the status. Re-park on a spurious
              * resume — only the drain's own splice carries a real status. */
-            KaiFiber *me = kai_current_fiber();
+            KaiFiber *me = kai_unw_push(&child, 1);
             do {
                 kai_reactor_park_pid(me, pid);
             } while (!me->reactor_fired);
+            kai_unw_pop(me);
             status = me->reactor_wait_status;
             me->reactor_wait_pid    = 0;
             me->reactor_wait_status = 0;

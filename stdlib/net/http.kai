@@ -7,7 +7,8 @@ bare against `map.get` / `file.delete`.
 Scope: HTTP/1.1 only, plaintext `http://` (`https://` is rejected at
 parse time with a clear error — there is no TLS). Chunked transfer
 decoding is supported on responses; bodies otherwise read by
-`Content-Length`, or until peer close when absent. Each `request`
+`Content-Length`, or until peer close when absent. A response is
+done at its last byte, whether or not the peer closes. Each `request`
 opens a fresh `Conn`, sends, reads, and closes — no keep-alive,
 no compression, no cookies.
 
@@ -60,7 +61,8 @@ pub type Request = {
 #[doc("""
 Inbound response. `status` is the integer status code; `headers` is
 the parsed header block in receive order; `body` is read by
-`Content-Length` when set, otherwise drained until the peer closes.
+`Content-Length` or by chunks when the headers say so, otherwise
+drained until the peer closes.
 """)]
 pub type Response = {
   status: Int,
@@ -149,15 +151,17 @@ fn http_build_url(auth: String, tail: String) : Result[HttpUrl, String] {
 
 fn http_parse_http_url(rest: String) : Result[HttpUrl, String] {
   let at = http_authority_end(rest)
-  if at < 0 {
-    http_build_url(rest, "")
+  let auth = if at < 0 { rest } else { string_slice(rest, 0, at) }
+  if string_contains(auth, "@") {
+    Err("parse_url: userinfo ('user@') is not supported; send an Authorization header")
   } else {
-    http_build_url(string_slice(rest, 0, at), http_after(rest, at))
+    http_build_url(auth, if at < 0 { "" } else { http_after(rest, at) })
   }
 }
 
 #[doc("""
-Minimal URL parser: `http://<host>[:<port>][/<path>]`.
+Minimal URL parser: `http://<host>[:<port>][/<path>]`. An authority
+with userinfo (`user@host`) is an error.
 `https://` is recognised so the error message can name TLS
 specifically; any other scheme is reported as unsupported.
 """)]
@@ -200,11 +204,17 @@ fn http_host_header(u: HttpUrl) : String =
 fn http_content_length_line(body: String) : String =
   string_concat_all(["Content-Length: ", int_to_string(string_length(body)), "\r\n"])
 
+# The path without its fragment, which never goes on the wire.
+fn http_request_target(u: HttpUrl) : String {
+  let i = string_find(u.path, "#")
+  if i < 0 { u.path } else { string_slice(u.path, 0, i) }
+}
+
 fn http_serialize_for(req: Request, u: HttpUrl) : String =
   string_concat_all([
     req.method,
     " ",
-    u.path,
+    http_request_target(u),
     " HTTP/1.1\r\n",
     "Host: ",
     http_host_header(u),
@@ -225,9 +235,10 @@ emitted block is:
   \r\n
   <body>
 `Host` and `Content-Length` are auto-emitted; user headers are
-appended verbatim. `Connection: close` is not emitted — the read
-loop drains until peer close, and adding the header would surprise
-callers who supplied their own.
+appended verbatim. The URL's `#fragment` is left out of `<PATH>`.
+`Connection: close` is not emitted: the read stops at the end of the
+response, and adding the header would surprise callers who supplied
+their own.
 """)]
 pub fn serialize_request(req: Request) : String =
   match parse_url(req.url) {
@@ -316,7 +327,18 @@ pub fn header_lookup(hs: [HttpHeader], name: String) : Option[String] = match hs
   [h, ...rest] -> if h.name == name { Some(h.value) } else { header_lookup(rest, name) }
 }
 
-fn http_content_length(hs: [HttpHeader]) : Option[Int] = match header_lookup(hs, "Content-Length") {
+# The headers this module acts on come from a peer, which may write their
+# names in any case. `name` is lowercase.
+fn http_peer_header(hs: [HttpHeader], name: String) : Option[String] = match hs {
+  [] -> None
+  [h, ...rest] ->
+    if string.to_lower(h.name) == name { Some(h.value) } else { http_peer_header(rest, name) }
+}
+
+fn http_content_length(hs: [HttpHeader]) : Option[Int] = match http_peer_header(
+  hs,
+  "content-length"
+) {
   Some(v) -> string_to_int(v)
   None -> None
 }
@@ -331,13 +353,13 @@ fn http_frame_body(hs: [HttpHeader], body: String) : String =
     None -> body
   }
 
-fn http_is_chunked(hs: [HttpHeader]) : Bool = match header_lookup(hs, "Transfer-Encoding") {
+fn http_is_chunked(hs: [HttpHeader]) : Bool = match http_peer_header(hs, "transfer-encoding") {
   Some(v) -> string.to_lower(v) == "chunked"
   None -> false
 }
 
 # Chunked wins over Content-Length; with neither, the body is everything
-# after the blank line (recv already drained to peer close).
+# after the blank line.
 fn http_response_body(hs: [HttpHeader], body_all: String) : String =
   if http_is_chunked(hs) { dechunk_body(body_all) } else { http_frame_body(hs, body_all) }
 
@@ -403,15 +425,97 @@ pub fn dechunk_body(s: String) : String = http_dechunk_loop(s, 0, [])
 
 # ---- network surface ---------------------------------------------
 
-# Drain a Conn until the peer closes or recv fails; `parts` holds the
-# received chunks, newest first.
-fn http_recv_all_loop(c: Conn, parts: [String]) : String / NetTcp + Cancel =
-  match NetTcp.recv_bytes(c, 65536) {
-    Err(_) -> string_concat_all(list_reverse(parts))
-    Ok(chunk) -> if array_length(chunk) == 0 {
-      string_concat_all(list_reverse(parts))
+# What a response still owes: its head, so many body bytes, more chunks, or
+# whatever comes until the peer closes. `WaitHead` carries the text read so
+# far; `WaitChunks` the bytes left of the current chunk and the start of the
+# next size line.
+type HttpWait
+  = WaitHead(String)
+  | WaitBytes(Int)
+  | WaitChunks(Int, String)
+  | WaitClose
+
+fn http_received(w: HttpWait) : Bool = match w {
+  WaitBytes(n) -> n <= 0
+  _ -> false
+}
+
+# A HEAD response has the headers of the body it leaves out; 1xx, 204 and
+# 304 never have one.
+fn http_bodiless(method: String, code: Int) : Bool =
+  method == "HEAD" or (code >= 100 and code < 200) or code == 204 or code == 304
+
+# How the body after `head` ends. A head that does not parse ends the read:
+# `parse_response` reports it.
+fn http_body_wait(method: String, head: HttpHead) : HttpWait =
+  match http_parse_status_line(head.start) {
+    Err(_) -> WaitBytes(0)
+    Ok(code) -> match http_parse_header_lines(head.lines, "parse_response") {
+      Err(_) -> WaitBytes(0)
+      Ok(hs) -> if http_bodiless(method, code) {
+        WaitBytes(0)
+      } else if http_is_chunked(hs) {
+        WaitChunks(0, "")
+      } else {
+        match http_content_length(hs) {
+          Some(n) -> WaitBytes(n)
+          None -> WaitClose
+        }
+      }
+    }
+  }
+
+# The wait after receiving `got`.
+fn http_advance(method: String, w: HttpWait, got: String) : HttpWait = match w {
+  WaitClose -> WaitClose
+  WaitBytes(n) -> WaitBytes(n - string_length(got))
+  WaitChunks(left, line) -> http_advance_chunks(left, string_concat(line, got), 0)
+  WaitHead(seen) -> {
+    let raw = string_concat(seen, got)
+    match http_split_head(raw, "parse_response") {
+      Err(_) -> WaitHead(raw)
+      Ok(head) -> http_advance(method, http_body_wait(method, head), head.body)
+    }
+  }
+}
+
+# `left` counts the CRLF after the chunk's data too, from `pos` on. The size
+# line that ends the stream is the one `dechunk_body` stops at.
+fn http_advance_chunks(left: Int, buf: String, pos: Int) : HttpWait {
+  let n = string_length(buf)
+  let start = pos + left
+  if start > n {
+    WaitChunks(start - n, "")
+  } else {
+    let crlf = http_find_crlf(buf, start, n)
+    if crlf < 0 {
+      WaitChunks(0, http_after(buf, start))
     } else {
-      http_recv_all_loop(c, [http_buffer_to_string(chunk), ...parts])
+      let size = http_chunk_size(string_slice(buf, start, crlf - start))
+      if size <= 0 { WaitBytes(0) } else { http_advance_chunks(size + 2, buf, crlf + 2) }
+    }
+  }
+}
+
+# Receive one response: to its last byte, or until the peer closes or recv
+# fails. `parts` holds the received chunks, newest first.
+fn http_recv_response(
+  c: Conn,
+  method: String,
+  w: HttpWait,
+  parts: [String]
+) : String / NetTcp + Cancel =
+  if http_received(w) {
+    string_concat_all(list_reverse(parts))
+  } else {
+    match NetTcp.recv_bytes(c, 65536) {
+      Err(_) -> string_concat_all(list_reverse(parts))
+      Ok(chunk) -> if array_length(chunk) == 0 {
+        string_concat_all(list_reverse(parts))
+      } else {
+        let got = http_buffer_to_string(chunk)
+        http_recv_response(c, method, http_advance(method, w, got), [got, ...parts])
+      }
     }
   }
 
@@ -419,7 +523,7 @@ fn http_failure(body: String) : Response = Response { status: 0, headers: [], bo
 
 fn http_exchange(req: Request, u: HttpUrl, c: Conn) : Response / NetTcp + Cancel {
   let _ = NetTcp.send_bytes(c, string.to_byte_array(http_serialize_for(req, u)))
-  let raw = http_recv_all_loop(c, [])
+  let raw = http_recv_response(c, req.method, WaitHead(""), [])
   NetTcp.close(c)
   match parse_response(raw) {
     Ok(r) -> r
@@ -429,7 +533,7 @@ fn http_exchange(req: Request, u: HttpUrl, c: Conn) : Response / NetTcp + Cancel
 
 #[doc("""
 Lower-level builder: opens a fresh Conn to the URL's host:port,
-writes the serialised request, drains the response, closes, and
+writes the serialised request, reads the response, closes, and
 parses. Errors at any layer collapse to a synthetic Response with
 status `0` and the error in `body`, so callers see the failure
 without a Result wrapper on every call; callers needing per-step
@@ -508,9 +612,9 @@ fn http_with_body(r: Request, body: String) : Request =
 
 #[doc("""
 Parse a complete HTTP/1.1 request: request line + headers + body.
-Body length is read from `Content-Length`; an absent header means
-an empty body. `Request.url` is the request-line path — the
-absolute URL is never on the wire.
+Body length is read from `Content-Length`; without that header the
+body is everything after the blank line. `Request.url` is the
+request-line path — the absolute URL is never on the wire.
 """)]
 pub fn parse_request(raw: String) : Result[Request, String] =
   match http_parse_request_unframed(raw) {
@@ -590,7 +694,7 @@ fn http_finish_on_close(acc: String) : Result[Request, String] =
 fn http_request_ready(acc: String) : Option[Request] =
   match http_parse_request_unframed(acc) {
     Err(_) -> None
-    Ok(r) -> match header_lookup(r.headers, "Content-Length") {
+    Ok(r) -> match http_peer_header(r.headers, "content-length") {
       None -> Some(r)
       Some(v) -> match string_to_int(v) {
         Some(n) if string_length(r.body) >= n -> Some(http_with_body(r, http_clamp_body(r.body, n)))
@@ -720,7 +824,7 @@ fn http_follow_hop(req: Request, resp: Response, policy: RedirectPolicy, n_redir
   Response,
   String
 ] / NetTcp + Cancel =
-  match header_lookup(resp.headers, "Location") {
+  match http_peer_header(resp.headers, "location") {
     None -> Err(
       string_concat_all([
         "redirect missing Location header at status ",

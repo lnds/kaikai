@@ -154,23 +154,19 @@ static void kai_reactor_flush_ready(void) {
     kai_reactor_ready_n = 0;
 }
 
-/* File-pool work item. Each fiber-side park allocates one of these
- * on the calling fiber's stack (lifetime = until wake) and pushes
- * onto kai_filepool_queue. A worker thread pops, invokes `work` on
- * `arg`, stores the return value in `result`, and writes one byte
- * to the completion pipe so the scheduler can pick the waiter up.
- *
- * `arg` is owned by the calling fiber for the duration of the work
- * (the worker only reads it); `result` is published by the worker
- * for the calling fiber to consume on resume. The typedef alias
- * sits up next to the reactor forward decls; only the struct
- * definition lives here. */
+/* File-pool work item, heap-allocated: a cancelled fiber unwinds its stack
+ * while a worker may still be running the op. The fiber frees it on resume;
+ * a cancelled one frees it if the op has not started or has finished, and
+ * otherwise marks it `abandoned` for the worker to free. `started` and
+ * `abandoned` are guarded by `kai_filepool_mu`; `result` is published under
+ * it and read by the drain without it. */
 struct KaiFilepoolItem {
-    KaiValue *(*work)(void *arg);
-    void            *arg;
-    KaiValue        *result;
-    KaiFiber        *waiter;
-    KaiFilepoolItem *queue_next;
+    const KaiFilepoolOp *op;
+    KaiValue            *a, *b;
+    KaiValue *_Atomic    result;
+    int                  started;
+    int                  abandoned;
+    KaiFilepoolItem     *queue_next;
 };
 
 #define KAI_FILEPOOL_WORKERS 4
@@ -478,7 +474,7 @@ static int kai_reactor_filepool_drain(void) {
     while (*link) {
         KaiFiber *f = *link;
         KaiFilepoolItem *item = (KaiFilepoolItem *) f->reactor_data;
-        if (item && item->result != (KaiValue *) NULL) {
+        if (item && atomic_load(&item->result) != NULL) {
             *link = f->reactor_next;
             f->reactor_next = NULL;
             kai_reactor_parked_count--;
@@ -546,31 +542,54 @@ static void *kai_filepool_worker(void *arg) {
         KaiFilepoolItem *item = kai_filepool_q_head;
         kai_filepool_q_head = item->queue_next;
         if (!kai_filepool_q_head) kai_filepool_q_tail = NULL;
+        item->started = 1;
         pthread_mutex_unlock(&kai_filepool_mu);
 
-        /* Sentinel item with NULL `work` signals shutdown — not
-         * exercised in v1 (the runtime never tears down) but kept
-         * symmetric with the queue protocol. */
-        if (!item->work) { kai_rc_ledger_fold(); return NULL; }
+        KaiValue *r = item->op->work(item->a, item->b);
 
-        KaiValue *r = item->work(item->arg);
-
-        /* Publish the result, then notify. The order matters: the
-         * scheduler reads `result` after the byte arrives, so the
-         * store must be visible first. v1 single-CPU x86/arm64
-         * provides release ordering on aligned word stores, but a
-         * pthread_mutex round-trip gives us the same guarantee
-         * portably. */
         pthread_mutex_lock(&kai_filepool_mu);
-        item->result = r ? r : kai_unit();
+        int abandoned = item->abandoned;
+        if (!abandoned) atomic_store(&item->result, r);
         pthread_mutex_unlock(&kai_filepool_mu);
+        if (abandoned) {
+            item->op->discard(r);
+            free(item);
+            continue;
+        }
 
+        /* After the store: the drain looks at `result` once the byte arrives. */
         unsigned char b = 1;
         if (kai_reactor_filepool_pipe[1] >= 0) {
             ssize_t w = write(kai_reactor_filepool_pipe[1], &b, 1);
             (void) w;
         }
     }
+    return NULL;
+}
+
+/* Take `item` off the queue if no worker has. Holds `kai_filepool_mu`. */
+static int kai_filepool_unqueue(KaiFilepoolItem *item) {
+    if (item->started) return 0;
+    KaiFilepoolItem *prev = NULL;
+    for (KaiFilepoolItem *q = kai_filepool_q_head; q != item; q = q->queue_next) prev = q;
+    if (prev) prev->queue_next = item->queue_next;
+    else      kai_filepool_q_head = item->queue_next;
+    if (kai_filepool_q_tail == item) kai_filepool_q_tail = prev;
+    return 1;
+}
+
+/* The unwind of a fiber cancelled while parked on the op `arg` points at. */
+static void kai_filepool_abandon(void *arg) {
+    KaiFilepoolItem *item = (KaiFilepoolItem *) arg;
+    pthread_mutex_lock(&kai_filepool_mu);
+    KaiValue *r = atomic_load(&item->result);
+    int queued = r == NULL && kai_filepool_unqueue(item);
+    if (r == NULL && !queued) item->abandoned = 1;
+    pthread_mutex_unlock(&kai_filepool_mu);
+    if (r != NULL) item->op->discard(r);
+    else if (queued) item->op->drop(item->a, item->b);
+    else return;
+    free(item);
 }
 
 /* Issue #620 — restore stdin's original flags on process exit. The
@@ -711,12 +730,7 @@ static void kai_reactor_init_filepool(void) {
 #endif
 }
 
-/* Submit a unit of work to the file-pool. The caller (a parking
- * file op handler) supplies `work` + `arg`, then parks itself on
- * kai_reactor_filepool_waiters and yields. The worker invokes
- * `work(arg)`, stores the KaiValue * result in `item->result`,
- * and wakes the scheduler. The item itself lives on the caller's
- * fiber stack — no heap allocation. */
+/* Queue `item` for a worker, which stores its result and pokes the reactor. */
 static void kai_filepool_submit(KaiFilepoolItem *item) {
     pthread_mutex_lock(&kai_filepool_mu);
     item->queue_next = NULL;
@@ -913,54 +927,45 @@ static int kai_reactor_park_socket_read_timeout(KaiFiber *f, int fd, uint64_t de
     return timed_out ? 0 : 1;
 }
 
-/* Submit `work(arg)` to the file-pool worker queue and park the
- * caller until completion. Returns the worker's KaiValue *result.
- * The KaiFilepoolItem lives on the caller's fiber stack — safe
- * because the parked fiber's stack is preserved until resume. */
-static KaiValue *kai_reactor_run_in_pool(KaiValue *(*work)(void *), void *arg) {
+/* Run `op` on a pool worker and park the caller until it completes. Takes
+ * ownership of `a` and `b`, which no other fiber may reach. */
+static KaiValue *kai_reactor_run_in_pool(const KaiFilepoolOp *op, KaiValue *a, KaiValue *b) {
 #if !KAI_HOST_REACTOR
-    return work(arg);
+    return op->work(a, b);
 #else
     kai_reactor_init_filepool();
-    KaiFilepoolItem item;
-    item.work       = work;
-    item.arg        = arg;
-    item.result     = NULL;
-    item.waiter     = kai_current_fiber();
-    item.queue_next = NULL;
+    KaiFilepoolItem *item = (KaiFilepoolItem *) calloc(1, sizeof *item);
+    if (!item) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
+    item->op = op;
+    item->a  = a;
+    item->b  = b;
 
     KaiFiber *me = kai_current_fiber();
-    me->reactor_data = &item;
-    if (kai_nthreads > 1) {
-        /* F2: the root links us into the waiter list post-swap. Submit
-         * first so a worker can start; a completion that races the commit
-         * is not lost — the drain readies on `item->result`, and commit's
-         * self-pipe poke forces a re-drain that observes it. */
-        me->pending_park = KAI_PARK_FILEPOOL;
-        kai_filepool_submit(&item);
-        kai_sched_park();
-        /* Re-park on a spurious resume: `item` lives on THIS stack, so
-         * returning before the worker publishes `result` would hand the
-         * pool a dangling frame. */
-        while (!item.result) {
+    KaiUnwCall undo = { kai_filepool_abandon, item };
+    kai_unw_push_call(&undo);
+    me->reactor_data = item;
+    int submitted = 0;
+    /* A resume without the drain's splice re-parks. */
+    while (atomic_load(&item->result) == NULL) {
+        if (kai_nthreads > 1) {
+            /* The root links us into the waiter list after the swap. A
+             * completion that races it is not lost: the commit pokes the
+             * reactor, which drains again and finds `result`. */
             me->pending_park = KAI_PARK_FILEPOOL;
-            kai_sched_park();
+        } else {
+            me->reactor_next = kai_reactor_filepool_waiters;
+            kai_reactor_filepool_waiters = me;
+            kai_reactor_parked_count++;
         }
-    } else {
-        /* Queue order is irrelevant for the waiter list; insert at head. */
-        me->reactor_next = kai_reactor_filepool_waiters;
-        kai_reactor_filepool_waiters = me;
-        kai_reactor_parked_count++;
-        kai_filepool_submit(&item);
+        if (!submitted) kai_filepool_submit(item);
+        submitted = 1;
         kai_sched_park();
     }
-
-    /* On resume the drain helper has spliced us out of
-     * kai_reactor_filepool_waiters. The result slot is set by the
-     * worker prior to the pipe write. */
-    KaiValue *r = item.result;
+    kai_unw_pop(me);
     me->reactor_data = NULL;
-    return r ? r : kai_unit();
+    KaiValue *r = atomic_load(&item->result);
+    free(item);
+    return r;
 #endif
 }
 

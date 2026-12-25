@@ -224,6 +224,7 @@ static void kai_drain_pending_free(KaiWorker *w) {
     free(f->unw_buf);
     free(f->rframe_buf);
     free(f->free_stack);
+    free(f->trap_msg);
     free(f);
 }
 
@@ -350,7 +351,7 @@ struct KaiFiberExit {
     _Atomic int  trap_exit;
     KaiFiber    *fiber;   /* NULL once the fiber has ended */
     int          reason;  /* KaiExitReason, valid once `fiber` is NULL */
-    const char  *msg;     /* static trap message, or NULL */
+    char        *msg;     /* owned trap message, or NULL */
 };
 
 static void kai_fiber_exit_lock(KaiFiberExit *x) {
@@ -370,7 +371,10 @@ static void kai_fiber_exit_lock_pair(KaiFiberExit *a, KaiFiberExit *b) {
 }
 
 static void kai_fiber_exit_unref(KaiFiberExit *x) {
-    if (x && atomic_fetch_sub_explicit(&x->refs, 1, memory_order_acq_rel) == 1) free(x);
+    if (x && atomic_fetch_sub_explicit(&x->refs, 1, memory_order_acq_rel) == 1) {
+        free(x->msg);
+        free(x);
+    }
 }
 
 /* Detach `f` from its exit record and drop f's own reference. */
@@ -475,7 +479,14 @@ static void     kai_reactor_park_pid(KaiFiber *f, int pid);
 static int      kai_reactor_take_child_exit(int pid, int *status);
 static uint64_t kai_reactor_exit_mark(void);
 static void     kai_reactor_drop_stale_exits(int pid, uint64_t mark);
-static KaiValue *kai_reactor_run_in_pool(KaiValue *(*work)(void *), void *arg);
+/* A blocking file op. The pool owns its arguments (`b` may be NULL), so a
+ * fiber cancelled while the op runs leaves nothing behind the worker's back. */
+typedef struct {
+    KaiValue *(*work)(KaiValue *a, KaiValue *b);   /* consumes both */
+    void      (*drop)(KaiValue *a, KaiValue *b);   /* instead of `work`, for an op cancelled in the queue */
+    void      (*discard)(KaiValue *result);        /* the result of an op cancelled while it ran */
+} KaiFilepoolOp;
+static KaiValue *kai_reactor_run_in_pool(const KaiFilepoolOp *op, KaiValue *a, KaiValue *b);
 static uint64_t kai_reactor_now_ns(void);
 /* Timeout-receive dual-park: arm a deadline alongside the mailbox park
  * and disarm it if a message wins. Bodies sit with the timer wheel. */

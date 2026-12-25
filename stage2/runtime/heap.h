@@ -123,10 +123,12 @@ static inline const char **kai_names_site(const char ***site, int n, const char 
  * Unset/empty/unparseable -> no cap: every grow point is one flag test and
  * nothing is accounted.
  *
- * The counter is one process-wide atomic. Slabs, cells and arena chunks stay
- * committed once taken, so they only add. String, array and vec payloads are
- * plain malloc blocks: they add on allocation and subtract on free, by the
- * allocator's own usable size so a block always credits what it charged. */
+ * The counter is one process-wide atomic. Slabs stay committed once taken, so
+ * they only add. Cells and arena chunks add their nominal size when taken from
+ * libc and subtract it when returned; a cell in the pool is still taken.
+ * String, array and vec payloads are plain malloc blocks: they add on
+ * allocation and subtract on free, by the allocator's own usable size so a
+ * block always credits what it charged. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern size_t kai_heap_cap;
 extern size_t kai_heap_live;
@@ -191,9 +193,18 @@ KAI_RT_SHARED void kai_heap_credit_slow(size_t sz) {
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 }
 
-/* A grow point that stays committed. */
 static inline void kai_heap_charge(size_t sz) {
     if (__builtin_expect(kai_heap_cap != 0, 0)) kai_heap_charge_slow(sz);
+}
+
+static inline void kai_heap_credit(size_t sz) {
+    if (__builtin_expect(kai_heap_cap != 0, 0)) kai_heap_credit_slow(sz);
+}
+
+/* Return a cell-sized block to libc. */
+static inline void kai_cell_free(void *cell) {
+    kai_heap_credit(sizeof(KaiValue));
+    free(cell);
 }
 
 /* The capped paths stay out of line so the uncapped one is a flag test
@@ -385,6 +396,7 @@ KAI_RT_SHARED void kai_cell_pool_relief(void) {
 __attribute__((noinline))
 KAI_RT_SHARED void kai_cell_pool_release(void) {
     if (!kai_cell_pool) return;
+    kai_heap_credit((size_t) kai_cell_pool_n * sizeof(KaiValue));
     while (kai_cell_pool_n > 0) free(kai_cell_pool[--kai_cell_pool_n]);
     free(kai_cell_pool);
     kai_cell_pool = NULL;
@@ -517,6 +529,7 @@ KAI_RT_SHARED void *kai_slab_alloc(size_t sz) {
         if (kai_slab_count == kai_slab_cap) {
             int ncap = kai_slab_cap == 0 ? 64 : kai_slab_cap * 2;
             kai_slab_list = (char **) realloc(kai_slab_list, (size_t) ncap * sizeof(char *));
+            if (!kai_slab_list) { kai_eprintf("kai: out of memory (slab)\n"); kai_exit(1); }
             kai_slab_cap = ncap;
         }
         kai_slab_list[kai_slab_count++] = slab;
@@ -687,7 +700,8 @@ static KaiValue *kai_alloc_var_nz(int n) {
 #else
     /* No cell pool: plain libc malloc (no-zero — caller fills slots);
      * kai_var_block_free's #else frees it. */
-    v = (KaiValue *) kai_heap_malloc(kai_var_block_size(n));
+    kai_heap_charge(kai_var_block_size(n));
+    v = (KaiValue *) malloc(kai_var_block_size(n));
 #endif
     if (!v) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
     v->rc = 1;
@@ -766,7 +780,7 @@ static void kai_var_block_free(KaiValue *v, int n) {
     /* No cell pool: blocks come from plain malloc/calloc (kai_alloc_var
      * #else), so free them individually — no slab to reclaim them, and
      * dropping here would leak (visible under the KAI_TRACE_RC tier). */
-    (void) n;
+    kai_heap_credit(kai_var_block_size(n));
     free(v);
 #endif
 }
@@ -779,17 +793,24 @@ static inline KaiValue **kai_caps_alloc(int n) {
 #ifdef KAI_CELL_POOL_ACTIVE
     if ((size_t) n * sizeof(KaiValue *) <= sizeof(KaiValue)) {
         KaiValue *cell = kai_cell_pool_pop();
-        return (KaiValue **) (cell != NULL ? cell : malloc(sizeof(KaiValue)));
+        if (cell != NULL) return (KaiValue **) cell;
+        kai_heap_charge(sizeof(KaiValue));
+        cell = (KaiValue *) malloc(sizeof(KaiValue));
+        if (!cell) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
+        return (KaiValue **) cell;
     }
 #endif
-    return (KaiValue **) malloc((size_t) n * sizeof(KaiValue *));
+    return (KaiValue **) kai_heap_malloc((size_t) n * sizeof(KaiValue *));
 }
 
 static inline void kai_caps_free(KaiValue **caps, int n) {
 #ifdef KAI_CELL_POOL_ACTIVE
-    if ((size_t) n * sizeof(KaiValue *) <= sizeof(KaiValue) && kai_cell_pool_push((KaiValue *) caps)) return;
+    if ((size_t) n * sizeof(KaiValue *) <= sizeof(KaiValue)) {
+        if (!kai_cell_pool_push((KaiValue *) caps)) kai_cell_free(caps);
+        return;
+    }
 #endif
-    free(caps);
+    kai_heap_free(caps);
 }
 
 /* m5 #7: constant pool for nullary primitives.
@@ -952,6 +973,7 @@ static void kai_arena_free(KaiArena *a) {
     KaiArenaChunk *c = a->head;
     while (c) {
         KaiArenaChunk *next = c->next;
+        kai_heap_credit(sizeof(KaiArenaChunk) + c->cap);
         free(c->data);
         free(c);
         c = next;

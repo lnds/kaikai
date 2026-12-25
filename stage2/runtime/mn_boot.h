@@ -544,7 +544,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_yield(void *self, KaiCont *k)
  * optionally stamps `stamp_mb` as its mailbox BEFORE enqueue (so the
  * owner is wired before the child can be stolen and before this returns),
  * and returns the RC=2 Fiber[T] wrapper. */
-static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_stamped(KaiValue *thunk, KaiValue *stamp_pid) {
+static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_sized(KaiValue *thunk, KaiValue *stamp_pid, size_t stack_size) {
     KaiMailbox *stamp_mb = stamp_pid ? stamp_pid->as.mb : NULL;
     kai_workers_ensure();
     if (!thunk || thunk->tag != KAI_CLOSURE) {
@@ -567,7 +567,7 @@ static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_stamped(KaiValue *thunk, KaiVal
      * on a stack frame the parent overwrites once it returns. */
     f->evidence_top          = NULL;
     memset(f->fl_top, 0, sizeof f->fl_top);
-    kai_fiber_init_ctx(f);
+    kai_fiber_init_ctx_sized(f, stack_size);
     /* Stamp the actor mailbox onto the fiber before it becomes runnable:
      * owner_fiber must be set here, not after enqueue, or a Monitor/Link
      * in the spawner would resolve a NULL owner and a stolen child could
@@ -610,6 +610,10 @@ static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_stamped(KaiValue *thunk, KaiVal
     return v;
 }
 
+static KaiValue *kai_spawn_fiber_stamped(KaiValue *thunk, KaiValue *stamp_pid) {
+    return kai_spawn_fiber_sized(thunk, stamp_pid, kai_fiber_stack_size());
+}
+
 KAI_SCHED_FN KaiValue *kai_default_spawn_spawn(void *self, KaiValue *thunk, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -633,8 +637,8 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_spawn(void *self, KaiValue *thunk, KaiC
  * awaiter's own Fiber[T] handle, so reading it here is safe.
  *
  * A CANCELLED target may have unwound before assigning, leaving `result`
- * NULL; the caller's continuation still needs a well-typed value, so that
- * yields unit. */
+ * NULL. That yields unit, which `kai_awaited_value` turns into a cancel of the
+ * awaiter where the awaited type is another. */
 static KaiValue *kai_fiber_result_for_awaiter(KaiFiber *f) {
     if (!f->result) return kai_unit();
     return kai_deep_copy_cross(f->result);
@@ -654,9 +658,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_await(void *self, KaiValue *fib_v, KaiC
     /* Issue #679: a fiber cancelled mid-flight (e.g. cancelled
      * while parked in NetTcp.accept) terminates in state
      * CANCELLED, not DONE. Treat both as "terminated" for the
-     * purposes of awaiting. The fiber's `result` is set to
-     * kai_unit() on cancel-driven unwind (see the cancel pad
-     * setup). */
+     * purposes of awaiting. */
     /* Check-and-link under f's slot lock so the terminate walk cannot
      * snapshot the chain between our state read and our link (the lost
      * wakeup). Loop: a resume is a hint, not a proof — re-check the
@@ -912,12 +914,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_set_trap_exit(void *self, KaiValue *on,
  * fiber. Subsequent `Spawn.spawn` calls register their child on this
  * scope's children list; `nursery_exit` joins them all. Scopes nest:
  * the new scope's `parent` is the fiber's previous `nursery_top`. */
-KAI_SCHED_FN KaiValue *kai_default_spawn_scope_enter(void *self, KaiCont *k)
-#if KAI_SCHED_DECL_ONLY
-;
-#else
-{
-    (void) self;
+static void kai_nursery_open(void) {
     KaiFiber *f = kai_current_fiber();
     KaiNursery *n = (KaiNursery *) calloc(1, sizeof(KaiNursery));
     if (!n) { kai_eprintf("kai: out of memory (nursery scope)\n"); kai_exit(1); }
@@ -926,6 +923,15 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_scope_enter(void *self, KaiCont *k)
     n->ev_top        = f->evidence_top;
     n->reap_at       = KAI_ROOT_REAP_MIN;
     f->nursery_top   = n;
+}
+
+KAI_SCHED_FN KaiValue *kai_default_spawn_scope_enter(void *self, KaiCont *k)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    (void) self;
+    kai_nursery_open();
     return kai_cont_resume(k, kai_unit());
 }
 #endif
@@ -1142,19 +1148,14 @@ static void kai_nursery_end_children(KaiFiber *f) {
  * scope's refs, and re-raise via the current fiber's cancel_pad so
  * the failure propagates out of the nursery body. On a clean drain
  * just release the refs and return unit. */
-KAI_SCHED_FN KaiValue *kai_default_spawn_scope_exit(void *self, KaiCont *k)
-#if KAI_SCHED_DECL_ONLY
-;
-#else
-{
-    (void) self;
+static void kai_nursery_close(void) {
     KaiFiber   *f     = kai_current_fiber();
     KaiNursery *scope = f->nursery_top;
     if (!scope) {
         /* No open scope — `nursery_exit` without a matching enter is a
          * runtime invariant violation, but degrade to a no-op rather
          * than crash. */
-        return kai_cont_resume(k, kai_unit());
+        return;
     }
     /* Pop the scope first so children joined below (which run on the
      * scheduler) see the enclosing scope, not this closing one. */
@@ -1181,6 +1182,15 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_scope_exit(void *self, KaiCont *k)
         kai_eputs("kai: nursery child cancelled; no survivors\n");
         kai_exit(1);
     }
+}
+
+KAI_SCHED_FN KaiValue *kai_default_spawn_scope_exit(void *self, KaiCont *k)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    (void) self;
+    kai_nursery_close();
     return kai_cont_resume(k, kai_unit());
 }
 #endif

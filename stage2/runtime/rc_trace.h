@@ -12,13 +12,13 @@
  * report, never in program state. */
 typedef struct {
     int64_t alloc_total, free_total, live_peak;
-    int64_t alloc_by_tag[16];
+    int64_t alloc_by_tag[KAI_TAG_COUNT];
     int64_t arena_alloc_total, arena_free_total;
     int64_t mbox_alloc_total, mbox_free_total;
     int64_t reuse_total, vec_inplace_total, vec_cow_total;
     int64_t reuse_free_total, tok_unique, tok_null_shared, tok_null_mismatch;
 #ifdef KAI_TRACE_RC
-    int64_t free_by_tag[16];
+    int64_t free_by_tag[KAI_TAG_COUNT];
 #endif
 } KaiRcLedgerSum;
 
@@ -80,7 +80,7 @@ static void kai_rc_ledger_add(KaiRcLedgerSum *s, const KaiRcLedgerBlock *b) {
     s->alloc_total       += *b->alloc_total;
     s->free_total        += *b->free_total;
     s->live_peak         += *b->live_peak;
-    for (int i = 0; i < 16; i++) s->alloc_by_tag[i] += b->alloc_by_tag[i];
+    for (int i = 0; i < KAI_TAG_COUNT; i++) s->alloc_by_tag[i] += b->alloc_by_tag[i];
     s->arena_alloc_total += *b->arena_alloc_total;
     s->arena_free_total  += *b->arena_free_total;
     s->mbox_alloc_total  += *b->mbox_alloc_total;
@@ -93,7 +93,7 @@ static void kai_rc_ledger_add(KaiRcLedgerSum *s, const KaiRcLedgerBlock *b) {
     s->tok_null_shared   += *b->tok_null_shared;
     s->tok_null_mismatch += *b->tok_null_mismatch;
 #ifdef KAI_TRACE_RC
-    for (int i = 0; i < 16; i++) s->free_by_tag[i] += b->free_by_tag[i];
+    for (int i = 0; i < KAI_TAG_COUNT; i++) s->free_by_tag[i] += b->free_by_tag[i];
 #endif
 }
 
@@ -156,6 +156,9 @@ static const char *kai_rc_tag_name(int t) {
         case KAI_ARRAY:   return "array";
         case KAI_VEC:     return "vec";
         case KAI_REF:     return "ref";
+        case KAI_FIBER:   return "fiber";
+        case KAI_PID:     return "pid";
+        case KAI_FOREIGN: return "foreign";
         case KAI_BYTE:      return "Byte";
         case KAI_INT32:     return "Int32";
         case KAI_UINT32:    return "UInt32";
@@ -190,7 +193,7 @@ static void kai_rc_report(void) {
     int64_t chosen = atomic_load(&kai_chosen_exit_plus1);
     if (chosen > 0) kai_eprintf("[KAI_TRACE_RC]   exit_code=%lld\n", (long long) (chosen - 1));
     else            kai_eprintf("[KAI_TRACE_RC]   exit_code=abort\n");
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < KAI_TAG_COUNT; i++) {
         if (s.alloc_by_tag[i] > 0) {
             kai_eprintf("[KAI_TRACE_RC]   tag %-7s allocs=%lld\n",
                     kai_rc_tag_name(i),
@@ -341,14 +344,14 @@ static void kai_rc_strict_report(void) {
         (long long) s.free_total,
         (long long) leaked,
         (long long) s.live_peak);
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < KAI_TAG_COUNT; i++) {
         int64_t a = s.alloc_by_tag[i];
         int64_t f = s.free_by_tag[i];
         if (a == 0 && f == 0) continue;
         int64_t live = a - f;
         const char *flag =
-            (live != 0)              ? " LEAK"     :
-            (f > a)                  ? " DOUBLE"   : "";
+            (live > 0) ? " LEAK" :
+            (live < 0) ? " DOUBLE" : "";
         kai_eprintf(
             "[KAI_TRACE_RC] tag=%-7s allocs=%lld frees=%lld live=%lld%s\n",
             kai_rc_tag_name(i),
@@ -361,8 +364,8 @@ static void kai_rc_strict_report(void) {
      * never moves for arena values. */
     if (s.arena_alloc_total > 0 || s.arena_free_total > 0) {
         int64_t arena_live = s.arena_alloc_total - s.arena_free_total;
-        const char *aflag = (arena_live != 0) ? " LEAK"
-                          : (s.arena_free_total > s.arena_alloc_total) ? " DOUBLE"
+        const char *aflag = (arena_live > 0) ? " LEAK"
+                          : (arena_live < 0) ? " DOUBLE"
                           : "";
         kai_eprintf(
             "[KAI_TRACE_RC] arena   allocs=%lld frees=%lld live=%lld%s\n",
@@ -386,10 +389,10 @@ static void kai_rc_strict_report(void) {
     }
 }
 
-static KAI_TLS int kai_rc_strict_registered = 0;
+static _Atomic int kai_rc_strict_registered = 0;
 static void kai_rc_strict_register_once(void) {
-    if (kai_rc_strict_registered) return;
-    kai_rc_strict_registered = 1;
+    if (atomic_load_explicit(&kai_rc_strict_registered, memory_order_relaxed)) return;
+    if (atomic_exchange(&kai_rc_strict_registered, 1)) return;
     atexit(kai_rc_strict_report);
 }
 
@@ -419,14 +422,33 @@ static void kai_rc_strict_register_once(void) {
 
 typedef struct {
     void   *site;     /* return address; NULL = empty bucket */
-    int32_t tag;      /* dominant tag observed at this site */
+    int32_t tag;      /* the tag first observed at this site */
     int64_t allocs;
     int64_t frees;
 } KaiRcSite;
 
-static KAI_TLS KaiRcSite kai_rc_sites[KAI_RC_SITE_BUCKETS];
-static KAI_TLS int       kai_rc_sites_count = 0;
-static KAI_TLS int       kai_rc_sites_full  = 0;  /* sticky: a probe overflowed */
+/* One table per thread, on a process-wide list the exit report merges. A table
+ * outlives its thread; a cell freed by another thread counts in that thread's
+ * table, so only the merged counts of a site balance. */
+typedef struct KaiRcSiteTable {
+    KaiRcSite              sites[KAI_RC_SITE_BUCKETS];
+    int                    count;
+    int                    full;   /* sticky: a probe overflowed */
+    struct KaiRcSiteTable *next;
+} KaiRcSiteTable;
+
+static KAI_TLS KaiRcSiteTable *kai_rc_sites = NULL;
+static KaiRcSiteTable *_Atomic kai_rc_site_tables = NULL;
+
+static KaiRcSiteTable *kai_rc_site_table(void) {
+    if (kai_rc_sites) return kai_rc_sites;
+    KaiRcSiteTable *t = (KaiRcSiteTable *) calloc(1, sizeof *t);
+    if (!t) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
+    t->next = atomic_load(&kai_rc_site_tables);
+    while (!atomic_compare_exchange_weak(&kai_rc_site_tables, &t->next, t)) { }
+    kai_rc_sites = t;
+    return t;
+}
 
 /* Hash a pointer using a fast mix (Knuth-style). The high bits of
  * a return address carry the most variance, so we shift before
@@ -441,34 +463,50 @@ static uint32_t kai_rc_site_hash(void *p) {
 
 /* Find or insert. Returns NULL on overflow (table saturated).
  * Otherwise returns a pointer to the bucket (caller may mutate). */
-static KaiRcSite *kai_rc_site_lookup(void *site, int32_t tag, int insert) {
+static KaiRcSite *kai_rc_site_lookup(KaiRcSiteTable *t, void *site, int32_t tag) {
     if (site == NULL) return NULL;
     uint32_t mask = KAI_RC_SITE_BUCKETS - 1;
     uint32_t h = kai_rc_site_hash(site);
     for (uint32_t i = 0; i < KAI_RC_SITE_BUCKETS; i++) {
-        uint32_t k = (h + i) & mask;
-        KaiRcSite *b = &kai_rc_sites[k];
+        KaiRcSite *b = &t->sites[(h + i) & mask];
         if (b->site == site) return b;
         if (b->site == NULL) {
-            if (!insert) return NULL;
             b->site = site;
             b->tag  = tag;
-            kai_rc_sites_count++;
+            t->count++;
             return b;
         }
     }
-    kai_rc_sites_full = 1;
+    t->full = 1;
     return NULL;
 }
 
-static void kai_rc_site_record_alloc(void *site, int32_t tag) {
-    KaiRcSite *b = kai_rc_site_lookup(site, tag, 1);
+static __attribute__((noinline)) void kai_rc_site_record_alloc(void *site, int32_t tag) {
+    KaiRcSite *b = kai_rc_site_lookup(kai_rc_site_table(), site, tag);
     if (b) b->allocs++;
 }
 
-static void kai_rc_site_record_free(void *site) {
-    KaiRcSite *b = kai_rc_site_lookup(site, 0, 0);
+static __attribute__((noinline)) void kai_rc_site_record_free(void *site, int32_t tag) {
+    KaiRcSite *b = kai_rc_site_lookup(kai_rc_site_table(), site, tag);
     if (b) b->frees++;
+}
+
+/* Every thread's table summed into one, or NULL when nothing was recorded. */
+static KaiRcSiteTable *kai_rc_site_merge(void) {
+    KaiRcSiteTable *head = atomic_load(&kai_rc_site_tables);
+    if (!head) return NULL;
+    KaiRcSiteTable *sum = (KaiRcSiteTable *) calloc(1, sizeof *sum);
+    if (!sum) return NULL;
+    for (KaiRcSiteTable *t = head; t; t = t->next) {
+        sum->full |= t->full;
+        for (int i = 0; i < KAI_RC_SITE_BUCKETS; i++) {
+            KaiRcSite *b = kai_rc_site_lookup(sum, t->sites[i].site, t->sites[i].tag);
+            if (!b) continue;
+            b->allocs += t->sites[i].allocs;
+            b->frees  += t->sites[i].frees;
+        }
+    }
+    return sum;
 }
 
 /* qsort comparator: descending by leak count (allocs - frees). */
@@ -497,8 +535,6 @@ static intptr_t kai_rc_aslr_slide(void) { return 0; }
 
 static void kai_rc_site_report(void) {
     if (getenv("KAI_TRACE_RC_QUIET")) return;
-    if (kai_rc_sites_count == 0) return;
-
     /* Default top 20; KAI_TRACE_RC_TOP=N overrides. */
     int top_n = 20;
     const char *e = getenv("KAI_TRACE_RC_TOP");
@@ -508,15 +544,17 @@ static void kai_rc_site_report(void) {
     }
 
     /* Compact non-empty buckets into a contiguous array for sort. */
+    KaiRcSiteTable *sum = kai_rc_site_merge();
+    if (!sum) return;
     KaiRcSite *flat = (KaiRcSite *) malloc(
-        (size_t) kai_rc_sites_count * sizeof(KaiRcSite));
-    if (!flat) return;
+        (size_t) sum->count * sizeof(KaiRcSite));
+    if (!flat) { free(sum); return; }
     int n = 0;
     int64_t total_leak = 0;
     for (int i = 0; i < KAI_RC_SITE_BUCKETS; i++) {
-        if (kai_rc_sites[i].site != NULL) {
-            flat[n++] = kai_rc_sites[i];
-            int64_t live = kai_rc_sites[i].allocs - kai_rc_sites[i].frees;
+        if (sum->sites[i].site != NULL) {
+            flat[n++] = sum->sites[i];
+            int64_t live = sum->sites[i].allocs - sum->sites[i].frees;
             if (live > 0) total_leak += live;
         }
     }
@@ -525,7 +563,7 @@ static void kai_rc_site_report(void) {
     kai_eprintf(
         "[KAI_TRACE_RC] top sites by leak (showing %d of %d distinct sites; total_leak=%lld%s)\n",
         top_n < n ? top_n : n, n, (long long) total_leak,
-        kai_rc_sites_full ? "; TABLE SATURATED" : "");
+        sum->full ? "; TABLE SATURATED" : "");
     kai_eprintf(
         "[KAI_TRACE_RC] aslr_slide=%p (subtract from site addresses for static symbolization)\n",
         (void *) kai_rc_aslr_slide());
@@ -544,12 +582,13 @@ static void kai_rc_site_report(void) {
             pct, share);
     }
     free(flat);
+    free(sum);
 }
 
-static KAI_TLS int kai_rc_site_registered = 0;
+static _Atomic int kai_rc_site_registered = 0;
 static void kai_rc_site_register_once(void) {
-    if (kai_rc_site_registered) return;
-    kai_rc_site_registered = 1;
+    if (atomic_load_explicit(&kai_rc_site_registered, memory_order_relaxed)) return;
+    if (atomic_exchange(&kai_rc_site_registered, 1)) return;
     atexit(kai_rc_site_report);
 }
 
