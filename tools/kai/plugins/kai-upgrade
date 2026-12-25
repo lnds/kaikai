@@ -171,6 +171,74 @@ upgrade_version_gt() {
   [ "$newer" = "$1" ]
 }
 
+# ---- swapping a release in -------------------------------------------------
+# Replace what release $1 ships in prefix $2 and nothing else: what `kai
+# install` or the user keeps there is never moved. The release is copied
+# beside its destination first, so a failed copy leaves the prefix as it was;
+# the swap is then renames alone, with signals ignored and undone if one fails.
+# install.sh and kai-upgrade carry the same text; tests/install_upgrade.sh
+# compares them.
+swap_release() {
+  swap_dir="$(mktemp -d "$2/.kai-swap.XXXXXX")" || return 1
+  if ! mkdir "$swap_dir/new" "$swap_dir/old" || ! cp -Rp "$1/." "$swap_dir/new/"; then
+    echo "cannot copy the release into $2; nothing was replaced" >&2
+    return 1
+  fi
+  trap '' HUP INT TERM
+  swap_done=""
+  for swap_path in "$swap_dir/new"/* "$swap_dir/new"/*/*; do
+    swap_entry="${swap_path#"$swap_dir/new/"}"
+    case "$swap_entry" in
+      */*) ;;
+      *) [ -f "$swap_path" ] || continue ;;
+    esac
+    [ -e "$swap_path" ] || continue
+    swap_done="$swap_entry $swap_done"
+    if ! swap_one "$2"; then
+      swap_undo "$2"
+      return 1
+    fi
+  done
+  rm -rf "$swap_dir"
+  swap_dir=""
+  swap_signals
+}
+
+swap_one() {
+  mkdir -p "$1/$(dirname "$swap_entry")" "$swap_dir/old/$(dirname "$swap_entry")" || return 1
+  if [ -e "$1/$swap_entry" ] || [ -L "$1/$swap_entry" ]; then
+    mv "$1/$swap_entry" "$swap_dir/old/$swap_entry" || return 1
+  fi
+  mv "$swap_path" "$1/$swap_entry"
+}
+
+# Drop what was moved in, then put back what was moved out.
+swap_undo() {
+  for swap_entry in $swap_done; do
+    [ -e "$swap_dir/new/$swap_entry" ] || rm -rf "$1/$swap_entry"
+    [ -e "$swap_dir/old/$swap_entry" ] || [ -L "$swap_dir/old/$swap_entry" ] || continue
+    if ! mv "$swap_dir/old/$swap_entry" "$1/$swap_entry"; then
+      echo "cannot put $1/$swap_entry back; the previous version is in $swap_dir/old" >&2
+      swap_dir=""
+      return
+    fi
+  done
+  echo "cannot replace the files in $1; the previous version was put back" >&2
+}
+
+# An interrupted run stops with the signal's status; the EXIT trap cleans up.
+swap_signals() {
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+# ---- end of the swap -------------------------------------------------------
+
+# True (0) when the ledger of prefix $1 records binary $2 as the user's.
+upgrade_ledger_has() {
+  [ -f "$1/.kai-installed" ] && cut -f1 "$1/.kai-installed" | grep -Fxq -- "$2"
+}
+
 cmd_upgrade() {
   case "${1:-}" in
     -h|--help)
@@ -223,7 +291,9 @@ EOF
   fi
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/kaikai-upgrade.XXXXXX")"
-  trap 'rm -rf "$tmp"' EXIT INT TERM
+  swap_dir=""
+  trap 'rm -rf "$tmp" ${swap_dir:+"$swap_dir"}' EXIT
+  swap_signals
 
   echo "==> checking for updates" >&2
 
@@ -294,55 +364,22 @@ EOF
   [ -x "$top/bin/kai" ] || die "tarball missing bin/kai"
   upgrade_check_requires "$top"
 
-  # Swap contents in place. Replace bin/libexec/share wholesale so a
-  # removed file from the old version does not linger — but bin/ and
-  # share/ are shared with `kai install`, so user binaries and the
-  # completions installed packages dropped are carried across the wipe.
-  # The ledger, not the directory listing, is what says which binaries
-  # are the user's; for completions it is the directory itself, since
-  # the toolchain ships none of the three.
-  upgrade_stash="$tmp/stash-bin"
-  mkdir -p "$upgrade_stash"
-  upgrade_comp_stash="$tmp/stash-share"
-  mkdir -p "$upgrade_comp_stash"
-  [ -d "$prefix/share" ] && ( cd "$prefix/share" \
-    && tar -cf - zsh bash-completion fish 2>/dev/null ) \
-    | ( cd "$upgrade_comp_stash" && tar -xf - 2>/dev/null ) || :
-  upgrade_ledger="$prefix/.kai-installed"
-  if [ -f "$upgrade_ledger" ]; then
-    while IFS="$(printf '\t')" read -r stash_name _ _; do
-      [ -n "$stash_name" ] || continue
-      if [ -e "$prefix/bin/$stash_name" ]; then
-        cp -p "$prefix/bin/$stash_name" "$upgrade_stash/$stash_name" 2>/dev/null || :
-      fi
-    done < "$upgrade_ledger"
-  fi
-
-  for d in bin libexec share; do
-    if [ -d "$top/$d" ]; then
-      rm -rf "$prefix/$d"
-      (cd "$top" && tar -cf - "$d") | (cd "$prefix" && tar -xf -)
+  # Swap contents in place. A name the toolchain has come to ship is the
+  # toolchain's; its ledger entry stays, so `kai install --list` reports it.
+  for shipped in "$top/bin"/*; do
+    name="$(basename "$shipped")"
+    if upgrade_ledger_has "$prefix" "$name"; then
+      echo "kai: warning: installed binary '$name' is now shipped by the toolchain; keeping the toolchain's" >&2
     fi
   done
+  swap_release "$top" "$prefix" || die "cannot upgrade $prefix"
 
-  mkdir -p "$prefix/share"
-  ( cd "$upgrade_comp_stash" && tar -cf - . 2>/dev/null ) \
-    | ( cd "$prefix/share" && tar -xf - 2>/dev/null ) || :
-
-  # Restore user binaries the new toolchain does not itself provide. A
-  # name that has since become a toolchain binary is dropped rather than
-  # shadowing it; the ledger entry stays so `--list` still reports it.
-  for stashed in "$upgrade_stash"/*; do
-    [ -e "$stashed" ] || continue
-    stash_name="$(basename "$stashed")"
-    if [ -e "$prefix/bin/$stash_name" ]; then
-      echo "kai: warning: installed binary '$stash_name' is now shipped by the toolchain; keeping the toolchain's" >&2
-      continue
+  # A bin/ file neither shipped nor in the ledger is an older toolchain's.
+  for present in "$prefix/bin"/*; do
+    name="$(basename "$present")"
+    if [ ! -e "$top/bin/$name" ] && ! upgrade_ledger_has "$prefix" "$name"; then
+      rm -rf "$present"
     fi
-    cp -p "$stashed" "$prefix/bin/$stash_name" 2>/dev/null || :
-  done
-  for f in README.md LICENSE; do
-    [ -f "$top/$f" ] && cp "$top/$f" "$prefix/$f"
   done
 
   echo "==> upgraded to kaikai $latest" >&2

@@ -19,8 +19,9 @@ curl -fsSL https://raw.githubusercontent.com/kaikailang-org/kaikai/main/install.
 
 It downloads the latest release tarball, verifies its SHA-256 (and
 aborts on any mismatch), extracts it to `~/.kaikai/`, and appends
-`~/.kaikai/bin` to your shell profile's `PATH` (idempotently — re-running
-is safe). Then:
+`~/.kaikai/bin` to the `PATH` your shell sets at startup (zsh, bash and
+fish). Re-running it is safe: it replaces the toolchain's own files and
+keeps the packages `kai install` put in the prefix. Then:
 
 ```sh
 export PATH="$HOME/.kaikai/bin:$PATH"   # this shell now; profile persists it
