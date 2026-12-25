@@ -3205,6 +3205,34 @@ test-mutate-receiver-shapes: $(TARGET) build
 	python3 ../scripts/check_mutate_sites.py build/mutate-receiver.json $(MUTATE_RECEIVER_FIXTURE) build/mutate-receiver- --splice-only; \
 	echo "mutate-receiver OK"
 
+# Surface forms are walked like any other expression: trailing lambdas,
+# several scrutinees, clause blocks, tuples, contracts and the bodies of
+# `#{...}`. Every site applies, and every mutant
+# typechecks.
+MUTATE_SURFACE_FIXTURE := ../examples/mutate/surface_shapes.kai
+
+test-mutate-surface-shapes: $(TARGET) build
+	@set -e; \
+	exp=../examples/mutate/surface_shapes.sites.json.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --mutate-list-json $(MUTATE_SURFACE_FIXTURE) --path ../stdlib \
+	  > build/mutate-surface.json 2>&1 \
+	  || { echo "mutate-surface FAIL (kaic2 errored)"; cat build/mutate-surface.json; exit 1; }; \
+	diff -q $$exp build/mutate-surface.json > /dev/null \
+	  || { echo "mutate-surface DIFF (site catalogue)"; diff $$exp build/mutate-surface.json; exit 1; }; \
+	for i in $$(grep -o '"id": [0-9]*' $$exp | cut -d' ' -f2); do \
+	  $(KAIC2) $(TEST_CORE_CACHE) --mutate-apply $$i $(MUTATE_SURFACE_FIXTURE) --path ../stdlib \
+	    > build/mutate-surface-$$i.kai 2> build/mutate-surface-$$i.err \
+	    || { echo "mutate-surface FAIL site $$i (apply errored)"; cat build/mutate-surface-$$i.err; exit 1; }; \
+	  $(KAIC2) $(TEST_CORE_CACHE) --check build/mutate-surface-$$i.kai --path ../stdlib \
+	    > build/mutate-surface-$$i.check 2>&1 \
+	    || { echo "mutate-surface FAIL site $$i (mutant does not typecheck)"; \
+	         cat build/mutate-surface-$$i.kai build/mutate-surface-$$i.check; exit 1; }; \
+	done; \
+	python3 ../scripts/check_mutate_sites.py build/mutate-surface.json $(MUTATE_SURFACE_FIXTURE) build/mutate-surface- --splice-only; \
+	echo "mutate-surface OK"
+
+.PHONY: test-mutate-surface-shapes
+
 # Issue #83 — call-site contract elision report. For each positive
 # fixture, run `--dump-call-elision` and diff against the golden.
 # The fixture set covers alpha-matching (alpha_equiv), operator
@@ -10823,19 +10851,21 @@ test-attributes: $(TARGET) build
 	done
 
 # Issue #681 — #[doc(...)] attribute JSON surfaces. Three checks:
-#  (a) --doc-json golden: module_doc + per-item docs of the fixture
-#      (pinned byte-exact against doc_json_basic.doc.expected);
+#  (a) --doc-json goldens: module_doc + per-item docs of each fixture,
+#      pinned byte-exact against its .doc.expected;
 #  (b) --holes-json carries the surrounding declaration's doc text;
 #  (c) --builtins-doc-json emits the core-module-set array.
 # The duplicate-doc / second-module-doc rejections live in
 # examples/negative/doc/ under tools/test-negative.sh.
 test-doc-attr: $(TARGET) build
 	@set -e; \
-	$(KAIC2) $(TEST_CORE_CACHE) --doc-json ../examples/doc/doc_json_basic.kai > build/doc-json-basic.out; \
-	diff ../examples/doc/doc_json_basic.doc.expected build/doc-json-basic.out > /dev/null \
-	  && echo "doc-attr OK doc-json golden" \
-	  || { echo "doc-attr DIFF doc-json golden"; \
-	       diff ../examples/doc/doc_json_basic.doc.expected build/doc-json-basic.out; exit 1; }; \
+	for f in doc_json_basic doc_json_contract; do \
+	  $(KAIC2) $(TEST_CORE_CACHE) --doc-json ../examples/doc/$$f.kai > build/$$f.out; \
+	  diff ../examples/doc/$$f.doc.expected build/$$f.out > /dev/null \
+	    && echo "doc-attr OK $$f golden" \
+	    || { echo "doc-attr DIFF $$f golden"; \
+	         diff ../examples/doc/$$f.doc.expected build/$$f.out; exit 1; }; \
+	done; \
 	$(KAIC2) $(TEST_CORE_CACHE) --holes-json ../examples/doc/doc_holes.kai > build/doc-holes.json; \
 	grep -qF '"doc": "Documented holder of the probe hole."' build/doc-holes.json \
 	  && echo "doc-attr OK holes-json doc field" \

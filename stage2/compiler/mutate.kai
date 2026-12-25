@@ -20,9 +20,6 @@ import compiler.ast
 import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.ast_build
-import compiler.ast_decl
-import compiler.ast_ids
 import compiler.written
 import compiler.symtab
 import compiler.type_text
@@ -142,6 +139,12 @@ fn mut_fn_body(tab: SymTab, body: Expr, rt: Option[TypeExpr], l: Int, c: Int) : 
   match body.kind {
     EBlock(stmts, tail) ->
       list_append(flatten_sites(map(stmts, mut_stmt)), mut_final_opt(tab, tail, rt, l, c))
+    # The clauses stand between the signature and the body they guard.
+    ESurface(SfContract(reqs, enss, guarded)) ->
+      list_append(
+        flatten_sites(map(list_append(reqs, enss), mut_expr)),
+        mut_fn_body(tab, guarded, rt, l, c)
+      )
     _ -> mut_final(tab, body, rt, l, c)
   }
 
@@ -177,7 +180,13 @@ fn mut_has_value(e: Expr) : Bool = match e.kind {
 }
 
 fn mut_return_at(e: Expr, v: String, l: Int, c: Int) : MutSite = match mut_leftmost(e) {
-  MPos(pl, pc) -> MS(MOpReturn, pl, pc, mut_pos_key(l, c), v, "")
+  MPos(pl, pc) -> MS(MOpReturn, pl, pc, mut_pos_key(l, c), mut_body_text(e, v), "")
+}
+
+# A clause block is the function's whole braced body, so its value takes the braces' place in braces.
+fn mut_body_text(e: Expr, v: String) : String = match e.kind {
+  ESurface(SfCaseBlock(_)) -> concat_all(["{ ", v, " }"])
+  _ -> v
 }
 
 # The value written in place of `eo`, a guess-free one for the type, or
@@ -282,7 +291,9 @@ fn mut_expr(e: Expr) : [MutSite] =
 fn mut_here(e: Expr) : [MutSite] = match e.kind {
   EBinop(op, _, _) -> mut_binop_site(op, e.line, e.col)
   EIf(c, then_e, _) -> mut_cond_site(c, then_e)
-  EMatch(_, arms) -> mut_arm_sites(arms)
+  EMatch(_, arms) -> mut_arm_sites(map(arms, mut_arm_pos))
+  ESurface(SfMultiMatch(_, arms)) -> mut_arm_sites(flat_map(arms, mut_mmarm_pos))
+  ESurface(SfCaseBlock(arms)) -> mut_arm_sites(flat_map(arms, mut_mmarm_pos))
   EInt(_, raw) -> [MS(MOpLiteral, e.line, e.col, "", mut_int_perturb(raw), "")]
   EIntLit(raw) -> [MS(MOpLiteral, e.line, e.col, "", mut_int_perturb(raw), "")]
   EBool(b) -> [MS(MOpLiteral, e.line, e.col, "", mut_bool_perturb(b), "")]
@@ -363,11 +374,16 @@ fn mut_leftmost_call(callee: Expr, cargs: [Expr]) : MutPos = match callee.kind {
 #
 # The arm list is mapped to plain positions BEFORE the pairing, so the
 # walk never list-matches on the `EMatch` binder itself.
-fn mut_arm_sites(arms: [Arm]) : [MutSite] =
-  mut_arm_pairs(map(arms, mut_arm_pos), [])
+fn mut_arm_sites(starts: [MutPos]) : [MutSite] = mut_arm_pairs(starts, [])
 
 fn mut_arm_pos(a: Arm) : MutPos = match a {
   Arm(p, _, _) -> MPos(p.line, p.col)
+}
+
+# An arm over several scrutinees starts at its first pattern.
+fn mut_mmarm_pos(a: MMArm) : [MutPos] = match a {
+  MMArm([p, ..._], _, _) -> [MPos(p.line, p.col)]
+  MMArm([], _, _) -> []
 }
 
 # Pair each arm with its successor. The last arm has none, and dropping
@@ -524,10 +540,20 @@ fn mut_children(e: Expr) : [MutSite] = match e.kind {
   ELitUnit(inner, _) -> mut_expr(inner)
   EBang(inner) -> mut_expr(inner)
   ERegionBlk(inner) -> mut_expr(inner)
-  # Surface forms are desugared before any pass the corpus exercises
-  # runs, so a mutation planted here would be rewritten out from under
-  # the report's own line and column.
-  ESurface(_) -> []
+  # The walk runs over the file as parsed: a surface form's children
+  # carry the positions the author wrote them at.
+  ESurface(SfInterp(_, _, _, holes)) -> flatten_sites(map(holes, mut_hole))
+  ESurface(sf) -> flatten_sites(map(surface_children(sf), mut_expr))
+}
+
+# A format spec wraps the expression of its hole in calls nobody wrote.
+fn mut_hole(e: Expr) : [MutSite] = match e.kind {
+  ECall(callee, [shown, ..._]) -> match callee.kind {
+    ESym(_, _) -> mut_hole(shown)
+    EMark(MkInterpShow) -> mut_hole(shown)
+    _ -> mut_expr(e)
+  }
+  _ -> mut_expr(e)
 }
 
 fn mut_opt(o: Option[Expr]) : [MutSite] = match o {

@@ -77,3 +77,10 @@ done
 The `operators.kai` checks above are run by hand. The
 `test-mutate-*` targets run in tier 1 (`stage2/test-registry.txt`), and
 `tools/test-kai-cli.sh` runs the `no_sites.kai` checks.
+
+`surface_shapes.kai` has a site inside every surface form: a trailing
+lambda, a `match` over several scrutinees, a clause block, a tuple,
+contract clauses and the bodies of `#{...}`, format specs included.
+`make -C stage2 test-mutate-surface-shapes` diffs the catalogue
+(`surface_shapes.sites.json.expected`, regenerated as above), applies
+every site and `--check`s every mutant.

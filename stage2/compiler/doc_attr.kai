@@ -24,7 +24,8 @@
 #
 # Cross-module dependencies: ast (Decl shapes), diag (typed errors),
 # util (string helpers + JSON escaping), symtab / decl_text (the names
-# the declarations carry by id). No parse / infer import —
+# the declarations carry by id), fmt_text / fmt_shape (predicates and
+# units inside a signature). No parse / infer import —
 # parse.kai and infer.kai both import THIS module, so it stays a leaf.
 
 import compiler.scalar_ty
@@ -33,7 +34,10 @@ import compiler.diag
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.fmt_shape
+import compiler.fmt_text
 import compiler.kinds
+import compiler.local_names
 import compiler.written
 import compiler.symtab
 import compiler.type_text
@@ -98,7 +102,8 @@ pub fn doc_text_normalize(s: String) : String {
 pub type DocHead
   = DocDecl(SymId)
   | DocFn(SymId, [Param], Option[TypeExpr], RowExpr)
-  | DocAxiom(String)
+  # A declaration that carries its name as text.
+  | DocNamed(String)
   # The protocol, the target and the members in order.
   | DocImpl(DeclRef, TypeExpr, [DocHead])
   # An impl member that is not a bare `fn`: it renders as nothing.
@@ -128,10 +133,13 @@ pub fn doc_item_of(d: Decl, doc: Option[String]) : Option[DocItem] {
     DType(p, s, _, _, ln, _, _, _, _, _) -> Some(doc_item(p, "type", ln, doc, DocDecl(s)))
     DEffect(p, s, _, _, _, ln, _, _, _, _) -> Some(doc_item(p, "effect", ln, doc, DocDecl(s)))
     DProtocol(p, s, _, _, ln, _, _, _, _) -> Some(doc_item(p, "protocol", ln, doc, DocDecl(s)))
-    DAxiom(p, _, nm, _, _, _, _, _, ln, _) -> Some(doc_item(p, "axiom", ln, doc, DocAxiom(nm)))
+    DAxiom(p, _, nm, _, _, _, _, _, ln, _) -> Some(doc_item(p, "axiom", ln, doc, DocNamed(nm)))
     DConst(p, s, _, _, _, ln, _, _, _) -> Some(doc_item(p, "const", ln, doc, DocDecl(s)))
     DImpl(proto, _, target, ms, ln, _, _, _) ->
       Some(doc_item(true, "impl", ln, doc, DocImpl(proto, target, map(ms, doc_method_head))))
+    DUnit(p, nm, _, intro, ln, _, _) -> Some(doc_item(p, intro, ln, doc, DocNamed(nm)))
+    DKind(p, nm, _, _, _, ln, _, _) -> Some(doc_item(p, "kind", ln, doc, DocNamed(nm)))
+    DExternType(p, nm, _, ln, _, _) -> Some(doc_item(p, "type", ln, doc, DocNamed(nm)))
     DUnstable(inner, _, _) -> doc_item_of(inner, doc)
     DProtoLaws(_, inner, _, _, _) -> doc_item_of(inner, doc)
     DImplAxiom(_, inner, _, _, _) -> doc_item_of(inner, doc)
@@ -166,7 +174,7 @@ fn doc_head_name(h: DocHead, tab: SymTab) : String =
   match h {
     DocDecl(s) -> doc_sym_text(tab, s)
     DocFn(s, _, _, _) -> doc_sym_text(tab, s)
-    DocAxiom(nm) -> nm
+    DocNamed(nm) -> nm
     DocImpl(proto, target, _) -> doc_impl_name(doc_ref_text(proto, tab), target, tab)
     DocOpaque -> ""
   }
@@ -271,12 +279,20 @@ pub fn doc_te(t: TypeExpr, tab: SymTab, tps: [TBinder]) : String =
     TyList(inner) -> concat_all(["[", doc_te(inner, tab, tps), "]"])
     TyFn(ps, r, row) ->
       concat_all(["(", doc_tes(ps, tab, tps), ") -> ", doc_te_row(r, row, tab, tps)])
-    TyDim(base, _) -> doc_te(base, tab, tps)
-    TyRefine(base, _, _) -> doc_te(base, tab, tps)
+    TyDim(base, u) -> concat_all([doc_te(base, tab, tps), "<", fmt_unit_expr_str(u), ">"])
+    TyRefine(base, pred, _) ->
+      concat_all([
+        doc_te_grouped(base, tab, tps),
+        " where ",
+        fmt_where_text(base, pred, tab, ln_with_expr(ln_empty(), pred))
+      ])
     TyRow(row) -> doc_row(row, tab, tps)
     TySurface(ts) -> match ts {
       TsTuple(tys) -> concat_all(["(", doc_tes(tys, tab, tps), ")"])
-      TsUnitSpan(_, inner) -> doc_te(inner, tab, tps)
+      TsUnitSpan(raw, inner) -> match inner.tkind {
+        TyDim(base, _) -> concat_all([doc_te(base, tab, tps), "<", doc_text_normalize(raw), ">"])
+        _ -> doc_te(inner, tab, tps)
+      }
     }
     TyParam(id, targs) ->
       if list_length(targs) == 0 {
@@ -583,7 +599,7 @@ fn must_use_message(raw: String) : Option[String] {
   if open < 0 {
     None
   } else {
-    let span = string_slice(raw, open + 1, string_length(raw) - open - 3)
+    let span = string_slice(raw, open + 1, string_rfind(raw, ")") - open - 1)
     Some(doc_unquote(doc_text_normalize(span)))
   }
 }
