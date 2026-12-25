@@ -233,7 +233,7 @@ tier0: selfhost tier0-gates
 # rather than in series. Locally `tier0` stays the single pre-commit gate.
 # Gates that read only sources and scripts: no compiler is built or run, so
 # CI reports them from a job that does not wait for the build.
-FAST_GATES := test-arena test-asan-switch-gate test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-timeout-shim test-demos-deadline test-p2-status test-header-deps test-llvm-force-guard test-parity-preserve-native test-namespace-matrix test-namespace-classes test-corrective-ratchet test-km-new-files test-posix-shell test-selfhost-gate-no-rebuild test-stage2-graph test-symid-survives test-decl-symid-survives test-symid-names-static test-respelling-confined test-light-partition test-native-probe test-bin-kai-prereq test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-canonical-aliases test-release-platforms test-kaic-boot test-runtime-decls test-ci-toolchain test-gates-fire test-lost-status test-mutate-known-equivalent
+FAST_GATES := test-arena test-asan-switch-gate test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-timeout-shim test-demos-deadline test-p2-status test-header-deps test-llvm-force-guard test-parity-preserve-native test-namespace-matrix test-namespace-classes test-corrective-ratchet test-km-new-files test-posix-shell test-selfhost-gate-no-rebuild test-stage2-graph test-symid-survives test-decl-symid-survives test-symid-names-static test-respelling-confined test-light-partition test-native-probe test-bin-kai-prereq test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-canonical-aliases test-release-platforms test-kaic-boot test-prebuilt-kaic2 test-runtime-decls test-ci-toolchain test-gates-fire test-lost-status test-mutate-known-equivalent
 
 # The tier0 gates that need a built kaic2, cheapest first so a break reports
 # before the slow demos and cache gates.
@@ -926,6 +926,12 @@ test-kaic-boot:
 	hop kaic2 HOP_CC=hopcc HOP_OPT=-O7 | grep "kaic-link.sh build/stage2.c kaic2 " | grep "^CC='shipcc' " | grep -qv -e -O7 \
 	  || { echo "test-kaic-boot: FAIL: HOP_CC or HOP_OPT reaches the shipped kaic2"; exit 1; }; \
 	echo "test-kaic-boot: ok — HOP_CC and HOP_OPT shape the hops, never kaic2"
+
+# prebuilt-kaic2.sh from worktrees of a normal and of a bare repository (stub
+# boot and build: no compiler, no network).
+.PHONY: test-prebuilt-kaic2
+test-prebuilt-kaic2:
+	@tools/test-prebuilt-kaic2.sh
 
 # Issue #643 — institutional regression gate for the private-type
 # leak fix. `tools/audit-prelude-private-types.sh` walks every
