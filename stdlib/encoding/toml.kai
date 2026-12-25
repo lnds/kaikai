@@ -559,50 +559,107 @@ fn toml_parse_inline_value(st: TomlSt) : Option[Pair[TomlSt, TomlValue]] =
 #[doc("Serialises a `TomlValue` to canonical TOML text (one key per line, no comments or original formatting preserved).")]
 pub fn encode(v: TomlValue) : String {
   match v {
-    TTbl(ps) -> toml_enc_doc_loop(ps, [], [])
+    TTbl(ps) -> toml_enc_doc(ps)
     _ -> toml_enc_scalar(v)
   }
 }
 
-# Encode a top-level table. Walks the pairs in order; scalar pairs
-# go directly, table pairs become `[name]` sections, array-of-table
-# pairs become `[[name]]` sections (one per element).
-# `scalars` and `sections` hold the rendered pieces, newest first.
-fn toml_enc_doc_loop(ps: Pairs, scalars: [String], sections: [String]) : String =
-  match ps {
-    [] -> {
-      let sc = string_concat_all(list_reverse(scalars))
-      let se = string_concat_all(list_reverse(sections))
-      if sc == "" {
-        se
-      } else if se == "" {
-        sc
-      } else {
-        string_concat_all([sc, "\n", se])
-      }
+# A table still to write under its own header. `path` is the dotted key
+# text; `element` marks one entry of an array of tables.
+type TomlSection = { path: String, element: Bool, pairs: Pairs }
+
+# At the top level every table is a section, and so is every element of an
+# array of tables.
+fn toml_enc_doc(ps: Pairs) : String {
+  let parts = toml_enc_split(
+    ps,
+    "",
+    v => match v {
+      TTbl(_) -> true
+      TArr(xs) -> xs != [] and all_tables(xs)
+      _ -> false
     }
-    [p, ...rest] -> match p.snd {
-      TTbl(t) ->
-        toml_enc_doc_loop(rest, scalars, [toml_enc_table("[", "]\n", p.fst, t), ...sections])
-      TArr(xs) -> if xs != [] and all_tables(xs) {
-        toml_enc_doc_loop(rest, scalars, [
-          string_concat_all(
-            list.map(
-              xs,
-              x => match x {
-                TTbl(t) -> toml_enc_table("[[", "]]\n", p.fst, t)
-                _ -> ""
-              }
-            )
-          ),
-          ...sections
-        ])
-      } else {
-        toml_enc_doc_loop(rest, [toml_enc_scalar_line(p.fst, p.snd), ...scalars], sections)
-      }
-      _ -> toml_enc_doc_loop(rest, [toml_enc_scalar_line(p.fst, p.snd), ...scalars], sections)
+  )
+  let sections = string_concat_all(list_reverse(toml_enc_sections(parts.sections, [])))
+  if parts.lines == "" {
+    sections
+  } else if sections == "" {
+    parts.lines
+  } else {
+    string_concat_all([parts.lines, "\n", sections])
+  }
+}
+
+type TomlSplit = { lines: String, sections: [TomlSection] }
+
+# The pairs of a table as its `key = value` lines and, for the values
+# `opens` picks, the sections that follow them.
+fn toml_enc_split(ps: Pairs, prefix: String, opens: (TomlValue) -> Bool) : TomlSplit =
+  TomlSplit {
+    lines: string_concat_all(
+      list.map(
+        list.filter(ps, p => not opens(p.snd)),
+        p => toml_enc_scalar_line(p.fst, p.snd)
+      )
+    ),
+    sections: list.flat_map(
+      list.filter(ps, p => opens(p.snd)),
+      p => toml_enc_opened(string_concat(prefix, toml_enc_key(p.fst)), p.snd)
+    )
+  }
+
+fn toml_enc_opened(path: String, v: TomlValue) : [TomlSection] = match v {
+  TTbl(ps) -> [TomlSection { path: path, element: false, pairs: ps }]
+  TArr(xs) -> list.flat_map(
+    xs,
+    x => match x {
+      TTbl(ps) -> [TomlSection { path: path, element: true, pairs: ps }]
+      _ -> []
+    }
+  )
+  _ -> []
+}
+
+# Work-stack driver: a section's own sections come right after it, so a
+# header under `[[name]]` belongs to the element just written. `out` holds
+# the emitted pieces newest first.
+fn toml_enc_sections(work: [TomlSection], out: [String]) : [String] = match work {
+  [] -> out
+  [s, ...rest] -> {
+    let parts = toml_enc_split(s.pairs, string_concat(s.path, "."), toml_needs_section)
+    let inner = list_append(parts.sections, rest)
+    # `[a]` with nothing of its own is implied by the `[a.b]` that follows.
+    if parts.lines == "" and parts.sections != [] and (not s.element) {
+      toml_enc_sections(inner, out)
+    } else {
+      let header = if s.element { ["[[", s.path, "]]\n"] } else { ["[", s.path, "]\n"] }
+      let text = string_concat_all(list_append(header, [parts.lines, "\n"]))
+      toml_enc_sections(inner, [text, ...out])
     }
   }
+}
+
+# Whether a value inside a section has to be a section itself: the decoder
+# reads an inline table only when its values are neither arrays nor tables.
+fn toml_needs_section(v: TomlValue) : Bool = match v {
+  TTbl(ps) -> not list.all(ps, toml_is_plain)
+  TArr(xs) -> xs != []
+    and all_tables(xs)
+    and list.any(
+      xs,
+      x => match x {
+        TTbl(ps) -> not list.all(ps, toml_is_plain)
+        _ -> false
+      }
+    )
+  _ -> false
+}
+
+fn toml_is_plain(p: Pair[String, TomlValue]) : Bool = match p.snd {
+  TTbl(_) -> false
+  TArr(_) -> false
+  _ -> true
+}
 
 fn all_tables(xs: [TomlValue]) : Bool {
   match xs {
@@ -616,17 +673,6 @@ fn all_tables(xs: [TomlValue]) : Bool {
 
 fn toml_enc_scalar_line(k: String, v: TomlValue) : String =
   string_concat_all([toml_enc_key(k), " = ", toml_enc_scalar(v), "\n"])
-
-# Inside a [section], scalars are flat; nested tables become inline
-# tables (the parser only accepts one section level deep).
-fn toml_enc_table(open: String, close: String, name: String, ps: Pairs) : String =
-  string_concat_all([
-    open,
-    toml_enc_key(name),
-    close,
-    string_concat_all(list.map(ps, p => toml_enc_scalar_line(p.fst, p.snd))),
-    "\n"
-  ])
 
 # Encode a single value as it appears on the right-hand side of
 # `key = ...`. Inline tables and arrays are single-line.
