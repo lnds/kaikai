@@ -1,6 +1,8 @@
 /* The counts kai_incref and kai_decref tell apart: plain, immortal, atomic,
  * and the traps at the end of the plain and the atomic range. Each case runs
- * with the ledger off and on, since the ledger takes the out-of-line path. */
+ * with the ledger off and on, since the ledger takes the out-of-line path.
+ * Then what the ledger reports: a name and a slot for every tag and, in the
+ * trace build, the per-tag flags and one site table over every thread. */
 
 #include "runtime.h"
 #include <stdio.h>
@@ -76,6 +78,69 @@ static void counts_move_the_ledger(void) {
     release(v);
 }
 
+static void every_tag_is_counted(void) {
+    for (int t = 0; t < KAI_TAG_COUNT; t++) {
+        check("every tag has a name", strcmp(kai_rc_tag_name(t), "?") != 0);
+    }
+    KaiRcLedgerSum before, after;
+    kai_rc_ledger_sum(&before);
+    release(kai_alloc(KAI_SEQ));
+    kai_rc_ledger_sum(&after);
+    check("the last tag has a counter", after.alloc_by_tag[KAI_SEQ] - before.alloc_by_tag[KAI_SEQ] == 1);
+}
+
+#ifdef KAI_TRACE_RC
+/* What `report` writes to stderr. */
+static char *reported(void (*report)(void)) {
+    static char text[65536];
+    FILE *tmp = tmpfile();
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(fileno(tmp), 2);
+    report();
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    rewind(tmp);
+    text[fread(text, 1, sizeof text - 1, tmp)] = '\0';
+    fclose(tmp);
+    return text;
+}
+
+static int line_has(const char *text, const char *key, const char *flag) {
+    const char *at = strstr(text, key);
+    if (!at) return 0;
+    const char *end = strchr(at, '\n');
+    const char *hit = strstr(at, flag);
+    return hit && end && hit < end;
+}
+
+static void flags_follow_the_sign(void) {
+    kai_rc_free_by_tag[KAI_SEQ] += 1000;
+    check("more frees than allocations is DOUBLE", line_has(reported(kai_rc_strict_report), "tag=seq", "DOUBLE"));
+    kai_rc_free_by_tag[KAI_SEQ] -= 2000;
+    check("fewer frees than allocations is LEAK", line_has(reported(kai_rc_strict_report), "tag=seq", "LEAK"));
+    kai_rc_free_by_tag[KAI_SEQ] += 1000;
+}
+
+static void *site_from_thread(void *site) {
+    for (int i = 0; i < 5; i++) kai_rc_site_record_alloc(site, KAI_CONS);
+    return NULL;
+}
+
+static void sites_of_every_thread_are_merged(void) {
+    static int marker;
+    pthread_t t;
+    if (pthread_create(&t, NULL, site_from_thread, &marker) != 0) { check("thread", 0); return; }
+    pthread_join(t, NULL);
+    kai_rc_site_record_free(&marker, KAI_CONS);
+    KaiRcSiteTable *sum = kai_rc_site_merge();
+    KaiRcSite *s = kai_rc_site_lookup(sum, &marker, KAI_CONS);
+    check("a site counts the allocations and frees of every thread", s->allocs == 5 && s->frees == 1);
+    free(sum);
+}
+#endif
+
 int main(void) {
     for (kai_rc_traffic_on = 0; kai_rc_traffic_on < 2; kai_rc_traffic_on++) {
         steps("a plain count moves by one", 1, 2);
@@ -92,5 +157,10 @@ int main(void) {
         kai_decref(NULL);
         kai_decref(kai_int(3));
     }
+    every_tag_is_counted();
+#ifdef KAI_TRACE_RC
+    flags_follow_the_sign();
+    sites_of_every_thread_are_merged();
+#endif
     return failed;
 }

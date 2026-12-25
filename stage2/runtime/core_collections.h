@@ -44,7 +44,7 @@ static KaiValue *kai_core_array_length_borrow(KaiValue *a) {
  * the trap pays it first. */
 static void kai_index_check_owned(int64_t len, int64_t i, KaiValue *c, KaiValue *x) {
     if (i >= 0 && i < len) return;
-    static char buf[96];
+    char buf[96];
     snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
              (long long) i, (long long) len);
     kai_decref(c);
@@ -344,6 +344,8 @@ static KaiValue *kai_core_list_reverse(KaiValue *xs) {
  * call, and the callback borrows `f`. A slot whose reference has moved
  * on holds NULL. */
 static inline KaiFiber *kai_unw_push(KaiValue **base, intptr_t n);
+static inline KaiFiber *kai_unw_push_call(KaiUnwCall *c);
+static void kai_unw_free_buf(void *arg);
 static inline void kai_unw_pop(KaiFiber *f);
 
 /* ---------- Seq: the lazy cell ---------- */
@@ -762,54 +764,61 @@ static void kai_pin_log_push(KaiPinLog *log, KaiValue *v) {
     log->items[log->n++] = (KaiPinned) { v, v->rc };
 }
 
-/* Make every cell reachable from `v` immortal, logging each one's count so
- * `kai_pin_undo` can restore it. A cell already immortal is not descended:
- * whatever it reaches was pinned with it. A cell under the atomic count (a
- * handle) is shared by design and stays as it is. */
-static void kai_pin_walk(KaiValue *v, KaiPinLog *log) {
-    while (kai_is_ptr(v)) {
-        int32_t r = kai_rc_load(v);
-        if (r == INT32_MAX || r >= KAI_RC_SPECIAL) return;
-        kai_pin_log_push(log, v);
-        v->rc = INT32_MAX;
-        switch ((KaiTag) v->tag) {
-            case KAI_CONS:
-                kai_pin_walk(v->as.cons.head, log);
-                v = v->as.cons.tail;
-                continue;
-            case KAI_RECORD:
-                for (int i = 0; i < kai_rec_n(v); ++i)
-                    if (kai_var_slot_kind(v->as.rec.slot_mask, i) == KAI_VAR_SLOT_PTR)
-                        kai_pin_walk(kai_rec_slots(v)[i].ptr, log);
-                return;
-            case KAI_VARIANT: {
-                int n = v->var_n_args;
-                uint32_t mask = n > 0 ? kai_slot_mask_of(v->variant_tag) : 0;
-                for (int i = 0; i < n; ++i)
-                    if (kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR)
-                        kai_pin_walk(kai_var_slots(v)[i].ptr, log);
-                return;
-            }
-            case KAI_ARRAY:
-                for (int64_t i = 0; i < v->as.arr.len; ++i) kai_pin_walk(v->as.arr.items[i], log);
-                return;
-            case KAI_VEC:
-                if (kai_vec_meta(v)->ekind == KAI_VEC_EK_BOXED) {
-                    KaiValue **el = (KaiValue **) kai_vec_elems(v);
-                    for (int64_t i = 0; i < v->as.vec.len; ++i) kai_pin_walk(el[i], log);
-                }
-                return;
-            case KAI_CLOSURE:
-                for (int i = 0; i < v->as.clo.n_captures; ++i)
-                    kai_pin_walk(v->as.clo.captures[i], log);
-                return;
-            case KAI_REF:
-                kai_pin_walk(v->as.ref.cell, log);
-                return;
-            default:
-                return;
+/* A cell already immortal is not descended: whatever it reaches was pinned
+ * with it. A cell under the atomic count (a handle) is shared by design and
+ * stays as it is. */
+static void kai_pin_add(KaiValue *v, KaiPinLog *log) {
+    if (!kai_is_ptr(v)) return;
+    if (kai_rc_load(v) >= KAI_RC_SPECIAL) return;
+    kai_pin_log_push(log, v);
+    v->rc = INT32_MAX;
+}
+
+static void kai_pin_children(KaiValue *v, KaiPinLog *log) {
+    switch ((KaiTag) v->tag) {
+        case KAI_CONS:
+            kai_pin_add(v->as.cons.head, log);
+            kai_pin_add(v->as.cons.tail, log);
+            return;
+        case KAI_RECORD:
+            for (int i = 0; i < kai_rec_n(v); ++i)
+                if (kai_var_slot_kind(v->as.rec.slot_mask, i) == KAI_VAR_SLOT_PTR)
+                    kai_pin_add(kai_rec_slots(v)[i].ptr, log);
+            return;
+        case KAI_VARIANT: {
+            int n = v->var_n_args;
+            uint32_t mask = n > 0 ? kai_slot_mask_of(v->variant_tag) : 0;
+            for (int i = 0; i < n; ++i)
+                if (kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR)
+                    kai_pin_add(kai_var_slots(v)[i].ptr, log);
+            return;
         }
+        case KAI_ARRAY:
+            for (int64_t i = 0; i < v->as.arr.len; ++i) kai_pin_add(v->as.arr.items[i], log);
+            return;
+        case KAI_VEC:
+            if (kai_vec_meta(v)->ekind == KAI_VEC_EK_BOXED) {
+                KaiValue **el = (KaiValue **) kai_vec_elems(v);
+                for (int64_t i = 0; i < v->as.vec.len; ++i) kai_pin_add(el[i], log);
+            }
+            return;
+        case KAI_CLOSURE:
+            for (int i = 0; i < v->as.clo.n_captures; ++i) kai_pin_add(v->as.clo.captures[i], log);
+            return;
+        case KAI_REF:
+            kai_pin_add(v->as.ref.cell, log);
+            return;
+        default:
+            return;
     }
+}
+
+/* Make every cell reachable from `v` immortal, logging each one's count so
+ * `kai_pin_undo` can restore it. The log is also the worklist, so the depth
+ * of the value takes no stack. */
+static void kai_pin_walk(KaiValue *v, KaiPinLog *log) {
+    kai_pin_add(v, log);
+    for (size_t i = 0; i < log->n; ++i) kai_pin_children(log->items[i].node, log);
 }
 
 static void kai_pin_undo(KaiPinLog *log) {

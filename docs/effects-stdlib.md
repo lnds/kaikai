@@ -1041,7 +1041,9 @@ state visible to user code.
 > live socket fd, on macOS and Linux). The fd is flipped to
 > `O_NONBLOCK` at creation time; on `EAGAIN` the fiber yields and
 > the next `poll()` wake promotes it. `send` loops internally on
-> partial writes so user code never sees a short write. `connect`
+> partial writes so user code never sees a short write: a connection
+> lost part way is an `Err`. A port outside 0..65535 is an `Err` in
+> every op that takes one. `connect`
 > handles `EINPROGRESS` by parking on write-readiness and then
 > reading `SO_ERROR` to surface the handshake result. `Cancel` stays
 > cooperative (`docs/structured-concurrency.md` §"Non-goals"): a

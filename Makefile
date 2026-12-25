@@ -1218,6 +1218,11 @@ test-check: kaic2
 	  echo "test-check FAIL — missing '5/5 checks passed' summary"; \
 	  cat /tmp/kaikai-check-basic.out; exit 1; \
 	fi; \
+	KAI_CHECK_SHRINK_ITERS=abc ./bin/kai check examples/stdlib/check_shrinking.kai > /tmp/kaikai-check-shrinking.out 2>&1; \
+	if ! grep -q ', shrunk to ' /tmp/kaikai-check-shrinking.out; then \
+	  echo "test-check FAIL — a KAI_CHECK_SHRINK_ITERS that is no number turned shrinking off"; \
+	  cat /tmp/kaikai-check-shrinking.out; exit 1; \
+	fi; \
 	./bin/kai check examples/stdlib/check_shrinking.kai > /tmp/kaikai-check-shrinking.out 2>&1; \
 	rc=$$?; \
 	if [ $$rc -eq 0 ]; then \
@@ -1479,6 +1484,7 @@ TIER1_ASAN_LEGS_A := \
 	test-signal-trap-asan \
 	test-log-asan \
 	test-trap-exit-cancel-asan \
+	test-cancelled-waits-asan \
 	test-monitor-ref-asan \
 	test-process-basic-asan \
 	test-perceus-issue82-asan \

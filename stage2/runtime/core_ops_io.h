@@ -512,6 +512,7 @@ static KaiValue *kai_core_abspath(KaiValue *path) {
     if (kai_str_to_cstr(path, pbuf, sizeof(pbuf)) != 0 || realpath(pbuf, resolved) == NULL) {
         return path;
     }
+    kai_decref(path);
     return kai_str_dyn(resolved);
 }
 
@@ -723,6 +724,23 @@ static KaiValue *_kai_fs_path_err(KaiValue *path, int err) {
     return _kai_fs_err(path->as.s.bytes, path->as.s.len, err);
 }
 
+/* Reads up to `n` bytes and closes `fp`; 0, or the errno of the failing read.
+ * `*got` is the count read either way. */
+static int _kai_fread_close(FILE *fp, void *buf, size_t n, size_t *got) {
+    *got = fread(buf, 1, n, fp);
+    int err = ferror(fp) ? kai_errno() : 0;
+    fclose(fp);
+    return err;
+}
+
+/* Writes all `n` bytes and closes `fp`; 0, or the errno of the first failure.
+ * stdio buffers a small write, so its failure shows only at the close. */
+static int _kai_fwrite_close(FILE *fp, const void *buf, size_t n) {
+    int err = n > 0 && fwrite(buf, 1, n, fp) != n ? kai_errno() : 0;
+    if (fclose(fp) != 0 && !err) err = kai_errno();
+    return err;
+}
+
 static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
     KaiValue *r = NULL;
     char pbuf[KAI_PATH_BUF];
@@ -761,11 +779,16 @@ static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
                 KaiValue *v = kai_alloc(KAI_STR);
                 v->as.s.len = (size_t) n;
                 v->as.s.bytes = (char *) kai_heap_malloc((size_t) n + 1);
-                size_t got = fread(v->as.s.bytes, 1, (size_t) n, fp);
-                fclose(fp);
+                size_t got = 0;
+                int err = _kai_fread_close(fp, v->as.s.bytes, (size_t) n, &got);
                 v->as.s.bytes[got] = '\0';
                 v->as.s.len = got;
-                r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+                if (err) {
+                    kai_decref(v);
+                    r = _kai_fs_path_err(path, err);
+                } else {
+                    r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+                }
             }
         }
     }
@@ -790,10 +813,8 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
         if (!fp) {
             r = _kai_fs_path_err(path, kai_errno());
         } else {
-            size_t wrote = fwrite(content->as.s.bytes, 1, content->as.s.len, fp);
-            int err = kai_errno();
-            fclose(fp);
-            if (wrote != content->as.s.len) {
+            int err = _kai_fwrite_close(fp, content->as.s.bytes, content->as.s.len);
+            if (err) {
                 r = _kai_fs_path_err(path, err);
             } else {
                 KaiValue *u = kai_unit();
@@ -842,7 +863,7 @@ static KaiValue *kai_core_file_append(KaiValue *path, KaiValue *content) {
             r = _kai_fs_path_err(path, kai_errno());
         } else {
             int werr = _kai_write_all(fd, content->as.s.bytes, content->as.s.len);
-            close(fd);
+            if (close(fd) < 0 && !werr) werr = kai_errno();
             if (werr) {
                 r = _kai_fs_path_err(path, werr);
             } else {

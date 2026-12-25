@@ -322,7 +322,16 @@ static void kai_sched_commit_park(KaiFiber *f) {
      * check. The gate mirrors kai_check_cancel_yield_point so a fiber whose
      * cancel cannot be delivered (already delivered, no pad) still parks. */
     int cancel_abort = kai_cancel_due(f);
-    if (f->wake_pending > 0 || cancel_abort) {
+    /* A signo delivered and drained between the park request and this commit
+     * will not come through the self-pipe again: take it here. The ready batch
+     * belongs to the reactor thread, so this wake does not go through it. */
+    int signalled = !cancel_abort && reason == KAI_PARK_SIGNAL && kai_reactor_signal_pending != 0;
+    if (signalled) {
+        f->reactor_wait_status = kai_reactor_signal_pending;
+        kai_reactor_signal_pending = 0;
+        f->reactor_fired = 1;
+    }
+    if (f->wake_pending > 0 || cancel_abort || signalled) {
         /* A wake raced the pre-commit window (or a stale permit survived
          * an earlier park), or a pending cancel must not be slept through:
          * go READY instead of parking on the reactor. The site observes
@@ -334,7 +343,7 @@ static void kai_sched_commit_park(KaiFiber *f) {
         if (s->steal_tail) s->steal_tail->sched_next = f;
         else               s->steal_head = f;
         s->steal_tail = f;
-        kai_park_trace(f, cancel_abort ? "commit-abort-cancel" : "commit-abort-wake");
+        kai_park_trace(f, cancel_abort ? "commit-abort-cancel" : signalled ? "commit-signal" : "commit-abort-wake");
         kai_fiber_slot_unlock_at(home);
         kai_reactor_unlock();
         return;
@@ -378,10 +387,6 @@ static void kai_sched_commit_park(KaiFiber *f) {
             break;
     }
     kai_reactor_parked_count++;
-    /* A signo delivered (and drained to `pending`) between the park
-     * request and this commit must wake the waiter now — the byte is
-     * gone from the self-pipe, so no future poll will re-deliver it. */
-    if (reason == KAI_PARK_SIGNAL) kai_reactor_signal_try_wake();
     kai_reactor_unlock();
     kai_reactor_wake();
 }

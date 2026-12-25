@@ -488,7 +488,7 @@ static KaiValue *kai_array_get_impl(KaiValue *a, int64_t i) {
         kai_eprintf("kai: array_get: not an array\n"); kai_exit(1);
     }
     if (i < 0 || i >= a->as.arr.len) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
                  (long long) i, (long long) a->as.arr.len);
         kai_trap_abort(buf);
@@ -503,7 +503,7 @@ static KaiValue *kai_array_set_impl(KaiValue *a, int64_t i, KaiValue *v) {
         kai_eprintf("kai: array_set: not an array\n"); kai_exit(1);
     }
     if (i < 0 || i >= a->as.arr.len) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
                  (long long) i, (long long) a->as.arr.len);
         kai_trap_abort(buf);
@@ -720,7 +720,7 @@ static void kai_vec_bounds(KaiValue *v, int64_t i, const char *op) {
         kai_eprintf("kai: %s: not a vec\n", op); kai_exit(1);
     }
     if (i < 0 || i >= v->as.vec.len) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
                  (long long) i, (long long) v->as.vec.len);
         kai_trap_abort(buf);
@@ -732,7 +732,7 @@ static void kai_vec_bounds(KaiValue *v, int64_t i, const char *op) {
  * Returns the index so the caller can use it inline as the subscript. */
 static int64_t kai_fixed_vec_idx(int64_t i, int64_t n) {
     if (i < 0 || i >= n) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
                  (long long) i, (long long) n);
         kai_trap_abort(buf);

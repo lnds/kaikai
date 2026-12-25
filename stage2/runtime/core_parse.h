@@ -16,7 +16,7 @@ static KaiValue *kai_core_string_to_int(KaiValue *s) {
          * only through errno, which it never clears on success. */
         kai_set_errno(0);
         long long v = strtoll(buf, &end, 10);
-        if (end && *end == '\0' && end != buf && kai_errno() != ERANGE) {
+        if (end == buf + s->as.s.len && kai_errno() != ERANGE) {
             value = (int64_t) v;
             ok = 1;
         }
@@ -45,7 +45,7 @@ static KaiValue *kai_core_string_to_real(KaiValue *s) {
          * a parse failure, so only the infinite case is rejected. */
         kai_set_errno(0);
         double v = strtod(buf, &end);
-        if (end && *end == '\0' && end != buf
+        if (end == buf + s->as.s.len
             && !(kai_errno() == ERANGE && (v >= HUGE_VAL || v <= -HUGE_VAL))) {
             value = v;
             ok = 1;
@@ -392,8 +392,7 @@ static KaiValue **kai_bytes_span(const char *op, KaiValue *a, int64_t off, int64
         kai_eprintf("kai: %s: not an array\n", op); kai_exit(1);
     }
     if (off < 0 || n < 0 || off > a->as.arr.len || n > a->as.arr.len - off) {
-        /* Outlives this frame: a trap in a fiber is read after the unwind. */
-        static char buf[128];
+        char buf[128];
         snprintf(buf, sizeof buf, "%s: range %lld..%lld out of range (len=%lld)", op,
                  (long long) off, (long long) off + (long long) n, (long long) a->as.arr.len);
         kai_trap_abort(buf);
@@ -404,7 +403,7 @@ static KaiValue **kai_bytes_span(const char *op, KaiValue *a, int64_t off, int64
 static int64_t kai_bytes_width(const char *op, KaiValue *w) {
     int64_t n = kai_bytes_int(w);
     if (n < 0 || n > 8) {
-        static char buf[96];
+        char buf[96];
         snprintf(buf, sizeof buf, "%s: width %lld outside 0..8", op, (long long) n);
         kai_trap_abort(buf);
     }

@@ -503,9 +503,13 @@ static size_t kai_main_fiber_stack_size(void) {
     if (granted == 0) {
         size_t want = (size_t) (KAI_MAIN_STACK_SIZE);
         const char *env = getenv("KAI_MAIN_STACK_SIZE");
-        char *end = NULL;
-        long long parsed = (env && *env) ? strtoll(env, &end, 10) : 0;
-        if (parsed >= 1024 * 1024 && *end == '\0') want = (size_t) parsed;
+        if (env && *env) {
+            char *end = NULL;
+            long long parsed = strtoll(env, &end, 10);
+            if (parsed >= 1024 * 1024 && *end == '\0') want = (size_t) parsed;
+            else kai_eprintf("kai: KAI_MAIN_STACK_SIZE=%s is not a byte count of at least 1M; using default %zuM\n",
+                             env, want / (1024 * 1024));
+        }
         while (want / 2 >= 8 * 1024 * 1024 && !kai_stack_fits(want)) want /= 2;
         granted = want;
     }

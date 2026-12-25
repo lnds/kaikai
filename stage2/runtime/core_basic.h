@@ -676,7 +676,7 @@ KAI_RT_SHARED void kai_panic_backtrace(void) {
 KAI_RT_SHARED KaiValue *kai_core_panic(KaiValue *msg) {
     KaiFiber *f = kai_current_fiber();
     if (f && f->cancel_pad_set) {
-        static char buf[256];
+        char buf[256];
         int n = 0;
         if (kai_is_ptr(msg) && msg->tag == KAI_STR) {
             n = (int) msg->as.s.len;

@@ -190,7 +190,7 @@ static void kai_fiber_detach_watchers(KaiFiber *self, KaiExitReason reason,
     if (!x) return;
     x->fiber  = NULL;
     x->reason = reason;
-    x->msg    = self->trap_msg;
+    x->msg    = kai_trap_msg_dup(self->trap_msg);
     *links    = self->linked_head;
     *monitors = self->monitor_head;
     self->linked_head  = NULL;
@@ -295,16 +295,16 @@ struct KaiEvidence {
     /* Guards against running the same cleanup twice when a normal exit
      * races an unwind through the same node. */
     uint8_t      cleanup_done;
-    /* Distance from `parent` to the node whose clause was running when this
-     * one was pushed (1 = `parent`); 0 for none. An exit through this node
-     * lands back inside that clause. */
-    uint8_t      disp_hops;
     /* The fiber's unwind-stack height when the node was pushed: what lies
      * above it belongs to frames an exit through this node discards. */
     uint32_t     unw_mark;
     /* Position on the fiber's own chain: the root handler is 1. Orders two
      * nodes of one chain without walking it. */
     uint32_t     depth;
+    /* Distance from `parent` to the node whose clause was running when this
+     * one was pushed (1 = `parent`); 0 for none. An exit through this node
+     * lands back inside that clause. */
+    uint32_t     disp_hops;
 };
 
 static KAI_RC_NOINLINE void kai_unw_grow(KaiFiber *f) {
@@ -343,16 +343,28 @@ static inline KaiFiber *kai_unw_push_c(KaiFiber **cache, KaiValue **base, intptr
 
 static inline void kai_unw_pop(KaiFiber *f) { f->unw_top--; }
 
+/* Run `c->fn(c->arg)` if a cancel or a trap unwinds the frame that holds `c`
+ * before it pops the entry. A frame that parks owning a malloc'd buffer or a
+ * file descriptor registers it here. */
+static inline KaiFiber *kai_unw_push_call(KaiUnwCall *c) {
+    return kai_unw_push((KaiValue **) c, KAI_UNW_CALL);
+}
+
+/* `fn` for a buffer: `arg` is the address of the pointer to it. */
+static void kai_unw_free_buf(void *arg) { free(*(void **) arg); }
+
 static void kai_resume_frames_drop(KaiFiber *f, KaiEvidence *node);
 
 /* An entry that names something other than slots: a handle's drops the
  * resume frames it was draining, a lazy cell's gives the cell its thunk
- * back, a constant's leaves it unevaluated. Out of line, so the loop that
- * releases slots pays one test for all three. */
+ * back, a constant's leaves it unevaluated, a call's frees what a C frame
+ * holds outside the value heap. Out of line, so the loop that releases
+ * slots pays one test for all of them. */
 __attribute__((noinline))
 static void kai_unw_release_named(KaiFiber *f, KaiUnwEntry e) {
     if (e.n == KAI_UNW_HANDLE) kai_resume_frames_drop(f, (KaiEvidence *) e.base);
     else if (e.n == KAI_UNW_SEQ) kai_seq_abandon((KaiValue *) e.base);
+    else if (e.n == KAI_UNW_CALL) ((KaiUnwCall *) e.base)->fn(((KaiUnwCall *) e.base)->arg);
     else kai_const_abandon(f, (KaiValue *) e.base);
 }
 
@@ -387,7 +399,7 @@ static void kai_evidence_run_cleanup(KaiEvidence *node) {
     if (r != NULL) kai_decref(r);
 }
 
-static uint8_t kai_disp_hops(KaiFiber *f);
+static uint32_t kai_disp_hops(KaiFiber *f);
 
 /* ---------- Interned effect labels ----------
  *
@@ -610,19 +622,19 @@ static inline KaiEvidence *kai_ev_real(KaiEvidence *n) {
     return n != NULL && n->parent == KAI_EV_RELAY ? ((KaiSegRelay *) n)->target : n;
 }
 
-static uint8_t kai_disp_hops(KaiFiber *f) {
+static uint32_t kai_disp_hops(KaiFiber *f) {
     KaiEvidence *disp = kai_ev_real(f->in_dispatch_node);
     if (disp == NULL) return 0;
-    unsigned hops = 1;
+    uint32_t hops = 1;
     for (KaiEvidence *n = f->evidence_top; n != NULL && n != KAI_EV_RELAY; n = n->parent, hops++)
-        if (n == disp) return hops < 255 ? (uint8_t) hops : 0;
+        if (n == disp) return hops;
     return 0;
 }
 
 /* The dispatch mask in force when `node` was pushed. */
 static KaiEvidence *kai_disp_at_push(KaiEvidence *node) {
     KaiEvidence *n = node->parent;
-    for (unsigned h = node->disp_hops; h > 1 && n != NULL; h--) n = n->parent;
+    for (uint32_t h = node->disp_hops; h > 1 && n != NULL; h--) n = n->parent;
     return node->disp_hops ? n : NULL;
 }
 
