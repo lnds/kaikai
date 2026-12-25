@@ -609,6 +609,32 @@ static KAI_RC_NOINLINE KaiValue *kai_str_from_bytes(const char *bytes, size_t le
     return v;
 }
 
+/* The only ways from a String to a C string. A String may hold any byte and any
+ * length, so both refuse a text the callee would read as another one. */
+
+/* Copies `s` into `buf`: 0, EINVAL when it is not a String or holds a NUL byte,
+ * or ENAMETOOLONG when it does not fit. `buf` is written only on success. */
+static int kai_str_to_cstr(KaiValue *s, char *buf, size_t cap) {
+    if (!kai_is_ptr(s) || s->tag != KAI_STR) return EINVAL;
+    size_t n = s->as.s.len;
+    if (memchr(s->as.s.bytes, '\0', n)) return EINVAL;
+    if (n >= cap) return ENAMETOOLONG;
+    memcpy(buf, s->as.s.bytes, n);
+    buf[n] = '\0';
+    return 0;
+}
+
+/* `s` as a malloc'd C string of any length, or NULL when kai_str_to_cstr
+ * answers EINVAL. */
+static char *kai_str_dup_cstr(KaiValue *s) {
+    size_t cap = kai_is_ptr(s) && s->tag == KAI_STR ? s->as.s.len + 1 : 1;
+    char *p = (char *) malloc(cap);
+    if (!p) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
+    if (kai_str_to_cstr(s, p, cap) == 0) return p;
+    free(p);
+    return NULL;
+}
+
 #if KAI_HOST_JS
 /* A JavaScript handle: `variant_tag` 1 marks a box whose death releases the
  * host's table slot named by the parked index. */

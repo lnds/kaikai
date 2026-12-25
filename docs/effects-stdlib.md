@@ -508,6 +508,9 @@ effect Env {
   is a value, not a failure.
 - `set_var` / `unset_var` mutate the process environment and report
   an OS failure as `Err`.
+- A name of 1024 bytes or more, or one with an embedded NUL, names no
+  variable: `get` returns `None` and the write ops an `Err`. `set_var`
+  also refuses a value with an embedded NUL.
 - `vars()` returns the whole environment block as name/value pairs.
 
 ### Why `Env` and not pure
@@ -685,6 +688,13 @@ carry a bit `mode` lacks. `file.set_mode(path, mode)` is `chmod(2)`
 on a file or directory, following symlinks, and `FileMetadata.mode`
 reads the bits back (07777, without the file type). WASI has no file
 modes: both calls return `Err` there and `mode` reads 0.
+
+### Paths the system cannot name
+
+A path with an embedded NUL, or longer than the system accepts, is
+refused before anything is opened, written or removed: the operation
+returns its usual error (`Err`, `false` from `file.exists`, `[]` from
+`dir.list_dir` and `dir.walk`), and the message carries the whole path.
 
 ### Helpers beside the ops
 

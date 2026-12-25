@@ -1,0 +1,127 @@
+import fs.dir
+import fs.file
+
+# `root/name` spelled with enough slashes to be `total` bytes long.
+fn padded(root: String, name: String, total: Int) : String =
+  root ++ string.repeat("/", total - string.byte_length(root) - string.byte_length(name)) ++ name
+
+# A name with a NUL and one past the buffer; cut short, each would be `root/name`.
+fn refused(root: String, name: String) : [(String, String)] = [
+  ("nul", "#{root}/#{name}\0-other"),
+  ("long", padded(root, name, 4095) ++ "-other")
+]
+
+# The reason, once the message is known to name the whole path.
+fn reason(path: String, message: String) : String =
+  if not string.starts_with(message, "#{path}: ") {
+    "WRONG SUBJECT"
+  } else if string.contains(message, "Invalid argument") {
+    "invalid"
+  } else if string.contains(message, "too long") {
+    "too long"
+  } else {
+    "WRONG REASON"
+  }
+
+fn show[t](label: String, path: String, r: Result[t, String]) : Unit / Stdout = match r {
+  Ok(_) -> Stdout.print("  #{label}: OK")
+  Err(m) -> Stdout.print("  #{label}: #{reason(path, m)}")
+}
+
+fn payload() : Array[Byte] = string.to_byte_array("bytes")
+
+fn on_file(path: String, root: String) : Unit / Stdout + File {
+  let good = "#{root}/victim"
+  show("read", path, file.read(path))
+  show("read_bytes", path, file.read_bytes(path))
+  show("read_range", path, file.read_range(path, 0, 4))
+  show("open_read", path, File.open_read(path))
+  show("open_write", path, File.open_write(path))
+  show("write", path, file.write(path, "cut"))
+  show("write_bytes", path, file.write_bytes(path, payload()))
+  show("append", path, file.append(path, "cut"))
+  show("set_mode", path, file.set_mode(path, 0))
+  show("metadata", path, file.metadata(path))
+  show("symlink_metadata", path, file.symlink_metadata(path))
+  show("canonicalize", path, file.canonicalize(path))
+  show("rename from", path, file.rename(path, "#{root}/moved"))
+  show("rename to", path, file.rename(good, path))
+  show("delete", path, file.delete(path))
+  Stdout.print("  exists: #{file.exists(path)}")
+}
+
+fn on_fresh(path: String) : Unit / Stdout + File {
+  show("create write", path, file.write(path, "cut"))
+  show("create append", path, file.append(path, "cut"))
+  show("create open_write", path, File.open_write(path))
+  show("create_new", path, file.create_new(path, "cut", 0b110_100_100))
+  show("create_dir", path, dir.create_dir(path))
+}
+
+fn on_dir(path: String) : Unit / Stdout + File {
+  show("list_entries", path, dir.list_entries(path))
+  show("remove_dir", path, dir.remove_dir(path))
+  Stdout.print("  list_dir: #{list_length(dir.list_dir(path))}")
+  Stdout.print("  walk: #{list_length(dir.walk(path))}")
+}
+
+fn intact(root: String) : Unit / Stdout + File {
+  let names = dir.list_dir(root) |> list.sort() |> string.join(",")
+  let victim = file.read("#{root}/victim") |> result.unwrap_or("?")
+  Stdout.print("intact: #{names} victim=#{victim} kept=#{file.exists("#{root}/tree/sub/kept")}")
+}
+
+# PATH_MAX without its NUL: 4095 on Linux; on macOS 1023, less the `/private` that `/tmp` links to.
+fn longest_path() : Int / File = if file.exists("/proc/self") { 4095 } else { 1015 }
+
+fn longest(root: String) : Unit / Stdout + File {
+  let name = string.repeat("n", 255)
+  let path = padded(root, name, longest_path())
+  let ok = is_ok(file.write(path, "long")) and is_ok(file.append(path, "est"))
+  Stdout.print("longest: #{ok} #{file.read("#{root}/#{name}") |> result.unwrap_or("?")}")
+  Stdout.print("longest exists: #{file.exists(path)}")
+  Stdout.print("longest deleted: #{is_ok(file.delete(path))} #{file.exists(path)}")
+  Stdout.print("longest dir: #{is_ok(dir.create_dir(path))} #{is_ok(dir.remove_all(path))}")
+}
+
+fn main() : Int / Stdout + File + Random {
+  let root = "/tmp/kai-exact-names-#{Random.int_range(0, 1_000_000_000)}"
+  let _ = dir.create_dir(root)
+  let _ = dir.create_dir("#{root}/tree")
+  let _ = dir.create_dir("#{root}/tree/sub")
+  let _ = dir.create_dir("#{root}/bare")
+  let _ = file.write("#{root}/tree/sub/kept", "k")
+  let _ = file.write("#{root}/victim", "data")
+
+  refused(root, "victim")
+    |! { (kind, path) ->
+      Stdout.print("file #{kind}")
+      on_file(path, root)
+    }
+  refused(root, "fresh")
+    |! { (kind, path) ->
+      Stdout.print("fresh #{kind}")
+      on_fresh(path)
+    }
+  refused(root, "bare")
+    |! { (kind, path) ->
+      Stdout.print("dir #{kind}")
+      on_dir(path)
+    }
+  intact(root)
+
+  Stdout.print("remove_all")
+  ["tree\0-other", "tree/sub/..\0x", "tree/sub/.\0x", "tree/sub/..\0", "\0"]
+    |! { tail ->
+      let path = "#{root}/#{tail}"
+      show("nul", path, dir.remove_all(path))
+    }
+  let long = padded(root, "tree", 4095) ++ string.repeat("x", 300)
+  Stdout.print("  long: #{is_ok(dir.remove_all(long))}")
+  intact(root)
+
+  longest(root)
+  let _ = dir.remove_all(root)
+  Stdout.print("cleaned: #{not file.exists(root)}")
+  0
+}

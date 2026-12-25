@@ -120,9 +120,8 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, Ka
         return _kai_net_err_msg(k, "connect: bad arguments");
     }
     char host_buf[KAI_NET_HOST_BUF];
-    size_t hlen = host->as.s.len < sizeof(host_buf) - 1 ? host->as.s.len : sizeof(host_buf) - 1;
-    memcpy(host_buf, host->as.s.bytes, hlen);
-    host_buf[hlen] = '\0';
+    int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%lld", (long long) kai_intf(port));
     char who[KAI_NET_HOST_BUF + 32];
@@ -198,9 +197,8 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
         return _kai_net_err_msg(k, "listen: bad arguments");
     }
     char host_buf[KAI_NET_HOST_BUF];
-    size_t hlen = host->as.s.len < sizeof(host_buf) - 1 ? host->as.s.len : sizeof(host_buf) - 1;
-    memcpy(host_buf, host->as.s.bytes, hlen);
-    host_buf[hlen] = '\0';
+    int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
 
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
@@ -657,16 +655,6 @@ static KaiValue *kai_default_nettcp_close(void *self, KaiValue *c, KaiCont *k) {
  * same path since.
  */
 
-/* Copy a kaikai String into `buf` as a C path; -1 when it does not
- * fit or carries a NUL byte (which would silently truncate it). */
-static int _kai_unix_cstr(KaiValue *s, char *buf, size_t cap) {
-    if (!s || s->tag != KAI_STR || s->as.s.len >= cap) return -1;
-    if (memchr(s->as.s.bytes, '\0', s->as.s.len)) return -1;
-    memcpy(buf, s->as.s.bytes, s->as.s.len);
-    buf[s->as.s.len] = '\0';
-    return 0;
-}
-
 static int _kai_unix_addr(struct sockaddr_un *sa, const char *path) {
     size_t n = strlen(path);
     if (n == 0 || n >= sizeof(sa->sun_path)) return -1;
@@ -772,7 +760,7 @@ static KaiValue *kai_default_netunix_listen(void *self, KaiValue *path, KaiValue
     (void) self;
     char p[KAI_PATH_BUF];
     struct sockaddr_un probe;
-    if (_kai_unix_cstr(path, p, sizeof(p)) < 0 || !kai_is_int(mode)) {
+    if (kai_str_to_cstr(path, p, sizeof(p)) != 0 || !kai_is_int(mode)) {
         return _kai_net_err_msg(k, "listen: bad arguments");
     }
     int64_t m = kai_intf(mode);
@@ -798,7 +786,7 @@ KAI_SCHED_FN KaiValue *kai_default_netunix_connect(void *self, KaiValue *path, K
     (void) self;
     char p[KAI_PATH_BUF];
     struct sockaddr_un sa;
-    if (_kai_unix_cstr(path, p, sizeof(p)) < 0) return _kai_net_err_msg(k, "connect: bad arguments");
+    if (kai_str_to_cstr(path, p, sizeof(p)) != 0) return _kai_net_err_msg(k, "connect: bad arguments");
     if (_kai_unix_addr(&sa, p) < 0) return _kai_net_err_msg(k, "connect: path too long for a Unix socket");
     int fd = _kai_socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return _kai_net_err(k, p, kai_errno());
@@ -856,7 +844,7 @@ static KaiValue *kai_default_netunix_peer_uid(void *self, KaiValue *c, KaiCont *
 static KaiValue *kai_default_netunix_close_listener(void *self, KaiValue *l, KaiCont *k) {
     (void) self;
     char p[KAI_PATH_BUF];
-    if (_kai_unix_cstr(_kai_net_record_slot(l, KAI_SLOT_UNIXLISTENER_PATH), p, sizeof(p)) == 0
+    if (kai_str_to_cstr(_kai_net_record_slot(l, KAI_SLOT_UNIXLISTENER_PATH), p, sizeof(p)) == 0
         && _kai_unix_same_node(p, _kai_net_record_int(l, KAI_SLOT_UNIXLISTENER_DEV), _kai_net_record_int(l, KAI_SLOT_UNIXLISTENER_INO))) {
         unlink(p);
     }
@@ -915,9 +903,8 @@ static KaiValue *kai_default_netdns_resolve(void *self, KaiValue *host, KaiCont 
         return _kai_net_err_msg(k, "resolve: bad arguments");
     }
     char host_buf[KAI_NET_HOST_BUF];
-    size_t hlen = host->as.s.len < sizeof(host_buf) - 1 ? host->as.s.len : sizeof(host_buf) - 1;
-    memcpy(host_buf, host->as.s.bytes, hlen);
-    host_buf[hlen] = '\0';
+    int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -968,15 +955,6 @@ static KaiValue *_kai_net_make_sockaddr(const char *host, int port) {
     return kai_record_w(2, KAI_MASK_SOCKADDR, slots, names);
 }
 
-static int _kai_net_sockaddr_host(KaiValue *v, char *out, size_t cap) {
-    KaiValue *f = _kai_net_record_slot(v, KAI_SLOT_SOCKADDR_HOST);
-    if (cap == 0 || !f || f->tag != KAI_STR) return -1;
-    size_t n = f->as.s.len < cap - 1 ? f->as.s.len : cap - 1;
-    memcpy(out, f->as.s.bytes, n);
-    out[n] = '\0';
-    return 0;
-}
-
 static int _kai_net_record_port(KaiValue *v) {
     return (int) _kai_net_record_int(v, KAI_SLOT_SOCKADDR_PORT);
 }
@@ -987,9 +965,8 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
         return _kai_net_err_msg(k, "bind: bad arguments");
     }
     char host_buf[KAI_NET_HOST_BUF];
-    size_t hlen = host->as.s.len < sizeof(host_buf) - 1 ? host->as.s.len : sizeof(host_buf) - 1;
-    memcpy(host_buf, host->as.s.bytes, hlen);
-    host_buf[hlen] = '\0';
+    int bad = kai_str_to_cstr(host, host_buf, sizeof(host_buf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(host, bad));
 
     char who[KAI_NET_HOST_BUF + 32];
     _kai_net_hostport_text(host_buf, kai_intf(port), who, sizeof(who));
@@ -1045,7 +1022,7 @@ static KaiValue *kai_default_netudp_send(void *self, KaiValue *sock, KaiValue *d
     if (!data) return _kai_net_err_msg(k, "send: null data");
 
     char dst_host[KAI_NET_HOST_BUF];
-    if (_kai_net_sockaddr_host(dst, dst_host, sizeof(dst_host)) != 0) {
+    if (kai_str_to_cstr(_kai_net_record_slot(dst, KAI_SLOT_SOCKADDR_HOST), dst_host, sizeof(dst_host)) != 0) {
         return _kai_net_err_msg(k, "send: invalid destination address");
     }
     int dst_port = _kai_net_record_port(dst);

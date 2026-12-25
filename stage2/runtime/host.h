@@ -368,7 +368,7 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
  * ~14 path sites. Floors at 4096 to preserve the historical buffer size
  * on every platform: darwin defines PATH_MAX as 1024 and Linux as 4096,
  * so a plain `PATH_MAX` would have *shrunk* the macOS buffer and started
- * truncating paths in [1024, 4096). The max() keeps the old behaviour
+ * refusing paths in [1024, 4096). The max() keeps the old behaviour
  * everywhere and only grows on systems with a larger PATH_MAX. POSIX lets
  * PATH_MAX be undefined when the max is unbounded (GNU/Hurd); the floor
  * covers that case too. */
@@ -381,13 +381,11 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
 /* Stack buffer for environment-variable *names* (get_var/set_var/unset_var).
  * 1024 was copy-pasted across the three env entry points; named here so the
  * three stay in lock-step. POSIX does not bound env name length, but 1024 is
- * far past any real variable name; over-long names are truncated, matching
- * the prior behaviour. */
+ * far past any real variable name; a longer name is refused, never cut. */
 #define KAI_ENV_NAME_BUF 1024
 
-/* Stack buffer for network host strings passed to getaddrinfo (connect and
- * listen sites). NI_MAXHOST is 1025 on most platforms; 256 is the historical
- * pragmatic bound shared by both call sites — kept as-is, just named. */
+/* Stack buffer for network host strings passed to getaddrinfo or inet_pton.
+ * A DNS name has at most 253 characters; a longer host is refused, never cut. */
 #define KAI_NET_HOST_BUF 256
 
 /* Initial heap capacity for the grow-by-doubling stdin read buffers

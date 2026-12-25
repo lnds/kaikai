@@ -508,11 +508,8 @@ static KaiValue *kai_core_abspath(KaiValue *path) {
         return path;
     }
     char pbuf[KAI_PATH_BUF];
-    size_t plen = path->as.s.len < sizeof(pbuf) - 1 ? path->as.s.len : sizeof(pbuf) - 1;
-    memcpy(pbuf, path->as.s.bytes, plen);
-    pbuf[plen] = '\0';
     char resolved[KAI_PATH_BUF];
-    if (realpath(pbuf, resolved) == NULL) {
+    if (kai_str_to_cstr(path, pbuf, sizeof(pbuf)) != 0 || realpath(pbuf, resolved) == NULL) {
         return path;
     }
     return kai_str_dyn(resolved);
@@ -702,17 +699,17 @@ KAI_SCHED_FN KaiValue *kai_core_mailbox_free(KaiValue *pid)
 
 /* ---------- core: file io ---------- */
 
-/* String `<subject>: <strerror> (os error <errno>)`; an empty subject drops
- * the prefix. `err` must be captured right after the failing call, before
- * any cleanup can clobber errno. */
+/* String `<subject>: <strerror> (os error <errno>)`, every byte of the subject
+ * included; an empty subject drops the prefix. `err` must be captured right
+ * after the failing call, before any cleanup can clobber errno. */
 static KaiValue *_kai_os_err_text(const char *subject, size_t slen, int err) {
     const char *why = strerror(err);
-    size_t n = slen + strlen(why) + 32;
-    char *buf = (char *) malloc(n);
+    size_t cap = slen + strlen(why) + 32;
+    char *buf = (char *) malloc(cap);
     if (!buf) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
-    if (slen) snprintf(buf, n, "%.*s: %s (os error %d)", (int) slen, subject, why, err);
-    else snprintf(buf, n, "%s (os error %d)", why, err);
-    KaiValue *msg = kai_str_dyn(buf);
+    if (slen) memcpy(buf, subject, slen);
+    int n = snprintf(buf + slen, cap - slen, "%s%s (os error %d)", slen ? ": " : "", why, err);
+    KaiValue *msg = kai_str_from_bytes(buf, slen + (size_t) n);
     free(buf);
     return msg;
 }
@@ -722,40 +719,44 @@ static KaiValue *_kai_fs_err(const char *path, size_t plen, int err) {
     return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
 }
 
+static KaiValue *_kai_fs_path_err(KaiValue *path, int err) {
+    return _kai_fs_err(path->as.s.bytes, path->as.s.len, err);
+}
+
 static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
     KaiValue *r = NULL;
+    char pbuf[KAI_PATH_BUF];
+    int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("read_file: argument is not a String");
         r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+    } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
+        r = _kai_fs_path_err(path, bad);
     } else {
-        char pbuf[KAI_PATH_BUF];
-        size_t plen = path->as.s.len < sizeof(pbuf) - 1 ? path->as.s.len : sizeof(pbuf) - 1;
-        memcpy(pbuf, path->as.s.bytes, plen);
-        pbuf[plen] = '\0';
         FILE *fp = fopen(pbuf, "rb");
         struct stat st;
         if (!fp) {
-            r = _kai_fs_err(pbuf, plen, kai_errno());
+            r = _kai_fs_path_err(path, kai_errno());
         } else if (fstat(fileno(fp), &st) == 0 && S_ISDIR(st.st_mode)) {
             /* fopen accepts directories; on Linux ext4 ftell(SEEK_END) then
              * reports the htree EOF sentinel (~2^63), so reject before
              * sizing the buffer. */
             fclose(fp);
-            r = _kai_fs_err(pbuf, plen, EISDIR);
+            r = _kai_fs_path_err(path, EISDIR);
         } else if (fseek(fp, 0, SEEK_END) != 0) {
             int err = kai_errno();
             fclose(fp);
-            r = _kai_fs_err(pbuf, plen, err);
+            r = _kai_fs_path_err(path, err);
         } else {
             long n = ftell(fp);
             if (n < 0) {
                 int err = kai_errno();
                 fclose(fp);
-                r = _kai_fs_err(pbuf, plen, err);
+                r = _kai_fs_path_err(path, err);
             } else if (fseek(fp, 0, SEEK_SET) != 0) {
                 int err = kai_errno();
                 fclose(fp);
-                r = _kai_fs_err(pbuf, plen, err);
+                r = _kai_fs_path_err(path, err);
             } else {
                 KaiValue *v = kai_alloc(KAI_STR);
                 v->as.s.len = (size_t) n;
@@ -774,26 +775,26 @@ static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
 
 static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
     KaiValue *r = NULL;
+    char pbuf[KAI_PATH_BUF];
+    int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("write_file: path is not a String");
         r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!content || content->tag != KAI_STR) {
         KaiValue *msg = kai_str("write_file: content is not a String");
         r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+    } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
+        r = _kai_fs_path_err(path, bad);
     } else {
-        char pbuf[KAI_PATH_BUF];
-        size_t plen = path->as.s.len < sizeof(pbuf) - 1 ? path->as.s.len : sizeof(pbuf) - 1;
-        memcpy(pbuf, path->as.s.bytes, plen);
-        pbuf[plen] = '\0';
         FILE *fp = fopen(pbuf, "wb");
         if (!fp) {
-            r = _kai_fs_err(pbuf, plen, kai_errno());
+            r = _kai_fs_path_err(path, kai_errno());
         } else {
             size_t wrote = fwrite(content->as.s.bytes, 1, content->as.s.len, fp);
             int err = kai_errno();
             fclose(fp);
             if (wrote != content->as.s.len) {
-                r = _kai_fs_err(pbuf, plen, err);
+                r = _kai_fs_path_err(path, err);
             } else {
                 KaiValue *u = kai_unit();
                 r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
@@ -825,25 +826,25 @@ static int _kai_write_all(int fd, const char *p, size_t left) {
  * written. Consumes both arguments like write_file. */
 static KaiValue *kai_core_file_append(KaiValue *path, KaiValue *content) {
     KaiValue *r = NULL;
+    char pbuf[KAI_PATH_BUF];
+    int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_append: path is not a String");
         r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!content || content->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_append: content is not a String");
         r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+    } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
+        r = _kai_fs_path_err(path, bad);
     } else {
-        char pbuf[KAI_PATH_BUF];
-        size_t plen = path->as.s.len < sizeof(pbuf) - 1 ? path->as.s.len : sizeof(pbuf) - 1;
-        memcpy(pbuf, path->as.s.bytes, plen);
-        pbuf[plen] = '\0';
         int fd = open(pbuf, O_WRONLY | O_APPEND | O_CREAT, 0666);
         if (fd < 0) {
-            r = _kai_fs_err(pbuf, plen, kai_errno());
+            r = _kai_fs_path_err(path, kai_errno());
         } else {
             int werr = _kai_write_all(fd, content->as.s.bytes, content->as.s.len);
             close(fd);
             if (werr) {
-                r = _kai_fs_err(pbuf, plen, werr);
+                r = _kai_fs_path_err(path, werr);
             } else {
                 r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});
             }

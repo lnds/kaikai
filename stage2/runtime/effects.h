@@ -263,10 +263,7 @@ static KaiValue *kai_default_env_get(void *self, KaiValue *name, KaiCont *k) {
         return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
     }
     char nbuf[KAI_ENV_NAME_BUF];
-    size_t nlen = name->as.s.len < sizeof(nbuf) - 1 ? name->as.s.len : sizeof(nbuf) - 1;
-    memcpy(nbuf, name->as.s.bytes, nlen);
-    nbuf[nlen] = '\0';
-    const char *got = getenv(nbuf);
+    const char *got = kai_str_to_cstr(name, nbuf, sizeof(nbuf)) == 0 ? getenv(nbuf) : NULL;
     if (!got) return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
     KaiValue *s = kai_str_dyn(got);
     KaiValue *some = kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = s}});
@@ -292,25 +289,15 @@ static KaiValue *kai_default_env_set_var(void *self, KaiValue *name,
         return kai_cont_resume(k, err);
     }
     char nbuf[KAI_ENV_NAME_BUF];
-    size_t nlen = name->as.s.len < sizeof(nbuf) - 1 ? name->as.s.len : sizeof(nbuf) - 1;
-    memcpy(nbuf, name->as.s.bytes, nlen);
-    nbuf[nlen] = '\0';
-    /* setenv copies value too; an arbitrarily-long content string can
-     * outgrow the stack buffer, so heap-dup once and free after the
-     * call returns. */
-    char *vbuf = (char *) malloc(value->as.s.len + 1);
-    if (!vbuf) {
-        KaiValue *m = kai_str("set_var: out of memory");
-        KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
-        return kai_cont_resume(k, err);
-    }
-    if (value->as.s.len > 0) memcpy(vbuf, value->as.s.bytes, value->as.s.len);
-    vbuf[value->as.s.len] = '\0';
+    int bad = kai_str_to_cstr(name, nbuf, sizeof(nbuf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(name, bad));
+    char *vbuf = kai_str_dup_cstr(value);
+    if (!vbuf) return kai_cont_resume(k, _kai_fs_path_err(name, EINVAL));
     int rc = setenv(nbuf, vbuf, 1);
     int saved_errno = kai_errno();
     free(vbuf);
     if (rc != 0) {
-        return kai_cont_resume(k, _kai_fs_err(nbuf, nlen, saved_errno));
+        return kai_cont_resume(k, _kai_fs_path_err(name, saved_errno));
     }
     KaiValue *u = kai_unit();
     KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
@@ -325,11 +312,10 @@ static KaiValue *kai_default_env_unset_var(void *self, KaiValue *name, KaiCont *
         return kai_cont_resume(k, err);
     }
     char nbuf[KAI_ENV_NAME_BUF];
-    size_t nlen = name->as.s.len < sizeof(nbuf) - 1 ? name->as.s.len : sizeof(nbuf) - 1;
-    memcpy(nbuf, name->as.s.bytes, nlen);
-    nbuf[nlen] = '\0';
+    int bad = kai_str_to_cstr(name, nbuf, sizeof(nbuf));
+    if (bad) return kai_cont_resume(k, _kai_fs_path_err(name, bad));
     if (unsetenv(nbuf) != 0) {
-        return kai_cont_resume(k, _kai_fs_err(nbuf, nlen, kai_errno()));
+        return kai_cont_resume(k, _kai_fs_path_err(name, kai_errno()));
     }
     KaiValue *u = kai_unit();
     KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
