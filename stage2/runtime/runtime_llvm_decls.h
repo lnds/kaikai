@@ -35,6 +35,7 @@ KaiValue *kaix_array_set_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_take_thunk(KaiValue *s, KaiValue **a, int n);
 void kaix_assert_check(KaiValue *cond, const char *msg);
 void kaix_assert_check_with_value(KaiValue *cond, const char *base_msg, const char *ident_name, KaiValue *val);
+static inline KaiValue *kaix_awaited_value(KaiValue *v);
 void kaix_bench_run_one(const char *desc, KaiValue *(*body)(void));
 void kaix_bench_summary_exit(void);
 static inline KaiValue *kaix_bit_and(KaiValue *a, KaiValue *b);
@@ -54,7 +55,6 @@ static inline int32_t kaix_bool_field(KaiValue *v);
 static inline KaiValue *kaix_bool_of_i32(int32_t i);
 static inline KaiValue *kaix_bounce_post(KaiValue *post);
 static inline KaiValue *kaix_bounce_resolve(KaiValue *r);
-static inline KaiValue *kaix_awaited_value(KaiValue *v);
 static inline KaiValue *kaix_byte(uint32_t b);
 KaiValue *kaix_byte_add_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_byte_eq_thunk(KaiValue *s, KaiValue **a, int n);
@@ -757,6 +757,7 @@ static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValu
 #endif
   return kai_reuse_null;
 }
+static inline KaiValue *kaix_awaited_value(KaiValue *v) {return kai_awaited_value(v); }
 static inline KaiValue *kaix_bit_and(KaiValue *a, KaiValue *b) {
     KaiValue *r = kai_int(kai_intf(a) & kai_intf(b));
     kai_decref(a); kai_decref(b);
@@ -829,7 +830,6 @@ static inline KaiValue *kaix_bounce_post(KaiValue *post) {
 static inline KaiValue *kaix_bounce_resolve(KaiValue *r) {
     return kai_bounce_resolve(r);
 }
-static inline KaiValue *kaix_awaited_value(KaiValue *v) {return kai_awaited_value(v); }
 static inline KaiValue *kaix_byte(uint32_t b) {return kai_byte((uint8_t) b); }
 static inline int32_t kaix_byte_field(KaiValue *v) {return (int32_t) v->as.byte_val; }
 static inline void kaix_cancel_poll(KaiFiber *f) {
