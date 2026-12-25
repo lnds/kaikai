@@ -1,7 +1,8 @@
 #!/bin/sh
 # tests/fmt_fixtures.sh — exercise `kai fmt` against examples/fmt/.
 #
-# Two checks per fixture:
+# Per fixture, the input is not already canonical (unless
+# tests/fmt_fixtures_stable.txt lists it), and:
 #   1. fmt(input.kai)    == expected.kai   (canonical output)
 #   2. fmt(expected.kai) == expected.kai   (idempotency)
 # Plus a roundtrip sanity check on all formattable examples — the
@@ -16,6 +17,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAIC2="$ROOT/stage2/kaic2"
+STABLE="$ROOT/tests/fmt_fixtures_stable.txt"
 
 # A flagless kaic2 runs the oldest edition; fmt reproduces the surface
 # of the edition the repo declares.
@@ -35,7 +37,21 @@ for input in "$ROOT"/examples/fmt/*.input.kai "$ROOT"/examples/fmt/width/*.input
   name=$(basename "$input" .input.kai)
   expected="${input%.input.kai}.expected.kai"
   if [ ! -f "$expected" ]; then
-    echo "  SKIP $name — missing $expected"
+    echo "  FAIL $name — missing $expected"
+    fail=$((fail + 1))
+    continue
+  fi
+  pair="${input#"$ROOT"/examples/fmt/}"
+  pair="${pair%.input.kai}"
+  if cmp -s "$input" "$expected"; then
+    if ! grep -qxF "$pair" "$STABLE"; then
+      echo "  FAIL $name — the input is already canonical, so the pair tests no normalisation (restore its layout, or list it in ${STABLE#"$ROOT"/})"
+      fail=$((fail + 1))
+      continue
+    fi
+  elif grep -qxF "$pair" "$STABLE"; then
+    echo "  FAIL $name — listed in ${STABLE#"$ROOT"/} but its input differs from the expected output"
+    fail=$((fail + 1))
     continue
   fi
   if ! "$KAIC2" $EDITION_FLAG --fmt "$input" > "$tmp/out.kai" 2> "$tmp/err"; then
