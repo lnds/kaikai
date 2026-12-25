@@ -84,6 +84,17 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.3 (2026-12-25)
+
+### Fixed
+
+- **native**: keep a --debug breakpoint inside a self-recursive loop
+
+### Changed
+
+- **native**: select instructions at the fast level in --debug builds
+- **runtime**: keep only the common reference counts inline
+
 ## v0.210.2 (2026-12-24)
 
 ### Fixed
