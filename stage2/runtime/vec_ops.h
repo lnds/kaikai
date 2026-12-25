@@ -311,12 +311,7 @@ static KaiValue *kai_vec_reserve_impl(int64_t n) {
 /* List -> vec, pre-sized to the list's length. Consumes `xs`. The
  * cursor covers a range (or a range tail) without materialising it. */
 static KaiValue *kai_vec_from_list_impl(KaiValue *xs) {
-    int64_t n = 0;
-    KaiValue *p = xs;
-    while (p && kai_is_ptr(p) && p->tag == KAI_CONS) { n++; p = p->as.cons.tail; }
-    if (p && kai_is_ptr(p) && p->tag == KAI_RANGE && !kai_range_is_empty(p))
-        n += kai_range_len(p);
-    KaiValue *v = kai_vec_alloc(0, n, NULL);
+    KaiValue *v = kai_vec_alloc(0, kai_list_len(xs), NULL);
     KaiSeqIt it;
     kai_seq_it_init(&it, xs);
     for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it))

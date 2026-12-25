@@ -208,21 +208,29 @@ static void kai_scrypt_romix(uint8_t *block, size_t r, size_t n, uint32_t *v, ui
     for (size_t k = 0; k < 4 * words; k++) block[k] = (uint8_t) (x[k / 4] >> (8 * (k % 4)));
 }
 
-/* A copy of the `[Int]` byte list `xs`, or NULL when an element is not in 0..255. */
+static int64_t kai_kdf_int(KaiValue *v) {
+    int64_t n = kai_intf(v);
+    kai_decref(v);
+    return n;
+}
+
+/* A copy of the `[Int]` byte list `xs`, or NULL when it is not a list or
+ * an element is not in 0..255. Checked in full before the copy: a range
+ * can name more elements than memory holds. */
 static uint8_t *kai_kdf_bytes(KaiValue *xs, size_t *len) {
+    KaiSeqIt it;
     size_t n = 0;
-    for (KaiValue *p = xs; kai_is_ptr(p) && p->tag == KAI_CONS; p = p->as.cons.tail) n++;
+    kai_seq_it_init(&it, xs);
+    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it), n++) {
+        int64_t b = kai_kdf_int(x);
+        if (b < 0 || b > 255) return NULL;
+    }
+    if (!kai_seq_it_at_end(&it)) return NULL;
     uint8_t *out = (uint8_t *) kai_heap_malloc(n > 0 ? n : 1);
     size_t i = 0;
-    for (KaiValue *p = xs; kai_is_ptr(p) && p->tag == KAI_CONS; p = p->as.cons.tail) {
-        int64_t b = kai_intf(p->as.cons.head);
-        if (b < 0 || b > 255) {
-            kai_kdf_wipe(out, i);
-            kai_heap_free(out);
-            return NULL;
-        }
-        out[i++] = (uint8_t) b;
-    }
+    kai_seq_it_init(&it, xs);
+    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it))
+        out[i++] = (uint8_t) kai_kdf_int(x);
     *len = n;
     return out;
 }
@@ -231,12 +239,6 @@ static void kai_kdf_release(uint8_t *p, size_t n) {
     if (!p) return;
     kai_kdf_wipe(p, n);
     kai_heap_free(p);
-}
-
-static int64_t kai_kdf_int(KaiValue *v) {
-    int64_t n = kai_intf(v);
-    kai_decref(v);
-    return n;
 }
 
 /* RFC 8018 bounds a derived key to 2^32-1 blocks of the hash. */

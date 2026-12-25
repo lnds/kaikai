@@ -311,7 +311,7 @@ static void _kai_process_free_argv(char **argv, int n) {
     free(argv);
 }
 
-/* Walk a [String] cons list once to count entries, then again to
+/* Walk a [String] list once to count entries, then again to
  * copy the C strings into a NULL-terminated argv vector. The
  * vector and its element copies are owned by the caller and freed
  * after execvp returns / does not return. argv[0] is `cmd`; the
@@ -319,12 +319,13 @@ static void _kai_process_free_argv(char **argv, int n) {
  * holds a NUL byte, which would hand the program another argument. */
 static char **_kai_process_build_argv(KaiValue *cmd, KaiValue *args, int *out_n) {
     int n = 1;  /* slot 0 is cmd */
-    for (KaiValue *p = args; p && p->tag == KAI_CONS; p = p->as.cons.tail) ++n;
+    KAI_LIST_EACH(p, args) ++n;
     char **argv = (char **) calloc((size_t) n + 1, sizeof(char *));
     if (!argv) { kai_eputs("kai: out of memory\n"); kai_exit(1); }
     argv[0] = kai_str_dup_cstr(cmd);
     int i = 1, ok = argv[0] != NULL;
-    for (KaiValue *p = args; ok && p && p->tag == KAI_CONS; p = p->as.cons.tail) {
+    KAI_LIST_EACH(p, args) {
+        if (!ok) break;
         argv[i] = kai_str_dup_cstr(p->as.cons.head);
         ok = argv[i++] != NULL;
     }
