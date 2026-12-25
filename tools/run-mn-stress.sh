@@ -69,15 +69,20 @@ classify_run() {
 
 fail=0
 for n in "${THREADS[@]}"; do
-  declare -A count=([ok]=0 [bad]=0 [crash]=0 [hang]=0)
+  ok=0; bad=0; crash=0; hang=0
   WITNESS=""
   for _ in $(seq 1 "$RUNS"); do
     classify_run "$n"
-    count[$BUCKET]=$(( count[$BUCKET] + 1 ))
+    case "$BUCKET" in
+      ok) ok=$((ok + 1)) ;;
+      bad) bad=$((bad + 1)) ;;
+      crash) crash=$((crash + 1)) ;;
+      hang) hang=$((hang + 1)) ;;
+    esac
   done
-  echo "N=$n runs=$RUNS ok=${count[ok]} bad=${count[bad]} crash=${count[crash]}" \
-       "hang=${count[hang]}${WITNESS:+ — $WITNESS}"
-  [ "${count[ok]}" = "$RUNS" ] || fail=1
+  echo "N=$n runs=$RUNS ok=$ok bad=$bad crash=$crash" \
+       "hang=$hang${WITNESS:+ — $WITNESS}"
+  [ "$ok" = "$RUNS" ] || fail=1
 done
 
 [ "$fail" = 0 ] && echo "run-mn-stress: OK $(basename "$SRC")" \

@@ -597,7 +597,7 @@ test-modules: $(TARGET) build
 # rqc has an empty module table and every EField stays as a
 # record-field projection (M6.1 + record-projection legacy
 # behaviour preserved).
-QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home
+QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns
 QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg
 
 test-modules-qualified: $(TARGET) build
@@ -831,8 +831,8 @@ test-modules-uom-privacy: $(TARGET) build
 # in all of them, and the tyvars directory asserts a habitant named
 # like a signature-bound type variable never captures its references.
 # Same harness contract as test-modules-uom-privacy.
-PRIVM_POS_DIRS := privacy_matrix_positive privacy_matrix_tyvars priv_field_destructure_owner
-PRIVM_NEG_DIRS := privacy_matrix_values privacy_matrix_const privacy_matrix_types privacy_matrix_effects privacy_matrix_protocols privacy_matrix_leak
+PRIVM_POS_DIRS := privacy_matrix_positive privacy_matrix_tyvars priv_field_destructure_owner pub_enforced_positive pub_type_pub_ctors pipe_user_collection
+PRIVM_NEG_DIRS := privacy_matrix_values privacy_matrix_const privacy_matrix_types privacy_matrix_effects privacy_matrix_protocols privacy_matrix_leak pub_enforced_constructor pub_enforced_negative_import
 test-modules-privacy-matrix: $(TARGET) build
 	@set -e; \
 	for d in $(PRIVM_POS_DIRS); do \
@@ -1388,7 +1388,8 @@ test-numeric-literal-mint: $(TARGET) build
 	    && echo "literal-mint $$f OK (C backend)" \
 	    || { echo "literal-mint $$f DIFF"; diff ../examples/numeric/$$f.out.expected build/$$f.out; exit 1; }; \
 	done; \
-	for f in mint_int_from_point mint_int_from_whole_point mint_byte_overflow mint_u8_suffix_overflow mint_decimal_overflow mint_unsigned_from_negative; do \
+	for f in mint_int_from_point mint_int_from_whole_point mint_byte_overflow mint_u8_suffix_overflow mint_decimal_overflow mint_unsigned_from_negative \
+	         decimal_exponent_overflow decimal_exponent_range pattern_hex_overflow pattern_int_overflow pattern_neg_int_overflow pattern_range_hi_overflow; do \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib ../examples/numeric/$$f.err.kai > build/$$f.out 2>&1 \
 	    && { echo "literal-mint $$f DID NOT FAIL"; exit 1; } \
 	    || true; \
@@ -1828,7 +1829,7 @@ test-issue-1869-derive-json-lambda-slots-native: $(TARGET) build
 	fx=../examples/stdlib; \
 	work=build/nmod-1869; rm -rf $$work; mkdir -p $$work; \
 	cp $$fx/json_derive_multi_combinator.kai $$work/main.kai; \
-	./$(TARGET) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1869_objs.txt 2>build/nmod_1869.err \
 	  || { echo "issue-1869-derive-json-lambda-slots-native: EMIT FAIL"; cat build/nmod_1869.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1869_objs.txt) \
@@ -1845,7 +1846,7 @@ test-issue-1870-derive-json-contested-field-native: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-1870-derive-json-contested-field; \
 	work=build/nmod-1870; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	./$(TARGET) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1870_objs.txt 2>build/nmod_1870.err \
 	  || { echo "issue-1870-derive-json-contested-field-native: EMIT FAIL"; cat build/nmod_1870.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1870_objs.txt) \
@@ -1998,8 +1999,7 @@ test-native-core-obj-bc-state: $(TARGET) bin-kai build
 	  || { echo "native-core-obj-bc-state: warm build FAIL"; cat $$out/warm.err; exit 1; }; \
 	mv ../stage0/runtime_llvm.bc $$out/hidden-llvm.bc; \
 	mv ../stage0/runtime_inline.bc $$out/hidden-inline.bc; \
-	KAI_CORE_CACHE_DIR=$$out/cache KAI_BACKEND=native ../bin/kai build $$src -o $$out/absent 2> $$out/absent.err; \
-	bs=$$?; \
+	bs=0; KAI_CORE_CACHE_DIR=$$out/cache KAI_BACKEND=native ../bin/kai build $$src -o $$out/absent 2> $$out/absent.err || bs=$$?; \
 	mv $$out/hidden-llvm.bc ../stage0/runtime_llvm.bc; \
 	mv $$out/hidden-inline.bc ../stage0/runtime_inline.bc; \
 	[ "$$bs" -eq 0 ] \
@@ -2871,9 +2871,11 @@ test-issue-1542: $(TARGET) build
 	  $(KAIC2) $(TEST_CORE_CACHE) ../examples/effects/$$neg.kai 2> build/$$neg.err > /dev/null && \
 	    { echo "issue-1542 FAIL $$neg (Tier 1 escape: row-kind slot unchecked)"; exit 1; } \
 	    || true; \
-	  grep -qF "$$(cat ../examples/effects/$$neg.err.expected)" build/$$neg.err \
-	    && echo "issue-1542 OK $$neg (rejected)" \
-	    || { echo "issue-1542 FAIL $$neg (wrong diagnostic)"; cat build/$$neg.err; exit 1; }; \
+	  while IFS= read -r line; do \
+	    grep -qF -- "$$line" build/$$neg.err \
+	      || { echo "issue-1542 FAIL $$neg (missing diagnostic: $$line)"; cat build/$$neg.err; exit 1; }; \
+	  done < ../examples/effects/$$neg.err.expected; \
+	  echo "issue-1542 OK $$neg (rejected)"; \
 	done
 
 # Issue #107 — ASAN+UBSan sibling for the Signal trap fixture. The
@@ -2895,15 +2897,17 @@ test-signal-trap-asan: $(TARGET) build
 	        -I ../stage2 -I ../stage0 build/$$name-asan.c -o build/$$name-asan-c; \
 	  $(CC) -std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	        ../tests/sigharness.c -o build/$$name-asan.harness; \
+	  rc=0; \
 	  ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" \
 	  UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
 	  KAI_TRACE_PARK=1 \
 	    ./build/$$name-asan.harness ./build/$$name-asan-c \
-	    > build/$$name-asan.out 2> build/$$name-asan.err; \
+	    > build/$$name-asan.out 2> build/$$name-asan.err || rc=$$?; \
 	  if grep -qE 'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:' build/$$name-asan.err; then \
 	    echo "signal-trap-asan FAIL $$name — sanitizer diagnostic:"; \
 	    cat build/$$name-asan.err; exit 1; \
 	  fi; \
+	  [ $$rc -eq 0 ] || { echo "signal-trap-asan FAIL $$name (exit $$rc)"; cat build/$$name-asan.err; exit 1; }; \
 	  diff -q ../examples/effects/$$name.out.expected build/$$name-asan.out > /dev/null \
 	    && echo "signal-trap-asan OK $$name" \
 	    || { echo "signal-trap-asan DIFF $$name"; \
@@ -2929,13 +2933,15 @@ test-log-asan: $(TARGET) build
 	  $(CC) -std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	        -Wno-unused-function -Wno-unused-variable \
 	        -I ../stage2 -I ../stage0 build/$$name-asan.c -o build/$$name-asan-c; \
+	  rc=0; \
 	  ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0" \
 	  UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-	    ./build/$$name-asan-c > build/$$name-asan.out 2> build/$$name-asan.err; \
+	    ./build/$$name-asan-c > build/$$name-asan.out 2> build/$$name-asan.err || rc=$$?; \
 	  if grep -qE 'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:' build/$$name-asan.err; then \
 	    echo "log-asan FAIL $$name — sanitizer diagnostic:"; \
 	    cat build/$$name-asan.err; exit 1; \
 	  fi; \
+	  [ $$rc -eq 0 ] || { echo "log-asan FAIL $$name (exit $$rc)"; cat build/$$name-asan.err; exit 1; }; \
 	  diff -q ../examples/effects/$$name.out.expected build/$$name-asan.out > /dev/null \
 	    || { echo "log-asan FAIL $$name (stdout mismatch)"; diff ../examples/effects/$$name.out.expected build/$$name-asan.out; exit 1; }; \
 	  grep -qE '^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] DEBUG default-d$$' build/$$name-asan.err \
@@ -3407,8 +3413,8 @@ test-stdlib-fixture-%: $(TARGET) build core-cache-warm
 
 # Issue #139 — crypto_hash_basic under ASAN+UBSan. SHA-2 + HMAC are
 # heavy on byte-buffer churn (per-block 64-element message schedules,
-# Unit-of-measure surface (docs/design.md §units). Positives must
-# compile clean; fixtures with an `.err.expected` sidecar must be
+# Unit-of-measure surface (docs/design.md §units). Positives must run
+# and print their golden; fixtures with an `.err.expected` sidecar must be
 # rejected with every golden line present in the diagnostic. The
 # goldens mix full caret-art diagnostics and single-line substrings,
 # so matching is per-line substring, never a strict diff.
@@ -3431,8 +3437,15 @@ test-units: $(TARGET) build
 	    echo "units OK $$name (rejected as expected)"; \
 	    continue; \
 	  fi; \
-	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$f > /dev/null 2> build/units-$$name.err \
+	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$f > build/units-$$name.c 2> build/units-$$name.err \
 	    || { echo "units FAIL $$name (kaic2 errored)"; cat build/units-$$name.err; exit 1; }; \
+	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/units-$$name.c -o build/units-$$name $(LDLIBS_M) \
+	    || { echo "units FAIL $$name (cc errored)"; exit 1; }; \
+	  ./build/units-$$name > build/units-$$name.out 2>&1 \
+	    || { echo "units FAIL $$name (run errored)"; cat build/units-$$name.out; exit 1; }; \
+	  exp_out=../examples/units/$$name.out.expected; \
+	  [ -f $$exp_out ] || { echo "units FAIL $$name (no $$exp_out)"; exit 1; }; \
+	  diff $$exp_out build/units-$$name.out || { echo "units DIFF $$name"; exit 1; }; \
 	  echo "units OK $$name"; \
 	done
 
@@ -3694,6 +3707,7 @@ TEST_EFFECTS_CASES := \
 	test-effects-array_mutable_required \
 	test-effects-mask_escape_required \
 	test-effects-mutable_blame \
+	test-effects-unhandled_escape_rejected \
 	test-effects-prelude_effect_via_scheme \
 	test-effects-issue_308_user_log_effect \
 	test-effects-dual_actor_send_only \
@@ -4327,8 +4341,7 @@ test-effects-m8_4_cancel_uncaught: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (default-Cancel wiring missing)"; cat build/s2-$$name.c; exit 1; }; \
 	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-$$name.c -o build/s2-$$name $(LDLIBS_M) \
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
-	  ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.run.err; \
-	  rc=$$?; \
+	  rc=0; ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.run.err || rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    echo "effects FAIL $$name (default Cancel should exit 0, got $$rc)"; exit 1; \
 	  fi; \
@@ -4354,7 +4367,7 @@ test-effects-m8_4_cancel_caught: $(TARGET) build core-cache-warm
 	    && grep -q "^cleanup ran$$" build/s2-$$name.out \
 	    && grep -q "^after handle$$" build/s2-$$name.out \
 	    && grep -q "^42$$" build/s2-$$name.out \
-	    && grep -v "^never reached$$" build/s2-$$name.out > /dev/null \
+	    && ! grep -q "^never reached$$" build/s2-$$name.out \
 	    && echo "effects OK $$name (with Cancel handler unwinds + clause value returned)" \
 	    || { echo "effects FAIL $$name (wrong output)"; cat build/s2-$$name.out; exit 1; }; \
 	done
@@ -4840,8 +4853,7 @@ test-effects-issue_107_signal_trap: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
 	  $(CC) $(CFLAGS) ../tests/sigharness.c -o build/s2-$$name.harness $(LDLIBS_M) \
 	    || { echo "effects FAIL $$name (harness compile failed)"; exit 1; }; \
-	  KAI_TRACE_PARK=1 ./build/s2-$$name.harness ./build/s2-$$name > build/s2-$$name.out 2>&1; \
-	  rc=$$?; \
+	  rc=0; KAI_TRACE_PARK=1 ./build/s2-$$name.harness ./build/s2-$$name > build/s2-$$name.out 2>&1 || rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    echo "effects FAIL $$name (harness rc=$$rc — expected 0 for clean SIGINT shutdown)"; \
 	    cat build/s2-$$name.out; exit 1; \
@@ -4862,8 +4874,7 @@ test-effects-signal_sigwinch_trap: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
 	  $(CC) $(CFLAGS) ../tests/sigharness.c -o build/s2-$$name.harness $(LDLIBS_M) \
 	    || { echo "effects FAIL $$name (harness compile failed)"; exit 1; }; \
-	  KAI_TRACE_PARK=1 ./build/s2-$$name.harness --sig WINCH ./build/s2-$$name > build/s2-$$name.out 2>&1; \
-	  rc=$$?; \
+	  rc=0; KAI_TRACE_PARK=1 ./build/s2-$$name.harness --sig WINCH ./build/s2-$$name > build/s2-$$name.out 2>&1 || rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    echo "effects FAIL $$name (harness rc=$$rc — expected 0 for a trapped SIGWINCH)"; \
 	    cat build/s2-$$name.out; exit 1; \
@@ -4884,8 +4895,7 @@ test-effects-m8x_signal_await_parks: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
 	  $(CC) $(CFLAGS) ../tests/sigharness.c -o build/s2-$$name.harness $(LDLIBS_M) \
 	    || { echo "effects FAIL $$name (harness compile failed)"; exit 1; }; \
-	  ./build/s2-$$name.harness ./build/s2-$$name > build/s2-$$name.out 2>&1; \
-	  rc=$$?; \
+	  rc=0; ./build/s2-$$name.harness ./build/s2-$$name > build/s2-$$name.out 2>&1 || rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    echo "effects FAIL $$name (harness rc=$$rc — expected 0; R4 reactor parking proof)"; \
 	    cat build/s2-$$name.out; exit 1; \
@@ -5084,6 +5094,29 @@ test-effects-mask_escape_required: $(TARGET) build core-cache-warm
 	      || { echo "effects FAIL $$name (missing diagnostic: $$line)"; \
 	           cat build/s2-$$name.err; exit 1; }; \
 	  done < $${f%.kai}.err.expected; \
+	  echo "effects OK $$name (rejected with the expected diagnostic)"; \
+	done
+
+# An effect left unhandled is rejected where it escapes: a spawned fiber
+# never reaches the parent's `Actor` instance or cell, and a lambda in tail
+# position keeps the row it performs.
+test-effects-unhandled_escape_rejected: $(TARGET) build core-cache-warm
+	@set -e; \
+	for exp_err in ../examples/effects/actor_cross_spawn_*.err.expected \
+	               ../examples/effects/actor_two_instance_*.err.expected \
+	               ../examples/effects/lambda_tail_*.err.expected \
+	               ../examples/effects/cell_in_handler_clause_spawn_rejected.err.expected \
+	               ../examples/effects/spawn_inherited_actor_rejected.err.expected; do \
+	  name=$$(basename $$exp_err .err.expected); \
+	  rc=0; $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $${exp_err%.err.expected}.kai > /dev/null 2> build/s2-$$name.err || rc=$$?; \
+	  if [ $$rc -eq 0 ]; then \
+	    echo "effects FAIL $$name (expected error, got success)"; exit 1; \
+	  fi; \
+	  while read -r line; do \
+	    grep -qF -- "$$line" build/s2-$$name.err \
+	      || { echo "effects FAIL $$name (missing diagnostic: $$line)"; \
+	           cat build/s2-$$name.err; exit 1; }; \
+	  done < $$exp_err; \
 	  echo "effects OK $$name (rejected with the expected diagnostic)"; \
 	done
 
@@ -5667,8 +5700,8 @@ test-m4c: $(TARGET) build
 # code will be released; -O0 would over-penalise the effect path
 # (more frame overhead) without changing the design conclusion.
 bench-effects: build
-	@$(CC) -O2 -std=c99 -Wall -Wno-unused-function -I ../stage0 \
-	    bench/bench_perform_resume.c -o build/bench_perform_resume
+	@$(CC) -O2 -std=c99 -Wall -Wno-unused-function -Wno-unused-variable -I ../stage2 -I ../stage0 \
+	    bench/bench_perform_resume.c -o build/bench_perform_resume $(LDLIBS_M)
 	@./build/bench_perform_resume
 
 # The compiler's own sources compile without a single warning.
@@ -5811,12 +5844,10 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL arith (kair_a not raw)"; exit 1; }
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_arith.c int64_t s \
 	  || { echo "unbox FAIL arith (kair_s not raw)"; exit 1; }
-	@if grep -E 'kaiu_arith_inner_loop\(void\) \{[^}]*kai_op_add\(' build/perceus-unbox_phase2_arith.c; then \
-	  echo "unbox FAIL arith (kai_op_add survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_arith_inner_loop\(void\) \{[^}]*kai_op_mul\(' build/perceus-unbox_phase2_arith.c; then \
-	  echo "unbox FAIL arith (kai_op_mul survived inside body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith.c unbox_phase2_arith__arith_inner_loop 'kaix?_op_add\(' \
+	  || { echo "unbox FAIL arith (kai_op_add survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith.c unbox_phase2_arith__arith_inner_loop 'kaix?_op_mul\(' \
+	  || { echo "unbox FAIL arith (kai_op_mul survived inside body)"; exit 1; }
 	@# M4 grep: cond fixture must contain raw `int` bindings for
 	@# the comparison + boolean results, and no `kai_op_lt(`,
 	@# `kai_op_eq_v(`, or `kai_op_truthy(` should appear inside the
@@ -5826,12 +5857,10 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL cond (kair_big not raw)"; exit 1; }
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_cond.c int32_t neq \
 	  || { echo "unbox FAIL cond (kair_neq not raw)"; exit 1; }
-	@if grep -E 'kaiu_cond_inner_loop\(void\) \{[^}]*kai_op_lt\(' build/perceus-unbox_phase2_cond.c; then \
-	  echo "unbox FAIL cond (kai_op_lt survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_cond_inner_loop\(void\) \{[^}]*kai_op_truthy\(' build/perceus-unbox_phase2_cond.c; then \
-	  echo "unbox FAIL cond (kai_op_truthy survived inside body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond.c unbox_phase2_cond__cond_inner_loop 'kaix?_op_lt\(' \
+	  || { echo "unbox FAIL cond (kai_op_lt survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond.c unbox_phase2_cond__cond_inner_loop 'kaix?_op_truthy\(' \
+	  || { echo "unbox FAIL cond (kai_op_truthy survived inside body)"; exit 1; }
 	@# M5 grep: match fixture must use a C `switch` on the raw
 	@# scalar — no `kai_decref(_scr)` (the boxed-alias cleanup) and
 	@# no `kai_op_eq(` (per-arm equality chain) inside the body.
@@ -5858,18 +5887,14 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL arith_real (kair_a not raw double)"; exit 1; }
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_arith_real.c double s \
 	  || { echo "unbox FAIL arith_real (kair_s not raw double)"; exit 1; }
-	@if grep -E 'kaiu_arith_inner_loop_real\(void\) \{[^}]*kai_op_add\(' build/perceus-unbox_phase2_arith_real.c; then \
-	  echo "unbox FAIL arith_real (kai_op_add survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_arith_inner_loop_real\(void\) \{[^}]*kai_op_mul\(' build/perceus-unbox_phase2_arith_real.c; then \
-	  echo "unbox FAIL arith_real (kai_op_mul survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_arith_inner_loop_real\(void\) \{[^}]*kai_op_sub\(' build/perceus-unbox_phase2_arith_real.c; then \
-	  echo "unbox FAIL arith_real (kai_op_sub survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_arith_inner_loop_real\(void\) \{[^}]*kai_op_div\(' build/perceus-unbox_phase2_arith_real.c; then \
-	  echo "unbox FAIL arith_real (kai_op_div survived inside body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith_real.c unbox_phase2_arith_real__arith_inner_loop_real 'kaix?_op_add\(' \
+	  || { echo "unbox FAIL arith_real (kai_op_add survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith_real.c unbox_phase2_arith_real__arith_inner_loop_real 'kaix?_op_mul\(' \
+	  || { echo "unbox FAIL arith_real (kai_op_mul survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith_real.c unbox_phase2_arith_real__arith_inner_loop_real 'kaix?_op_sub\(' \
+	  || { echo "unbox FAIL arith_real (kai_op_sub survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith_real.c unbox_phase2_arith_real__arith_inner_loop_real 'kaix?_op_div\(' \
+	  || { echo "unbox FAIL arith_real (kai_op_div survived inside body)"; exit 1; }
 	@# Tongariki Real-unboxing — cond fixture. Comparisons on `double`
 	@# operands must collapse to native C `<` / `==` / `!=`; the boolean
 	@# results are raw `int kair_<name>`. No `kai_op_lt(` / `kai_op_truthy(`
@@ -5880,15 +5905,12 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL cond_real (kair_big not raw)"; exit 1; }
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_cond_real.c int32_t neq \
 	  || { echo "unbox FAIL cond_real (kair_neq not raw)"; exit 1; }
-	@if grep -E 'kaiu_cond_inner_loop_real\(void\) \{[^}]*kai_op_lt\(' build/perceus-unbox_phase2_cond_real.c; then \
-	  echo "unbox FAIL cond_real (kai_op_lt survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_cond_inner_loop_real\(void\) \{[^}]*kai_op_truthy\(' build/perceus-unbox_phase2_cond_real.c; then \
-	  echo "unbox FAIL cond_real (kai_op_truthy survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_cond_inner_loop_real\(void\) \{[^}]*kai_op_eq_v\(' build/perceus-unbox_phase2_cond_real.c; then \
-	  echo "unbox FAIL cond_real (kai_op_eq_v survived inside body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond_real.c unbox_phase2_cond_real__cond_inner_loop_real 'kaix?_op_lt\(' \
+	  || { echo "unbox FAIL cond_real (kai_op_lt survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond_real.c unbox_phase2_cond_real__cond_inner_loop_real 'kaix?_op_truthy\(' \
+	  || { echo "unbox FAIL cond_real (kai_op_truthy survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond_real.c unbox_phase2_cond_real__cond_inner_loop_real 'kaix?_op_eq_v\(' \
+	  || { echo "unbox FAIL cond_real (kai_op_eq_v survived inside body)"; exit 1; }
 	@# Issue #94 / R8 — let-bound Int referenced through a `#{...}`
 	@# interpolation slot.
 	@#
@@ -5930,12 +5952,10 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL pow_idiv (kair_b not raw; ^ stayed boxed)"; exit 1; }
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_pow_idiv.c int64_t c \
 	  || { echo "unbox FAIL pow_idiv (kair_c not raw; / stayed boxed)"; exit 1; }
-	@if grep -E 'kaiu_pow_idiv_inner_loop\(void\) \{[^}]*kai_op_pow_int\(' build/perceus-unbox_phase2_pow_idiv.c; then \
-	  echo "unbox FAIL pow_idiv (kai_op_pow_int survived inside body)"; exit 1; \
-	fi
-	@if grep -E 'kaiu_pow_idiv_inner_loop\(void\) \{[^}]*kai_op_div\(' build/perceus-unbox_phase2_pow_idiv.c; then \
-	  echo "unbox FAIL pow_idiv (kai_op_div survived inside body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_pow_idiv.c unbox_phase2_pow_idiv__pow_idiv_inner_loop 'kaix?_op_pow_int\(' \
+	  || { echo "unbox FAIL pow_idiv (kai_op_pow_int survived inside body)"; exit 1; }
+	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_pow_idiv.c unbox_phase2_pow_idiv__pow_idiv_inner_loop 'kaix?_op_div\(' \
+	  || { echo "unbox FAIL pow_idiv (kai_op_div survived inside body)"; exit 1; }
 	@# Issue #91 — PBind catch-all in the M5 fast path. The fixture
 	@# lives outside the `unbox_phase2_*.kai` glob (its scope is
 	@# match-emit, not the broader unboxing fixtures), so it gets an
@@ -6000,9 +6020,8 @@ test-issue-892-mono-arg-unbox: $(TARGET) build
 	[ "$$out" = "agree" ] || { echo "892 FAIL $$name (generic != direct: $$out)"; exit 1; }
 	@grep -q '^int64_t kaiu_mono_arg_unbox_892__larger__mono__Int(int64_t p0, int64_t p1) {' build/perceus-mono_arg_unbox_892.c \
 	  || { echo "892 FAIL (spec signature not unboxed)"; exit 1; }
-	@if grep -E 'static int64_t kaiu_mono_arg_unbox_892__loop_g\(.*\) \{[^}]*kai_int(f)?\(' build/perceus-mono_arg_unbox_892.c; then \
-	  echo "892 FAIL (boxing survived in loop_g body)"; exit 1; \
-	fi
+	@../tools/c-probe.sh lacks build/perceus-mono_arg_unbox_892.c mono_arg_unbox_892__loop_g 'kaix?_intf?\(' \
+	  || { echo "892 FAIL (boxing survived in loop_g body)"; exit 1; }
 	@echo "issue-892 mono-arg-unbox OK"
 
 # Issue #37 — verify the C emitter rewrites self-tail-calls into
@@ -6080,8 +6099,8 @@ test-tco-309: $(TARGET) build
 	  || { echo "tco-309 FAIL (no entry label in count_down)"; exit 1; }; \
 	echo "$$body" | grep -q 'goto L_entry;' \
 	  || { echo "tco-309 FAIL (no back-edge to the entry label in count_down)"; exit 1; }; \
-	echo "$$body" | grep -q 'kaix_decref' \
-	  && { echo "tco-309 FAIL (count_down decrefs a scrutinee it should hold raw)"; exit 1; } || true; \
+	../tools/c-probe.sh lacks build/tco-309.c issue_309_countdown__count_down '(kaix?_(decref|internal_drop)|KD)\(' \
+	  || { echo "tco-309 FAIL (count_down decrefs a scrutinee it should hold raw)"; exit 1; }; \
 	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/tco-309.c -o build/tco-309 $(LDLIBS_M) ; \
 	./build/tco-309 > build/tco-309.out; \
 	diff -q ../examples/tco/issue_309_countdown.out.expected build/tco-309.out > /dev/null \
@@ -6473,9 +6492,9 @@ test-closure-spec-self-homonym: $(TARGET) bin-kai build
 	    || { echo "closure-spec-self-homonym FAIL ($$be output diff)"; diff $$exp build/s2-cssh.out; exit 1; }; \
 	done; \
 	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cssh.kir 2>/dev/null; \
-	if grep -E -q '^fn kaiu_(foldl|fold_seeded)__cspec' build/s2-cssh.kir; then \
+	if grep -E -q '^fn kaiu_([A-Za-z0-9_]+__)?(foldl|fold_seeded)__cspec' build/s2-cssh.kir; then \
 	  echo "closure-spec-self-homonym FAIL (a fn that hands its functional param to another fn was specialised)"; \
-	  grep -E '^fn kaiu_(foldl|fold_seeded)__cspec' build/s2-cssh.kir; exit 1; \
+	  grep -E '^fn kaiu_([A-Za-z0-9_]+__)?(foldl|fold_seeded)__cspec' build/s2-cssh.kir; exit 1; \
 	fi; \
 	echo "closure-spec-self-homonym OK (homonym declined like its twin; c and native agree)"
 
@@ -8390,15 +8409,13 @@ test-perceus-747-native-real-slot-uaf: $(TARGET) bin-kai build
 	src=../examples/perceus/native_variant_real_slot_uaf_747.kai; \
 	exp=../examples/perceus/native_variant_real_slot_uaf_747.out.expected; \
 	mv ../stage0/runtime_llvm.bc ../stage0/runtime_llvm.bc.hidden747 2>/dev/null || true; \
-	CFLAGS="-std=c99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -DKAI_NO_CELL_POOL -Wno-unused-function -Wno-unused-variable" \
-	  KAI_BACKEND=native ../bin/kai build $$src -o build/s2-747rsu 2> build/s2-747rsu.err; \
-	bs=$$?; \
+	bs=0; CFLAGS="-std=c99 -O1 -g -fsanitize=address -fno-omit-frame-pointer -DKAI_NO_CELL_POOL -Wno-unused-function -Wno-unused-variable" \
+	  KAI_BACKEND=native ../bin/kai build $$src -o build/s2-747rsu 2> build/s2-747rsu.err || bs=$$?; \
 	mv ../stage0/runtime_llvm.bc.hidden747 ../stage0/runtime_llvm.bc 2>/dev/null || true; \
 	[ "$$bs" -eq 0 ] \
 	  || { echo "perceus-747-native-real-slot-uaf FAIL (native ASAN build errored)"; cat build/s2-747rsu.err; exit 1; }; \
-	ASAN_OPTIONS=abort_on_error=0:halt_on_error=1:detect_leaks=0 \
-	  ./build/s2-747rsu > build/s2-747rsu.out 2> build/s2-747rsu.asan; \
-	rc=$$?; \
+	rc=0; ASAN_OPTIONS=abort_on_error=0:halt_on_error=1:detect_leaks=0 \
+	  ./build/s2-747rsu > build/s2-747rsu.out 2> build/s2-747rsu.asan || rc=$$?; \
 	if grep -qE 'AddressSanitizer|heap-use-after-free|runtime error:' build/s2-747rsu.asan; then \
 	  echo "perceus-747-native-real-slot-uaf FAIL (ASAN diagnostic — Real slot borrow freed live):"; \
 	  grep -m3 -E 'AddressSanitizer|heap-use-after-free|runtime error:' build/s2-747rsu.asan; exit 1; \
@@ -10852,7 +10869,9 @@ MODULAR_FIXTURES = ../examples/multi-module/main.kai \
                    ../examples/shadowing/user_show_shadows_protocol_op.kai \
                    ../examples/shadowing/user_shadows_and_qualified_coexist.kai \
                    ../examples/shadowing/user_pub_fn_arity_diff_vs_core.kai \
-                   ../examples/shadowing/user_pub_fn_same_arity_shadows_core.kai
+                   ../examples/shadowing/user_pub_fn_same_arity_shadows_core.kai \
+                   ../examples/multi-module/bound_imported_fn_impl_other_module/main.kai \
+                   ../examples/multi-module/builtin-named-module/main.kai
 MODULAR_CASES := $(shell seq 1 $(words $(MODULAR_FIXTURES)))
 
 # One target per fixture, so the cases fan out under `make -j`. A case's
@@ -11822,11 +11841,8 @@ test-namespace-collisions-diag: $(TARGET) bin-kai build core-cache-warm
 # goldens, which pin only the lines they assert. Not ratcheted: one hit
 # fails the target.
 test-namespace-collisions-nohomespell: $(TARGET) bin-kai build core-cache-warm
-	@$(NSCOL_RUN) nohomespell build/nscol-nohomespell.log; \
-	if grep -q '^namespace-collisions-nohomespell FAIL ' build/nscol-nohomespell.log; then \
-	  echo "namespace-collisions-nohomespell FAIL — a home-spelled name reached user-facing text"; \
-	  cat build/nscol-nohomespell.log; exit 1; \
-	fi; \
+	@$(NSCOL_RUN) nohomespell build/nscol-nohomespell.log --require-all \
+	  || { echo "namespace-collisions-nohomespell FAIL — a home-spelled name reached user-facing text, or a fixture was not checked"; exit 1; }; \
 	echo "namespace-collisions-nohomespell OK — no home-spelled name in any diagnostic"
 
 # The C-only axes, in two groups that ride two tier1 shards (no libLLVM

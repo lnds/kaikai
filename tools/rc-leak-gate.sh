@@ -262,7 +262,7 @@ measure_one() {
   local golden="$ROOT/examples/$1.out.expected"
   if grep -q '^# fixture: test' "$ROOT/examples/$1.kai"; then
     # `kai test` reports a failed assert through its exit status alone.
-    [ "$(cat "$bin.status")" = 0 ] || cp "$bin.out" "$bin.test-failed"
+    [ "$(cat "$bin.status")" = 0 ] || grep -hv '^\[KAI_TRACE_RC\]' "$bin.out" "$bin.err" > "$bin.test-failed"
   elif [ -f "$golden" ] \
      && ! grep -qE "^$name:stdout:" "$SKIPS" 2>/dev/null \
      && [ "$(cat "$bin.out")" != "$(cat "$golden")" ]; then

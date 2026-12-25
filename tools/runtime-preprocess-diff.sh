@@ -53,7 +53,9 @@ done
 # path, as in every build.
 preprocess() {
   tree="$1"; tu="$2"; shift 2
-  "$CC" -std=c99 -E -P -I "$tree/stage2" -I "$tree/stage0" "$@" "$tree/$tu" | sed 's/^[[:space:]]*//' | grep -v '^$'
+  "$CC" -std=c99 -E -P -I "$tree/stage2" -I "$tree/stage0" "$@" "$tree/$tu" > "$work/raw.i" \
+    || { echo "runtime-preprocess-diff: $CC cannot preprocess $tree/$tu" >&2; exit 2; }
+  sed 's/^[[:space:]]*//' "$work/raw.i" | grep -v '^$'
 }
 
 SEP="-DKAI_SEPARATE_COMPILATION=1"

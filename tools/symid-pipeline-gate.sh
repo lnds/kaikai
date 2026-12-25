@@ -435,7 +435,7 @@ out=$({ find "$ROOT/examples/namespace-collisions" -name main.kai | grep -v /neg
 [ -z "$out" ] || fail "an unwind site shares its site id with another node of its declaration"
 STAMPFIX="$ROOT/examples/namespace-collisions/green_type_homonym"
 STAMPCACHE="$(mktemp -d)"
-trap 'rm -rf "$CACHE" "$TWIN" "$CUTCACHE" "$STAMPCACHE"' EXIT
+trap 'rm -rf "$CACHE" "$TWIN" "$CUTCACHE" "$CTORCACHE" "$QCACHE" "$ECACHE" "$EIMP" "$STAMPCACHE"' EXIT
 stamp_ids() {
   "$ROOT/stage2/kaic2" --edition "$(cat "$ROOT/EDITION")" --user-cache --user-cache-dir "$STAMPCACHE" \
     --core-cache-dir "$STAMPCACHE" --check-type-ids --path "$STAMPFIX" --path "$ROOT/stdlib" "$STAMPFIX/main.kai" 2>&1 >/dev/null

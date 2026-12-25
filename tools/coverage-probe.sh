@@ -96,7 +96,7 @@ while IFS=$'\t' read -r doc heading; do
 
   # Skip-marker check: does the line right after the heading contain
   # `<!-- coverage: skip -->`? grep with -A 1 then look for marker.
-  if grep -A 1 "^## ${heading}$" "$doc" 2>/dev/null | grep -q '<!-- coverage: skip -->'; then
+  if grep -FxA 1 -- "## ${heading}" "$doc" 2>/dev/null | grep -q '<!-- coverage: skip -->'; then
     skip_count=$((skip_count + 1))
     continue
   fi

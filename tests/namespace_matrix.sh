@@ -103,7 +103,7 @@ while IFS=$'\t' read -r class shape position polarity target axes; do
     n_here=$((n_here + 1))
     fixtures=$((fixtures + 1))
     for a in "${axis_list[@]}"; do
-      golden="$(axis_golden "$a")"
+      golden="$(axis_golden "$a")" || continue
       [ -z "$golden" ] && continue
       [ -f "$CORPUS/$t/$golden" ] \
         || { echo "  AXIS   $class / $shape / $position — '$t' is on axis '$a' but has no $golden"; badaxis=$((badaxis + 1)); }
@@ -174,7 +174,7 @@ fi
 # Thinness is a backlog, so it ratchets instead of blocking: the count may
 # not grow, and every cell deepened lowers the ceiling for good. A hard
 # failure on the whole backlog would just get the gate switched off.
-thin_baseline_file="tests/namespace_matrix_thin_baseline.txt"
+thin_baseline_file="$ROOT/tests/namespace_matrix_thin_baseline.txt"
 thin_baseline=0
 [ -f "$thin_baseline_file" ] && thin_baseline=$(cat "$thin_baseline_file")
 
@@ -188,7 +188,7 @@ fi
 
 if [ "$thin" -lt "$thin_baseline" ]; then
   echo "namespace_matrix OK (improved) — thin $thin < baseline $thin_baseline"
-  echo "  suggest: echo $thin > $thin_baseline_file"
+  echo "  suggest: echo $thin > ${thin_baseline_file#"$ROOT"/}"
 fi
 
 # Counting is not running. The axis targets leave a status per axis

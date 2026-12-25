@@ -34,6 +34,7 @@ Negative — an edit must not serve stale decls:
   from the cache (counted hit/miss) and follows the file's text.
 - `userb_version_bump.sh` — flip the blob's kaikai-version byte.
 - `userb_corrupt_blob.sh` — truncate the blob past the header.
+- `userb_homonym_modules_warm.sh` — two modules declaring one name resolve the same warm as cold.
 - `userb_renamed_blob.sh` — a blob copied onto another module's key is a miss.
 - `userb_flipped_payload.sh` — a byte changed inside the payload is a miss.
 - `userb_planted_kai_cache.sh` — a `.kai-cache/` shipped in a package is never read.

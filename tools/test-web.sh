@@ -127,7 +127,7 @@ run_browsers() {
       [ -f "$TMP/out/$n.html" ] || continue
       query=""; [ -f "${f%.kai}.query" ] && query="?$(cat "${f%.kai}.query")"
       steps=(); [ -f "${f%.kai}.steps.js" ] && steps=("${f%.kai}.steps.js")
-      python3 -I "$ROOT/tools/web-driver.py" "$b" "http://127.0.0.1:8765/$n.html$query" "${steps[@]}" >"$TMP/$n.$b" 2>"$TMP/$n.$b.err" \
+      python3 -I "$ROOT/tools/web-driver.py" "$b" "http://127.0.0.1:8765/$n.html$query" ${steps[@]+"${steps[@]}"} >"$TMP/$n.$b" 2>"$TMP/$n.$b.err" \
         || { cat "$TMP/$n.$b.err"; bad "$n [$b] driver"; continue; }
       if [ "$b" != chrome ] && grep -q "Promise Integration" "$TMP/$n.$b"; then
         say "skip: $n [$b] (this browser has no JSPI)"

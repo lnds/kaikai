@@ -116,12 +116,6 @@ for f in "$ROOT"/examples/minimal/*.kai \
   [ -f "$f" ] || continue
   name=$(basename "$f")
   if ! "$KAIC2" $EDITION_FLAG --fmt "$f" > "$tmp/rt.kai" 2> "$tmp/err"; then
-    # Unsupported constructs are reported via stderr + exit 1; that is
-    # an explicit refusal, not a failure of the formatter.
-    if grep -q "kai fmt:" "$tmp/err"; then
-      echo "  SKIP $name — unsupported subset (expected)"
-      continue
-    fi
     echo "  FAIL $name — fmt errored unexpectedly:"
     sed 's/^/      /' "$tmp/err"
     fail=$((fail + 1))

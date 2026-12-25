@@ -22,7 +22,9 @@ set -u
 HEAD_WT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE_REF="${1:?usage: $0 <baseline-ref> [iters]}"
 ITERS="${2:-7}"
-BASE_WT="${BASE_WT:-/tmp/perf-ab-baseline-wt}"
+BASE_SHA="$(git -C "$HEAD_WT" rev-parse --verify -q "$BASE_REF^{commit}")" \
+  || { echo "$0: no commit named '$BASE_REF'" >&2; exit 2; }
+BASE_WT="${BASE_WT:-/tmp/perf-ab-baseline-$BASE_SHA}"
 SRC="${SRC:-examples/perceus/rb_tree_bench.kai}"
 C_SRC="${C_SRC:-examples/perceus/rb_tree_bench_c.c}"
 
@@ -33,6 +35,9 @@ if [ ! -x "$BASE_WT/bin/kai" ]; then
   (cd "$BASE_WT" && make KAI_LLVM=1 kaic2 >/dev/null 2>&1) || {
     echo "baseline build failed"; exit 1; }
 fi
+have="$(git -C "$BASE_WT" rev-parse HEAD)" || exit 1
+[ "$have" = "$BASE_SHA" ] \
+  || { echo "$0: $BASE_WT holds $have, not $BASE_REF ($BASE_SHA)" >&2; exit 2; }
 
 build() {  # $1=worktree $2=out
   (cd "$1" && ./bin/kai build --backend=native "$SRC" -o "$2" >/dev/null 2>&1)

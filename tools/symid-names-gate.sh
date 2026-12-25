@@ -49,10 +49,19 @@ if [ "$mode" = static ]; then
   exit 0
 fi
 
-# The functions `--check-written-eq` reports for a program, one per line.
+# The functions `--check-written-eq` reports for a program, one per line. The
+# compiler exits with the number of its reports; any other status is a run
+# that failed, not a program without comparisons.
 compared() {
-  "$KAIC2" --edition "$EDITION" --check-written-eq "$@" 2>&1 >/dev/null \
-    | awk '$1 == "written-eq" { print $2 }' | sort -u
+  local out rc=0 reports
+  out=$("$KAIC2" --edition "$EDITION" --check-written-eq "$@" 2>&1 >/dev/null) || rc=$?
+  reports=$(printf '%s\n' "$out" | grep -c '^written-eq ' || true)
+  if [ "$rc" -ne $((reports % 256)) ]; then
+    printf '%s\n' "$out" | tail -5 >&2
+    echo "symid-names FAIL — kaic2 --check-written-eq exited $rc after $reports report(s)" >&2
+    return 1
+  fi
+  printf '%s\n' "$out" | awk '$1 == "written-eq" { print $2 }' | sort -u
 }
 
 fail() {
@@ -69,7 +78,8 @@ if printf '%s\n' "$probe" | grep -q "^main\.ok_"; then
 fi
 
 listed=$(grep -v '^#' "$CENSUS/written-eq.txt" | cut -f1)
-extra=$(compared "$ROOT/stage2/main.kai" | grep -vxF -e "$listed" || true)
+found=$(compared "$ROOT/stage2/main.kai")
+extra=$(printf '%s\n' "$found" | grep -v '^$' | grep -vxF -e "$listed" || true)
 if [ -n "$extra" ]; then
   echo "symid-names FAIL — a value holding a written name is compared in:" >&2
   printf '%s\n' "$extra" | sed 's/^/  /' >&2

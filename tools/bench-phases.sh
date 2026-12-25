@@ -8,9 +8,8 @@
 # in the driver — otherwise the bench is measuring a different
 # program than `kai build` does.
 #
-# Usage: tools/bench-phases.sh [-r] [-q]
+# Usage: tools/bench-phases.sh [-r]
 #   -r   also report median maximum-RSS (MB) in a second column.
-#   -q   skip the no-stdlib control row (faster).
 # Reqs:  stage2/kaic2 built (run `make -C stage2 kaic2` first).
 set -eu
 
@@ -21,12 +20,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
 show_rss=0
-skip_no_stdlib=0
 for a in "$@"; do
   case "$a" in
     -r) show_rss=1 ;;
-    -q) skip_no_stdlib=1 ;;
-    *)  echo "usage: bench-phases.sh [-r] [-q]" >&2; exit 2 ;;
+    *)  echo "usage: bench-phases.sh [-r]" >&2; exit 2 ;;
   esac
 done
 
@@ -76,8 +73,6 @@ else
   echo "stage                  median(s)"
   echo "---------------------- --------"
 fi
-[ "$skip_no_stdlib" = "1" ] || \
-  run_row "no-stdlib"        "$KAIC2 --path $STDLIB_ROOT $SRC > $TMP/out.c 2>/dev/null"
 run_row "tokens (lex)"       "$KAIC2 --tokens --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
 run_row "ast (parse)"        "$KAIC2 --ast --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
 run_row "check (typecheck)"  "$KAIC2 --check --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"

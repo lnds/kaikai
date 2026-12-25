@@ -58,7 +58,8 @@ trap 'rm -f "$err"' EXIT
 # checks are generated per impl.
 #
 # A negative fixture may carry `main.err.expected` (line 1 is the needle)
-# and `DIAG.expected` (every line is a needle) together; both must hold.
+# and `DIAG.expected` (every line is a needle) together; both must hold, and
+# no line of `DIAG.forbidden` may appear.
 fixture_passes() {
   d="$CORPUS/$1"
   if [ -f "$d/main.test.expected" ]; then
@@ -80,6 +81,12 @@ fixture_passes() {
         [ -z "$needle" ] && continue
         grep -qF "$needle" "$err" || return 1
       done < "$d/DIAG.expected"
+    fi
+    if [ -f "$d/DIAG.forbidden" ]; then
+      while IFS= read -r needle; do
+        [ -z "$needle" ] && continue
+        ! grep -qF "$needle" "$err" || return 1
+      done < "$d/DIAG.forbidden"
     fi
   else
     return 1

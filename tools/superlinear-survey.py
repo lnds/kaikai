@@ -20,7 +20,7 @@ Usage:  QSURVEY_JSON=out.json tools/superlinear-survey.py stage2/compiler/*.kai
 """
 import re,sys,os,json,collections
 
-fn_re=re.compile(r'^(pub\s+)?fn\s+([a-zA-Z_][A-Za-z0-9_]*)')
+fn_re=re.compile(r'^(pub(?:\([a-z]+\))?\s+)?fn\s+([a-zA-Z_][A-Za-z0-9_]*)')
 SCAN=('list_has','list_index')
 
 def split_fns(p):
@@ -42,24 +42,29 @@ def sig(b):
         if re.search(r'\)\s*:',l):break
     return ' '.join(s)
 
+# Keyed by (file, name): two files may each declare a helper of one name.
 FNS={};CALLERS=collections.defaultdict(set)
 def load(paths):
     for p in paths:
         for n,ln,b in split_fns(p):
             t='\n'.join(b)
-            FNS[n]=dict(file=os.path.basename(p),line=ln,body=b,text=t,
+            FNS[(os.path.basename(p),n)]=dict(file=os.path.basename(p),line=ln,body=b,text=t,
                 lp=set(re.findall(r'([a-zA-Z_][A-Za-z0-9_]*)\s*:\s*\[',sig(b))),
                 walks=bool(re.search(r'\[\s*[a-zA-Z_][A-Za-z0-9_]*\s*,\s*\.\.\.',t)),
                 rec=len(re.findall(r'\b'+re.escape(n)+r'\s*\(',t))>1)
-    for n,f in FNS.items():
+    homes=collections.defaultdict(list)
+    for file,n in FNS: homes[n].append(file)
+    for k,f in FNS.items():
         for c in set(re.findall(r'\b([a-zA-Z_][A-Za-z0-9_]*)\s*\(',f['text'])):
-            if c in FNS and c!=n: CALLERS[c].add(n)
+            # A call reaches the caller's own file first; otherwise any home may be meant.
+            for file in ([k[0]] if (k[0],c) in FNS else homes.get(c,())):
+                if (file,c)!=k: CALLERS[(file,c)].add(k)
 
-def called_from_walk(n, depth=3):
+def called_from_walk(k, depth=3):
     """Reachable from a walking/recursive frame within `depth` call levels.
     Mutual recursion (resolve_module <-> resolve_imports) hides the loop
     from a single-level test, so the search is transitive."""
-    seen=set(); frontier={n}
+    seen=set(); frontier={k}
     for _ in range(depth):
         nxt=set()
         for x in frontier:
@@ -73,7 +78,8 @@ def called_from_walk(n, depth=3):
 
 def analyse():
     out=[]
-    for n,f in FNS.items():
+    for k,f in FNS.items():
+        n=k[1]
         for i,l in enumerate(f['body']):
             code=l.split('#')[0]
             for m in re.finditer(r'list_append\(\s*([a-zA-Z_][A-Za-z0-9_.]*)',code):
@@ -82,7 +88,7 @@ def analyse():
                 # (self-accumulation) or it is a state-threading helper
                 # invoked from a walk.
                 kind=('SPINE_COPY_SELF' if (f['rec'] or f['walks'])
-                      else ('SPINE_COPY_CALL' if called_from_walk(n) else None))
+                      else ('SPINE_COPY_CALL' if called_from_walk(k) else None))
                 if kind: out.append(dict(kind=kind,fn=n,file=f['file'],
                     line=f['line']+i,op='list_append',scanned=m.group(1),src=l.strip()))
             if f['rec'] or f['walks']:
@@ -90,9 +96,9 @@ def analyse():
                     for m in re.finditer(re.escape(op)+r'\(\s*([a-zA-Z_][A-Za-z0-9_.]*)',code):
                         out.append(dict(kind='NESTED_SCAN',fn=n,file=f['file'],
                             line=f['line']+i,op=op,scanned=m.group(1),src=l.strip()))
-    # dedupe by (fn,line,scanned)
+    # dedupe by (file,fn,line,scanned)
     seen={}
-    for x in out: seen.setdefault((x['fn'],x['line'],x['scanned']),x)
+    for x in out: seen.setdefault((x['file'],x['fn'],x['line'],x['scanned']),x)
     return list(seen.values())
 
 if __name__=='__main__':

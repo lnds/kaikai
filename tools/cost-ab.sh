@@ -112,6 +112,7 @@ build_ref() { # role ref
 }
 
 if [ -n "$BASE_REF" ]; then
+  [ -z "$BASE_TREE$BRANCH_TREE" ] || die "--base builds its own trees: --base-tree and --branch-tree do not apply"
   [ -z "$(git -C "$HERE" status --porcelain --untracked-files=no)" ] || echo "cost-ab: warning: uncommitted changes are not measured (the branch is built from HEAD)" >&2
   BASE_TREE="$(build_ref base "$BASE_REF")"
   BRANCH_TREE="$(build_ref branch HEAD)"
@@ -133,7 +134,6 @@ abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
 [ -x "$BASE_BIN" ] || die "not executable: $BASE_BIN"
 [ -x "$BRANCH_BIN" ] || die "not executable: $BRANCH_BIN"
 [ -f "$BASE_TREE/stage2/main.kai" ] || die "no stage2/main.kai in $BASE_TREE"
-EDITION="$(cat "$BASE_TREE/EDITION")"
 BASE_STDLIB="$BASE_TREE/stdlib"
 BRANCH_STDLIB="$BRANCH_TREE/stdlib"
 
@@ -177,10 +177,11 @@ esac
 # rejects old source (a naming or syntax rule) cannot compile the base tree.
 # The base tree is preferred; the head tree stands in when the branch compiler
 # rejects it; when both compilers reject both, there is nothing to measure.
+# Each compiler is asked with the stdlib and the edition it is measured with.
 accepts() {
   local tree="$1" bin stdlib
   for side in base branch; do
-    if [ "$side" = base ]; then bin="$BASE_BIN"; stdlib="$tree/stdlib"; else bin="$BRANCH_BIN"; stdlib="$tree/stdlib"; fi
+    if [ "$side" = base ]; then bin="$BASE_BIN"; stdlib="$BASE_STDLIB"; else bin="$BRANCH_BIN"; stdlib="$BRANCH_STDLIB"; fi
     (cd "$tree/stage2" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" "$bin" --edition "$(cat "$tree/EDITION")" --path . --path "$stdlib" main.kai >/dev/null 2>"$WORK/accept-$side.err") \
       || { REJECTED_BY="$side"; REJECT_ERR="$WORK/accept-$side.err"; return 1; }
   done
@@ -193,6 +194,7 @@ if ! accepts "$BASE_TREE"; then
   accepts "$BRANCH_HEAD_TREE" || { echo "cost-ab: the $REJECTED_BY compiler rejects the head tree too; first errors:" >&2; head -12 "$REJECT_ERR" >&2; die "no tree both compilers accept"; }
   INPUT_TREE="$BRANCH_HEAD_TREE"; INPUT_WHY="the head tree (the base tree is rejected)"
 fi
+EDITION="$(cat "$INPUT_TREE/EDITION")"
 
 # $1=binary $2=probe (selfhost or a .kai path) $3=stdlib $4=side -> cost in $UNIT
 run_probe() {
