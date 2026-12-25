@@ -20,7 +20,8 @@
 # are never looked up; they age out.
 set -eu
 
-REPO="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
+# The git directory itself, which a bare repository has too, not the checkout around it.
+REPO="$(git rev-parse --path-format=absolute --git-common-dir)"
 STORE="${KAI_PREBUILT_STORE:-${XDG_CACHE_HOME:-$HOME/.cache}/kaikai-prebuilt}"
 KEEP="${KAI_PREBUILT_KEEP:-3}"
 # In dependency order: touch_chain relies on it.
