@@ -326,7 +326,7 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
                 if (fwrite(out, 1, (size_t) n, fp) != (size_t) n) { werr = kai_errno(); ok = 0; }
             }
             if (out) free(out);
-            fclose(fp);
+            if (fclose(fp) != 0 && ok) { werr = kai_errno(); ok = 0; }
             if (!ok) {
                 r = _kai_fs_path_err(path, werr);
             } else {

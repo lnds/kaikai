@@ -792,8 +792,10 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
         } else {
             size_t wrote = fwrite(content->as.s.bytes, 1, content->as.s.len, fp);
             int err = kai_errno();
-            fclose(fp);
-            if (wrote != content->as.s.len) {
+            int ok = wrote == content->as.s.len;
+            /* The buffered tail is written here: a full disk may only show now. */
+            if (fclose(fp) != 0 && ok) { err = kai_errno(); ok = 0; }
+            if (!ok) {
                 r = _kai_fs_path_err(path, err);
             } else {
                 KaiValue *u = kai_unit();
