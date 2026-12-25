@@ -58,7 +58,10 @@ build() {
 }
 
 blob_count() { ls "$PROJ/.kai-cache"/tm-*.kab 2>/dev/null | wc -l | tr -d ' '; }
-blob_stamp() { ls -lT "$PROJ/.kai-cache"/tm-*.kab 2>/dev/null | awk '{print $6, $7, $8, $9, $NF}' | sort; }
+# The mtime is set in the past, so a rewrite moves it whatever the
+# filesystem's timestamp resolution.
+backdate_blobs() { touch -t 200001010000 "$PROJ/.kai-cache"/tm-*.kab; }
+rewritten_blobs() { find "$PROJ/.kai-cache" -name 'tm-*.kab' -newermt 2001-01-01; }
 
 same() {
   if ! cmp -s "$1" "$2"; then
@@ -77,19 +80,16 @@ if [ "$blobs" -lt "$N" ]; then
   exit 1
 fi
 
-blob_stamp > "$PROJ/stamp_cold"
-# The filesystem timestamp is the evidence, so the second build must be
-# distinguishable in time from the first.
-sleep 2
+backdate_blobs
 build "$PROJ/warm.c" --user-cache --user-cache-dir "$PROJ/.kai-cache"
-blob_stamp > "$PROJ/stamp_warm"
 
 same "$PROJ/plain.c" "$PROJ/cold.c" "cold --user-cache C differs from plain C"
 same "$PROJ/plain.c" "$PROJ/warm.c" "warm --user-cache C differs from plain C"
 
-if ! cmp -s "$PROJ/stamp_cold" "$PROJ/stamp_warm"; then
+republished="$(rewritten_blobs)"
+if [ -n "$republished" ]; then
   echo "typedc_cut_bare_call_hits: FAIL — warm rebuild republished blobs with no edit; a bare call's module did not decode"
-  diff "$PROJ/stamp_cold" "$PROJ/stamp_warm" | head -10
+  printf '%s\n' "$republished" | head -10
   exit 1
 fi
 

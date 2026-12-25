@@ -17,7 +17,8 @@ KAI="$ROOT/bin/kai"
 CACHE_TID="$("$KAI" env KAI_TOOLCHAIN_ID)"
 PROJ="$(mktemp -d)"
 trap 'rm -rf "$PROJ"' EXIT INT TERM
-export KAI_CORE_CACHE_DIR="$PROJ/core" KAI_CACHE_TRIM=0
+# The binary memo would answer the second run without starting the compiler.
+export KAI_CORE_CACHE_DIR="$PROJ/core" KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0
 
 cat > "$PROJ/main.kai" <<'EOF'
 fn main() : Unit / Console = print(int_to_string(list.sum([7, 8])))
@@ -44,6 +45,11 @@ mv "$blob.trunc" "$blob"
 out2="$(KAI_CACHE=1 "$KAI" run "$PROJ/main.kai" 2>/dev/null || true)"
 if [ "$out2" != "15" ]; then
   echo "corec_corrupt_blob FAIL — truncated core blob not rejected (got '$out2')"
+  exit 1
+fi
+
+if [ "$(wc -c < "$blob")" -le 100 ]; then
+  echo "corec_corrupt_blob FAIL — the truncated blob was not republished: the loader never read it"
   exit 1
 fi
 

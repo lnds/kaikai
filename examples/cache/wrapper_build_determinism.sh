@@ -55,9 +55,8 @@ check() {
   echo "wrapper_build_determinism OK ($label, memo $memo) — cold, warm and moved builds are byte-identical"
 }
 
-mkdir -p "$WORK/probe"
 NATIVE=1
-(cd "$WORK/one/pkg" && KAI_CORE_CACHE_DIR="$WORK/probe/cache" "$KAI" build --backend=native . -o "$WORK/probe/out" > "$WORK/probe.log" 2>&1) || NATIVE=0
+"$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2" || NATIVE=0
 
 for memo in 0 1; do
   check c --backend=c "$memo"

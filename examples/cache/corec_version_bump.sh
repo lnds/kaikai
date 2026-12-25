@@ -21,7 +21,8 @@ KAI="$ROOT/bin/kai"
 CACHE_TID="$("$KAI" env KAI_TOOLCHAIN_ID)"
 PROJ="$(mktemp -d)"
 trap 'rm -rf "$PROJ"' EXIT INT TERM
-export KAI_CORE_CACHE_DIR="$PROJ/core" KAI_CACHE_TRIM=0
+# The binary memo would answer the second run without starting the compiler.
+export KAI_CORE_CACHE_DIR="$PROJ/core" KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0
 
 cat > "$PROJ/main.kai" <<'EOF'
 fn main() : Unit / Console = print(int_to_string(list.sum([4, 5, 6])))
@@ -44,11 +45,18 @@ fi
 # the header version check fails on the next load — a stand-in for a
 # real version bump. The corrupt module must re-parse; the build stays
 # correct.
+version_byte() { od -An -tu1 -j8 -N1 "$blob" | tr -d ' '; }
+version="$(version_byte)"
 printf '\377' | dd of="$blob" bs=1 seek=8 count=1 conv=notrunc 2>/dev/null
 
 out2="$(KAI_CACHE=1 "$KAI" run "$PROJ/main.kai" 2>/dev/null || true)"
 if [ "$out2" != "15" ]; then
   echo "corec_version_bump FAIL — version-mismatched core blob not rejected (got '$out2')"
+  exit 1
+fi
+
+if [ "$(version_byte)" != "$version" ]; then
+  echo "corec_version_bump FAIL — the stale blob was not republished: the loader never read it"
   exit 1
 fi
 
