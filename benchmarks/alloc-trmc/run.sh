@@ -22,7 +22,9 @@ cp "$HERE/alloc_trmc.kai" "$WORK/"
 "$KAIC2" --path "$REPO_ROOT/stdlib" "$WORK/alloc_trmc.kai" > "$WORK/alloc_c.c"
 "$CC" -std=c99 -O2 -I "$REPO_ROOT/stage2" -I "$REPO_ROOT/stage0" "$WORK/alloc_c.c" -o "$WORK/alloc_c" -lm
 BINS=("$WORK/alloc_c")
-if (cd "$WORK" && "$KAIC2" --emit=native --path "$REPO_ROOT/stdlib" alloc_trmc.kai) >"$WORK/native.err" 2>&1; then
+if "$REPO_ROOT/tools/kaic2-native-capable.sh" "$KAIC2"; then
+  (cd "$WORK" && "$KAIC2" --emit=native --path "$REPO_ROOT/stdlib" alloc_trmc.kai) >"$WORK/native.err" 2>&1 \
+    || { cat "$WORK/native.err" >&2; echo "native emit failed" >&2; exit 1; }
   "$CC" -std=c99 -O2 "$WORK/alloc_trmc.o" "$REPO_ROOT/stage0/runtime_llvm.c" \
     -I "$REPO_ROOT/stage2" -I "$REPO_ROOT/stage0" -o "$WORK/alloc_native" -lm -ldl
   BINS+=("$WORK/alloc_native")
@@ -34,9 +36,11 @@ python3 - "$RUNS" "${BINS[@]}" <<'PY'
 import os, resource, statistics, subprocess, sys
 runs, bins = int(sys.argv[1]), sys.argv[2:]
 env = dict(os.environ, KAI_THREADS="1")
+CHECKSUM = 128  # the program exits with its result modulo 256
 def cpu_ms(b):
     a = resource.getrusage(resource.RUSAGE_CHILDREN)
-    subprocess.run([b], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc = subprocess.run([b], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if rc != CHECKSUM: sys.exit(f"{os.path.basename(b)} exited {rc}, expected {CHECKSUM}")
     z = resource.getrusage(resource.RUSAGE_CHILDREN)
     return 1000 * ((z.ru_utime - a.ru_utime) + (z.ru_stime - a.ru_stime))
 for b in bins: cpu_ms(b)
