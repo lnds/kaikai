@@ -392,6 +392,7 @@ KaiValue *kaix_tail_apply(KaiValue *clo, int32_t n, KaiValue **args) {
 KaiValue *kaix_bounce_resolve(KaiValue *r) {
     return kai_bounce_resolve(r);
 }
+KaiValue *kaix_awaited_value(KaiValue *v) { return kai_awaited_value(v); }
 
 KaiValue *kaix_bounce_post(KaiValue *post) {
     return kai_bounce_post(post);

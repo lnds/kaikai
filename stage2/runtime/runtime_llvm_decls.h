@@ -54,6 +54,7 @@ static inline int32_t kaix_bool_field(KaiValue *v);
 static inline KaiValue *kaix_bool_of_i32(int32_t i);
 static inline KaiValue *kaix_bounce_post(KaiValue *post);
 static inline KaiValue *kaix_bounce_resolve(KaiValue *r);
+static inline KaiValue *kaix_awaited_value(KaiValue *v);
 static inline KaiValue *kaix_byte(uint32_t b);
 KaiValue *kaix_byte_add_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_byte_eq_thunk(KaiValue *s, KaiValue **a, int n);
@@ -828,6 +829,7 @@ static inline KaiValue *kaix_bounce_post(KaiValue *post) {
 static inline KaiValue *kaix_bounce_resolve(KaiValue *r) {
     return kai_bounce_resolve(r);
 }
+static inline KaiValue *kaix_awaited_value(KaiValue *v) {return kai_awaited_value(v); }
 static inline KaiValue *kaix_byte(uint32_t b) {return kai_byte((uint8_t) b); }
 static inline int32_t kaix_byte_field(KaiValue *v) {return (int32_t) v->as.byte_val; }
 static inline void kaix_cancel_poll(KaiFiber *f) {

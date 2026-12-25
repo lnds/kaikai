@@ -670,6 +670,36 @@ static int kai_eff_text_match(const char *a, const char *b) {
     return strncmp(a, b, n) == 0 && (a[n] == '\0' ? b[n] == '[' : b[n] == '\0');
 }
 
+/* The awaited fiber was cancelled or trapped, so there is no value to go on
+ * with: raise Cancel here, through the user handlers and then the fiber's pad.
+ * The root fiber has no pad and ends the program. */
+KAI_SCHED_FN __attribute__((noinline, noreturn)) void kai_await_lost(void)
+#if KAI_SCHED_DECL_ONLY
+;
+#else
+{
+    kai_check_trap_exit_cancel_bypass();
+    (void) kai_cancel_dispatch_user_handler();
+    KaiFiber *f = kai_current_fiber();
+    if (f->cancel_pad_set) {
+        f->cancel_delivered = 1;
+        kai_nursery_end_children(f);
+        kai_evidence_unwind_all();
+        kai_fiber_pad_jump(f, 0);
+    }
+    kai_test_cancel_escape();
+    kai_eputs("kai: await: the fiber was cancelled and has no value\n");
+    kai_exit(1);
+}
+#endif
+
+/* The value `v` an await or a select answered, where the awaited type is not
+ * Unit: a unit there stands for a fiber that ended without one. */
+static inline KaiValue *kai_awaited_value(KaiValue *v) {
+    if (__builtin_expect(kai_is_ptr(v) && v->tag == KAI_UNIT, 0)) kai_await_lost();
+    return v;
+}
+
 static void *kai_evidence_lookup_l(const char *eff_label) {
     kai_check_cancel_yield_point();
     /* Issue #103 — Cancel-on-linked-trap-exit'd-peer must bypass
