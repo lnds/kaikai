@@ -196,14 +196,17 @@ static KaiValue *_kai_rm_run(const char *path, size_t len, size_t base_off) {
  * a symlink is unlinked, never followed; an absent path is Ok. */
 static KaiValue *kai_core_dir_remove_all(KaiValue *path) {
     KaiValue *r;
+    char *p;
     if (!path || path->tag != KAI_STR) {
         r = _kai_file_err("dir_remove_all: path is not a String");
+    } else if ((p = kai_str_dup_cstr(path)) == NULL) {
+        r = _kai_fs_path_err(path, EINVAL);
     } else {
-        const char *b = path->as.s.bytes;
         size_t len = path->as.s.len, base_off = 0;
-        while (len > 1 && b[len - 1] == '/') len--;
-        const char *why = _kai_rm_split(b, len, &base_off);
-        r = why ? _kai_file_err(why) : _kai_rm_run(b, len, base_off);
+        while (len > 1 && p[len - 1] == '/') len--;
+        const char *why = _kai_rm_split(p, len, &base_off);
+        r = why ? _kai_file_err(why) : _kai_rm_run(p, len, base_off);
+        free(p);
     }
     if (path) kai_decref(path);
     return r;

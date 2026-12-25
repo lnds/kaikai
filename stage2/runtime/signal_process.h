@@ -305,36 +305,36 @@ static KaiValue *_kai_process_ok(KaiCont *k, KaiValue *payload) {
     return kai_cont_resume(k, ok);
 }
 
-/* Walk a [String] list once to count entries, then again to
- * copy the C strings into a NULL-terminated argv vector. The
- * vector and its element copies are owned by the caller and freed
- * after execvp returns / does not return. argv[0] is `cmd`; the
- * supplied `args` list fills argv[1..n]. */
-static char **_kai_process_build_argv(const char *cmd, KaiValue *args, int *out_n) {
-    int n = 1;  /* slot 0 is cmd */
-    KAI_LIST_EACH(p, args) ++n;
-    char **argv = (char **) malloc(((size_t) n + 1) * sizeof(char *));
-    if (!argv) return NULL;
-    argv[0] = strdup(cmd ? cmd : "");
-    int i = 1;
-    KAI_LIST_EACH(p, args) {
-        KaiValue *h = p->as.cons.head;
-        if (kai_is_ptr(h) && h->tag == KAI_STR) {
-            argv[i] = strdup(h->as.s.bytes ? h->as.s.bytes : "");
-        } else {
-            argv[i] = strdup("");
-        }
-        ++i;
-    }
-    argv[n] = NULL;
-    *out_n = n;
-    return argv;
-}
-
 static void _kai_process_free_argv(char **argv, int n) {
     if (!argv) return;
     for (int i = 0; i < n; ++i) free(argv[i]);
     free(argv);
+}
+
+/* Walk a [String] list once to count entries, then again to
+ * copy the C strings into a NULL-terminated argv vector. The
+ * vector and its element copies are owned by the caller and freed
+ * after execvp returns / does not return. argv[0] is `cmd`; the
+ * supplied `args` list fills argv[1..n]. NULL when one of them
+ * holds a NUL byte, which would hand the program another argument. */
+static char **_kai_process_build_argv(KaiValue *cmd, KaiValue *args, int *out_n) {
+    int n = 1;  /* slot 0 is cmd */
+    KAI_LIST_EACH(p, args) ++n;
+    char **argv = (char **) calloc((size_t) n + 1, sizeof(char *));
+    if (!argv) { kai_eputs("kai: out of memory\n"); kai_exit(1); }
+    argv[0] = kai_str_dup_cstr(cmd);
+    int i = 1, ok = argv[0] != NULL;
+    KAI_LIST_EACH(p, args) {
+        if (!ok) break;
+        argv[i] = kai_str_dup_cstr(p->as.cons.head);
+        ok = argv[i++] != NULL;
+    }
+    if (!ok) {
+        _kai_process_free_argv(argv, n);
+        return NULL;
+    }
+    *out_n = n;
+    return argv;
 }
 
 /* Parent-side pipe ends of a piped child, keyed by pid. `start_piped`
@@ -713,7 +713,10 @@ static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
     if (!cmd || cmd->tag != KAI_STR) {
         return _kai_process_err_msg(k, "start: cmd must be a String");
     }
-    const char *cmd_cstr = cmd->as.s.bytes ? cmd->as.s.bytes : "";
+    int argc = 0;
+    char **argv = _kai_process_build_argv(cmd, args, &argc);
+    if (!argv) return kai_cont_resume(k, _kai_fs_path_err(cmd, EINVAL));
+    const char *cmd_cstr = cmd->as.s.bytes;
     int in_p[2]  = { -1, -1 };
     int out_p[2] = { -1, -1 };
     int err_p[2] = { -1, -1 };
@@ -722,15 +725,12 @@ static KaiValue *_kai_process_spawn(KaiValue *cmd, KaiValue *args, int pipe_in,
     if (!e) e = _kai_proc_pipe_open(pipe_err, err_p);
     pid_t pid = -1;
     if (!e) {
-        int argc = 0;
-        char **argv = _kai_process_build_argv(cmd_cstr, args, &argc);
-        if (!argv) { kai_eputs("kai: out of memory\n"); kai_exit(1); }
         kai_reactor_init();
         uint64_t mark = kai_reactor_exit_mark();
         e = _kai_spawn_child(&pid, cmd_cstr, argv, in_p, out_p, err_p, own_group);
-        _kai_process_free_argv(argv, argc);
         if (!e) kai_reactor_drop_stale_exits((int) pid, mark);
     }
+    _kai_process_free_argv(argv, argc);
     if (e) {
         _kai_proc_pipe_close_pair(in_p);
         _kai_proc_pipe_close_pair(out_p);

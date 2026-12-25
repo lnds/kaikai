@@ -867,7 +867,10 @@ escape is never silently reduced to the escaped character.
 anything above `\u{10FFFF}` at compile time.
 
 A string carries its length, so an embedded NUL is a byte like any
-other: `"a\0b"` has length 3.
+other: `"a\0b"` has length 3. The operating system ends a name at the
+first NUL, so a path, variable name or value, host or process argument
+that holds one is refused with the operation's own error, and so is a
+name longer than the system takes; neither is ever cut.
 
 A `#{...}` body is an ordinary expression: the names, types and imports
 it uses are checked as they are outside the string, and an error points
