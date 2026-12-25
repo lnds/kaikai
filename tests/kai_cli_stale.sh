@@ -59,7 +59,7 @@ else
 fi
 
 # ---- a save during the first run of kai watch ----------------------------------
-mkdir -p "$tmp/watch" "$tmp/bare"
+mkdir -p "$tmp/watch"
 cat > "$tmp/watch/w.kai" <<KAI
 import os.process
 
@@ -69,11 +69,8 @@ fn main() : Unit / Stdout + Process = {
 }
 KAI
 # Without fswatch on PATH the watcher polls.
-for tool in $(echo "$PATH" | tr ':' '\n' | while read -r d; do ls "$d" 2>/dev/null | sed "s#^#$d/#"; done); do
-  b="$(basename "$tool")"
-  [ "$b" = fswatch ] || [ -e "$tmp/bare/$b" ] || ln -s "$tool" "$tmp/bare/$b" 2>/dev/null || :
-done
-PATH="$tmp/bare" "$KAI" watch --backend="$backend" "$tmp/watch/w.kai" > "$tmp/out" 2> "$tmp/err" < /dev/null &
+bare="$(echo "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/fswatch" ] || printf '%s:' "$d"; done)"
+PATH="${bare%:}" "$KAI" watch --backend="$backend" "$tmp/watch/w.kai" > "$tmp/out" 2> "$tmp/err" < /dev/null &
 watcher=$!
 left=60
 while [ "$left" -gt 0 ] && lacks "$tmp/out" two && kill -0 "$watcher" 2>/dev/null; do
@@ -83,6 +80,21 @@ done
 kill "$watcher" 2>/dev/null || :
 wait "$watcher" 2>/dev/null || :
 check "watch: a save made while the program runs is seen" holds "$tmp/out" two
+
+# ---- a build lock that is gone by the time it is looked at -------------------------
+# A lock that cannot be created and is not a directory either, as one its holder
+# released in between; here it stays that way until it is taken over.
+D="$tmp/dev"
+mkdir -p "$D/bin" "$D/stage2" "$D/tools/kai-pkg"
+for d in stage0 stdlib VERSION EDITION; do ln -s "$ROOT/$d" "$D/$d"; done
+for f in "$ROOT"/stage2/kaic2 "$ROOT"/stage2/runtime "$ROOT"/stage2/runtime.h; do ln -s "$f" "$D/stage2/"; done
+cp "$KAI" "$D/bin/kai"
+cp "$ROOT"/tools/kai-pkg/*.kai "$D/tools/kai-pkg/"
+ln -s "$tmp/nowhere" "$D/tools/kai-pkg/kai-pkg.lock"
+rc=0
+(cd "$tmp/flat" && KAI_BACKEND="$backend" "$D/bin/kai" show) > "$tmp/out" 2> "$tmp/err" || rc=$?
+check "helper: a lock released meanwhile is not an uncreatable one" passed
+check "helper: and the helper runs" holds "$tmp/out" 'flat'
 
 # ---- a jobserver token another client takes first -------------------------------
 cat > "$tmp/token.c" <<C
