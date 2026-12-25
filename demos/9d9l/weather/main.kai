@@ -38,28 +38,20 @@ type Report = {
   desc: String
 }
 
-# wttr.in's `?format=j1` returns numeric temperatures as integer-
-# valued JStr (`"27"`, `"-3"`). Convert via `string.to_int`; fall
-# back to 0 when the field is missing or unparseable.
 fn field(v: JsonValue, key: String) : JsonValue = json.get(v, key) |> option.unwrap_or(JNull)
 
 fn first_of(v: JsonValue, key: String) : JsonValue =
   option.unwrap_or(option.and_then(json.get(v, key), a => json.at(a, 0)), JNull)
 
-fn temp_of(v: JsonValue) : Real = match json.as_string(v) {
-  Some(s) -> match string.to_int(s) {
-    Some(n) -> int_to_real(n)
-    None -> 0.0
+# wttr.in's `?format=j1` returns numeric temperatures as integer-
+# valued JStr (`"27"`, `"-3"`).
+fn temp_of(v: JsonValue, key: String) : Result[Real, String] {
+  let raw = field(v, key)
+  let read = match json.as_string(raw) {
+    Some(s) -> option.map(string.to_int(s), int_to_real)
+    None -> json.as_real(raw)
   }
-  None -> match json.as_real(v) {
-    Some(r) -> r
-    None -> 0.0
-  }
-}
-
-fn string_or_empty(v: JsonValue) : String = match json.as_string(v) {
-  Some(s) -> s
-  None -> ""
+  option.ok_or(read, "no temperature in `#{key}`")
 }
 
 # Replace ASCII spaces with `%20`. wttr.in rejects raw spaces in
@@ -80,28 +72,37 @@ fn url_encode_loop(s: String, i: Int, n: Int, acc: String) : String =
 
 fn url_encode(s: String) : String = url_encode_loop(s, 0, string.length(s), "")
 
-fn fetch_report(city: String) : Report / NetTcp + Cancel {
-  let url = string_concat_all(["http://wttr.in/", url_encode(city), "?format=j1"])
-  let resp = http.get(url)
-  let root = match json_decode(resp.body) {
-    Some(j) -> j
-    None -> JNull
-  }
-  # wttr.in shape: root.current_condition[0].temp_C / weatherDesc[0].value
-  #                root.weather[0].mintempC / maxtempC
+# wttr.in shape: root.current_condition[0].temp_C / weatherDesc[0].value
+#                root.weather[0].mintempC / maxtempC
+fn report_of(city: String, body: String) : Result[Report, String] {
+  let root = option.ok_or(json_decode(body), "the reply is not JSON")!
   let current = first_of(root, "current_condition")
   let today = first_of(root, "weather")
-  let w0 = first_of(current, "weatherDesc")
-  Report {
+  let desc = json.as_string(field(first_of(current, "weatherDesc"), "value"))
+  Ok(Report {
     city: city,
-    temp: temp_of(field(current, "temp_C")),
-    temp_max: temp_of(field(today, "maxtempC")),
-    temp_min: temp_of(field(today, "mintempC")),
-    desc: string_or_empty(field(w0, "value"))
-  }
+    temp: temp_of(current, "temp_C")!,
+    temp_max: temp_of(today, "maxtempC")!,
+    temp_min: temp_of(today, "mintempC")!,
+    desc: option.ok_or(desc, "no weather description")!
+  })
 }
 
-fn fetch_each(cs: [String]) : [Report] / NetTcp + Cancel = match cs {
+test "a reply without the weather is an error, never zero degrees" {
+  let whole =
+    """{"current_condition":[{"temp_C":"-3","weatherDesc":[{"value":"Snow"}]}],"weather":[{"maxtempC":"1","mintempC":"-9"}]}"""
+  assert result.is_ok(report_of("Oslo", whole))
+  assert result.is_err(report_of("Oslo", "<html>"))
+  assert result.is_err(report_of("Oslo", "{}"))
+}
+
+fn fetch_report(city: String) : Result[Report, String] / NetTcp + Cancel {
+  let url = string_concat_all(["http://wttr.in/", url_encode(city), "?format=j1"])
+  report_of(city, http.get(url).body)
+    |> result.map_err(why => "#{city}: #{why}")
+}
+
+fn fetch_each(cs: [String]) : [Result[Report, String]] / NetTcp + Cancel = match cs {
   [] -> []
   [c, ...rest] -> [fetch_report(c), ...fetch_each(rest)]
 }
@@ -121,7 +122,7 @@ fn fetch_each(cs: [String]) : [Report] / NetTcp + Cancel = match cs {
 # (json_decode is recursive). For a parser-cost-sensitive lane the
 # right fix is an iterative JSON parser in stdlib — out of scope
 # here; the env-var override is the documented escape hatch.
-fn fetch_parallel(cs: [String]) : [Report] / Spawn + NetTcp + Cancel =
+fn fetch_parallel(cs: [String]) : [Result[Report, String]] / Spawn + NetTcp + Cancel =
   nursery { n ->
     # Phase 1 — open one fiber per city.
     let fibers = list.map(cs, c => n.spawn(() => fetch_report(c)))
@@ -164,7 +165,21 @@ fn print_reports(rs: [Report]) : Unit / Stdout = match rs {
   }
 }
 
-fn main() : Int / NetTcp + Spawn + Cancel + Env + Stdout {
+fn arrived(r: Result[Report, String]) : [Report] = match r {
+  Ok(report) -> [report]
+  Err(_) -> []
+}
+
+fn print_errors(rs: [Result[Report, String]]) : Int / Stderr = match rs {
+  [] -> 0
+  [Err(why), ...rest] -> {
+    Stderr.eprint(why)
+    1 + print_errors(rest)
+  }
+  [_, ...rest] -> print_errors(rest)
+}
+
+fn main() : Int / NetTcp + Spawn + Cancel + Env + Stdout + Stderr {
   let argv = args.argv()
   let parallel = list.contains(argv, "-p")
   let cities0 = list.filter(argv, a => a != "-p")
@@ -177,7 +192,7 @@ fn main() : Int / NetTcp + Spawn + Cancel + Env + Stdout {
   } else {
     fetch_each(cities)
   }
-  let sorted = list.sort_by(reports, cmp_by_temp_desc)
+  let sorted = list.sort_by(reports || arrived, cmp_by_temp_desc)
   print_reports(sorted)
-  0
+  if print_errors(reports) == 0 { 0 } else { 1 }
 }
