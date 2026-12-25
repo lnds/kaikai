@@ -53,7 +53,10 @@ hash that decides whether importers must be re-inferred
 (`typedc_iface_hash_gates.sh`), the symbol table
 (`typedc_symtab_gates.sh`), and output byte-identity with the cut active
 on the C path, the native path, a wide package, and the shared
-core-cache directory (`typedc_cut_*.sh`).
+core-cache directory (`typedc_cut_*.sh`). `typedc_group_reruns.sh` pins
+which groups of declarations each kind of edit types again, and
+`typedc_random_edits.sh` compares cached and clean builds over random edits
+(`tools/random-edits.py`; past failures in `tests/random_edits/`).
 
 ## Core cache (`corec_*.sh`, `emitc_*.sh`)
 

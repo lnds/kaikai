@@ -42,6 +42,7 @@ import compiler.infer_env_schemes
 import compiler.infer_decl_check
 import compiler.infer_union_dispatch
 import compiler.infer_row_scc
+import compiler.group_memo
 
 fn check_default_coverage(
   df: DiagFiles,
@@ -545,13 +546,14 @@ pub fn typecheck_module(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
+  memo: BodyMemo,
   verbose: Bool
 ) : TypecheckedModule / Console + File + Mutable {
   let fr = module_front(file, mod, inherited, head_owners, tab, sh)
-  module_bodies(file, df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, verbose)
+  module_bodies(file, df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, memo, verbose)
 }
 
-#[doc("infer: typecheck the modules of one import cycle, in order. Every member's declarations are in the environment before any body is typed, so a body resolves against all of them.")]
+#[doc("infer: typecheck the modules of one import cycle, in order, each through its own memo. Every member's declarations are in the environment before any body is typed, so a body resolves against all of them.")]
 pub fn typecheck_unit(
   file: String,
   df: DiagFiles,
@@ -563,6 +565,7 @@ pub fn typecheck_unit(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
+  memos: [BodyMemo],
   verbose: Bool
 ) : [TypecheckedModule] / Console + File + Mutable {
   let deltas = unit_deltas(file, ms, inherited, head_owners, tab, sh, [])
@@ -580,6 +583,7 @@ pub fn typecheck_unit(
     kind_theories,
     tab,
     sh,
+    memos,
     verbose
   )
 }
@@ -622,17 +626,30 @@ fn unit_members(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
+  memos: [BodyMemo],
   verbose: Bool
 ) : [TypecheckedModule] / Console + File + Mutable = match ms {
   [] -> list_reverse(done)
-  [m, ...rest] -> match after {
-    [own, ...later] -> {
+  [m, ...rest] -> match (after, memos) {
+    ([own, ...later], [memo, ...more_memos]) -> {
       let others = list_append(list_reverse(before), later)
       let inh = foldl(others, inherited, (a, d) => merge_env_deltas(a, d))
       let shm = foldl(others, sh, (s, d) => tc_shared_extend(s, d))
       let fr = module_front(file, m, inh, head_owners, tab, shm)
       let tm =
-        module_bodies(file, df, m, fr, all_program_decls, protos, kind_theories, tab, shm, verbose)
+        module_bodies(
+          file,
+          df,
+          m,
+          fr,
+          all_program_decls,
+          protos,
+          kind_theories,
+          tab,
+          shm,
+          memo,
+          verbose
+        )
       unit_members(
         file,
         df,
@@ -647,10 +664,11 @@ fn unit_members(
         kind_theories,
         tab,
         sh,
+        more_memos,
         verbose
       )
     }
-    [] -> list_reverse(done)
+    _ -> list_reverse(done)
   }
 }
 
@@ -667,6 +685,9 @@ pub fn spawn_check_program(
   TypedProgram { ...tp, errs: tp.errs + list_length(ds), diags: list_append(tp.diags, ds) }
 }
 
+# What the checks over one typed body found.
+type BodyChecks = { cover: [Diagnostic], priv_reads: [Diagnostic] }
+
 #[doc("infer: the body half of `typecheck_module`, over the front the module's declarations gave.")]
 pub fn module_bodies(
   file: String,
@@ -678,6 +699,7 @@ pub fn module_bodies(
   kind_theories: [KindTheory],
   tab: SymTab,
   sh: TcShared,
+  memo: BodyMemo,
   verbose: Bool
 ) : TypecheckedModule / Console + File + Mutable {
   let data = fr.data
@@ -692,21 +714,27 @@ pub fn module_bodies(
     data.decls_a
   }
   let env0 = data.built.env
-  let typeit = (env: TyEnv, d: Decl) => infer_decl(
-    decl_diag_file(d, df),
+  # A decl's diagnostics name the file that declares it, not the root:
+  # each one's line and column belong to its own source.
+  let typeit = (env: TyEnv, d: Decl) => memo.typed(
     env,
-    data.built.core_len,
-    data.recs,
-    data.built.op_eff_arities,
-    data.alias_res.aliases,
-    data.op_to_eff,
-    data.sums,
-    handle_tab_of(fr.holds),
-    protos,
-    all_decls_for_typer,
-    kind_theories,
     d,
-    verbose
+    () => infer_decl(
+      decl_diag_file(d, df),
+      env,
+      data.built.core_len,
+      data.recs,
+      data.built.op_eff_arities,
+      data.alias_res.aliases,
+      data.op_to_eff,
+      data.sums,
+      handle_tab_of(fr.holds),
+      protos,
+      all_decls_for_typer,
+      kind_theories,
+      d,
+      verbose
+    )
   )
   let first = type_rowless_first(
     typeit,
@@ -716,13 +744,9 @@ pub fn module_bodies(
     filter(data.decls_a, d => decl_row_inferred(env0, d))
   )
   let tp = infer_all_loop(
-    df,
-    first.env,
+    d => typeit(first.env, d),
     data.built.core_len,
-    data.recs,
-    data.built.op_eff_arities,
     data.decls_a,
-    verbose,
     [],
     0,
     [],
@@ -730,34 +754,28 @@ pub fn module_bodies(
     [],
     [],
     [],
-    data.alias_res.aliases,
-    data.op_to_eff,
-    data.sums,
-    handle_tab_of(fr.holds),
-    protos,
-    all_decls_for_typer,
-    kind_theories,
     first.done
   )
-  let cov_diags = check_default_coverage(
-    df,
-    tab,
-    tp.decls,
-    all_decls_for_typer,
-    if not list_is_empty(all_program_decls) {
-      sh.effs
-    } else {
-      build_effect_default_op_map(all_decls_for_typer)
-    },
-    sh.homes
+  let effs = if not list_is_empty(all_program_decls) {
+    sh.effs
+  } else {
+    build_effect_default_op_map(all_decls_for_typer)
+  }
+  let recs = if not list_is_empty(all_program_decls) {
+    sh.field_recs
+  } else {
+    field_recs_of(data.decls_a)
+  }
+  let checks = map(
+    memo.fresh(tp.decls),
+    d => BodyChecks {
+      cover: check_default_coverage(df, tab, [d], all_decls_for_typer, effs, sh.homes),
+      priv_reads: check_field_privacy(df, tab, tsh_view(sh.homes, mod.name), [d], recs)
+    }
   )
-  let priv_diags = check_field_privacy(
-    df,
-    tab,
-    tsh_view(sh.homes, mod.name),
-    tp.decls,
-    if not list_is_empty(all_program_decls) { sh.field_recs } else { field_recs_of(data.decls_a) }
-  )
+  memo.clean(map(checks, c => list_is_empty(c.cover) and list_is_empty(c.priv_reads)))
+  let cov_diags = flat_map(checks, .cover)
+  let priv_diags = flat_map(checks, .priv_reads)
   let union_diags = union_impl_diags(df, data.built.env, protos, data.decls_a)
   let root_diags = default_root_diags(df, tab, first.env.entries, all_decls_for_typer, data.decls_a)
   let typed = TypedProgram {
@@ -897,6 +915,7 @@ fn typecheck_program_loop(
         kind_theories,
         tab,
         sh,
+        memo_none(),
         verbose
       )
       let next_delta = merge_env_deltas(acc_delta, r.delta)

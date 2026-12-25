@@ -352,7 +352,9 @@ instructions than one without the cache; the typed cut's part of that was not
 isolated. Decoding blobs is 3.9 % of the samples of the warm run and decoding
 types 1.0 %, so a flat representation of types alone is not the lever; see
 `docs/decisions/type-representation-stays-a-tree-2026-12-22.md`. The package
-figures above have not been measured again.
+was measured again before the groups below were designed: the module cut
+already paid after a one-body edit, and cost time after an edit that moved or
+changed a type. See *Groups of declarations*.
 
 ### The derived codec
 
@@ -374,3 +376,96 @@ with `string_slice` / `int_to_le8`. Measured serial A/B on the 43-module
 byte-identical. The codec alone on the 118 KB `protocols.kai` blob: encode ~10×,
 decode ~2.2× the old codec. The representation question above therefore stands,
 now with a cheaper-to-maintain codec and a costlier decode.
+
+## Groups of declarations
+
+The module cut has two grains of loss: a one-body edit types the whole module
+again, and any change to a type, an alias, an impl or a position in one of
+them types every module again. Below the module there is now a second level,
+used only when a module misses.
+
+**A group is one declaration with a body.** A body is typed against what other
+declarations say, never against their bodies, so nothing larger is needed. Two
+kinds of function do say what their body does, and their readers see it: a
+private function without a row takes it from its body (a recursive set of them
+is typed in rounds, each round under its own key), and so does a default
+wrapper.
+
+**A module's blob holds its groups apart**, each under its own key
+(`compiler.module_blob`). A module whose own key hits is read whole, as before.
+One that misses reads its last blob, named by a small `tg-<slot>.kab` file, and
+decodes only the groups whose keys still hold (`compiler.typed_store`,
+`compiler.group_memo`). The functions of the core and the libraries that are
+typed on demand are kept the same way, in one blob per program.
+
+**The key of a group** (`compiler.decl_deps`) is a digest of its own text and
+of everything that text reaches: the signature of each function it names, each
+type, effect and protocol whole, the impls a type has, the unions it is part
+of, and what all of those name in turn. A name the resolver left as text
+reaches every declaration of that name, so adding one is seen. An impl belongs
+to its target type, which is how a new impl, a changed alias or a changed
+effect reaches the groups that read it and no other. What stays global is the
+units and the kinds. A digest is of what a declaration says, so a group typed
+again to the same signature leaves its readers' keys as they were.
+
+**The key holds no position.** Lines count from the declaration's own and local
+ids from the declaration's base, and a stored result is moved to where its
+declaration now stands (`compiler.ast_sites`). Three things in the compiler
+depended on place and no longer do: the base of a function's local ids comes
+from its identity instead of its index in the program, the temporaries the
+typer binds for `??` and for a call on a union are named by the declaration
+and the place inside it, and an expanded type alias takes the position of its
+use.
+
+**What is typed again although nothing it reads changed:**
+
+- a group that raised a warning, because typing it is what prints it;
+- a group that reads a refinement type whose declaration moved, because the
+  type carries its predicate with its positions;
+- a `test`, `bench` or `check` block that moved, when it uses `??` or calls a
+  protocol operation on a union.
+
+`--core-cache-stats` prints a `kaic2: typed-cut: ran <module>: <groups>` line
+for every module that typed something.
+
+### In memory or on disk
+
+On disk. A build is a process of its own, and the figures below show that
+reading a result back is already cheaper than typing it. The store is one
+interface (`typed_store`), so a session that keeps its blobs in memory would
+replace that module and nothing above it.
+
+### Measured
+
+12 modules of 40 functions (4 873 lines), `kaic2` to C, core cache warm, best
+of three, Apple silicon, 2026-12-25. Each row compares the cache on with the
+same build with it off; the two emit the same bytes.
+
+| edit | module cut | groups |
+| --- | --- | --- |
+| one body | 1060 → 920 ms, −8.6 % instructions | 1050 → 880 ms, −8.8 % |
+| blank lines above a module's declarations | 1050 → 1100 ms, +4.3 % | 1010 → 960 ms, −1.5 % |
+| a declaration added | 1050 → 1040 ms, −1.0 % | 970 → 940 ms, −4.6 % |
+| a constructor added to the first module's type | 1080 → 1090 ms, +4.5 % | 1030 → 950 ms, −0.8 % |
+
+Through `kai build` on the native backend the one-body edit takes 1.68 s with
+the cache and 1.81 s with `KAI_CACHE=0` (best of five, link included).
+
+A first build with an empty cache pays for the keys: about 16 % more
+instructions than one without the cache, up from 10 %.
+
+**What is left of an edit's time.** On a 60-module package of the same shape, sampled
+with the module cut, a warm build spends 7 % of its samples in the typing
+stage, restoring included, 55 % in lowering and emitting C, 12 % in Perceus and 6 % in
+monomorphisation; those last three run in full. Finer typing has little left to
+give; the next gain is in not lowering and emitting what did not change.
+
+### The gate
+
+`tools/random-edits.py` makes a package from a seed, applies random edits to
+it and requires the cached build and a clean one to agree on exit code,
+diagnostics and emitted C after each, and the list of what ran to stay within
+what the edit can reach. `examples/cache/typedc_random_edits.sh` runs it in
+`make -C stage2 test-user-cache` within 40 s, after the past failures kept in
+`tests/random_edits/`. `typedc_group_reruns.sh` pins the exact list for one
+edit of each kind.
