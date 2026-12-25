@@ -13,11 +13,22 @@ import fs.file
 
 fn newer(a: String, b: String) : Bool / Ffi = cli_sys.mtime(a) > cli_sys.mtime(b)
 
-fn stale(src: String, bin: String) : Bool / Ffi = (not cli_sys.is_exec(bin)) or newer(src, bin)
+# A helper is as old as the newest of the modules beside its entry `src`.
+fn stale(src: String, bin: String) : Bool / File + Ffi {
+  let dir = cli_fs.dirname(src)
+  let modules = dir_list_dir(dir) |? (f => string.ends_with(f, ".kai")) | (f => "#{dir}/#{f}")
+  (not cli_sys.is_exec(bin)) or ([src, ...modules] |> list.any(m => newer(m, bin)))
+}
+
+# True when a directory can be made beside `lock`: there is a parent and it can be written.
+fn creatable(lock: String) : Bool / File + Ffi {
+  let probe = "#{lock}.#{cli_sys.getpid()}"
+  (dir_create_dir(probe) |> is_ok()) and (dir_remove_dir(probe) |> is_ok())
+}
 
 # Wait for another invocation's build lock; Ok(true) once `bin` is current. A lock that
-# cannot be created and is not already there (no parent directory, read-only tree) is
-# no holder to wait for.
+# is not there after failing to be created was released meanwhile, unless nothing can be
+# created beside it.
 fn await_lock(
   lock: String,
   src: String,
@@ -26,7 +37,9 @@ fn await_lock(
 ) : Result[Bool, Int] / Stderr + File + Ffi =
   match dir_create_dir(lock) {
     Ok(_) -> Ok(false)
-    Err(_) -> if not cli_sys.is_dir(lock) {
+    Err(_) -> if (not cli_sys.is_dir(lock)) and creatable(lock) {
+      await_lock(lock, src, bin, waited)
+    } else if not cli_sys.is_dir(lock) {
       cli_err.die("cannot create build lock #{lock}")
     } else if waited >= 120 {
       break_lock(lock)

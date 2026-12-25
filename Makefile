@@ -854,6 +854,7 @@ test-doc: kaic2
 # and the minified-JSON greedy-sed trap against regression.
 test-upgrade-resolver: bin/kai
 	@tools/test-upgrade-resolver.sh
+	@tests/install_upgrade.sh
 
 # Driver flag hygiene: unknown flags fail fast in every subcommand
 # instead of becoming a source path or being silently ignored; also
@@ -1468,6 +1469,7 @@ test-independence-oracle: kaic2
 # add_failure, init_invalid_names, manifest_parse_error).
 test-packages: kaic2
 	@tools/test-packages.sh
+	@tests/kai_pkg.sh
 
 # Edition-selection surface: per-edition behaviour, repo-EDITION
 # fallback, unknown-edition diagnostic.
