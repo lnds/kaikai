@@ -128,6 +128,7 @@ pinned_growth() {
 ledger_run() {
   local bin="$1" runs="$2" rc=0
   kai_timeout "$RUN_TIMEOUT" env KAI_THREADS=1 KAI_TRACE_RC=1 KAI_TRACE_RC_RUNS="$runs" "$bin" >"$bin.out" 2>"$bin.err" </dev/null || rc=$?
+  echo "$rc" > "$bin.status"
   case "$rc" in 124|137) echo TIMEOUT; return ;; esac
   local leaked started
   started="$(sed -n 's/^\[KAI_TRACE_RC\] *fibers_started_at_exit=\([0-9]*\).*/\1/p' "$bin.err" | head -1)"
@@ -259,7 +260,10 @@ measure_one() {
   local once twice growth=-
   once="$(ledger_run "$bin" 1)"
   local golden="$ROOT/examples/$1.out.expected"
-  if [ -f "$golden" ] && ! grep -q '^# fixture: test' "$ROOT/examples/$1.kai" \
+  if grep -q '^# fixture: test' "$ROOT/examples/$1.kai"; then
+    # `kai test` reports a failed assert through its exit status alone.
+    [ "$(cat "$bin.status")" = 0 ] || cp "$bin.out" "$bin.test-failed"
+  elif [ -f "$golden" ] \
      && ! grep -qE "^$name:stdout:" "$SKIPS" 2>/dev/null \
      && [ "$(cat "$bin.out")" != "$(cat "$golden")" ]; then
     cp "$bin.out" "$bin.stdout-mismatch"
@@ -316,6 +320,11 @@ while IFS= read -r id; do
   if [ -f "$WORK/$corpus-$name.stdout-mismatch" ]; then
     echo "FAIL $id — stdout differs from $name.out.expected"
     diff "$ROOT/examples/$id.out.expected" "$WORK/$corpus-$name.stdout-mismatch" | head -6 | sed 's/^/    /'
+    fail=1
+  fi
+  if [ -f "$WORK/$corpus-$name.test-failed" ]; then
+    echo "FAIL $id — kai test exited non-zero:"
+    tail -6 "$WORK/$corpus-$name.test-failed" | sed 's/^/    /'
     fail=1
   fi
   if exact_pinned "$corpus"; then

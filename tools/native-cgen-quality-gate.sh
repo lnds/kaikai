@@ -19,22 +19,22 @@
 # property of the register allocator.
 #
 # Usage: native-cgen-quality-gate.sh <path-to-bin/kai> [workdir]
-# Skips (exit 0) when the native backend is absent — nothing to measure.
+# Skips (exit 0) only when the native backend is absent — nothing to measure.
 set -eu
 
 KAI="${1:?usage: native-cgen-quality-gate.sh <bin/kai> [workdir]}"
 WORK="${2:-$(mktemp -d)}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$HERE/examples/perceus/rb_tree_bench.kai"
-FN="rb_tree__insert_loop"
+FN="kaiu_rb_tree__insert_loop"
 
-# Spill ratio ceiling, percent. On arm64 the Default codegen level reads 23%
-# and the None level 44%, so the ceiling sits between them with room on both
+# Spill ratio ceiling, percent. On arm64 the Default codegen level reads 31%
+# and the None level 48%, so the ceiling sits between them with room on both
 # sides — close enough to catch the regression, far enough that ordinary
-# front-end churn does not trip it. x86-64 has fewer registers and folds
-# memory operands into arithmetic, so its healthy ratio is higher; its
-# ceiling is set alongside its spill pattern below.
-mem_ceiling=33
+# front-end churn does not trip it. x86-64 folds loads into arithmetic and
+# its pattern counts stack operands only, so it reads lower (14% and 33%);
+# its ceiling is set alongside its spill pattern below.
+mem_ceiling=40
 
 mkdir -p "$WORK"
 fail() { echo "native-cgen-quality FAIL: $1" >&2; exit 1; }
@@ -44,15 +44,15 @@ fail() { echo "native-cgen-quality FAIL: $1" >&2; exit 1; }
 # that count as a stack access.
 case "$(uname -s)" in
   Darwin) DISASM="otool -tV"; SYM="_$FN" ;;
-  *)      DISASM="objdump -d"; SYM="$FN" ;;
+  # Raw bytes wrap a long instruction over two lines, which would skew the total.
+  *)      DISASM="objdump -d --no-show-raw-insn"; SYM="$FN" ;;
 esac
 
 case "$(uname -m)" in
   arm64|aarch64) SPILL='(ldr|ldp|str|stp|ldur|stur)' ;;
   # x86-64 has no load/store mnemonics: a stack access is any instruction
-  # touching an rbp/rsp-relative operand. Its healthy ratio is higher than
-  # arm64's — fewer registers, and memory operands fold into arithmetic.
-  *)             SPILL='(%rbp\)|%rsp\))'; mem_ceiling=55 ;;
+  # touching an rbp/rsp-relative operand.
+  *)             SPILL='(%rbp\)|%rsp\))'; mem_ceiling=27 ;;
 esac
 
 MAX_SPILL_PCT="$mem_ceiling"
@@ -82,11 +82,7 @@ awk -v sym="$SYM" '
 
 total=$(grep -c . "$WORK/loop.txt" || true)
 if [ "${total:-0}" -le 100 ]; then
-  echo "native-cgen-quality SKIP — could not isolate $SYM (found ${total:-0} lines)." >&2
-  echo "  The symbol may be inlined away or renamed on this platform;" >&2
-  echo "  skipping rather than failing, since a missing symbol is not a" >&2
-  echo "  codegen-quality verdict." >&2
-  exit 0
+  fail "could not isolate $SYM (found ${total:-0} lines): the symbol was renamed or inlined away, so nothing was measured"
 fi
 
 spill=$(grep -cE "$SPILL" "$WORK/loop.txt" || true)

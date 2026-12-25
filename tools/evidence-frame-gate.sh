@@ -9,9 +9,11 @@
 # context (main, clause roots). This oracle compiles the named-instance fixtures
 # and asserts the user effect they declare never reaches the walk.
 #
-# Binary: emitted C for a §6 named-instance fixture contains zero
-# `kai_evidence_lookup_node_l(KAI_EFF("<UserEff>"))` and zero by-id lookup. A regression
-# (a user effect falling back to the walk) flips this immediately.
+# Binary: emitted C for a §6 named-instance fixture has no walk site for the
+# user effect (`eff_ = KAI_EFF("<UserEff>")` feeding `kaix_evidence_lookup_node_l`)
+# and no by-id lookup. A regression (a user effect falling back to the walk)
+# flips this immediately. The C must name the effect somewhere, so a renamed
+# spelling fails the gate instead of emptying it.
 
 set -eu
 
@@ -32,9 +34,14 @@ check() {
   c=$("$KAIC2" $EDITION_FLAG --path "$STDLIB" "$fixture" 2>/dev/null) || {
     echo "GATE FAIL $name: kaic2 errored"; FAIL=1; return
   }
-  walk=$(printf '%s' "$c" | grep -c "kai_evidence_lookup_node_l(KAI_EFF(\"$eff\"))" || true)
-  byid=$(printf '%s' "$c" | grep -c "kai_evidence_lookup_node_by_id" || true)
-  if [ "$walk" -ne 0 ]; then
+  # A label is `<Eff>` or `<qualifier>#<Eff>`, with its type arguments after it.
+  label="KAI_EFF\(\"([^\"]*#)?$eff(\[[^\"]*)?\"\)"
+  walk=$(printf '%s\n' "$c" | grep -cE "eff_ = $label;.*kaix?_evidence_lookup_(node|or_default)_l\(" || true)
+  byid=$(printf '%s\n' "$c" | grep -cE "kaix?_evidence_lookup_node_by_id\(" || true)
+  if ! printf '%s\n' "$c" | grep -qE "$label"; then
+    echo "GATE FAIL $name: the emitted C never names '$eff' — the gate no longer matches what the emitter prints"
+    FAIL=1
+  elif [ "$walk" -ne 0 ]; then
     echo "GATE FAIL $name: user effect '$eff' resolved by the by-name walk ($walk site(s)) — must use its capability slot"
     FAIL=1
   elif [ "$byid" -ne 0 ]; then
