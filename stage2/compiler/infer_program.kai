@@ -42,6 +42,7 @@ import compiler.infer_env_schemes
 import compiler.infer_decl_check
 import compiler.infer_union_dispatch
 import compiler.infer_waves
+import compiler.group_memo
 
 fn check_default_coverage(
   df: DiagFiles,
@@ -549,7 +550,7 @@ pub fn typecheck_module(
 ) : TypecheckedModule / Console + File + Mutable {
   let fr = module_front(file, mod, inherited, head_owners, tab, sh)
   let job = body_job(df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, verbose)
-  match type_bodies([job]) {
+  match type_bodies([job], [memo_none()]) {
     [tm, ..._] -> tm
     [] -> panic("a module's bodies were not typed")
   }
@@ -690,19 +691,38 @@ pub fn body_job(
   }
 }
 
-#[doc("infer: the modules of `jobs` typed, in order. Their bodies share the threads, so pass every module whose front is known at once.")]
-pub fn type_bodies(jobs: [BodyJob]) : [TypecheckedModule] / Console + File + Mutable {
+#[doc("infer: the modules of `jobs` typed, in order, each through its own memo. Their bodies share the threads, so pass every module whose front is known at once.")]
+pub fn type_bodies(
+  jobs: [BodyJob],
+  memos: [BodyMemo]
+) : [TypecheckedModule] / Console + File + Mutable {
   let bodies = foldl(jobs, 0, (n, j) => n + list_length(j.front.data.decls_a))
-  map_bodies(
-    bodies,
-    zip(jobs, type_waves(map(jobs, body_waves))),
-    p => finish_module(p.fst, p.snd)
+  let todo = map(
+    zip(zip(jobs, type_waves(map(jobs, body_waves), memos)), memos),
+    p => {
+      let (job, wave) = p.fst
+      FinishJob { job: job, wave: wave, fresh: p.snd.fresh(map(wave.typed, .decl)) }
+    }
   )
+  let ends = map_bodies(bodies, todo, finish_module)
+  foreach(zip(memos, ends), p => p.fst.soil(p.snd.soiled))
+  map(ends, .done)
 }
+
+# A module's typed bodies, and those of them no earlier build checked.
+type FinishJob = { job: BodyJob, wave: WaveOut, fresh: [FreshBody] }
+
+# The module, and the groups of the bodies its checks found something in.
+type Finished = { done: TypecheckedModule, soiled: [Int] }
+
+# What the checks over one typed body found.
+type BodyChecks = { ord: Int, cover: [Diagnostic], priv_reads: [Diagnostic] }
 
 fn body_waves(j: BodyJob) : WaveIn {
   let data = j.front.data
   WaveIn {
+    # A decl's diagnostics name the file that declares it, not the root:
+    # each one's line and column belong to its own source.
     typeit: (env, d) => infer_decl(
       decl_diag_file(d, j.df),
       env,
@@ -727,7 +747,9 @@ fn body_waves(j: BodyJob) : WaveIn {
 }
 
 # The checks that read a module's typed bodies whole.
-fn finish_module(j: BodyJob, w: WaveOut) : TypecheckedModule / Console + File {
+fn finish_module(fj: FinishJob) : Finished / Console + File + Mutable {
+  let j = fj.job
+  let w = fj.wave
   let data = j.front.data
   let df = j.df
   let tab = j.tab
@@ -736,21 +758,18 @@ fn finish_module(j: BodyJob, w: WaveOut) : TypecheckedModule / Console + File {
     TEP(_, _, _, n) -> n
   }
   let tp = typed_program_of(data.built.core_len, w.typed)
-  let cov_diags = check_default_coverage(
-    df,
-    tab,
-    tp.decls,
-    j.decls_all,
-    if j.whole { sh.effs } else { build_effect_default_op_map(j.decls_all) },
-    sh.homes
+  let effs = if j.whole { sh.effs } else { build_effect_default_op_map(j.decls_all) }
+  let recs = if j.whole { sh.field_recs } else { field_recs_of(data.decls_a) }
+  let checks = map(
+    fj.fresh,
+    b => BodyChecks {
+      ord: b.ord,
+      cover: check_default_coverage(df, tab, [b.decl], j.decls_all, effs, sh.homes),
+      priv_reads: check_field_privacy(df, tab, tsh_view(sh.homes, j.mod.name), [b.decl], recs)
+    }
   )
-  let priv_diags = check_field_privacy(
-    df,
-    tab,
-    tsh_view(sh.homes, j.mod.name),
-    tp.decls,
-    if j.whole { sh.field_recs } else { field_recs_of(data.decls_a) }
-  )
+  let cov_diags = flat_map(checks, .cover)
+  let priv_diags = flat_map(checks, .priv_reads)
   let union_diags = union_impl_diags(df, data.built.env, j.protos, data.decls_a)
   let root_diags = default_root_diags(df, tab, w.env.entries, j.decls_all, data.decls_a)
   let typed = TypedProgram {
@@ -780,7 +799,11 @@ fn finish_module(j: BodyJob, w: WaveOut) : TypecheckedModule / Console + File {
   } else {
     j.front.delta
   }
-  TypecheckedModule { typed: typed, delta: delta }
+  let dirty = filter(checks, c => not (list_is_empty(c.cover) and list_is_empty(c.priv_reads)))
+  Finished {
+    done: TypecheckedModule { typed: typed, delta: delta },
+    soiled: map(dirty, .ord)
+  }
 }
 
 # Fold `typecheck_module` left-to-right across the per-module decl

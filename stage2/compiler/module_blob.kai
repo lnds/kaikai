@@ -1,0 +1,143 @@
+#[doc("""
+The blob a typed module is stored as: what the module gives the rest of
+the program, then the result of each of its groups under the group's own
+key. A module whose key still holds is read whole; any other reads the
+groups whose keys do, and leaves the rest of the blob undecoded.
+""")]
+
+import compiler.ast_ids
+import compiler.cache
+import compiler.diag
+import compiler.diag_type_text
+import compiler.infer_env_exhaust
+import compiler.infer_index
+
+#[doc("Where one group's result sits in a blob: its key (0 when it is only good with its module), the line and local base it was typed at, its length, and whether it is one of the module's declarations rather than an earlier round of one.")]
+#[derive(BinSerialize)]
+pub(pkg) type GroupRow = { key: Int, line: Int, local: Int, len: Int, main: Bool }
+
+#[doc("A module's typed result without its declarations; `tail` holds the diagnostics of the checks that read the module whole.")]
+#[derive(BinSerialize)]
+pub(pkg) type ModuleFrame = {
+  delta: ModuleEnvDelta,
+  core_len: Int,
+  toplevel_len: Int,
+  module_doc: Option[String],
+  tail: [Diagnostic]
+}
+
+#[derive(BinSerialize)]
+type BlobHead = { frame: ModuleFrame, rows: [GroupRow] }
+
+#[doc("A group ready to store: its row, whose length is not read, and its encoded result.")]
+pub(pkg) type GroupPart = { row: GroupRow, bytes: Array[Byte] }
+
+#[doc("A row and the offset of its group.")]
+pub(pkg) type RowAt = { row: GroupRow, at: Int }
+
+#[doc("A blob that passed its header check, with its groups found by key.")]
+pub(pkg) type OpenBlob = {
+  buf: Array[Byte],
+  frame: ModuleFrame,
+  rows: [RowAt],
+  by_key: NameIndex[RowAt]
+}
+
+#[doc("A group read back from a blob, with the encoding it was read from.")]
+pub(pkg) type StoredGroup = { row: GroupRow, typed: TypedDecl, bytes: Array[Byte] }
+
+#[doc("The blob of a module's frame and groups under the 64-char key `sha`.")]
+pub(pkg) fn blob_encode(
+  sha: String,
+  frame: ModuleFrame,
+  parts: [GroupPart]
+) : Array[Byte] / Mutable {
+  let rows = map(parts, p => GroupRow { ...p.row, len: array_length(p.bytes) })
+  let head = bin_buf_put(bin_buf_new(), to_bytes(BlobHead { frame: frame, rows: rows }))
+  cache_blob(sha, bin_buf_bytes(foldl(parts, head, (b, p) => bin_buf_put(b, p.bytes))))
+}
+
+#[doc("Open a blob stored under `sha`; `None` on any header, key, checksum or layout mismatch.")]
+pub(pkg) fn blob_open(buf: Array[Byte], sha: String) : Option[OpenBlob] =
+  match cache_read_header(buf, sha) {
+    None -> None
+    Some(CHdr(_, pos)) -> match blobhead_from_bytes(buf, pos) {
+      Err(_) -> None
+      Ok(c) -> {
+        let rows = rows_at(c.value.rows, c.pos, [])
+        if rows_end(c.value.rows, c.pos) != array_length(buf) {
+          None
+        } else {
+          Some(OpenBlob {
+            buf: buf,
+            frame: c.value.frame,
+            rows: rows,
+            by_key: foldl(rows, idx_empty(), (ix, r) => idx_prepend_sym(ix, SymId(r.row.key), r))
+          })
+        }
+      }
+    }
+  }
+
+fn rows_at(rows: [GroupRow], at: Int, acc: [RowAt]) : [RowAt] = match rows {
+  [] -> list_reverse(acc)
+  [r, ...rest] -> rows_at(rest, at + r.len, [RowAt { row: r, at: at }, ...acc])
+}
+
+fn rows_end(rows: [GroupRow], at: Int) : Int = foldl(rows, at, (a, r) => a + r.len)
+
+#[doc("The whole module an open blob holds, or `None` when a group does not decode.")]
+pub(pkg) fn blob_module(b: OpenBlob) : Option[TypecheckedModule] =
+  typed_rows(b.buf, filter(b.rows, .row.main), []) | (ts => frame_module(b.frame, ts))
+
+fn typed_rows(buf: Array[Byte], rows: [RowAt], acc: [TypedDecl]) : Option[[TypedDecl]] =
+  match rows {
+    [] -> Some(list_reverse(acc))
+    [r, ...rest] -> match typed_at(buf, r) {
+      Some(t) -> typed_rows(buf, rest, [t, ...acc])
+      None -> None
+    }
+  }
+
+fn typed_at(buf: Array[Byte], r: RowAt) : Option[TypedDecl] =
+  match typeddecl_from_bytes(buf, r.at) {
+    Ok(c) -> if c.pos == r.at + r.row.len { Some(c.value) } else { None }
+    Err(_) -> None
+  }
+
+#[doc("The group stored under `key`, if the blob holds one.")]
+pub(pkg) fn blob_group(b: OpenBlob, key: Int) : Option[StoredGroup] =
+  match idx_chain_sym(b.by_key, SymId(key)) {
+    [] -> None
+    [r, ..._] -> typed_at(b.buf, r)
+      | (t => StoredGroup { row: r.row, typed: t, bytes: bytes_part(b.buf, r.at, r.row.len) })
+  }
+
+fn bytes_part(buf: Array[Byte], at: Int, len: Int) : Array[Byte] =
+  bytes_blit(array_make(len, bin_byte(0)), 0, buf, at, len)
+
+#[doc("The module a frame and its typed declarations, in order, make.")]
+pub(pkg) fn frame_module(f: ModuleFrame, ts: [TypedDecl]) : TypecheckedModule = TypecheckedModule {
+  typed: TypedProgram {
+    decls: map(ts, .decl),
+    errs: 0,
+    insts: flat_map(ts, .insts),
+    holes: flat_map(ts, .holes),
+    row_holes: flat_map(ts, .row_holes),
+    core_len: f.core_len,
+    toplevel_len: f.toplevel_len,
+    module_doc: f.module_doc,
+    diags: list_append(flat_map(ts, .diags), f.tail),
+    op_res: flat_map(ts, .op_res)
+  },
+  delta: f.delta
+}
+
+#[doc("The frame of a module typed as `m`, whose declarations raised `raised` of its diagnostics themselves.")]
+pub(pkg) fn module_frame(m: TypecheckedModule, raised: Int) : ModuleFrame = ModuleFrame {
+  delta: m.delta,
+  core_len: m.typed.core_len,
+  toplevel_len: m.typed.toplevel_len,
+  module_doc: m.typed.module_doc,
+  tail: drop(m.typed.diags, raised)
+}

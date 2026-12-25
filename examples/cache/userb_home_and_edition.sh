@@ -64,7 +64,7 @@ grep -q '^fn kaiu_a[$]u[$]uutil__twice' "$PROJ/warm.kir" && grep -q '^fn kaiu_b[
 
 # The two util.kai files have the same text: one blob per home, not one shared
 # (the root file is not cached).
-blobs="$(find "$PROJ/.kai-cache" -name '*.kab' ! -name 'core-*' ! -name 'tm-*' | wc -l | tr -d ' ')"
+blobs="$(find "$PROJ/.kai-cache" -name '*.kab' ! -name 'core-*' ! -name 't[gm]-*' | wc -l | tr -d ' ')"
 [ "$blobs" = "2" ] || {
   echo "userb_home_and_edition: FAIL — expected one blob per imported module (a.util, b.util), found $blobs"
   exit 1

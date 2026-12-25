@@ -51,6 +51,13 @@ left it.
   thread: starting the threads broke even at about 30 bodies and saved time
   from 60.
 
+- **Stored groups.** A module that misses the typed cut looks each body up in
+  its last build (`compiler.group_memo`). The keys read tables that fill as
+  they are asked, so they are computed on the calling thread before each wave
+  and the results are recorded there after it; the threads only read the old
+  blob or type. The members of a recursive group change keys by round, so with
+  stored groups they are typed on the calling thread.
+
 The waves are the same at every thread count. `tools/check-threads-gate.sh`
 holds the emitted C, the diagnostics and the holes equal at 1, 4 and 16.
 
@@ -58,6 +65,11 @@ holds the emitted C, the diagnostics and the holes equal at 1, 4 and 16.
 
 Frozen values are never freed. A full compile of the compiler to C peaks at
 1626 MB at one thread and 1765 MB at eight; the release before it, at 1785 MB.
+
+An incremental build holds the old blobs and the results of every module it
+types until all are typed. After a one-function edit of the compiler's own
+package, at eight threads, it peaks at 2.6 GB, against 1.9 GB when modules were
+typed and published one by one.
 
 ## What stays serial
 

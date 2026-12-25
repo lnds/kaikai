@@ -697,6 +697,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, Ka
 #else
 {
     (void) self;
+    fibs_v = kai_seq_norm(fibs_v);
     if (!fibs_v || (fibs_v->tag != KAI_CONS && fibs_v->tag != KAI_NIL)) {
         kai_eprintf("kai: Spawn.select called on non-list value\n");
         kai_exit(1);
@@ -708,7 +709,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, Ka
     /* Collect the candidates once: the list is walked repeatedly below and
      * a cons cell read is not cheaper than an array index. */
     int n = 0;
-    for (KaiValue *c = fibs_v; kai_is_ptr(c) && c->tag == KAI_CONS; c = c->as.cons.tail) n++;
+    KAI_LIST_EACH(c, fibs_v) n++;
     KaiFiber  *fibs_stack[8];
     KaiFiber **fibs = fibs_stack;
     if (n > 8) {
@@ -717,7 +718,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, Ka
     }
     {
         int i = 0;
-        for (KaiValue *c = fibs_v; kai_is_ptr(c) && c->tag == KAI_CONS; c = c->as.cons.tail) {
+        KAI_LIST_EACH(c, fibs_v) {
             KaiValue *elem = c->as.cons.head;
             if (!elem || elem->tag != KAI_FIBER || !elem->as.fib) {
                 kai_eprintf("kai: Spawn.select: list element is not a fiber\n");

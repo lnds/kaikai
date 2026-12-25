@@ -1,7 +1,6 @@
 #[doc("""
 The per-module rebuild cut: decide whether a module can be restored
-from its typed blob instead of re-inferred, and publish the blob when
-it is.
+from its typed blob instead of re-inferred.
 
 A module is restorable only when every input its inference reads is
 unchanged. Those inputs are three, and the key folds all three:
@@ -20,9 +19,11 @@ unchanged. Those inputs are three, and the key folds all three:
    than one module declares. These are threaded around the
    fold, so a fine-grained attribution would have to model how each
    reaches an importer's inference; a change to any of them
-   invalidates every module instead. Over-invalidating costs a miss;
-   under-invalidating serves a stale interface, which is the one
-   unsound failure.
+   makes every module miss instead. A miss is not a module typed whole:
+   its groups are then looked up one by one under keys that do attribute
+   each input (`compiler.typed_store`), so over-invalidating here costs
+   reading them, and under-invalidating would serve a stale interface,
+   the one unsound failure.
 
 Function *bodies* outside the module are deliberately excluded from
 term 3: the whole-program lookups the typer performs across the
@@ -48,7 +49,6 @@ import compiler.infer_program
 import compiler.proto_ids
 import compiler.scope_view
 import compiler.cache_delta
-import compiler.user_cache
 import compiler.cache_key
 import compiler.modules_paths
 import compiler.diag_file
@@ -60,16 +60,19 @@ import compiler.written
 import compiler.core_cut
 import compiler.core_front
 import compiler.infer_index
+import compiler.typed_store
+import compiler.group_memo
+import compiler.decl_deps
 
-#[doc("Per-module cut context: the cache directory (empty disables the cut), the cross-module context hash folded into every module key, the scope view of each file, the target module that owns untagged declarations, and the root modules.")]
-pub type TypedCutCtx = TCC(String, String, FileViews, String, Roots, [(String, String)])
+#[doc("Per-module cut context: the cache directory (empty disables the cut), the cross-module context hash folded into every module key, the scope view of each file, the target module that owns untagged declarations, the root modules, the digest of each import cycle, and where modules are kept.")]
+pub type TypedCutCtx = TCC(String, String, FileViews, String, Roots, [(String, String)], StoreCx)
 
 #[doc("The directory the typed blobs live in: the project directory the caller supplies, empty (the cut is off) when it supplies none. Nothing is derived from the entry's location, so a directory that ships beside the sources is never read.")]
 pub fn tcut_cache_dir(proj_dir: String) : String = proj_dir
 
 #[doc("Whether the cut is live. A cut with no cache directory infers every module, which is the behaviour every non-build entry point wants.")]
 pub fn tcut_on(ctx: TypedCutCtx) : Bool = match ctx {
-  TCC(dir, _, _, _, _, _) -> dir != ""
+  TCC(dir, _, _, _, _, _, _) -> dir != ""
 }
 
 # ---- cross-module context hash ----------------------------------------
@@ -107,22 +110,15 @@ fn tc_fields(xs: [String]) : String =
 
 fn tc_sym(s: SymId) : String = int_to_string(sym_raw(s))
 
-# A reference keys by the declaration it names, by its text while written.
-fn tc_ref(r: DeclRef) : String = match r {
-  DrSym(s) -> cat2("#", tc_sym(s))
-  DrWritten(None, n) -> written_text(n)
-  DrWritten(Some(q), n) -> concat_all([written_text(q), ".", written_text(n)])
-}
-
 fn pir_chunk(p: ProtoImplReg) : String = match p {
   PIR(proto, target, op, impl_fn, es, ret, _) ->
     concat_all([
       tc_field(tc_sym(proto)),
-      tc_field(tc_ref(target)),
+      tc_field(ref_key(target)),
       tc_field(written_text(op)),
       tc_field(tc_sym(impl_fn)),
-      tc_fields(map(es, tc_ref)),
-      tc_field(tc_ref(ret))
+      tc_fields(map(es, ref_key)),
+      tc_field(ref_key(ret))
     ])
 }
 
@@ -146,7 +142,8 @@ pub fn tcut_ctx(
   kind_theories: [KindTheory],
   views: FileViews,
   pool_hex: String,
-  cycles: [[String]]
+  cycles: [[String]],
+  store: StoreCx
 ) : TypedCutCtx {
   # Only a key reads the hash, and a disabled cut asks for none.
   let xhex = if cache_dir == "" {
@@ -176,7 +173,8 @@ pub fn tcut_ctx(
     views,
     target,
     roots,
-    tcut_cycle_digests(all_program_decls, target, views, cycles)
+    tcut_cycle_digests(all_program_decls, target, views, cycles),
+    store
   )
 }
 
@@ -233,7 +231,7 @@ fn tcut_cycle_of(cyc: [(String, String)], name: String) : String = match cyc {
 
 #[doc("The typed-module cache key for one module folded against an inherited interface, under the given cut context. The module's own file view is part of it: an import changes what a bare name reaches without changing a declaration. So is whether the module is a root: its `main` types as an entry point only then.")]
 pub fn tcut_key(ctx: TypedCutCtx, m: ModuleDecls, inherited: IfaceAcc) : String = match ctx {
-  TCC(_, xhex, views, target, roots, cyc) -> {
+  TCC(_, xhex, views, target, roots, cyc, _) -> {
     let name = unwrap_or(m.name, target)
     let home = st_module_id(name)
     let root = if is_root_module(roots, home) { "|root" } else { "|" }
@@ -254,43 +252,8 @@ pub fn tcut_key(ctx: TypedCutCtx, m: ModuleDecls, inherited: IfaceAcc) : String 
   }
 }
 
-#[doc("Look up a module's typed blob by key; `None` on a disabled cut, a missing blob, or any header/payload drift.")]
-pub fn tcut_lookup(
-  ctx: TypedCutCtx,
-  key: String
-) : Option[TypecheckedModule] / Console + File =
-  match ctx {
-    TCC(dir, _, _, _, _, _) -> if dir == "" {
-      None
-    } else {
-      tcut_read(dir, key)
-    }
-  }
-
-fn tcut_read(dir: String, key: String) : Option[TypecheckedModule] / Console + File =
-  match __file_read_bytes(tm_blob_path(dir, key)) {
-    Err(_) -> None
-    Ok(blob) -> {
-      let m = cache_deserialize_tcmodule(blob, tm_header_sha(key))
-      if is_some(m) { cache_touch(tm_blob_path(dir, key)) }
-      m
-    }
-  }
-
-#[doc("Publish a module's typed blob for its key. A write failure is swallowed — a cache that cannot be written is a performance loss, never a correctness one.")]
-pub fn tcut_publish(
-  ctx: TypedCutCtx,
-  key: String,
-  m: TypecheckedModule
-) : Unit / Console + File = match ctx {
-  TCC(dir, _, _, _, _, _) -> if dir == "" {
-    ()
-  } else {
-    cache_publish_bytes(
-      tm_blob_path(dir, key),
-      cache_serialize_tcmodule(m, tm_header_sha(key))
-    )
-  }
+fn tcut_store(ctx: TypedCutCtx) : StoreCx = match ctx {
+  TCC(_, _, _, _, _, _, store) -> store
 }
 
 # ---- the fold, with the cut -------------------------------------------
@@ -423,6 +386,8 @@ pub fn tcut_typecheck_program(
       )
     }
     Some(dm) -> {
+      let cx = tcut_store(ctx)
+      let late_groups = late_store(cx)
       let first_acc = match first {
         TCL(a, _, _, _, _, _) -> a
       }
@@ -443,8 +408,10 @@ pub fn tcut_typecheck_program(
         [],
         [],
         defer.front,
-        None
+        None,
+        m => module_memo(cx, late_groups, m)
       )
+      late_publish(cx, late_groups)
       match done {
         TcDone(TCL(acc, _, _, shd, _, ctxs), ms, late) -> {
           let tp = spawn_check_program(
@@ -550,7 +517,8 @@ fn tcut_demand(
   missed: [SymId],
   late: [Decl],
   src: Option[FrontSrc],
-  fc: Option[FrontCtx]
+  fc: Option[FrontCtx],
+  memo_for: (ModuleDecls) -> BodyMemo / Mutable
 ) : TcDone / Console + File + Mutable = match lp {
   TCL(acc, inherited, iface, sh, fresh, ctxs) -> match demand_take(demand_scan(dm, st, fresh)) {
     DmTake(want, miss, st2) -> if list_is_empty(want) {
@@ -593,7 +561,8 @@ fn tcut_demand(
         inherited,
         batches,
         acc,
-        ctxs
+        ctxs,
+        memo_for
       ) {
         TcB(acc3, ctxs2, typed) -> {
           let acc2 = tcf_with_errors(acc3, late_diags)
@@ -614,7 +583,8 @@ fn tcut_demand(
             list_append(miss, missed),
             list_append(typed, late),
             src,
-            fc2
+            fc2,
+            memo_for
           )
         }
       }
@@ -679,7 +649,8 @@ fn tcut_batches(
   inherited: ModuleEnvDelta,
   bs: [ModuleDecls],
   acc: TCFold,
-  ctxs: [TcCtx]
+  ctxs: [TcCtx],
+  memo_for: (ModuleDecls) -> BodyMemo / Mutable
 ) : TcB / Console + File + Mutable =
   match tcut_batch_jobs(
     file,
@@ -697,7 +668,7 @@ fn tcut_batches(
     []
   ) {
     (jobs, ctxs2) -> {
-      let tms = type_bodies(jobs)
+      let tms = type_bodies(jobs, map(bs, memo_for))
       TcB(
         foldl(tms, acc, tcf_step),
         ctxs2,
@@ -825,8 +796,10 @@ type TcSeen = {
   front: Option[ModuleFront]
 }
 
-# The modules of a unit are typed, or wait for their bodies with the key each is published under.
-type TcWork = TcTyped([TypecheckedModule]) | TcBodies([BodyJob], [String])
+# The modules of a unit whose bodies are still to type, with the key and the store each is published from.
+type TcWait = { jobs: [BodyJob], keyed: [UnitMember], stores: [GroupStore] }
+
+type TcWork = TcTyped([TypecheckedModule]) | TcBodies(TcWait)
 
 type TcStep = { seen: [TcSeen], work: TcWork }
 
@@ -896,7 +869,7 @@ fn tcut_loop(
 
 fn tcut_step_deltas(s: TcStep) : [ModuleEnvDelta] = match s.work {
   TcTyped(tms) -> map(tms, .delta)
-  TcBodies(jobs, _) -> map(jobs, .front.delta)
+  TcBodies(w) -> map(w.jobs, .front.delta)
 }
 
 # Type the bodies every step still waits for, all in one pass.
@@ -905,22 +878,27 @@ fn tcut_type_steps(
   tab: SymTab,
   df: DiagFiles,
   steps: [TcStep]
-) : [(TcStep, [TypecheckedModule])] / Console + File + Mutable = tcut_deal(
-  ctx,
-  tab,
-  df,
-  steps,
+) : [(TcStep, [TypecheckedModule])] / Console + File + Mutable {
+  let waits = flat_map(
+    steps,
+    s => match s.work {
+      TcTyped(_) -> []
+      TcBodies(w) -> [w]
+    }
+  )
+  tcut_deal(ctx, tab, df, steps, tcut_type_waits(ctx, waits), [])
+}
+
+fn tcut_type_waits(
+  ctx: TypedCutCtx,
+  waits: [TcWait]
+) : [TypecheckedModule] / Console + File + Mutable {
+  let cx = tcut_store(ctx)
   type_bodies(
-    flat_map(
-      steps,
-      s => match s.work {
-        TcTyped(_) -> []
-        TcBodies(jobs, _) -> jobs
-      }
-    )
-  ),
-  []
-)
+    flat_map(waits, .jobs),
+    flat_map(waits, w => map(zip(w.stores, w.keyed), p => module_memo(cx, p.fst, p.snd.m)))
+  )
+}
 
 # Hand each step the modules typed for it, which lead `tms`.
 fn tcut_deal(
@@ -930,37 +908,28 @@ fn tcut_deal(
   steps: [TcStep],
   tms: [TypecheckedModule],
   acc: [(TcStep, [TypecheckedModule])]
-) : [(TcStep, [TypecheckedModule])] / Console + File = match steps {
+) : [(TcStep, [TypecheckedModule])] / Console + File + Mutable = match steps {
   [] -> list_reverse(acc)
   [s, ...rest] -> match s.work {
     TcTyped(got) -> tcut_deal(ctx, tab, df, rest, tms, [(s, got), ...acc])
-    TcBodies(jobs, keys) -> {
-      let n = list_length(jobs)
-      let got = tcut_settle(ctx, tab, df, keys, take(tms, n))
+    TcBodies(w) -> {
+      let n = list_length(w.jobs)
+      let got = tcut_settle(ctx, tab, df, w, take(tms, n))
       tcut_deal(ctx, tab, df, rest, drop(tms, n), [(s, got), ...acc])
     }
   }
 }
 
-# Check the constants of a unit just typed and publish its modules. One that
-# produced errors is not published: its typed artifact is a partial result the
-# next build must reproduce, diagnostics and all.
+# Check the constants of a unit just typed and publish its modules.
 fn tcut_settle(
   ctx: TypedCutCtx,
   tab: SymTab,
   df: DiagFiles,
-  keys: [String],
+  w: TcWait,
   tms: [TypecheckedModule]
-) : [TypecheckedModule] / Console + File {
+) : [TypecheckedModule] / Console + File + Mutable {
   let got = tcut_unit_consts(tms, tab, df)
-  if tcut_on(ctx) {
-    each(
-      zip(keys, got),
-      kt => if kt.snd.typed.errs == 0 { tcut_publish(ctx, kt.fst, kt.snd) } else { () }
-    )
-  } else {
-    ()
-  }
+  unit_publish(tcut_store(ctx), w.keyed, w.stores, got)
   got
 }
 
@@ -968,7 +937,7 @@ fn tcut_settle(
 type TcU = TcU([ModuleDecls], [ModuleDecls])
 
 fn tcut_unit(ctx: TypedCutCtx, m: ModuleDecls, rest: [ModuleDecls]) : TcU = match ctx {
-  TCC(_, _, _, target, _, cyc) -> {
+  TCC(_, _, _, target, _, cyc, _) -> {
     let d = tcut_cycle_of(cyc, unwrap_or(m.name, target))
     if d == "" { TcU([m], rest) } else { tcut_unit_take(cyc, target, d, rest, [m]) }
   }
@@ -1017,8 +986,8 @@ fn tcut_seen_ctx(s: TcSeen, tm: TypecheckedModule) : TcCtx =
   TcX(s.mod, s.inherited, s.sh, s.front, list_length(tm.typed.decls))
 
 # A unit is restored when the key of every member hits, and typed together
-# otherwise. A key is computed once and reused for the publish, so a hit and
-# the miss that would have replaced it name the same blob.
+# otherwise, over the groups its last build left. A key is computed once, so a
+# hit and the miss it replaces name one blob.
 fn tcut_unit_step(
   file: String,
   df: DiagFiles,
@@ -1034,15 +1003,19 @@ fn tcut_unit_step(
   iface: IfaceAcc,
   sh: TcShared
 ) : TcStep / Console + File + Mutable {
-  let keys = if tcut_on(ctx) { map(members, m => tcut_key(ctx, m, iface)) } else { [] }
+  let cx = tcut_store(ctx)
+  let keyed = map(
+    members,
+    m => UnitMember { m: m, key: if tcut_on(ctx) { tcut_key(ctx, m, iface) } else { "" } }
+  )
   let hits = flat_map(
-    keys,
-    k => match tcut_lookup(ctx, k) {
+    keyed,
+    u => match module_restore(cx, u.m, u.key) {
       Some(t) -> [t]
       None -> []
     }
   )
-  if tcut_on(ctx) and list_length(hits) == list_length(members) {
+  if list_length(hits) == list_length(members) {
     TcStep {
       seen: tcut_restored(members, map(hits, .delta), [], inherited, sh, []),
       work: TcTyped(hits)
@@ -1063,15 +1036,16 @@ fn tcut_unit_step(
         verbose
       )
     )
+    let wait = TcWait { jobs: jobs, keyed: keyed, stores: map(members, m => module_store(cx, m)) }
     TcStep {
       seen: map(
         fronts,
         f => TcSeen { mod: f.mod, inherited: f.inherited, sh: f.sh, front: Some(f.front) }
       ),
       work: if any(fronts, f => front_delta_waits(f.front)) {
-        TcTyped(tcut_settle(ctx, tab, df, keys, type_bodies(jobs)))
+        TcTyped(tcut_settle(ctx, tab, df, wait, tcut_type_waits(ctx, [wait])))
       } else {
-        TcBodies(jobs, keys)
+        TcBodies(wait)
       }
     }
   }
@@ -1256,7 +1230,8 @@ fn tcut_infer_modules(
     tin.kind_theories,
     tin.views,
     pool_hex,
-    tin.cycles
+    tin.cycles,
+    store_cx(file, full, cache_dir, tin, defer.stats)
   )
   tcut_typecheck_program(
     file,

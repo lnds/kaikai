@@ -7,6 +7,11 @@ without a row go in the waves `row_waves` orders, and every other body of the
 module joins the wave after its last one. Wave `k` of all the modules is one
 parallel map, whose results come back in source order, so neither the waves
 nor the thread count shows in the output.
+
+A module's memo is asked for the key of every body before its wave starts and
+told the results after it, both on the calling thread. The members of a
+recursive group read one another's rows, so their keys change by round: with a
+live memo they are typed on the calling thread too.
 """)]
 
 import compiler.util
@@ -21,6 +26,8 @@ import compiler.infer_env_exhaust
 import compiler.infer_decl_check
 import compiler.infer_row_scc
 import compiler.diag_type_text
+import compiler.group_memo
+import compiler.module_blob
 
 #[doc("infer: one module's bodies to type: its declarations, the env its signatures give, and how a declaration is typed under an env.")]
 pub(pkg) type WaveIn = {
@@ -34,8 +41,16 @@ pub(pkg) type WaveIn = {
 #[doc("infer: a module's typed declarations in source order, and its env with the row of every fn that left it out.")]
 pub(pkg) type WaveOut = { env: TyEnv, typed: [TypedDecl] }
 
-# A recursive group and the env it is typed under.
-type WaveTask = { src: WaveIn, env: TyEnv, group: [DeclAt] }
+# A recursive group, the env it is typed under, what the memo knows of a group
+# of one, and the result of a group typed already.
+type WaveTask = {
+  src: WaveIn,
+  env: TyEnv,
+  group: [DeclAt],
+  old: Option[OpenBlob],
+  ask: Option[GroupAsk],
+  ready: [TypedDecl]
+}
 
 type WaveRun = {
   src: WaveIn,
@@ -44,6 +59,9 @@ type WaveRun = {
   rest: [[DeclAt]],
   got: [(Int, TypedDecl)]
 }
+
+# A run and its memo, which never enters a parallel map.
+type MemoRun = { run: WaveRun, memo: BodyMemo }
 
 # Below this many bodies, starting the threads costs more than they save.
 fn par_floor() : Int = 64
@@ -56,10 +74,17 @@ pub(pkg) fn map_bodies[a, b](
 ) : [b] / Console + File + Mutable =
   if bodies < par_floor() { map(xs, f) } else { __par_map(xs, f) }
 
-#[doc("infer: the bodies of every module in `ins`, typed.")]
-pub(pkg) fn type_waves(ins: [WaveIn]) : [WaveOut] / Console + File + Mutable {
+#[doc("infer: the bodies of every module in `ins`, typed, each module through its own memo.")]
+pub(pkg) fn type_waves(
+  ins: [WaveIn],
+  memos: [BodyMemo]
+) : [WaveOut] / Console + File + Mutable {
   let bodies = foldl(ins, 0, (n, w) => n + list_length(w.decls))
-  map(run_waves(map_bodies(bodies, ins, wave_plan)), wave_out)
+  let runs = map(
+    zip(map_bodies(bodies, ins, wave_plan), memos),
+    p => MemoRun { run: p.fst, memo: p.snd }
+  )
+  map(run_waves(runs), r => wave_out(r.run))
 }
 
 fn wave_plan(w: WaveIn) : WaveRun {
@@ -70,7 +95,7 @@ fn wave_plan(w: WaveIn) : WaveRun {
   WaveRun { src: w, env: w.env, rowless: row_waves(rowless), rest: map(rest, d => [d]), got: [] }
 }
 
-fn run_waves(runs: [WaveRun]) : [WaveRun] / Console + File + Mutable {
+fn run_waves(runs: [MemoRun]) : [MemoRun] / Console + File + Mutable {
   let tasks = flat_map(runs, wave_tasks)
   if list_is_empty(tasks) {
     runs
@@ -84,19 +109,68 @@ fn wave_groups(r: WaveRun) : [[DeclAt]] = match r.rowless {
   [] -> r.rest
 }
 
-fn wave_tasks(r: WaveRun) : [WaveTask] =
-  map(wave_groups(r), g => WaveTask { src: r.src, env: r.env, group: g })
+fn wave_tasks(mr: MemoRun) : [WaveTask] / Console + File + Mutable {
+  let r = mr.run
+  let memo = mr.memo
+  map(
+    wave_groups(r),
+    g => {
+      let ask = match g {
+        [d] -> memo.ask(r.env, d.decl)
+        _ -> None
+      }
+      let ready = match g {
+        [_] -> []
+        _ -> if memo.live { settle_noted(memo, r, g) } else { [] }
+      }
+      WaveTask { src: r.src, env: r.env, group: g, old: memo.old, ask: ask, ready: ready }
+    }
+  )
+}
 
-fn run_task(t: WaveTask) : [TypedDecl] / Console + File + Mutable =
-  settle_group(t.src.typeit, t.src.rk, t.src.homes, t.env, map(t.group, .decl))
+# A recursive group typed through the memo, every round of it noted.
+fn settle_noted(
+  memo: BodyMemo,
+  r: WaveRun,
+  g: [DeclAt]
+) : [TypedDecl] / Console + File + Mutable = settle_group(
+  (env, d) => {
+    let met = group_met(memo.old, memo.ask(env, d), d, () => r.src.typeit(env, d))
+    memo.note([met])
+    met.typed
+  },
+  r.src.rk,
+  r.src.homes,
+  r.env,
+  map(g, .decl)
+)
+
+fn run_task(t: WaveTask) : [GroupMet] / Console + File + Mutable = match (t.ready, t.group) {
+  ([], [d]) -> [group_met(t.old, t.ask, d.decl, () => t.src.typeit(t.env, d.decl))]
+  ([], ds) -> map(
+    settle_group(t.src.typeit, t.src.rk, t.src.homes, t.env, map(ds, .decl)),
+    met_unnoted
+  )
+  (ts, _) -> map(ts, met_unnoted)
+}
+
+fn met_unnoted(t: TypedDecl) : GroupMet = GroupMet { typed: t, out: None }
 
 # Hand each run the results of its own tasks, which lead `res`.
-fn wave_absorb(runs: [WaveRun], res: [[TypedDecl]], acc: [WaveRun]) : [WaveRun] = match runs {
+fn wave_absorb(
+  runs: [MemoRun],
+  res: [[GroupMet]],
+  acc: [MemoRun]
+) : [MemoRun] / Mutable = match runs {
   [] -> list_reverse(acc)
-  [r, ...rest] -> {
+  [mr, ...rest] -> {
+    let r = mr.run
+    let memo = mr.memo
     let ds = concat(wave_groups(r))
     let n = list_length(wave_groups(r))
-    let ts = concat(take(res, n))
+    let mets = concat(take(res, n))
+    memo.note(mets)
+    let ts = map(mets, .typed)
     let got = foldl(zip(ds, ts), r.got, (a, p) => [(p.fst.at, p.snd), ...a])
     let next = match r.rowless {
       [_, ...more] -> WaveRun {
@@ -107,7 +181,7 @@ fn wave_absorb(runs: [WaveRun], res: [[TypedDecl]], acc: [WaveRun]) : [WaveRun] 
       }
       [] -> WaveRun { ...r, rest: [], got: got }
     }
-    wave_absorb(rest, drop(res, n), [next, ...acc])
+    wave_absorb(rest, drop(res, n), [MemoRun { run: next, memo: memo }, ...acc])
   }
 }
 

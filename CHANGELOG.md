@@ -84,6 +84,16 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.4 (2026-12-25)
+
+### Fixed
+
+- **runtime**: read range-built lists in PBKDF2, scrypt and socket sends; keys derived from one before this fix are those of an empty input
+
+### Changed
+
+- **typer**: type a module again group by group after an edit
+
 ## v0.210.3 (2026-12-25)
 
 ### Fixed

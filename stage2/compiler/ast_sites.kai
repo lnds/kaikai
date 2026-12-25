@@ -1,0 +1,515 @@
+#[doc("""
+The one rewrite over every place a declaration stores a source line or a
+local binder's id, reporting on the way each declaration it refers to by
+identity and each name it still refers to by spelling.
+
+Lines and binder ids are what moves when a declaration is added above
+another, so a caller that maps them to offsets gets a form of the
+declaration that does not depend on where it stands. Columns do not move.
+Type-parameter ids derive from the declaration's identity and stay.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.handler_alias
+import compiler.infer_env
+import compiler.infer_env_exhaust
+import compiler.infer_state
+import compiler.written
+
+#[doc("What to do at each place: rewrite a line, a local id or a binder identified by its position, and note a referenced declaration, a written name and a refinement predicate.")]
+pub(pkg) type SiteMap = {
+  line: (Int) -> Int / Mutable,
+  local: (LocalId) -> LocalId / Mutable,
+  # The binder that pins a cell's declared type is named by the line and column it stands at; the
+  # patterns that bind it come before its reads.
+  pinned: (LocalId, Int, Int) -> LocalId / Mutable,
+  sym: (SymId) -> Unit / Mutable,
+  word: (String) -> Unit / Mutable,
+  refined: () -> Unit / Mutable
+}
+
+fn sm_ref(m: SiteMap, r: DeclRef) : DeclRef / Mutable {
+  match r {
+    DrSym(s) -> m.sym(s)
+    DrWritten(None, n) -> m.word(written_text(n))
+    DrWritten(Some(q), n) -> {
+      m.word(written_text(q))
+      m.word(written_text(n))
+    }
+  }
+  r
+}
+
+fn sm_binder(m: SiteMap, b: Binder) : Binder / Mutable = binder_numbered(b, m.local(b.id))
+
+fn sm_opt[a](o: Option[a], f: (a) -> a / Mutable) : Option[a] / Mutable = o | f
+
+# ---- types ------------------------------------------------------------
+
+fn sm_te(m: SiteMap, t: TypeExpr) : TypeExpr / Mutable =
+  TypeExpr { tkind: sm_tkind(m, t.tkind), line: m.line(t.line), col: t.col }
+
+fn sm_tkind(m: SiteMap, k: TyKind) : TyKind / Mutable = match k {
+  TyName(r, ts) -> TyName(sm_ref(m, r), map(ts, t => sm_te(m, t)))
+  TyList(t) -> TyList(sm_te(m, t))
+  TyFn(ps, r, row) -> TyFn(map(ps, t => sm_te(m, t)), sm_te(m, r), sm_row_expr(m, row))
+  TyDim(t, u) -> TyDim(sm_te(m, t), u)
+  TyRefine(t, p, a) -> {
+    m.refined()
+    sm_opt_sym(m, a)
+    TyRefine(sm_te(m, t), sm_expr(m, p), a)
+  }
+  TyRow(r) -> TyRow(sm_row_expr(m, r))
+  TySurface(_) -> k
+  TyParam(l, ts) -> TyParam(l, map(ts, t => sm_te(m, t)))
+}
+
+fn sm_opt_sym(m: SiteMap, o: Option[SymId]) : Unit / Mutable = match o {
+  Some(s) -> m.sym(s)
+  None -> ()
+}
+
+fn sm_row_expr(m: SiteMap, r: RowExpr) : RowExpr / Mutable = match r {
+  REmpty -> REmpty
+  RClosed(ls) -> RClosed(map(ls, l => sm_row_label(m, l)))
+  ROpen(tail, ls) -> ROpen(sm_tail(m, tail), map(ls, l => sm_row_label(m, l)))
+}
+
+fn sm_row_label(m: SiteMap, l: RowLabel) : RowLabel / Mutable = match l {
+  RL(r, ts) -> RL(sm_ref(m, r), map(ts, t => sm_te(m, t)))
+}
+
+fn sm_tail(m: SiteMap, t: TParamRef) : TParamRef / Mutable = match t {
+  TpWritten(_) -> t
+  TpHole(n, l, c) -> TpHole(n, m.line(l), c)
+  TpId(_) -> t
+}
+
+fn sm_tbinder(m: SiteMap, b: TBinder) : TBinder / Mutable = TBinder {
+  ...b,
+  kind: match b.kind {
+    KRowHole(l, c) -> KRowHole(m.line(l), c)
+    k -> k
+  },
+  bounds: map(b.bounds, r => sm_ref(m, r)),
+  line: m.line(b.line)
+}
+
+fn sm_ty(m: SiteMap, t: Ty) : Ty / Mutable = match t {
+  TyListT(a) -> TyListT(sm_ty(m, a))
+  TyFnT(ps, r, row) -> TyFnT(map(ps, p => sm_ty(m, p)), sm_ty(m, r), sm_row(m, row))
+  TyCon(s, ts) -> {
+    m.sym(s)
+    TyCon(s, map(ts, a => sm_ty(m, a)))
+  }
+  TyDimT(a, u) -> TyDimT(sm_ty(m, a), u)
+  TyRefineT(a, p, al) -> {
+    m.refined()
+    sm_opt_sym(m, al)
+    TyRefineT(sm_ty(m, a), sm_expr(m, p), al)
+  }
+  TyUnion(ts) -> TyUnion(map(ts, a => sm_ty(m, a)))
+  TyShapeApp(v, a) -> TyShapeApp(v, sm_ty(m, a))
+  _ -> t
+}
+
+fn sm_row(m: SiteMap, r: Row) : Row / Mutable =
+  Row { ...r, labels: map(r.labels, l => sm_label(m, l)) }
+
+fn sm_label(m: SiteMap, l: Label) : Label / Mutable {
+  m.sym(l.sym)
+  Label { sym: l.sym, ty_args: map(l.ty_args, t => sm_ty(m, t)), cell: m.local(l.cell) }
+}
+
+# ---- patterns ---------------------------------------------------------
+
+fn sm_pat(m: SiteMap, p: Pattern) : Pattern / Mutable {
+  let kind = match p.pkind {
+    PBind(b) if pat_is_var_ann(p) -> PBind(binder_numbered(b, m.pinned(b.id, p.line, p.col)))
+    k -> sm_pat_kind(m, k)
+  }
+  Pattern { pkind: kind, line: m.line(p.line), col: p.col }
+}
+
+fn sm_pat_kind(m: SiteMap, k: PatKind) : PatKind / Mutable = match k {
+  PWild -> PWild
+  PLit(e) -> PLit(sm_expr(m, e))
+  PRange(a, b) -> PRange(sm_expr(m, a), sm_expr(m, b))
+  PBind(b) -> PBind(sm_binder(m, b))
+  PList(ps, rest) -> PList(map(ps, p => sm_pat(m, p)), sm_opt(rest, b => sm_binder(m, b)))
+  PVariant(r, ps) -> PVariant(sm_ref(m, r), map(ps, p => sm_pat(m, p)))
+  PVariantRecord(r, fs) -> PVariantRecord(sm_ref(m, r), map(fs, f => sm_pfield(m, f)))
+  PRecord(t, fs) -> PRecord(sm_ty(m, t), map(fs, f => sm_pfield(m, f)))
+  PHole(_) -> k
+  PAs(b, p) -> PAs(sm_binder(m, b), sm_pat(m, p))
+  PSurface(_) -> k
+  PNarrow(b, t) -> PNarrow(sm_binder(m, b), sm_te(m, t))
+}
+
+fn sm_pfield(m: SiteMap, f: PField) : PField / Mutable = match f {
+  PField(n, p, short) -> PField(n, sm_pat(m, p), short)
+}
+
+# ---- expressions ------------------------------------------------------
+
+fn sm_expr(m: SiteMap, e: Expr) : Expr / Mutable = Expr {
+  ...e,
+  kind: sm_kind(m, e.kind),
+  line: m.line(e.line),
+  ty: sm_opt(e.ty, t => sm_ty(m, t))
+}
+
+fn sm_exprs(m: SiteMap, es: [Expr]) : [Expr] / Mutable = map(es, e => sm_expr(m, e))
+
+fn sm_opt_expr(m: SiteMap, o: Option[Expr]) : Option[Expr] / Mutable = sm_opt(o, e => sm_expr(m, e))
+
+fn sm_kind(m: SiteMap, k: ExprKind) : ExprKind / Mutable = match k {
+  EInt(_, _) -> k
+  EReal(_, _) -> k
+  EFixed(_, _) -> k
+  EIntLit(_) -> k
+  EDecimalLit(_) -> k
+  EBool(_) -> k
+  EChar(_) -> k
+  EStr(_, _) -> k
+  EUnit -> k
+  EUnder -> k
+  EPlaceholder -> k
+  EHole(_) -> k
+  ETodo(_) -> k
+  EExternBody(_, _) -> k
+  ESurface(_) -> k
+  EName(n) -> {
+    m.word(written_text(n))
+    k
+  }
+  EModCall(q, n) -> {
+    m.word(written_text(q))
+    m.word(written_text(n))
+    k
+  }
+  ESym(s, _) -> {
+    m.sym(s)
+    k
+  }
+  EProtoDispatch(s, op) -> {
+    m.sym(s)
+    m.word(op)
+    k
+  }
+  EVariantsOf(t, ss) -> {
+    foreach(ss, s => m.sym(s))
+    EVariantsOf(sm_te(m, t), ss)
+  }
+  EMark(mk) -> EMark(sm_mark(m, mk))
+  ELocal(l) -> ELocal(m.local(l))
+  EOp(r) -> {
+    m.sym(r.eff)
+    m.word(written_text(r.op))
+    EOp(OpRef { ...r, via: sm_via(m, r.via) })
+  }
+  ECall(f, xs) -> ECall(sm_expr(m, f), sm_exprs(m, xs))
+  EField(x, n) -> {
+    m.word(n)
+    EField(sm_expr(m, x), n)
+  }
+  EIndex(a, b) -> EIndex(sm_expr(m, a), sm_expr(m, b))
+  EBinop(op, a, b) -> {
+    sm_core_proto(m, op_proto_core(binop_proto(op)))
+    EBinop(op, sm_expr(m, a), sm_expr(m, b))
+  }
+  EUnop(op, a) -> {
+    sm_core_proto(m, Some(CpNeg))
+    EUnop(op, sm_expr(m, a))
+  }
+  EIf(c, t, f) -> EIf(sm_expr(m, c), sm_expr(m, t), sm_opt_expr(m, f))
+  EMatch(x, arms) -> EMatch(sm_expr(m, x), map(arms, a => sm_arm(m, a)))
+  ELambda(ps, b) -> ELambda(map(ps, p => sm_param(m, p)), sm_expr(m, b))
+  ERecordLit(r, fs) -> ERecordLit(sm_ref(m, r), map(fs, f => sm_field(m, f)))
+  EList(xs) -> EList(map(xs, x => sm_elem(m, x)))
+  ERange(a, b, s) -> ERange(sm_expr(m, a), sm_expr(m, b), sm_opt_expr(m, s))
+  EBlock(ss, tail) -> EBlock(map(ss, s => sm_stmt(m, s)), sm_opt_expr(m, tail))
+  EPipe(a, b) -> EPipe(sm_expr(m, a), sm_expr(m, b))
+  EDispatchPipe(op, a, b) -> {
+    m.word(core_fn_name(pipe_op_core_fn(op)))
+    EDispatchPipe(op, sm_expr(m, a), sm_expr(m, b))
+  }
+  EBang(x) -> EBang(sm_expr(m, x))
+  EHandle(b, eff, ts, init, alias, cs, ret) ->
+    EHandle(
+      sm_expr(m, b),
+      sm_ref(m, eff),
+      map(ts, t => sm_te(m, t)),
+      sm_opt_expr(m, init),
+      sm_opt(alias, a => sm_binder(m, a)),
+      map(cs, c => sm_clause(m, c)),
+      sm_opt(ret, r => sm_return(m, r))
+    )
+  ELitUnit(x, u) -> ELitUnit(sm_expr(m, x), u)
+  EIntrinsic(i, xs) -> EIntrinsic(i, sm_exprs(m, xs))
+  ERegionBlk(x) -> ERegionBlk(sm_expr(m, x))
+}
+
+fn sm_core_proto(m: SiteMap, p: Option[CoreProto]) : Unit / Mutable =
+  sm_opt_sym(m, p | core_proto_id)
+
+# The marks planted after typing carry ids no typed declaration holds yet.
+fn sm_mark(m: SiteMap, mk: Mark) : Mark / Mutable = match mk {
+  MkLamTake(ls) -> MkLamTake(map(ls, l => m.local(l)))
+  MkProtoOp(ss) -> {
+    foreach(ss, s => m.sym(s))
+    mk
+  }
+  _ -> mk
+}
+
+fn sm_via(m: SiteMap, v: OpVia) : OpVia / Mutable = match v {
+  ViaAmbient -> v
+  ViaAlias(l) -> ViaAlias(m.local(l))
+  ViaRecv(l) -> ViaRecv(m.local(l))
+  ViaNamed -> v
+}
+
+fn sm_arm(m: SiteMap, a: Arm) : Arm / Mutable = match a {
+  Arm(p, g, b) -> Arm(sm_pat(m, p), sm_opt_expr(m, g), sm_expr(m, b))
+}
+
+fn sm_field(m: SiteMap, f: FieldInit) : FieldInit / Mutable = match f {
+  FI(n, x) -> FI(n, sm_expr(m, x))
+}
+
+fn sm_elem(m: SiteMap, x: ListElem) : ListElem / Mutable = match x {
+  ElPlain(e) -> ElPlain(sm_expr(m, e))
+  ElSpread(e) -> ElSpread(sm_expr(m, e))
+}
+
+fn sm_param(m: SiteMap, p: Param) : Param / Mutable = Param {
+  ...p,
+  binder: sm_binder(m, p.binder),
+  ptype: sm_opt(p.ptype, t => sm_te(m, t)),
+  pline: m.line(p.pline)
+}
+
+fn sm_stmt(m: SiteMap, s: Stmt) : Stmt / Mutable = match s {
+  SLet(p, t, e) -> SLet(sm_pat(m, p), sm_opt(t, x => sm_te(m, x)), sm_expr(m, e))
+  SAssert(e, msg) -> SAssert(sm_expr(m, e), sm_opt_expr(m, msg))
+  SExprStmt(e) -> SExprStmt(sm_expr(m, e))
+  SIndexAssign(a, i, v, l, c) ->
+    SIndexAssign(sm_expr(m, a), sm_expr(m, i), sm_expr(m, v), m.line(l), c)
+  SAssign(a, v, l, c) -> SAssign(sm_expr(m, a), sm_expr(m, v), m.line(l), c)
+  SVar(b, t, e, l, c) ->
+    SVar(sm_binder(m, b), sm_opt(t, x => sm_te(m, x)), sm_expr(m, e), m.line(l), c)
+  SUse(n, l, c) -> {
+    m.word(n)
+    SUse(n, m.line(l), c)
+  }
+}
+
+fn sm_clause(m: SiteMap, h: HClause) : HClause / Mutable = match h {
+  HC(head, ps, b, l, c) ->
+    HC(head, map(ps, p => sm_param(m, p)), sm_expr(m, b), m.line(l), c)
+}
+
+fn sm_return(m: SiteMap, r: HReturn) : HReturn / Mutable = match r {
+  HR(b, e, l, c) -> HR(sm_binder(m, b), sm_expr(m, e), m.line(l), c)
+}
+
+# ---- declarations -----------------------------------------------------
+
+#[doc("`d` with every place rewritten by `m`. An import, a `use`, a doc or a declaration a pass ahead of the typer dissolves comes back as it is.")]
+pub(pkg) fn sites_map_decl(m: SiteMap, d: Decl) : Decl / Mutable = match d {
+  DFn(ip, f, tps, ps, rt, row, body, l, c, nl, nc, mo) ->
+    DFn(
+      ip,
+      f,
+      map(tps, t => sm_tbinder(m, t)),
+      map(ps, p => sm_param(m, p)),
+      sm_opt(rt, t => sm_te(m, t)),
+      sm_row_expr(m, row),
+      sm_expr(m, body),
+      m.line(l),
+      c,
+      m.line(nl),
+      nc,
+      mo
+    )
+  DType(ip, s, tps, body, l, c, nl, nc, mo, slots) ->
+    DType(
+      ip,
+      s,
+      map(tps, t => sm_tbinder(m, t)),
+      sm_type_body(m, body),
+      m.line(l),
+      c,
+      m.line(nl),
+      nc,
+      mo,
+      slots
+    )
+  DTest(n, body, l, c, mo) -> DTest(n, sm_expr(m, body), m.line(l), c, mo)
+  DBench(n, body, l, c, mo) -> DBench(n, sm_expr(m, body), m.line(l), c, mo)
+  DCheck(n, ps, body, l, c, mo) ->
+    DCheck(n, map(ps, p => sm_param(m, p)), sm_expr(m, body), m.line(l), c, mo)
+  DEffect(ip, s, tps, ops, dflt, l, c, nl, nc, mo) ->
+    DEffect(
+      ip,
+      s,
+      map(tps, t => sm_tbinder(m, t)),
+      map(ops, o => sm_effect_op(m, o)),
+      sm_opt(dflt, b => sm_default(m, b)),
+      m.line(l),
+      c,
+      m.line(nl),
+      nc,
+      mo
+    )
+  DProtocol(ip, s, tps, ops, l, c, nl, nc, mo) ->
+    DProtocol(
+      ip,
+      s,
+      map(tps, t => sm_tbinder(m, t)),
+      map(ops, o => sm_proto_op(m, o)),
+      m.line(l),
+      c,
+      m.line(nl),
+      nc,
+      mo
+    )
+  DConst(ip, s, t, e, mo, l, c, nl, nc) ->
+    DConst(ip, s, sm_te(m, t), sm_expr(m, e), mo, m.line(l), c, m.line(nl), nc)
+  DExternType(ip, n, body, l, c, mo) ->
+    DExternType(ip, n, sm_extern_body(m, body), m.line(l), c, mo)
+  DDerive(ps, x, l, c) -> DDerive(ps, sites_map_decl(m, x), m.line(l), c)
+  DUnstable(x, l, c) -> DUnstable(sites_map_decl(m, x), m.line(l), c)
+  DConstructor(x, l, c) -> DConstructor(sites_map_decl(m, x), m.line(l), c)
+  DProtoLaws(t, x, l, c, mo) -> DProtoLaws(t, sites_map_decl(m, x), m.line(l), c, mo)
+  DImplAxiom(t, x, l, c, mo) -> DImplAxiom(t, sites_map_decl(m, x), m.line(l), c, mo)
+  DDoc(raw, txt, x, l, c) -> DDoc(raw, txt, sites_map_decl(m, x), m.line(l), c)
+  DAttr(raw, x, l, c) -> DAttr(raw, sites_map_decl(m, x), m.line(l), c)
+  DMustUse(s, _) -> {
+    m.sym(s)
+    d
+  }
+  DUnit(ip, n, b, i, l, c, mo) -> DUnit(ip, n, b, i, m.line(l), c, mo)
+  DImport(_, _, _) -> d
+  DImpl(_, _, _, _, _, _, _, _) -> d
+  DModuleDoc(_, _, _, _) -> d
+  DUse(_, _, _) -> d
+  DUseKind(_, _, _, _) -> d
+  DAxiom(_, _, _, _, _, _, _, _, _, _) -> d
+  DTheory(_, _, _, _, _) -> d
+  DKind(_, _, _, _, _, _, _, _) -> d
+}
+
+fn sm_type_body(m: SiteMap, b: TypeBody) : TypeBody / Mutable = match b {
+  TBAlias(t) -> TBAlias(sm_te(m, t))
+  TBRecord(fs) -> TBRecord(map(fs, f => sm_field_decl(m, f)))
+  TBSum(vs) -> TBSum(map(vs, v => sm_variant(m, v)))
+  TBEffectAlias(ls) -> TBEffectAlias(map(ls, l => sm_row_label(m, l)))
+}
+
+fn sm_variant(m: SiteMap, v: Variant) : Variant / Mutable = match v {
+  Var(s, ts, l, c) -> {
+    m.sym(s)
+    Var(s, map(ts, t => sm_te(m, t)), m.line(l), c)
+  }
+}
+
+fn sm_field_decl(m: SiteMap, f: FieldDecl) : FieldDecl / Mutable = match f {
+  FD(ip, n, t, attrs, l, c) ->
+    FD(ip, n, sm_te(m, t), map(attrs, a => sm_field_attr(m, a)), m.line(l), c)
+}
+
+fn sm_field_attr(m: SiteMap, a: FieldAttr) : FieldAttr / Mutable = match a {
+  FAJsonDefault(e) -> FAJsonDefault(sm_expr(m, e))
+  _ -> a
+}
+
+fn sm_extern_body(m: SiteMap, b: ExternTypeBody) : ExternTypeBody / Mutable = match b {
+  ETStruct(fs, c) -> ETStruct(map(fs, f => sm_field_decl(m, f)), c)
+  ETOpaque(tps, n) -> ETOpaque(map(tps, t => sm_tbinder(m, t)), n)
+  ETOpaqueJs -> b
+}
+
+fn sm_effect_op(m: SiteMap, o: EffectOp) : EffectOp / Mutable = match o {
+  EffOp(n, tps, ps, t, l, c) ->
+    EffOp(
+      n,
+      map(tps, b => sm_tbinder(m, b)),
+      map(ps, p => sm_param(m, p)),
+      sm_te(m, t),
+      m.line(l),
+      c
+    )
+}
+
+fn sm_proto_op(m: SiteMap, o: ProtoOp) : ProtoOp / Mutable = match o {
+  POp(n, tps, ps, t, l, c) ->
+    POp(
+      n,
+      map(tps, b => sm_tbinder(m, b)),
+      map(ps, p => sm_param(m, p)),
+      sm_te(m, t),
+      m.line(l),
+      c
+    )
+}
+
+fn sm_default(m: SiteMap, b: DefaultBlock) : DefaultBlock / Mutable = match b {
+  DBlk(cs, r, l, c) ->
+    DBlk(map(cs, x => sm_clause(m, x)), sm_opt(r, x => sm_return(m, x)), m.line(l), c)
+}
+
+# ---- typed results ----------------------------------------------------
+
+#[doc("A typed declaration without diagnostics or holes, with every place rewritten by `m` and its operation records attributed to `file`.")]
+pub(pkg) fn sites_map_typed(m: SiteMap, file: String, t: TypedDecl) : TypedDecl / Mutable =
+  TypedDecl {
+    ...t,
+    decl: sites_map_decl(m, t.decl),
+    insts: map(t.insts, i => sm_inst(m, i)),
+    op_res: map(t.op_res, o => sm_op_res(m, file, o))
+  }
+
+fn sm_inst(m: SiteMap, i: ResolvedCS) : ResolvedCS / Mutable = match i {
+  RCS(s, l, c, ts, us, rows, mo, owner) ->
+    RCS(
+      s,
+      m.line(l),
+      c,
+      map(ts, t => sm_ty(m, t)),
+      us,
+      map(rows, r => sm_row_bind(m, r)),
+      mo,
+      owner
+    )
+}
+
+fn sm_row_bind(m: SiteMap, r: RowBind) : RowBind / Mutable = match r {
+  RwB(v, row) -> RwB(v, sm_row(m, row))
+}
+
+fn sm_op_res(m: SiteMap, file: String, o: OpResolution) : OpResolution / Mutable = match o {
+  OPR(f, op, cands, chosen, alias, tagged, l, c, _) ->
+    OPR(f, op, cands, chosen, sm_opt(alias, a => m.local(a)), tagged, m.line(l), c, file)
+}
+
+#[doc("The declarations a type names.")]
+pub(pkg) fn sites_ty_syms(t: Ty) : [SymId] / Mutable {
+  let found = array_make(1, [])
+  let m = SiteMap {
+    line: l => l,
+    local: l => l,
+    pinned: (l, line, col) => l,
+    sym: s => {
+      found[0] := [s, ...found[0]]
+    },
+    word: w => (),
+    refined: () => ()
+  }
+  let _ = sm_ty(m, t)
+  found[0]
+}

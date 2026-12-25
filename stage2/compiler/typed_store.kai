@@ -1,0 +1,248 @@
+#[doc("""
+Where the typed cut keeps modules between builds.
+
+`tm-<key>.kab` holds one typed module, group by group, under the key of
+everything its typing read. `tg-<slot>.kab` names the last such blob of a
+module, so a build whose key is new still finds the groups of the build
+before it. The functions typed on demand belong to no module's blob; the
+program keeps them together under a slot of their own.
+""")]
+
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.cache
+import compiler.cache_delta
+import compiler.cache_key
+import compiler.decl_bodies
+import compiler.decl_deps
+import compiler.diag_file
+import compiler.diag_type_text
+import compiler.group_memo
+import compiler.module_blob
+import compiler.scope_view
+import compiler.symtab
+import compiler.type_home
+import compiler.modules_paths
+import compiler.user_cache
+
+#[doc("The cache directory (empty when the cut is off), what names a group's scope, whether to report what ran, and the program's declaration index, built when a module first misses.")]
+pub(pkg) type StoreCx = {
+  dir: String,
+  tab: SymTab,
+  views: FileViews,
+  target: String,
+  roots: Roots,
+  df: DiagFiles,
+  stats: Bool,
+  make: () -> DepIndex / Mutable,
+  index: Array[Option[DepIndex]]
+}
+
+#[doc("Where the modules of the compile of `file` are kept; `full` is its whole stream.")]
+pub(pkg) fn store_cx(
+  file: String,
+  full: [ModuleDecls],
+  cache_dir: String,
+  tin: TyperIn,
+  stats: Bool
+) : StoreCx {
+  let target = root_module_name(file)
+  StoreCx {
+    dir: cache_dir,
+    tab: tin.tab,
+    views: tin.views,
+    target: target,
+    roots: tin.roots,
+    df: tin.df,
+    stats: stats,
+    make: () => {
+      let ds = flatten_module_decls(full, [])
+      dep_index(
+        ds,
+        tin.tab,
+        tin.roots,
+        target,
+        tsh_homes(ds, tin.tab, tin.views, target, tin.roots),
+        tin.protos.impls,
+        tin.head_owners,
+        tin.kind_theories
+      )
+    },
+    index: array_make(1, None)
+  }
+}
+
+fn store_index(cx: StoreCx) : DepIndex / Mutable = match cx.index[0] {
+  Some(ix) -> ix
+  None -> {
+    let ix = cx.make()
+    cx.index[0] := Some(ix)
+    ix
+  }
+}
+
+fn home_name(cx: StoreCx, m: ModuleDecls) : String = m.name ?? cx.target
+
+# ---- slots ------------------------------------------------------------
+
+# A module is typed one way as a root and another as an import, and with or without its blocks:
+# each way keeps its own last blob.
+fn module_slot(cx: StoreCx, m: ModuleDecls) : String {
+  let name = home_name(cx, m)
+  let root = is_root_module(cx.roots, st_module_id(name))
+  slot_key("module|#{name}|#{root}|#{any(m.decls, is_block)}|#{cx.target}")
+}
+
+fn is_block(d: Decl) : Bool = match decl_unwrap(d) {
+  DTest(_, _, _, _, _) -> true
+  DBench(_, _, _, _, _) -> true
+  DCheck(_, _, _, _, _, _) -> true
+  _ -> false
+}
+
+fn late_slot(cx: StoreCx) : String = slot_key("late|#{cx.target}")
+
+fn slot_key(text: String) : String = ck_hex("#{uc_typed_key_version()}|#{text}")
+
+fn slot_path(cx: StoreCx, slot: String) : String = "#{cx.dir}/tg-#{slot}.kab"
+
+fn last_key(cx: StoreCx, slot: String) : Option[String] / File =
+  match __file_read_bytes(slot_path(cx, slot)) {
+    Err(_) -> None
+    Ok(buf) -> match cache_read_header(buf, tm_header_sha(slot)) {
+      None -> None
+      Some(CHdr(_, at)) -> Some(cache_bytes_text(buf, at, array_length(buf) - at))
+    }
+  }
+
+# The slot is written only when it moves, so a build that changes nothing writes nothing.
+fn point_slot(cx: StoreCx, slot: String, key: String) : Unit / Console + File + Mutable =
+  match last_key(cx, slot) {
+    Some(k) if k == key -> cache_touch(slot_path(cx, slot))
+    _ -> cache_publish_bytes(
+      slot_path(cx, slot),
+      cache_blob(
+        tm_header_sha(slot),
+        bytes_put_string(array_make(string_length(key), bin_byte(0)), 0, key)
+      )
+    )
+  }
+
+# ---- blobs ------------------------------------------------------------
+
+fn read_blob(path: String, sha: String) : Option[OpenBlob] / File =
+  match __file_read_bytes(path) {
+    Err(_) -> None
+    Ok(buf) -> blob_open(buf, sha)
+  }
+
+#[doc("The module stored under `key`; `None` on a disabled cut, a missing blob, or any header or payload drift.")]
+pub(pkg) fn module_restore(
+  cx: StoreCx,
+  m: ModuleDecls,
+  key: String
+) : Option[TypecheckedModule] / Console + File + Mutable =
+  if cx.dir == "" {
+    None
+  } else {
+    let found = read_blob(tm_blob_path(cx.dir, key), tm_header_sha(key)) || blob_module
+    if is_some(found) {
+      cache_touch(tm_blob_path(cx.dir, key))
+      point_slot(cx, module_slot(cx, m), key)
+    }
+    found
+  }
+
+#[doc("The groups of the last build of `m`.")]
+pub(pkg) fn module_store(cx: StoreCx, m: ModuleDecls) : GroupStore / Console + File =
+  if cx.dir == "" {
+    store_new(None)
+  } else {
+    store_new(
+      last_key(cx, module_slot(cx, m))
+        || (k => read_blob(tm_blob_path(cx.dir, k), tm_header_sha(k)))
+    )
+  }
+
+#[doc("The memo typing the declarations of `m` through `st`.")]
+pub(pkg) fn module_memo(cx: StoreCx, st: GroupStore, m: ModuleDecls) : BodyMemo / Mutable =
+  if cx.dir == "" {
+    memo_none()
+  } else {
+    memo_of(st, store_index(cx), cx.df, sv_key(fv_of(cx.views, st_module_id(home_name(cx, m)))))
+  }
+
+#[doc("Report the groups `st` typed for `m` and, when the module has no error, publish it under `key`. A write failure is swallowed: a cache that cannot be written costs time, never a wrong build.")]
+pub(pkg) fn module_publish(
+  cx: StoreCx,
+  st: GroupStore,
+  m: ModuleDecls,
+  key: String,
+  tm: TypecheckedModule
+) : Unit / Console + File + Mutable =
+  if cx.dir != "" {
+    note_ran(cx, st, home_name(cx, m))
+    # A module with errors is a partial result the next build must reproduce, diagnostics and all.
+    if tm.typed.errs == 0 {
+      let ds = tm.typed.decls
+      let blob = blob_encode(
+        tm_header_sha(key),
+        module_frame(tm, store_raised(st, ds)),
+        store_parts(st, ds)
+      )
+      cache_publish_bytes(tm_blob_path(cx.dir, key), blob)
+      point_slot(cx, module_slot(cx, m), key)
+    }
+  }
+
+#[doc("A module of an import cycle and its key.")]
+pub(pkg) type UnitMember = { m: ModuleDecls, key: String }
+
+#[doc("Publish the members of an import cycle, each from its own store.")]
+pub(pkg) fn unit_publish(
+  cx: StoreCx,
+  us: [UnitMember],
+  stores: [GroupStore],
+  tms: [TypecheckedModule]
+) : Unit / Console + File + Mutable = match (us, stores, tms) {
+  ([u, ...ur], [st, ...sr], [tm, ...tr]) -> {
+    module_publish(cx, st, u.m, u.key, tm)
+    unit_publish(cx, ur, sr, tr)
+  }
+  _ -> ()
+}
+
+#[doc("The functions the last build of the program typed on demand.")]
+pub(pkg) fn late_store(cx: StoreCx) : GroupStore / Console + File =
+  if cx.dir == "" {
+    store_new(None)
+  } else {
+    store_new(read_blob(slot_path(cx, late_slot(cx)), tm_header_sha(late_slot(cx))))
+  }
+
+#[doc("Report the functions typed on demand and keep them for the next build, when any had to be typed.")]
+pub(pkg) fn late_publish(cx: StoreCx, st: GroupStore) : Unit / Console + File + Mutable =
+  if cx.dir != "" and store_ran(st, cx.tab) != [] {
+    note_ran(cx, st, "on demand")
+    let slot = late_slot(cx)
+    let frame =
+      ModuleFrame {
+        delta: module_env_delta_empty(),
+        core_len: 0,
+        toplevel_len: 0,
+        module_doc: None,
+        tail: []
+      }
+    cache_publish_bytes(
+      slot_path(cx, slot),
+      blob_encode(tm_header_sha(slot), frame, store_loose(st))
+    )
+  }
+
+fn note_ran(cx: StoreCx, st: GroupStore, where_: String) : Unit / Console + Mutable =
+  if cx.stats {
+    match store_ran(st, cx.tab) {
+      [] -> ()
+      names -> eprint("kaic2: typed-cut: ran #{where_}: #{string_join(names, ", ")}")
+    }
+  }

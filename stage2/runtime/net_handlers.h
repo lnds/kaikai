@@ -406,9 +406,25 @@ static KaiValue *_kai_net_some_err(KaiCont *k, int fd, int e) {
 }
 #endif
 
-/* send(c, data) -> Result[Int, String]. data is a [Byte] = [Int]
- * cons list; each element is taken mod 256. v1 walks the list once
- * to assemble a contiguous buffer, then writes it.
+/* The `[Int]` list `data` as a malloc'd buffer of `*n` bytes, each element
+ * mod 256; NULL when out of memory. */
+static unsigned char *_kai_net_list_bytes(KaiValue *data, size_t *n) {
+    size_t len = (size_t) kai_list_len(data);
+    unsigned char *buf = (unsigned char *) malloc(len > 0 ? len : 1);
+    if (!buf) return NULL;
+    KaiSeqIt it;
+    kai_seq_it_init(&it, data);
+    size_t i = 0;
+    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it)) {
+        buf[i++] = (unsigned char) (kai_is_int(x) ? kai_intf(x) & 0xff : 0);
+        kai_decref(x);
+    }
+    *n = len;
+    return buf;
+}
+
+/* send(c, data) -> Result[Int, String]. data is an [Int]; each element
+ * is taken mod 256 into a contiguous buffer, which is then written.
  *
  * Issue #630 — Phase R2: non-blocking send with a partial-writes
  * loop. The conn fd is already O_NONBLOCK (set by accept or
@@ -429,21 +445,9 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_send(void *self, KaiValue *c, KaiValue
     if (fd < 0) return _kai_net_err_msg(k, "send: invalid conn");
     if (!data) return _kai_net_err_msg(k, "send: null data");
 
-    /* Count the cons cells; a [Byte] of millions of bytes is out of
-     * scope for v1 — chunked send via streaming is a follow-up. */
     size_t n = 0;
-    for (KaiValue *p = data; p && p->tag == KAI_CONS; p = p->as.cons.tail) ++n;
-    unsigned char *buf = NULL;
-    if (n > 0) {
-        buf = (unsigned char *) malloc(n);
-        if (!buf) return _kai_net_err_msg(k, "send: out of memory");
-        size_t i = 0;
-        for (KaiValue *p = data; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
-            KaiValue *h = p->as.cons.head;
-            int64_t b = (kai_is_int(h)) ? kai_intf(h) : 0;
-            buf[i++] = (unsigned char) (b & 0xff);
-        }
-    }
+    unsigned char *buf = _kai_net_list_bytes(data, &n);
+    if (!buf) return _kai_net_err_msg(k, "send: out of memory");
 
     int saved_errno = 0;
     size_t total = _kai_net_send_loop(fd, buf, n, &saved_errno);
@@ -1060,18 +1064,8 @@ static KaiValue *kai_default_netudp_send(void *self, KaiValue *sock, KaiValue *d
     }
 
     size_t n = 0;
-    for (KaiValue *p = data; p && p->tag == KAI_CONS; p = p->as.cons.tail) ++n;
-    unsigned char *buf = NULL;
-    if (n > 0) {
-        buf = (unsigned char *) malloc(n);
-        if (!buf) return _kai_net_err_msg(k, "send: out of memory");
-        size_t i = 0;
-        for (KaiValue *p = data; p && p->tag == KAI_CONS; p = p->as.cons.tail) {
-            KaiValue *h = p->as.cons.head;
-            int64_t b = (kai_is_int(h)) ? kai_intf(h) : 0;
-            buf[i++] = (unsigned char) (b & 0xff);
-        }
-    }
+    unsigned char *buf = _kai_net_list_bytes(data, &n);
+    if (!buf) return _kai_net_err_msg(k, "send: out of memory");
 
     ssize_t w;
     int saved_errno = 0;
