@@ -58,22 +58,22 @@ git -C "$work/bare" config remote.origin.fetch '+refs/heads/*:refs/remotes/origi
 git -C "$work/bare" fetch -q origin
 
 check() { # kind
-  local kind="$1" p=tools/prebuilt-kaic2.sh root got
+  local kind="$1" p=tools/prebuilt-kaic2.sh stored got
   log="$work/log-$kind"
   export KAI_PREBUILT_STORE="$work/store-$kind"
-  root="$KAI_PREBUILT_STORE/$sha-v9.9.9-stub"
+  stored="$KAI_PREBUILT_STORE/$sha-v9.9.9-stub"
   git -C "$work/$kind" worktree add -q --detach "$work/wt-$kind" "$sha"
   cd "$work/wt-$kind"
 
   if "$p" has >"$log" 2>&1; then fail "$kind: has found a build in an empty store"; fi
   "$p" build >"$log" 2>&1 || fail "$kind: build"
-  [ "$(cat "$root/bin/kai")" = "$sha" ] || fail "$kind: build stored no build of $sha"
-  [ -f "$root/stdlib/x.kai" ] || fail "$kind: the stored root lacks the commit's stdlib"
+  [ "$(cat "$stored/bin/kai")" = "$sha" ] || fail "$kind: build stored no build of $sha"
+  [ -f "$stored/stdlib/x.kai" ] || fail "$kind: the stored build lacks the commit's stdlib"
   "$p" has >"$log" 2>&1 || fail "$kind: has misses the stored build"
   got="$("$p" path 2>"$log")" || fail "$kind: path"
-  [ "$got" = "$root" ] || fail "$kind: path printed [$got], not [$root]"
+  [ "$got" = "$stored" ] || fail "$kind: path printed [$got], not [$stored]"
   "$p" seed >"$log" 2>&1 || fail "$kind: seed"
-  cmp -s stage2/kaic2 "$root/stage2/kaic2" || fail "$kind: seed restored no kaic2"
+  cmp -s stage2/kaic2 "$stored/stage2/kaic2" || fail "$kind: seed restored no kaic2"
   [ "$(cat bin/kai)" = "$sha" ] || fail "$kind: seed restored no bin/kai"
   echo "test-prebuilt-kaic2: ok — build, has, path and seed from a worktree of a $kind repository"
 }
