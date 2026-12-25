@@ -3,6 +3,7 @@
 #define KAI_RUNTIME_LLVM_DECLS_H
 #include <runtime.h>
 KaiValue *kaix___deep_apply1_thunk(KaiValue *s, KaiValue **a, int n);
+KaiValue *kaix___par_map_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix___deep_apply2_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_abspath_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_add(KaiValue *a, KaiValue *b);
@@ -94,6 +95,7 @@ static inline KaiValue *kaix_const_once(KaiValue **slot, KaiValue *init);
 static inline void kaix_cont_init_identity(KaiCont *k, KaiHandlerId hid);
 static inline KaiValue *kaix_cont_resume(KaiCont *k, KaiValue *v);
 KaiValue *kaix_core___deep_apply1(KaiValue *x, KaiValue *f);
+KaiValue *kaix_core___par_map(KaiValue *xs, KaiValue *f);
 KaiValue *kaix_core___deep_apply2(KaiValue *x, KaiValue *p, KaiValue *f);
 KaiValue *kaix_core___file_append(KaiValue *p, KaiValue *c);
 KaiValue *kaix_core___file_create_new(KaiValue *p, KaiValue *c, KaiValue *m);

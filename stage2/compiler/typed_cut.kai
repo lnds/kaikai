@@ -148,23 +148,28 @@ pub fn tcut_ctx(
   pool_hex: String,
   cycles: [[String]]
 ) : TypedCutCtx {
-  let xhex = ck_hex(
-    concat_all([
-      tm_decls_hex(filter(all_program_decls, is_xdecl)),
-      "|",
-      concat_all(map(protos.impls, p => pir_chunk(p))),
-      "|",
-      concat_all(map(head_owners, h => hoe_chunk(h))),
-      "|",
-      concat_all(map(kind_theories, k => kth_chunk(k))),
-      "|",
-      tsh_fn_contests(all_program_decls, tab, target),
-      "|",
-      pool_hex,
-      "|",
-      tcut_pkg_only(tab, views, target)
-    ])
-  )
+  # Only a key reads the hash, and a disabled cut asks for none.
+  let xhex = if cache_dir == "" {
+    ""
+  } else {
+    ck_hex(
+      concat_all([
+        tm_decls_hex(filter(all_program_decls, is_xdecl)),
+        "|",
+        concat_all(map(protos.impls, p => pir_chunk(p))),
+        "|",
+        concat_all(map(head_owners, h => hoe_chunk(h))),
+        "|",
+        concat_all(map(kind_theories, k => kth_chunk(k))),
+        "|",
+        tsh_fn_contests(all_program_decls, tab, target),
+        "|",
+        pool_hex,
+        "|",
+        tcut_pkg_only(tab, views, target)
+      ])
+    )
+  }
   TCC(
     cache_dir,
     xhex,
@@ -363,8 +368,6 @@ type TcCtx = TcX(ModuleDecls, ModuleEnvDelta, TcShared, Option[ModuleFront], Int
 # The fold so far, the declarations its last pass typed, and the modules met.
 type TCLoop = TCL(TCFold, ModuleEnvDelta, IfaceAcc, TcShared, [Decl], [TcCtx])
 
-type TcMod = TcMod(TypecheckedModule, Option[ModuleFront])
-
 #[doc("Fold the per-module typechecker across a partitioned decl stream, restoring each module from its typed blob when the cut's key matches and inferring it otherwise. With the cut disabled every module is inferred, which is byte-identical to the uncut fold. The core functions left to the demand scan are typed afterwards, until no more are asked for.")]
 pub fn tcut_typecheck_program(
   file: String,
@@ -409,6 +412,7 @@ pub fn tcut_typecheck_program(
     tab,
     verbose,
     defer.demand,
+    [],
     TCL(tcf_empty(), module_env_delta_empty(), iface_acc_empty(), sh, [], [])
   )
   match defer.demand {
@@ -589,8 +593,7 @@ fn tcut_demand(
         inherited,
         batches,
         acc,
-        ctxs,
-        []
+        ctxs
       ) {
         TcB(acc3, ctxs2, typed) -> {
           let acc2 = tcf_with_errors(acc3, late_diags)
@@ -676,10 +679,49 @@ fn tcut_batches(
   inherited: ModuleEnvDelta,
   bs: [ModuleDecls],
   acc: TCFold,
+  ctxs: [TcCtx]
+) : TcB / Console + File + Mutable =
+  match tcut_batch_jobs(
+    file,
+    df,
+    all_program_decls,
+    protos,
+    head_owners,
+    kind_theories,
+    tab,
+    verbose,
+    sh,
+    inherited,
+    bs,
+    ctxs,
+    []
+  ) {
+    (jobs, ctxs2) -> {
+      let tms = type_bodies(jobs)
+      TcB(
+        foldl(tms, acc, tcf_step),
+        ctxs2,
+        foldl(tms, [], (typed, tm) => list_append(tm.typed.decls, typed))
+      )
+    }
+  }
+
+fn tcut_batch_jobs(
+  file: String,
+  df: DiagFiles,
+  all_program_decls: [Decl],
+  protos: ProtoView,
+  head_owners: [HeadOwnerEntry],
+  kind_theories: [KindTheory],
+  tab: SymTab,
+  verbose: Bool,
+  sh: TcShared,
+  inherited: ModuleEnvDelta,
+  bs: [ModuleDecls],
   ctxs: [TcCtx],
-  typed: [Decl]
-) : TcB / Console + File + Mutable = match bs {
-  [] -> TcB(acc, ctxs, typed)
+  acc: [BodyJob]
+) : ([BodyJob], [TcCtx]) / Console + File + Mutable = match bs {
+  [] -> (list_reverse(acc), ctxs)
   [b, ...rest] -> match tcx_front(
     file,
     head_owners,
@@ -700,9 +742,8 @@ fn tcut_batches(
           )
         }
       }
-      let tm =
-        module_bodies(file, df, b, own, all_program_decls, protos, kind_theories, tab, sh, verbose)
-      tcut_batches(
+      let job = body_job(df, b, own, all_program_decls, protos, kind_theories, tab, sh, verbose)
+      tcut_batch_jobs(
         file,
         df,
         all_program_decls,
@@ -714,9 +755,8 @@ fn tcut_batches(
         sh,
         inherited,
         rest,
-        tcf_step(acc, tm),
         ctxs2,
-        list_append(tm.typed.decls, typed)
+        [job, ...acc]
       )
     }
   }
@@ -777,6 +817,23 @@ fn tcg_decl_sym(d: Decl) : SymId = match d {
   _ -> sym_none()
 }
 
+# A module as the fold met it: what it inherits, and its front unless it was restored.
+type TcSeen = {
+  mod: ModuleDecls,
+  inherited: ModuleEnvDelta,
+  sh: TcShared,
+  front: Option[ModuleFront]
+}
+
+# The modules of a unit are typed, or wait for their bodies with the key each is published under.
+type TcWork = TcTyped([TypecheckedModule]) | TcBodies([BodyJob], [String])
+
+type TcStep = { seen: [TcSeen], work: TcWork }
+
+# Fold the signatures of every module, in order, and leave the bodies for one
+# pass over all of them: a module inherits what the ones before it declare,
+# never what their bodies infer. The exception is a module that declares a
+# default wrapper, whose bodies are typed on the way.
 fn tcut_loop(
   file: String,
   df: DiagFiles,
@@ -789,70 +846,13 @@ fn tcut_loop(
   tab: SymTab,
   verbose: Bool,
   dm: Option[Demand],
+  steps: [TcStep],
   lp: TCLoop
 ) : TCLoop / Console + File + Mutable = match modules {
-  [] -> lp
-  [m, ...rest] -> match tcut_unit(ctx, m, rest) {
-    TcU([_], _) -> match lp {
-      TCL(_, inherited, iface, sh, _, _) -> {
-        let r = tcut_module(
-          file,
-          df,
-          m,
-          inherited,
-          iface,
-          all_program_decls,
-          ctx,
-          protos,
-          head_owners,
-          kind_theories,
-          tab,
-          sh,
-          verbose,
-          dm
-        )
-        tcut_loop(
-          file,
-          df,
-          rest,
-          all_program_decls,
-          ctx,
-          protos,
-          head_owners,
-          kind_theories,
-          tab,
-          verbose,
-          dm,
-          tcut_absorb(
-            m,
-            match r {
-              TcMod(t, _) -> t
-            },
-            match r {
-              TcMod(_, f) -> f
-            },
-            dm,
-            ctx,
-            inherited,
-            sh,
-            lp
-          )
-        )
-      }
-    }
-    TcU(members, after) -> tcut_loop(
-      file,
-      df,
-      after,
-      all_program_decls,
-      ctx,
-      protos,
-      head_owners,
-      kind_theories,
-      tab,
-      verbose,
-      dm,
-      tcut_unit_run(
+  [] -> tcut_absorb(tcut_type_steps(ctx, tab, df, list_reverse(steps)), dm, lp)
+  [m, ...rest] -> match (tcut_unit(ctx, m, rest), lp) {
+    (TcU(members, after), TCL(acc, inherited, iface, sh, fresh, ctxs)) -> {
+      let step = tcut_unit_step(
         file,
         df,
         members,
@@ -863,11 +863,105 @@ fn tcut_loop(
         kind_theories,
         tab,
         verbose,
-        dm,
-        lp
+        inherited,
+        iface,
+        sh
       )
-    )
+      let ds = tcut_step_deltas(step)
+      tcut_loop(
+        file,
+        df,
+        after,
+        all_program_decls,
+        ctx,
+        protos,
+        head_owners,
+        kind_theories,
+        tab,
+        verbose,
+        dm,
+        [step, ...steps],
+        TCL(
+          acc,
+          foldl(ds, inherited, (a, d) => merge_env_deltas(a, d)),
+          foldl(ds, iface, (a, d) => tcut_iface_next(ctx, a, d)),
+          foldl(ds, sh, (a, d) => tc_shared_extend(a, d)),
+          fresh,
+          ctxs
+        )
+      )
+    }
   }
+}
+
+fn tcut_step_deltas(s: TcStep) : [ModuleEnvDelta] = match s.work {
+  TcTyped(tms) -> map(tms, .delta)
+  TcBodies(jobs, _) -> map(jobs, .front.delta)
+}
+
+# Type the bodies every step still waits for, all in one pass.
+fn tcut_type_steps(
+  ctx: TypedCutCtx,
+  tab: SymTab,
+  df: DiagFiles,
+  steps: [TcStep]
+) : [(TcStep, [TypecheckedModule])] / Console + File + Mutable = tcut_deal(
+  ctx,
+  tab,
+  df,
+  steps,
+  type_bodies(
+    flat_map(
+      steps,
+      s => match s.work {
+        TcTyped(_) -> []
+        TcBodies(jobs, _) -> jobs
+      }
+    )
+  ),
+  []
+)
+
+# Hand each step the modules typed for it, which lead `tms`.
+fn tcut_deal(
+  ctx: TypedCutCtx,
+  tab: SymTab,
+  df: DiagFiles,
+  steps: [TcStep],
+  tms: [TypecheckedModule],
+  acc: [(TcStep, [TypecheckedModule])]
+) : [(TcStep, [TypecheckedModule])] / Console + File = match steps {
+  [] -> list_reverse(acc)
+  [s, ...rest] -> match s.work {
+    TcTyped(got) -> tcut_deal(ctx, tab, df, rest, tms, [(s, got), ...acc])
+    TcBodies(jobs, keys) -> {
+      let n = list_length(jobs)
+      let got = tcut_settle(ctx, tab, df, keys, take(tms, n))
+      tcut_deal(ctx, tab, df, rest, drop(tms, n), [(s, got), ...acc])
+    }
+  }
+}
+
+# Check the constants of a unit just typed and publish its modules. One that
+# produced errors is not published: its typed artifact is a partial result the
+# next build must reproduce, diagnostics and all.
+fn tcut_settle(
+  ctx: TypedCutCtx,
+  tab: SymTab,
+  df: DiagFiles,
+  keys: [String],
+  tms: [TypecheckedModule]
+) : [TypecheckedModule] / Console + File {
+  let got = tcut_unit_consts(tms, tab, df)
+  if tcut_on(ctx) {
+    each(
+      zip(keys, got),
+      kt => if kt.snd.typed.errs == 0 { tcut_publish(ctx, kt.fst, kt.snd) } else { () }
+    )
+  } else {
+    ()
+  }
+  got
 }
 
 # The modules the fold takes together: the head and, when it is in an import cycle, the rest of the cycle that follows it.
@@ -895,34 +989,37 @@ fn tcut_unit_take(
   }
 }
 
-# Fold one typed module into the loop state.
+# Fold the typed modules into the loop state, in program order.
 fn tcut_absorb(
-  m: ModuleDecls,
-  tm: TypecheckedModule,
-  fr: Option[ModuleFront],
+  steps: [(TcStep, [TypecheckedModule])],
   dm: Option[Demand],
-  ctx: TypedCutCtx,
-  seen: ModuleEnvDelta,
-  seen_sh: TcShared,
   lp: TCLoop
 ) : TCLoop = match lp {
-  TCL(acc, inherited, iface, sh, fresh, ctxs) ->
-    TCL(
-      tcf_step(acc, tm),
-      merge_env_deltas(inherited, tm.delta),
-      tcut_iface_next(ctx, iface, tm.delta),
-      tc_shared_extend(sh, tm.delta),
-      if is_some(dm) { list_append(tm.typed.decls, fresh) } else { fresh },
-      if is_some(dm) {
-        [TcX(m, seen, seen_sh, fr, list_length(tm.typed.decls)), ...ctxs]
-      } else {
-        ctxs
-      }
-    )
+  TCL(acc, inherited, iface, sh, fresh, ctxs) -> {
+    let mods = flat_map(steps, p => zip(p.fst.seen, p.snd))
+    let acc2 = foldl(mods, acc, (a, p) => tcf_step(a, p.snd))
+    if is_some(dm) {
+      TCL(
+        acc2,
+        inherited,
+        iface,
+        sh,
+        foldl(mods, fresh, (a, p) => list_append(p.snd.typed.decls, a)),
+        foldl(mods, ctxs, (a, p) => [tcut_seen_ctx(p.fst, p.snd), ...a])
+      )
+    } else {
+      TCL(acc2, inherited, iface, sh, fresh, ctxs)
+    }
+  }
 }
 
-# An import cycle restores when every member's key hits and is typed together otherwise.
-fn tcut_unit_run(
+fn tcut_seen_ctx(s: TcSeen, tm: TypecheckedModule) : TcCtx =
+  TcX(s.mod, s.inherited, s.sh, s.front, list_length(tm.typed.decls))
+
+# A unit is restored when the key of every member hits, and typed together
+# otherwise. A key is computed once and reused for the publish, so a hit and
+# the miss that would have replaced it name the same blob.
+fn tcut_unit_step(
   file: String,
   df: DiagFiles,
   members: [ModuleDecls],
@@ -933,50 +1030,92 @@ fn tcut_unit_run(
   kind_theories: [KindTheory],
   tab: SymTab,
   verbose: Bool,
-  dm: Option[Demand],
-  lp: TCLoop
-) : TCLoop / Console + File + Mutable = match lp {
-  TCL(_, inherited, iface, sh, _, _) -> {
-    let keys = map(members, m => tcut_key(ctx, m, iface))
-    let hits = map(keys, k => tcut_lookup(ctx, k))
-    let tms = if all(hits, h => is_some(h)) {
-      flat_map(
-        hits,
-        h => match h {
-          Some(t) -> [t]
-          None -> []
-        }
-      )
-    } else {
-      let got = tcut_unit_consts(
-        typecheck_unit(
-          file,
-          df,
-          members,
-          inherited,
-          all_program_decls,
-          protos,
-          head_owners,
-          kind_theories,
-          tab,
-          sh,
-          verbose
-        ),
-        tab,
-        df
-      )
-      if tcut_on(ctx) {
-        each(
-          zip(keys, got),
-          kt => if kt.snd.typed.errs == 0 { tcut_publish(ctx, kt.fst, kt.snd) } else { () }
-        )
-      } else {
-        ()
-      }
-      got
+  inherited: ModuleEnvDelta,
+  iface: IfaceAcc,
+  sh: TcShared
+) : TcStep / Console + File + Mutable {
+  let keys = if tcut_on(ctx) { map(members, m => tcut_key(ctx, m, iface)) } else { [] }
+  let hits = flat_map(
+    keys,
+    k => match tcut_lookup(ctx, k) {
+      Some(t) -> [t]
+      None -> []
     }
-    tcut_absorb_all(members, tms, map(tms, .delta), 0, inherited, sh, dm, ctx, lp)
+  )
+  if tcut_on(ctx) and list_length(hits) == list_length(members) {
+    TcStep {
+      seen: tcut_restored(members, map(hits, .delta), [], inherited, sh, []),
+      work: TcTyped(hits)
+    }
+  } else {
+    let fronts = tcut_fronts(file, members, inherited, head_owners, tab, sh)
+    let jobs = map(
+      fronts,
+      f => body_job(
+        df,
+        f.mod,
+        f.front,
+        all_program_decls,
+        protos,
+        kind_theories,
+        tab,
+        f.sh,
+        verbose
+      )
+    )
+    TcStep {
+      seen: map(
+        fronts,
+        f => TcSeen { mod: f.mod, inherited: f.inherited, sh: f.sh, front: Some(f.front) }
+      ),
+      work: if any(fronts, f => front_delta_waits(f.front)) {
+        TcTyped(tcut_settle(ctx, tab, df, keys, type_bodies(jobs)))
+      } else {
+        TcBodies(jobs, keys)
+      }
+    }
   }
+}
+
+fn tcut_fronts(
+  file: String,
+  members: [ModuleDecls],
+  inherited: ModuleEnvDelta,
+  head_owners: [HeadOwnerEntry],
+  tab: SymTab,
+  sh: TcShared
+) : [UnitFront] / Console + File + Mutable = match members {
+  [m] -> [
+    UnitFront {
+      mod: m,
+      inherited: inherited,
+      sh: sh,
+      front: module_front(file, m, inherited, head_owners, tab, sh)
+    }
+  ]
+  _ -> unit_fronts(file, members, inherited, head_owners, tab, sh)
+}
+
+# A restored member saw the declarations of every other member of its cycle.
+fn tcut_restored(
+  ms: [ModuleDecls],
+  after: [ModuleEnvDelta],
+  before: [ModuleEnvDelta],
+  inherited: ModuleEnvDelta,
+  sh: TcShared,
+  acc: [TcSeen]
+) : [TcSeen] = match (ms, after) {
+  ([m, ...rest], [own, ...later]) -> {
+    let others = list_append(list_reverse(before), later)
+    let seen = TcSeen {
+      mod: m,
+      inherited: foldl(others, inherited, (a, d) => merge_env_deltas(a, d)),
+      sh: foldl(others, sh, (s, d) => tc_shared_extend(s, d)),
+      front: None
+    }
+    tcut_restored(rest, later, [own, ...before], inherited, sh, [seen, ...acc])
+  }
+  _ -> list_reverse(acc)
 }
 
 # The constants of a cycle cannot be checked one module at a time: the loop closes across the members.
@@ -1014,159 +1153,9 @@ fn tcut_program_consts(
   }
 }
 
-fn tcut_mod_consts(r: TcMod, tab: SymTab, df: DiagFiles) : TcMod / Console + File = match r {
-  TcMod(t, f) -> TcMod(TypecheckedModule { ...t, typed: tcut_program_consts(t.typed, tab, df) }, f)
-}
-
-# A cycle member is typed again against the environment the whole cycle gives, as `typecheck_unit` typed it.
-fn tcut_absorb_all(
-  ms: [ModuleDecls],
-  tms: [TypecheckedModule],
-  ds: [ModuleEnvDelta],
-  i: Int,
-  inherited: ModuleEnvDelta,
-  sh: TcShared,
-  dm: Option[Demand],
-  ctx: TypedCutCtx,
-  lp: TCLoop
-) : TCLoop = match ms {
-  [] -> lp
-  [m, ...rest] -> match tms {
-    [tm, ...more] -> {
-      let others = list_append(take(ds, i), drop(ds, i + 1))
-      let seen = foldl(others, inherited, (a, d) => merge_env_deltas(a, d))
-      let seen_sh = foldl(others, sh, (s, d) => tc_shared_extend(s, d))
-      tcut_absorb_all(
-        rest,
-        more,
-        ds,
-        i + 1,
-        inherited,
-        sh,
-        dm,
-        ctx,
-        tcut_absorb(m, tm, None, dm, ctx, seen, seen_sh, lp)
-      )
-    }
-    [] -> lp
-  }
-}
-
 # The interface only feeds the keys, so an uncut fold never builds it.
 fn tcut_iface_next(ctx: TypedCutCtx, iface: IfaceAcc, d: ModuleEnvDelta) : IfaceAcc =
   if tcut_on(ctx) { iface_acc_extend(iface, d) } else { iface }
-
-fn tcut_compute(
-  file: String,
-  df: DiagFiles,
-  m: ModuleDecls,
-  inherited: ModuleEnvDelta,
-  all_program_decls: [Decl],
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  sh: TcShared,
-  verbose: Bool,
-  dm: Option[Demand]
-) : TcMod / Console + File + Mutable = match dm {
-  None -> TcMod(
-    typecheck_module(
-      file,
-      df,
-      m,
-      inherited,
-      all_program_decls,
-      protos,
-      head_owners,
-      kind_theories,
-      tab,
-      sh,
-      verbose
-    ),
-    None
-  )
-  Some(_) -> {
-    let fr = module_front(file, m, inherited, head_owners, tab, sh)
-    TcMod(
-      module_bodies(file, df, m, fr, all_program_decls, protos, kind_theories, tab, sh, verbose),
-      Some(fr)
-    )
-  }
-}
-
-# One module: restore it when its key hits, infer and publish otherwise.
-# The key is computed once and reused for the publish, so a hit and the
-# miss that would have replaced it name the same blob.
-fn tcut_module(
-  file: String,
-  df: DiagFiles,
-  m: ModuleDecls,
-  inherited: ModuleEnvDelta,
-  iface: IfaceAcc,
-  all_program_decls: [Decl],
-  ctx: TypedCutCtx,
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  sh: TcShared,
-  verbose: Bool,
-  dm: Option[Demand]
-) : TcMod / Console + File + Mutable {
-  if not tcut_on(ctx) {
-    tcut_mod_consts(
-      tcut_compute(
-        file,
-        df,
-        m,
-        inherited,
-        all_program_decls,
-        protos,
-        head_owners,
-        kind_theories,
-        tab,
-        sh,
-        verbose,
-        dm
-      ),
-      tab,
-      df
-    )
-  } else {
-    let key = tcut_key(ctx, m, iface)
-    match tcut_lookup(ctx, key) {
-      Some(hit) -> TcMod(hit, None)
-      None -> {
-        let r = tcut_mod_consts(
-          tcut_compute(
-            file,
-            df,
-            m,
-            inherited,
-            all_program_decls,
-            protos,
-            head_owners,
-            kind_theories,
-            tab,
-            sh,
-            verbose,
-            dm
-          ),
-          tab,
-          df
-        )
-        let tm = match r {
-          TcMod(t, _) -> t
-        }
-        # A module that produced errors is not published: its typed artifact is
-        # a partial result the next build must reproduce, diagnostics and all.
-        if tm.typed.errs == 0 { tcut_publish(ctx, key, tm) } else { () }
-        r
-      }
-    }
-  }
-}
 
 #[doc("The cut-aware counterpart of `infer_program`: partition the post-cascade decl stream by home module, then fold the per-module typechecker across it under the cut. An empty cache directory disables the cut and reproduces the uncut path exactly.")]
 pub fn tcut_infer_program(

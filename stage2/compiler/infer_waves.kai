@@ -1,0 +1,150 @@
+#[doc("""
+Types the bodies of many modules at once, in waves.
+
+A body reads signatures, never another body, except the row a private fn
+leaves out: that one is its callee's body to give. So each module's fns
+without a row go in the waves `row_waves` orders, and every other body of the
+module joins the wave after its last one. Wave `k` of all the modules is one
+parallel map, whose results come back in source order, so neither the waves
+nor the thread count shows in the output.
+""")]
+
+import compiler.util
+import compiler.ast
+import compiler.ast_decl
+import compiler.diag
+import compiler.type_home
+import compiler.infer_state
+import compiler.infer_env
+import compiler.infer_row_kinds
+import compiler.infer_env_exhaust
+import compiler.infer_decl_check
+import compiler.infer_row_scc
+import compiler.diag_type_text
+
+#[doc("infer: one module's bodies to type: its declarations, the env its signatures give, and how a declaration is typed under an env.")]
+pub(pkg) type WaveIn = {
+  typeit: (TyEnv, Decl) -> TypedDecl / Console + File + Mutable,
+  rk: [RowKindEntry],
+  homes: TyHomes,
+  env: TyEnv,
+  decls: [Decl]
+}
+
+#[doc("infer: a module's typed declarations in source order, and its env with the row of every fn that left it out.")]
+pub(pkg) type WaveOut = { env: TyEnv, typed: [TypedDecl] }
+
+# A recursive group and the env it is typed under.
+type WaveTask = { src: WaveIn, env: TyEnv, group: [DeclAt] }
+
+type WaveRun = {
+  src: WaveIn,
+  env: TyEnv,
+  rowless: [[[DeclAt]]],
+  rest: [[DeclAt]],
+  got: [(Int, TypedDecl)]
+}
+
+# Below this many bodies, starting the threads costs more than they save.
+fn par_floor() : Int = 64
+
+#[doc("infer: `xs` mapped through `f`, on every thread when `bodies`, the bodies the work covers, pays for it.")]
+pub(pkg) fn map_bodies[a, b](
+  bodies: Int,
+  xs: [a],
+  f: (a) -> b / Console + File + Mutable
+) : [b] / Console + File + Mutable =
+  if bodies < par_floor() { map(xs, f) } else { __par_map(xs, f) }
+
+#[doc("infer: the bodies of every module in `ins`, typed.")]
+pub(pkg) fn type_waves(ins: [WaveIn]) : [WaveOut] / Console + File + Mutable {
+  let bodies = foldl(ins, 0, (n, w) => n + list_length(w.decls))
+  map(run_waves(map_bodies(bodies, ins, wave_plan)), wave_out)
+}
+
+fn wave_plan(w: WaveIn) : WaveRun {
+  let ds =
+    map(zip([0..(list_length(w.decls) - 1)], w.decls), p => DeclAt { at: p.fst, decl: p.snd })
+  let rowless = filter(ds, d => decl_row_inferred(w.env, d.decl))
+  let rest = filter(ds, d => not decl_row_inferred(w.env, d.decl))
+  WaveRun { src: w, env: w.env, rowless: row_waves(rowless), rest: map(rest, d => [d]), got: [] }
+}
+
+fn run_waves(runs: [WaveRun]) : [WaveRun] / Console + File + Mutable {
+  let tasks = flat_map(runs, wave_tasks)
+  if list_is_empty(tasks) {
+    runs
+  } else {
+    run_waves(wave_absorb(runs, map_bodies(list_length(tasks), tasks, run_task), []))
+  }
+}
+
+fn wave_groups(r: WaveRun) : [[DeclAt]] = match r.rowless {
+  [w, ..._] -> w
+  [] -> r.rest
+}
+
+fn wave_tasks(r: WaveRun) : [WaveTask] =
+  map(wave_groups(r), g => WaveTask { src: r.src, env: r.env, group: g })
+
+fn run_task(t: WaveTask) : [TypedDecl] / Console + File + Mutable =
+  settle_group(t.src.typeit, t.src.rk, t.src.homes, t.env, map(t.group, .decl))
+
+# Hand each run the results of its own tasks, which lead `res`.
+fn wave_absorb(runs: [WaveRun], res: [[TypedDecl]], acc: [WaveRun]) : [WaveRun] = match runs {
+  [] -> list_reverse(acc)
+  [r, ...rest] -> {
+    let ds = concat(wave_groups(r))
+    let n = list_length(wave_groups(r))
+    let ts = concat(take(res, n))
+    let got = foldl(zip(ds, ts), r.got, (a, p) => [(p.fst.at, p.snd), ...a])
+    let next = match r.rowless {
+      [_, ...more] -> WaveRun {
+        ...r,
+        env: bind_settled(r.src.rk, r.src.homes, r.env, map(ds, .decl), ts),
+        rowless: more,
+        got: got
+      }
+      [] -> WaveRun { ...r, rest: [], got: got }
+    }
+    wave_absorb(rest, drop(res, n), [next, ...acc])
+  }
+}
+
+fn wave_out(r: WaveRun) : WaveOut {
+  let n = list_length(r.src.decls)
+  WaveOut { env: r.env, typed: typed_in_order(place_typed(r.got, array_make(n, None)), n - 1, []) }
+}
+
+fn place_typed(
+  got: [(Int, TypedDecl)],
+  arr: Array[Option[TypedDecl]]
+) : Array[Option[TypedDecl]] / Mutable = match got {
+  [] -> arr
+  [(i, t), ...rest] -> place_typed(rest, array_set(arr, i, Some(t)))
+}
+
+fn typed_in_order(arr: Array[Option[TypedDecl]], i: Int, acc: [TypedDecl]) : [TypedDecl] =
+  if i < 0 {
+    acc
+  } else {
+    match array_get(arr, i) {
+      Some(t) -> typed_in_order(arr, i - 1, [t, ...acc])
+      None -> panic("a declaration was left out of every wave")
+    }
+  }
+
+#[doc("infer: the typed declarations `ts` of one module as a program, their diagnostics, holes and call sites in source order.")]
+pub(pkg) fn typed_program_of(core_len: Int, ts: [TypedDecl]) : TypedProgram =
+  TypedProgram {
+    decls: map(ts, .decl),
+    errs: foldl(ts, 0, (n, t) => n + t.errs),
+    insts: flat_map(ts, .insts),
+    holes: flat_map(ts, .holes),
+    row_holes: flat_map(ts, .row_holes),
+    core_len: core_len,
+    toplevel_len: 0,
+    module_doc: None,
+    diags: flat_map(ts, .diags),
+    op_res: flat_map(ts, .op_res)
+  }

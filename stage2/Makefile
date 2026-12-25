@@ -4751,6 +4751,7 @@ test-effects-mn_cross_thread_scalar_share: $(TARGET) build core-cache-warm
 	@set -e; \
 	for f in ../examples/effects/mn_cross_thread_scalar_share.kai \
 	         ../examples/effects/mn_await_result_share.kai \
+	         ../examples/effects/mn_par_map.kai \
 	         ../examples/effects/mn_str_intern_race.kai \
 	         ../examples/effects/mn_first_variant_on_many_fibers.kai \
 	         ../examples/effects/mn_first_variant_intern_race.kai \
@@ -11563,6 +11564,10 @@ test-core-defer: $(TARGET)
 # arithmetic impls nor the structural Eq impls.
 test-core-typed-cut: $(TARGET)
 	@../tools/core-typed-cut-gate.sh
+
+# The compiler's output is the same at every thread count.
+test-check-threads: $(TARGET) build
+	@../tools/check-threads-gate.sh
 
 # Each core and library function, front-ended and resolved on its own, equals
 # the stream's: the check a body produced late depends on.
