@@ -3,7 +3,7 @@
 # in a spawned fiber is held to the same spawn rule whatever the calling
 # program looks like: one file or several, built as a file or as a package,
 # on either backend. `handled` answers the effect inside the fiber and must
-# build and print `hola`; `unhandled` hands the argument to the fiber as is and
+# build and print its golden; `unhandled` hands the argument to the fiber as is and
 # must be rejected.
 
 set -eu
@@ -22,8 +22,7 @@ cp -R "$DIR/handled" "$TMP/handled"
 cp -R "$DIR/unhandled" "$TMP/unhandled"
 
 backends="c"
-printf 'fn main() : Int = 0\n' > "$TMP/probe.kai"
-if "$KAI" build --backend=native "$TMP/probe.kai" -o "$TMP/probe" >/dev/null 2>&1; then
+if "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
   backends="c native"
 fi
 
@@ -40,7 +39,7 @@ for backend in $backends; do
         got="$(cd "$d" && KAI_BACKEND=$backend "$KAI" run . 2>/dev/null)" \
           || fail "$label does not run"
       fi
-      [ "$got" = "hola" ] || fail "$label printed '$got'"
+      [ "$got" = "$(cat "$DIR/handled/$app/main.out.expected")" ] || fail "$label printed '$got'"
 
       d="$TMP/unhandled/$app"
       label="unhandled/$app ($mode, $backend)"

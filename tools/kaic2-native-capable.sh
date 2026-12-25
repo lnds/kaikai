@@ -4,8 +4,9 @@
 #
 # Usage: tools/kaic2-native-capable.sh [path/to/kaic2]   (default stage2/kaic2)
 #
-# A C-only kaic2 cannot emit an object, so emitting a one-line program with
-# --emit=native tells the two apart in well under a second.
+# The question is what the binary was built with, never whether it works: a
+# kaic2 whose native backend is broken is capable, so the gate that asked runs
+# and fails instead of skipping. One that cannot answer counts as capable too.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,14 +14,5 @@ kaic2="${1:-$root/stage2/kaic2}"
 case "$kaic2" in /*) ;; *) kaic2="$(pwd)/$kaic2" ;; esac
 [ -x "$kaic2" ] || exit 1
 
-bc="$root/stage0/runtime_llvm.bc"
-[ -f "$bc" ] || bc=""
-
-dir="$(mktemp -d)"
-trap 'rm -rf "$dir"' EXIT
-printf 'fn main() : Unit / Console = println("probe")\n' > "$dir/probe.kai"
-( cd "$dir" \
-  && env KAI_NATIVE_RUNTIME_BC="$bc" \
-       "$kaic2" --edition "$(cat "$root/EDITION")" --emit=native \
-       --path "$root/stdlib" probe.kai >/dev/null 2>&1 ) || exit 1
-[ -f "$dir/probe.o" ]
+tag="$("$kaic2" --backend-tag 2>/dev/null)" || exit 0
+[ -n "$tag" ]

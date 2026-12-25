@@ -1,6 +1,7 @@
 #!/bin/sh
 # tools/test-release-determinism.sh <bin/kai> — two cold `--release` builds of one program
 # leave identical ThinLTO entries and cached objects.
+# KAI_KAIC2 names the compiler that <bin/kai> runs (default: this tree's).
 set -eu
 
 KAI="${1:?usage: test-release-determinism.sh <bin/kai>}"
@@ -12,7 +13,8 @@ fail() { echo "test-release-determinism: FAIL: $1" >&2; exit 1; }
 printf 'fn main() : Unit / Stdout = Stdout.print("hi")\n' > "$work/main.kai"
 
 backends="c"
-if "$KAI" build --backend=native "$work/main.kai" -o "$work/probe" > /dev/null 2>&1; then
+root="$(cd "$(dirname "$0")/.." && pwd)"
+if "$root/tools/kaic2-native-capable.sh" "${KAI_KAIC2:-$root/stage2/kaic2}"; then
   backends="c native"
 fi
 
@@ -24,8 +26,10 @@ for b in $backends; do
       || fail "$b run $run: build failed"
     [ "$("$work/out-$b")" = "hi" ] || fail "$b run $run: binary does not run"
   done
+  compared=0
   for part in lto cmodular nmodular; do
-    [ -d "$work/cache-$b-1/kai/$part" ] || continue
+    [ -d "$work/cache-$b-1/kai/$part" ] || [ -d "$work/cache-$b-2/kai/$part" ] || continue
+    compared=$((compared + 1))
     if ! diff -rq "$work/cache-$b-1/kai/$part" "$work/cache-$b-2/kai/$part" > "$work/diff"; then
       f="$(sed -n 's|^Files \(.*\) and .* differ$|\1|p;s|^Binary files \(.*\) and .* differ$|\1|p' "$work/diff" | head -1)"
       if [ -n "$f" ]; then
@@ -37,5 +41,6 @@ for b in $backends; do
       fail "$b: cold builds differ in $part: $(head -5 "$work/diff")"
     fi
   done
+  [ "$compared" -gt 0 ] || fail "$b: the builds left no cache directory to compare"
 done
 echo "test-release-determinism: ok — $backends"

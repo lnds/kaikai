@@ -8,9 +8,11 @@ set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
 KAI="$ROOT/bin/kai"
+backends=c
+! "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2" || backends="c native"
 
 for prune in on off; do
-  for backend in c native; do
+  for backend in $backends; do
     out="$(cd "$DIR" && KAI_CORE_PRUNE=$prune "$KAI" test --backend=$backend tests/inherit_test.kai 2>&1)" || {
       echo "default_inherit_cycle: FAIL (prune=$prune $backend) — $out" >&2
       exit 1

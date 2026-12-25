@@ -23,7 +23,7 @@ cp "$TMP/kai.toml" "$TMP/kai.toml.before"
 BAD_SRC="file:///nonexistent/kaikai/add-failure-fixture"
 
 set +e
-( cd "$TMP" && KAIKAI_CACHE_ROOT="$TMP/cache" \
+( cd "$TMP" && KAIKAI_CACHE="$TMP/cache" \
     "$ROOT/bin/kai" add "$BAD_SRC" >"$TMP/stdout" 2>"$TMP/stderr" )
 status=$?
 set -e

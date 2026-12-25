@@ -23,8 +23,8 @@ KAIKAI_CACHE="$TMP/cache"
 export KAIKAI_CACHE
 
 # Build must succeed AND produce the lockfile from scratch.
-out="$(cd "$DIR" && "$ROOT/bin/kai" run . 2>&1)"
-exit_code=$?
+exit_code=0
+out="$(cd "$DIR" && "$ROOT/bin/kai" run . 2>&1)" || exit_code=$?
 
 if [ $exit_code -ne 0 ]; then
   echo "auto_install: FAIL — kai run exited $exit_code" >&2

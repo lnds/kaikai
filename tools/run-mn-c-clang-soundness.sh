@@ -61,7 +61,7 @@ fail=0
 # Build arms. The first two go through `bin/kai`, which routes the scheduler
 # into the runtime owner object; the third compiles the emitted C as one TU at
 # -O2 with no owner, which is what the stage2 Makefile recipes do.
-build_kai_single_tu() { CC="$CLANG" "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
+build_kai_single_tu() { CC="$CLANG" KAI_MODULAR=0 "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
 build_kai_modular()   { CC="$CLANG" KAI_MODULAR=1 "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
 build_raw_single_tu() { CC="$CLANG" kai_build_single_tu "$FIXTURE" "$1"; }
 

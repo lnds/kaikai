@@ -87,21 +87,16 @@ case "$TARGET_BACKEND" in
   native)
     # The native backend needs a kaic2 with libLLVM linked in; it does
     # NOT need clang at link time (cc links the emitted object). Probe
-    # the capability instead of clang: a C-only kaic2 rejects --emit=native
-    # with a known sentinel. SKIP (success) when native is unavailable —
+    # the capability instead of clang. SKIP (success) when native is unavailable —
     # the native gate runs only where libLLVM is present (tier1-native),
     # never silently degrading a C-only checkout to a pass. This SKIP is
     # only honest when nothing upstream REMOVED native first; the
     # `tier1-backend-parity` target guarantees that via
     # tools/parity-preserve-native.sh.
-    probe="$(mktemp)"; mv "$probe" "$probe.kai"; probe="$probe.kai"
-    printf 'fn main() : Int = 0\n' > "$probe"
-    if ! "$KAI" build --backend=native "$probe" -o "${probe%.kai}.bin" >/dev/null 2>&1; then
+    if ! "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
       echo "test-backend-parity: SKIP (native backend unavailable; rebuild kaic2 with make KAI_LLVM=1)"
-      rm -f "$probe" "${probe%.kai}.bin"
       exit 0
     fi
-    rm -f "$probe" "${probe%.kai}.bin"
     ;;
   wasm)
     if { [ "$WASM_BACKEND" != native ] && [ ! -x "${WASI_SDK:-/nonexistent}/bin/clang" ]; } || ! command -v node >/dev/null 2>&1; then
@@ -307,6 +302,14 @@ oracle_run() {
   echo "$rc"
 }
 
+# The same for the target binary.
+target_run() {
+  local rc=0
+  run_with_timeout env ${2:+KAI_THREADS="$2"} bash -c 'target_exec "$1"' _ "$1" >"$3.raw" 2>&1 </dev/null || rc=$?
+  target_normalize <"$3.raw" >"$3"
+  echo "$rc"
+}
+
 # The oracle's side of a fixture: sets o_rc and fills $o_out_file, from the
 # stored reference or by building and running it. Non-zero when the oracle
 # does not build, with the log in $o_blog. Args: <fixture>
@@ -400,9 +403,7 @@ process_one() {
   fi
 
   pin="$(parity_pin "$f")"
-  t_rc=0
-  run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$t_bin" >"$t_out_file" 2>&1 </dev/null || t_rc=$?
-  target_normalize <"$t_out_file" >"$t_out_file.norm" && mv "$t_out_file.norm" "$t_out_file"
+  t_rc="$(target_run "$t_bin" "$pin" "$t_out_file")"
 
   if [ "$o_rc" != "$t_rc" ]; then
     {
@@ -434,7 +435,7 @@ process_one() {
 # reach them from each forked subshell.
 export KAI tmp failures results KAI_CORPUS_SKIPS RUN_TIMEOUT TIMEOUT_CMD
 export ORACLE_BACKEND TARGET_BACKEND WASM_BACKEND NATIVE_PARITY_DEBUG REFERENCE_IN REFERENCE_OUT KAI_CORPUS_DEFAULT_DIRS
-export -f oracle_run oracle_observe parity_reference_store parity_reference_store_build_failure parity_reference_is_shared
+export -f oracle_run target_run oracle_observe parity_reference_store parity_reference_store_build_failure parity_reference_is_shared
 export -f target_build target_normalize target_exec parity_pin process_one kai_corpus_build kai_corpus_is_skipped kai_corpus_meta run_with_timeout kai_corpus_normalize_timestamps
 
 # Total fixtures (pre-skip).
@@ -503,14 +504,14 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
   PARITY_RECHECKS="${PARITY_RECHECKS:-2}"
   # Verdict codes: 0 = real gap (diverged at least once), 1 = flaky
   # (converged on all N rechecks), 2 = unjudgeable (oracle won't build
-  # here). 2 keeps the caller's pre-recheck observation without emitting a
-  # misleading flaky warning.
+  # here). 2 keeps the walk's observation: the fixture failed there, so a new
+  # gap stands and a closed one is not suggested for removal.
   recheck_diverges() {
     rf="$1"
     rob="$tmp/recheck.oracle"; rtb="$tmp/recheck.target"
     kai_corpus_build "$rf" "$rob" KAI_BACKEND="$ORACLE_BACKEND" >/dev/null 2>&1 || return 2
     pin="$(parity_pin "$rf")"
-    oref=0; orefout="$(run_with_timeout env ${pin:+KAI_THREADS="$pin"} "$rob" 2>&1 </dev/null | kai_corpus_normalize_timestamps)" || oref=$?
+    oref="$(oracle_run "$rob" "$pin" "$rob.out")"
     attempt=0
     while [ "$attempt" -lt "$PARITY_RECHECKS" ]; do
       attempt=$((attempt + 1))
@@ -518,8 +519,8 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
         return 0   # target build failed => a deterministic, real gap.
       fi
       [ -s "$rtb.kv" ] && return 0   # a linearity violation is deterministic.
-      rt=0; rtout="$(run_with_timeout env ${pin:+KAI_THREADS="$pin"} bash -c 'target_exec "$1"' _ "$rtb" 2>&1 </dev/null | target_normalize)" || rt=$?
-      if [ "$rt" != "$oref" ] || [ "$rtout" != "$orefout" ]; then
+      rt="$(target_run "$rtb" "$pin" "$rtb.out")"
+      if [ "$rt" != "$oref" ] || ! cmp -s "$rtb.out" "$rob.out"; then
         return 0   # diverged on a recheck => a real (new) gap.
       fi
     done
@@ -531,9 +532,9 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
   # we want visible, never swallowed silently into the green.
   flaky_warn() {
     fw="$1"
-    msg="native-parity: $fw diverged on the initial walk but converged on $PARITY_RECHECKS consecutive rechecks — held as flaky, not counted as a regression. Investigate: a divergence this harness deems flaky is still a parity gap."
+    msg="$TARGET_BACKEND-parity: $fw diverged on the initial walk but converged on $PARITY_RECHECKS consecutive rechecks — held as flaky, not counted as a regression. Investigate: a divergence this harness deems flaky is still a parity gap."
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      echo "::warning title=native-parity flaky::$msg"
+      echo "::warning title=$TARGET_BACKEND-parity flaky::$msg"
     fi
     echo "ratchet WARNING (flaky): $msg"
   }
@@ -544,16 +545,18 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
       0) real_new_gaps="$real_new_gaps$g
 " ;;
       1) flaky_warn "$g" ;;
-      *) echo "ratchet: $g — oracle ($ORACLE_BACKEND) failed to build on recheck; cannot judge, not counted as a new gap." ;;
+      *) echo "ratchet: $g — oracle ($ORACLE_BACKEND) failed to build on recheck; the walk's failure stands."
+         real_new_gaps="$real_new_gaps$g
+" ;;
     esac
   done
   if [ -n "$real_new_gaps" ]; then
     echo ""
-    echo "ratchet FAIL — NEW native-parity gap(s) not in the baseline (confirmed on recheck):"
+    echo "ratchet FAIL — NEW $TARGET_BACKEND-parity gap(s) not in the baseline (confirmed on recheck):"
     printf '%s' "$real_new_gaps" | sed 's/^/    + /'
     echo ""
-    echo "  These fixtures regressed under --backend=native. Fix the backend"
-    echo "  (do NOT add them to tools/native-parity-baseline.txt to silence)."
+    echo "  These fixtures regressed under $TARGET_BACKEND. Fix the backend"
+    echo "  (do NOT add them to ${baseline_file#"$ROOT"/} to silence)."
     echo ""
     echo "--- failures ---"
     cat "$failures"
@@ -579,9 +582,9 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
     echo ""
     echo "ratchet OK (improved) — these baseline gaps now PASS consistently; tighten the ratchet:"
     printf '%s' "$stable_closed" | sed 's/^/    - /'
-    echo "  Remove the lines above from tools/native-parity-baseline.txt."
+    echo "  Remove the lines above from ${baseline_file#"$ROOT"/}."
   else
-    echo "ratchet OK — native-parity failures match the baseline ($(wc -l < "$tmp/failing.base" | tr -d ' ') gaps; flaky gaps held)."
+    echo "ratchet OK — $TARGET_BACKEND-parity failures match the baseline ($(wc -l < "$tmp/failing.base" | tr -d ' ') gaps; flaky gaps held)."
   fi
   exit 0
 fi
