@@ -25,6 +25,7 @@ import compiler.fmt_writer
 import compiler.fmt_layout
 import compiler.fmt_expr
 import compiler.fmt_form
+import compiler.fmt_items
 import compiler.parse_lexical
 import compiler.util
 import compiler.fmt_shape
@@ -59,25 +60,6 @@ pub(pkg) fn fmt_program(
   let s2 = fmt_drain_rest(s1)
   fmt_finish(s2)
 }
-
-# No source to consult: no author line breaks, comments or char spellings.
-#[doc("Render one expression as kaikai source on a single line, with no source text to recover spellings from. `tab` names the declarations it refers to and `locals` the binders it reads.")]
-pub(pkg) fn fmt_expr_text(e: Expr, tab: SymTab, locals: LocalNames) : String {
-  let s0 = fmt_init(
-    [],
-    [],
-    "",
-    fmt_line_starts([]),
-    fmt_blank_lines([]),
-    fmt_close_lines([]),
-    fmt_unbounded_width(),
-    tab,
-    locals
-  )
-  fmt_finish(fmt_expr(e, s0))
-}
-
-fn fmt_unbounded_width() : Int = 1000000000
 
 # Walk decls, separating each by a blank line. The `prev` slot carries
 # the previous decl so a run of adjacent imports prints as one block:
@@ -184,11 +166,19 @@ pub(pkg) fn fmt_decl(d: Decl, s: FmtSt) : FmtSt {
     DBench(label, body, _, _, _) -> fmt_bench(label, body, s)
     DCheck(label, ps, body, _, _, _) -> fmt_check(label, ps, body, s)
     DEffect(is_pub, sym, tparams, ops, default_opt, _, _, _, _, _) ->
-      fmt_effect_decl(is_pub, fmt_decl_name(s, sym), tparams, ops, default_opt, s)
+      fmt_effect_decl(is_pub, fmt_decl_name(s, sym), tparams, ops, default_opt, decl_line(d), s)
     DProtocol(is_pub, sym, tparams, ops, _, _, _, _, _) ->
-      fmt_protocol_decl(is_pub, fmt_decl_name(s, sym), tparams, ops, s)
+      fmt_protocol_decl(is_pub, fmt_decl_name(s, sym), tparams, "", ops, decl_line(d), s)
     DImpl(proto, proto_args, target_ty, methods, _, _, impl_tps, _) ->
-      fmt_impl_decl(fmt_ref_text(s, proto), proto_args, target_ty, methods, impl_tps, s)
+      fmt_impl_decl(
+        fmt_ref_text(s, proto),
+        proto_args,
+        target_ty,
+        methods,
+        impl_tps,
+        decl_line(d),
+        s
+      )
     DDerive(_, _, _, _) -> fmt_attributed(d, s)
     DUnstable(_, _, _) -> fmt_attributed(d, s)
     DConstructor(_, _, _) -> fmt_attributed(d, s)
@@ -212,7 +202,7 @@ pub(pkg) fn fmt_decl(d: Decl, s: FmtSt) : FmtSt {
     DUseKind(kind_name, _, _, _) ->
       fmt_emit(s, concat_all(["use kind ", kind_name]))
     # `extern "C" type Name = { fields }` struct, or `extern "C" opaque Name`.
-    DExternType(pb, name, body, _, _, _) -> fmt_extern_type_decl(pb, name, body, s)
+    DExternType(pb, name, body, _, _, _) -> fmt_extern_type_decl(pb, name, body, decl_line(d), s)
     # `[pub] axiom name[tparams](params) : T / row` or
     DAxiom(is_pub, abi, name, sym, tparams, params, ret_ty, row, line, _) ->
       fmt_axiom_decl(is_pub, abi, name, sym, tparams, params, ret_ty, row, line, s)
@@ -263,7 +253,7 @@ fn fmt_attr_base(base: Decl, s: FmtSt) : FmtSt =
 
 fn fmt_proto_laws(thy: String, inner: Decl, s: FmtSt) : FmtSt = match inner {
   DProtocol(is_pub, sym, tparams, ops, _, _, _, _, _) ->
-    fmt_protocol_decl_thy(is_pub, fmt_decl_name(s, sym), tparams, thy, ops, s)
+    fmt_protocol_decl(is_pub, fmt_decl_name(s, sym), tparams, thy, ops, decl_line(inner), s)
   _ -> fmt_decl(inner, s)
 }
 
@@ -278,7 +268,13 @@ fn fmt_unit_decl(is_pub: Bool, name: String, body: UnitBody, intro: String, s: F
   }
 }
 
-fn fmt_extern_type_decl(is_pub: Bool, name: String, body: ExternTypeBody, s: FmtSt) : FmtSt =
+fn fmt_extern_type_decl(
+  is_pub: Bool,
+  name: String,
+  body: ExternTypeBody,
+  line: Int,
+  s: FmtSt
+) : FmtSt =
   match body {
     ETStruct(fields, cref) -> {
       let a = fmt_emit(
@@ -289,9 +285,7 @@ fn fmt_extern_type_decl(is_pub: Bool, name: String, body: ExternTypeBody, s: Fmt
           if is_pub { " pub type " } else { " type " }
         ])
       )
-      let b = fmt_emit(a, name)
-      let c = fmt_emit(b, " = { ")
-      fmt_emit(fmt_field_decls(fields, c), " }")
+      fmt_record_body(fields, line, fmt_emit(a, name))
     }
     ETOpaque(tps, drop) -> {
       let head = fmt_tparams(
@@ -403,6 +397,7 @@ fn fmt_impl_decl(
   target_ty: TypeExpr,
   methods: [Decl],
   impl_tps: [TBinder],
+  line: Int,
   s: FmtSt
 ) : FmtSt {
   let s0 = fmt_emit(s, "impl")
@@ -419,18 +414,10 @@ fn fmt_impl_decl(
   let s6 = fmt_emit(s5, " {")
   let s7 = fmt_newline(s6)
   let s8 = fmt_indent_in(s7)
-  let s9 = fmt_impl_methods(methods, s8)
-  let s10 = fmt_indent_out(s9)
+  let close = fmt_items_close(methods, decl_line, line, s8)
+  let s9 = fmt_items(methods, decl_line, fmt_decl, close, s8)
+  let s10 = fmt_indent_out(fmt_items_end(close, s9))
   fmt_emit(s10, "}")
-}
-
-fn fmt_impl_methods(methods: [Decl], s: FmtSt) : FmtSt = match methods {
-  [] -> s
-  [m, ...rest] -> {
-    let s1 = fmt_decl(m, s)
-    let s2 = fmt_newline(s1)
-    fmt_impl_methods(rest, s2)
-  }
 }
 
 # ---- imports --------------------------------------------------------
@@ -903,35 +890,46 @@ fn fmt_effect_decl(
   tparams: [TBinder],
   ops: [EffectOp],
   default_opt: Option[DefaultBlock],
+  line: Int,
   s: FmtSt
 ) : FmtSt {
   let s0 = if is_pub { fmt_pub(s) } else { s }
   let s1 = fmt_emit(s0, "effect ")
   let s2 = fmt_emit(s1, name)
   let s3 = fmt_tparams(tparams, s2)
+  let default_line = default_opt
+    | (db => match db {
+      DBlk(_, _, l, _) -> l
+    })
+  let close = match (ops, default_line) {
+    ([], Some(l)) -> fmt_close_line_at(s3, l)
+    _ -> fmt_items_close(ops, effect_op_line, line, s3)
+  }
   match (ops, default_opt) {
-    ([], None) -> fmt_emit(s3, " {}")
-    _ -> fmt_effect_body(ops, default_opt, s3)
+    ([], None) if not fmt_comment_pending_before(s3, close) -> fmt_emit(s3, " {}")
+    _ -> fmt_effect_body(ops, default_opt, default_line ?? close, close, s3)
   }
 }
 
-fn fmt_effect_body(ops: [EffectOp], default_opt: Option[DefaultBlock], s: FmtSt) : FmtSt {
+# `after` is the line of the default block, `close` the line of the closing brace.
+fn fmt_effect_body(
+  ops: [EffectOp],
+  default_opt: Option[DefaultBlock],
+  after: Int,
+  close: Int,
+  s: FmtSt
+) : FmtSt {
   let s1 = fmt_indent_in(fmt_newline(fmt_emit(s, " {")))
-  let s2 = fmt_effect_ops(ops, s1)
+  let s2 = fmt_items(ops, effect_op_line, fmt_effect_op, after, s1)
   let s3 = match default_opt {
     None -> s2
     Some(db) -> fmt_default_block(db, s2)
   }
-  fmt_emit(fmt_indent_out(s3), "}")
+  fmt_emit(fmt_indent_out(fmt_items_end(close, s3)), "}")
 }
 
-fn fmt_effect_ops(ops: [EffectOp], s: FmtSt) : FmtSt = match ops {
-  [] -> s
-  [o, ...rest] -> {
-    let s1 = fmt_effect_op(o, s)
-    let s2 = fmt_newline(s1)
-    fmt_effect_ops(rest, s2)
-  }
+fn effect_op_line(o: EffectOp) : Int = match o {
+  EffOp(_, _, _, _, line, _) -> line
 }
 
 fn fmt_effect_op(o: EffectOp, s: FmtSt) : FmtSt = match o {
@@ -965,28 +963,20 @@ fn fmt_default_block(db: DefaultBlock, s: FmtSt) : FmtSt = match db {
       None -> s4
       Some(r) -> fmt_hreturn(r, s4)
     }
-    let s6 = fmt_indent_out(s5)
+    let s6 = fmt_indent_out(fmt_items_end(fmt_close_line_at(s5, line + 1), s5))
     let s7 = fmt_emit(s6, "}")
     fmt_newline(s7)
   }
 }
 
-# `[pub] protocol Name[tparams] { op_signatures... }`.
+# `[pub] protocol Name[tparams] { op_signatures... }`; `thy` is the theory it is bound to, or empty.
 fn fmt_protocol_decl(
-  is_pub: Bool,
-  name: String,
-  tparams: [TBinder],
-  ops: [ProtoOp],
-  s: FmtSt
-) : FmtSt =
-  fmt_protocol_decl_thy(is_pub, name, tparams, "", ops, s)
-
-fn fmt_protocol_decl_thy(
   is_pub: Bool,
   name: String,
   tparams: [TBinder],
   thy: String,
   ops: [ProtoOp],
+  line: Int,
   s: FmtSt
 ) : FmtSt {
   let s0 = if is_pub { fmt_pub(s) } else { s }
@@ -997,18 +987,14 @@ fn fmt_protocol_decl_thy(
   let s4 = fmt_emit(s3, " {")
   let s5 = fmt_newline(s4)
   let s6 = fmt_indent_in(s5)
-  let s7 = fmt_proto_ops(ops, s6)
-  let s8 = fmt_indent_out(s7)
+  let close = fmt_items_close(ops, proto_op_line, line, s6)
+  let s7 = fmt_items(ops, proto_op_line, fmt_proto_op, close, s6)
+  let s8 = fmt_indent_out(fmt_items_end(close, s7))
   fmt_emit(s8, "}")
 }
 
-fn fmt_proto_ops(ops: [ProtoOp], s: FmtSt) : FmtSt = match ops {
-  [] -> s
-  [o, ...rest] -> {
-    let s1 = fmt_proto_op(o, s)
-    let s2 = fmt_newline(s1)
-    fmt_proto_ops(rest, s2)
-  }
+fn proto_op_line(o: ProtoOp) : Int = match o {
+  POp(_, _, _, _, line, _) -> line
 }
 
 # Protocol op signatures OMIT the `fn` keyword (per `kai info protocols`).
