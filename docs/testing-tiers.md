@@ -335,6 +335,26 @@ for byte (`tools/progen-seed.expected`; refresh with
 `tools/progen-smoke.sh --update`), and its programs must build and run
 on the C backend.
 
+## Random edits over the caches
+
+`tools/random-edits.py` generates a small package per seed, edits it at random
+(a body, a signature, a type, an alias, an impl, a declaration added, removed
+or moved, a renamed import, a blank line) and builds it after each edit with
+the caches the earlier builds left and without any. The two must agree on exit
+code, diagnostics and emitted C, and the groups typed again must be ones the
+edit can reach. It runs on every PR inside `test-user-cache`, under a 40 s
+budget (`KAI_RANDOM_EDITS_BUDGET`).
+
+```
+tools/random-edits.py --first 1000 --count 400 --budget 480   # a wider sweep
+tools/random-edits.py --seed 7 --steps 12 -v                  # one seed, step by step
+tools/random-edits.py --cases                                 # tests/random_edits/
+```
+
+A failure prints its seed and its edits and keeps the package before and after
+the last one. Cut that down and add it as `tests/random_edits/<name>/` with the
+fix: a kept package stays the same case when the generator changes.
+
 ## A clean exit is not a pass (RC verification)
 
 Three signals that look like evidence and are not, each of which

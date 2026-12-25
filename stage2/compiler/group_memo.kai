@@ -1,0 +1,289 @@
+#[doc("""
+Typing a module group by group against the results an earlier build stored.
+
+A group is one declaration with a body. Its key covers its own text and
+what the typer reads for it (`compiler.decl_deps`), not where it stands:
+a declaration added above it, or a line, leaves its key as it was, and
+its stored result is moved to its new place.
+
+A group that raised a diagnostic or holds a typed hole is stored for its
+module only: its text names positions and declarations its key does not
+cover, so it is typed again whenever its module is.
+""")]
+
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_sites
+import compiler.decl_bodies
+import compiler.decl_deps
+import compiler.diag_file
+import compiler.diag_type_text
+import compiler.handler_alias
+import compiler.infer_env_exhaust
+import compiler.infer_index
+import compiler.infer_row_kinds
+import compiler.module_blob
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+#[doc("How the bodies of a module are typed: `typed` answers for one declaration, running its last argument when it must; `fresh` picks, among a module's typed declarations, those no earlier build checked; `clean` says of each of them whether its checks found nothing.")]
+pub(pkg) type BodyMemo = {
+  typed: (
+    TyEnv,
+    Decl,
+    () -> TypedDecl / Console + File + Mutable
+  ) -> TypedDecl / Console + File + Mutable,
+  fresh: ([Decl]) -> [Decl] / Mutable,
+  clean: ([Bool]) -> Unit / Mutable
+}
+
+#[doc("The memo that remembers nothing: every body is typed.")]
+pub(pkg) fn memo_none() : BodyMemo = BodyMemo {
+  typed: (env, d, run) => run(),
+  fresh: ds => ds,
+  clean: oks => ()
+}
+
+#[doc("A group met in this build, the `ord`-th; `bytes` is the stored encoding when the result is it, unmoved.")]
+pub(pkg) type GroupOut = {
+  ord: Int,
+  sym: SymId,
+  row: GroupRow,
+  typed: TypedDecl,
+  bytes: Option[Array[Byte]],
+  again: Bool
+}
+
+#[doc("The groups an earlier build stored; those this one met, newest first; the ones handed out for checking; and those a check found something in.")]
+pub(pkg) type GroupStore = {
+  old: Option[OpenBlob],
+  outs: Array[[GroupOut]],
+  checked: Array[[Int]],
+  soiled: Array[NameIndex[Bool]]
+}
+
+#[doc("A store over an earlier build's blob, or over nothing.")]
+pub(pkg) fn store_new(old: Option[OpenBlob]) : GroupStore = GroupStore {
+  old: old,
+  outs: array_make(1, []),
+  checked: array_make(1, []),
+  soiled: array_make(1, idx_empty())
+}
+
+#[doc("The memo that reads and fills `st`, for the declarations of a file whose scope renders as `view`.")]
+pub(pkg) fn memo_of(st: GroupStore, ix: DepIndex, df: DiagFiles, view: String) : BodyMemo =
+  BodyMemo {
+    typed: (env, d, run) => match decl_body(d) {
+      None -> run()
+      Some(_) -> {
+        let form = site_form(d)
+        let key = dep_key(ix, env, view, d, form)
+        let row =
+          GroupRow { key: key, line: form.line, local: form.local, len: 0, main: false }
+        let ord = match st.outs[0] {
+          [last, ..._] -> last.ord + 1
+          [] -> 0
+        }
+        let out = match group_stored(st, form, row, decl_diag_file(d, df), ord) {
+          Some(o) -> o
+          None -> {
+            let t = run()
+            GroupOut { ord: ord, sym: group_sym(d), row: row, typed: t, bytes: None, again: true }
+          }
+        }
+        st.outs[0] := [out, ...st.outs[0]]
+        out.typed
+      }
+    },
+    fresh: ds => {
+      let again = flat_map(
+        main_outs(st, ds),
+        p => match p.snd {
+          Some(o) -> if o.again { [(p.fst, o.ord)] } else { [] }
+          None -> []
+        }
+      )
+      st.checked[0] := map(again, .snd)
+      map(again, .fst)
+    },
+    clean: oks => foreach(
+      zip(st.checked[0], oks),
+      p => if not p.snd {
+        st.soiled[0] := idx_prepend_sym(st.soiled[0], SymId(p.fst), true)
+      }
+    )
+  }
+
+fn group_sym(d: Decl) : SymId = dep_decl_sym(d, "")
+
+# The stored result of the group of `row`, at the place of `form`.
+fn group_stored(
+  st: GroupStore,
+  form: SiteForm,
+  row: GroupRow,
+  file: String,
+  ord: Int
+) : Option[GroupOut] / Mutable =
+  st.old
+    || (b => blob_group(b, row.key))
+    || (g => group_placed(g, form, file))
+    | (g => GroupOut {
+      ord: ord,
+      sym: group_sym(g.typed.decl),
+      row: row,
+      typed: g.typed,
+      bytes: g.bytes,
+      again: false
+    })
+
+type Placed = { typed: TypedDecl, bytes: Option[Array[Byte]] }
+
+fn group_placed(g: StoredGroup, form: SiteForm, file: String) : Option[Placed] / Mutable =
+  if g.row.line == form.line and g.row.local == form.local {
+    Some(Placed { typed: g.typed, bytes: Some(g.bytes) })
+  } else if movable(g.typed, form) {
+    let m = site_move(g.row.line, g.row.local, form)
+    Some(Placed { typed: sites_map_typed(m, file, g.typed), bytes: None })
+  } else {
+    None
+  }
+
+# The names the typer binds that are the same wherever they are bound.
+fn fixed_mints() : [Int] = map(
+  [
+    canonical_continuation(),
+    var_cell_alias(),
+    "__slice_lo",
+    "__slice_coll",
+    "__rv",
+    ...user_state_aliases()
+  ],
+  k => local_raw(local_minted(k))
+)
+
+# The typer names some temporaries of a block after the line they stand at. A block's result with
+# an id neither the block nor the list above has may hold one, so it stays where it was typed.
+fn movable(t: TypedDecl, form: SiteForm) : Bool / Mutable =
+  sym_raw(group_sym(t.decl)) >= 0 or no_line_mints(t, form)
+
+fn no_line_mints(t: TypedDecl, form: SiteForm) : Bool / Mutable {
+  let known = foldl(
+    list_append(fixed_mints(), form.mints),
+    idx_empty(),
+    (ix, n) => idx_prepend_local(ix, LocalId(n), true)
+  )
+  all(site_form(t.decl).mints, n => idx_chain_local(known, LocalId(n)) != [])
+}
+
+# Each of a module's typed declarations with the group it came from. A recursive group is typed
+# in rounds, and its last one is the result; blocks have no name and answer in order.
+fn main_outs(st: GroupStore, ds: [Decl]) : [(Decl, Option[GroupOut])] / Mutable {
+  let outs = list_reverse(st.outs[0])
+  let named = foldl(
+    outs,
+    idx_empty(),
+    (ix, o) => if sym_raw(o.sym) >= 0 { idx_prepend_sym(ix, o.sym, o) } else { ix }
+  )
+  main_outs_loop(ds, named, filter(outs, o => sym_raw(o.sym) < 0), [])
+}
+
+fn main_outs_loop(
+  ds: [Decl],
+  named: NameIndex[GroupOut],
+  blocks: [GroupOut],
+  acc: [(Decl, Option[GroupOut])]
+) : [(Decl, Option[GroupOut])] = match ds {
+  [] -> list_reverse(acc)
+  [d, ...rest] -> if is_none(decl_body(d)) {
+    main_outs_loop(rest, named, blocks, [(d, None), ...acc])
+  } else {
+    match idx_chain_sym(named, group_sym(d)) {
+      [o, ..._] -> main_outs_loop(rest, named, blocks, [(d, Some(o)), ...acc])
+      [] -> match blocks {
+        [b, ...more] -> main_outs_loop(rest, named, more, [(d, Some(b)), ...acc])
+        [] -> main_outs_loop(rest, named, [], [(d, None), ...acc])
+      }
+    }
+  }
+}
+
+#[doc("What to store for a module whose typed declarations are `ds`: one part per declaration, in order, then the earlier rounds of its recursive groups.")]
+pub(pkg) fn store_parts(st: GroupStore, ds: [Decl]) : [GroupPart] / Mutable {
+  let mains = main_outs(st, ds)
+  let used = foldl(
+    mains,
+    idx_empty(),
+    (ix, p) => match p.snd {
+      Some(o) -> idx_prepend_sym(ix, SymId(o.ord), true)
+      None -> ix
+    }
+  )
+  let rounds = filter(list_reverse(st.outs[0]), o => idx_chain_sym(used, SymId(o.ord)) == [])
+  list_append(
+    map(
+      mains,
+      p => match p.snd {
+        Some(o) -> out_part(st, o, true)
+        None -> GroupPart {
+          row: GroupRow { key: 0, line: 0, local: 0, len: 0, main: true },
+          bytes: to_bytes(plain_decl(p.fst))
+        }
+      }
+    ),
+    store_rounds(st, rounds)
+  )
+}
+
+#[doc("What to store for the groups of `st` when they make no module.")]
+pub(pkg) fn store_loose(st: GroupStore) : [GroupPart] / Mutable =
+  store_rounds(st, list_reverse(st.outs[0]))
+
+fn store_rounds(st: GroupStore, outs: [GroupOut]) : [GroupPart] / Mutable =
+  filter(map(outs, o => out_part(st, o, false)), p => p.row.key != 0)
+
+fn plain_decl(d: Decl) : TypedDecl =
+  TypedDecl { decl: d, errs: 0, insts: [], holes: [], row_holes: [], diags: [], op_res: [] }
+
+fn out_part(st: GroupStore, o: GroupOut, main: Bool) : GroupPart / Mutable {
+  let t = o.typed
+  let alone = t.errs == 0
+    and list_is_empty(t.diags)
+    and list_is_empty(t.holes)
+    and list_is_empty(t.row_holes)
+    and idx_chain_sym(st.soiled[0], SymId(o.ord)) == []
+  GroupPart {
+    row: GroupRow { ...o.row, key: if alone { o.row.key } else { 0 }, main: main },
+    bytes: match o.bytes {
+      Some(b) -> b
+      None -> to_bytes(t)
+    }
+  }
+}
+
+#[doc("How many diagnostics the groups of the declarations `ds` raised themselves.")]
+pub(pkg) fn store_raised(st: GroupStore, ds: [Decl]) : Int / Mutable = foldl(
+  main_outs(st, ds),
+  0,
+  (n, p) => match p.snd {
+    Some(o) -> n + list_length(o.typed.diags)
+    None -> n
+  }
+)
+
+#[doc("The groups `st` had to type, by name, each once.")]
+pub(pkg) fn store_ran(st: GroupStore, tab: SymTab) : [String] / Mutable = foldl(
+  filter(list_reverse(st.outs[0]), .again),
+  [],
+  (names, o) => {
+    let n = group_name(o.typed.decl, tab)
+    if any(names, x => x == n) { names } else { list_append(names, [n]) }
+  }
+)
+
+fn group_name(d: Decl, tab: SymTab) : String = match decl_unwrap(d) {
+  DTest(n, _, _, _, _) -> "test #{n}"
+  DBench(n, _, _, _, _) -> "bench #{n}"
+  DCheck(n, _, _, _, _, _) -> "check #{n}"
+  _ -> written_text(decl_name(tab, group_sym(d)))
+}

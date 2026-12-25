@@ -1,0 +1,523 @@
+#[doc("""
+What typing a declaration reads of the rest of the program, as a digest.
+
+A body is typed against what other declarations say, never against their
+bodies: the signature of a function, the whole of a type, an effect or a
+protocol, the impls a type has. Each of those names more declarations, so
+the digest of a declaration covers everything its text reaches through
+them. The typer finds a declaration by an identity the text or a reached
+signature holds, or by a name the text spells; a spelled name reaches
+every declaration of that name, so adding one is seen too.
+
+Two functions do say what their body does. A private function without a
+row takes it from its body, so its settled scheme is part of the digest
+of a reader. A default wrapper's row does as well, so its whole
+declaration stands for its signature.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_sites
+import compiler.cache
+import compiler.cache_delta
+import compiler.core_refs
+import compiler.decl_bodies
+import compiler.handler_alias
+import compiler.default_wrappers
+import compiler.infer_decl_check
+import compiler.infer_env
+import compiler.infer_export
+import compiler.infer_index
+import compiler.infer_row_kinds
+import compiler.kind_theory
+import compiler.symtab
+import compiler.type_home
+import compiler.written
+
+#[doc("One fact about a declaration: its text, an impl it is the target of, the modules owning its name, or a declaration that has to be read with it.")]
+pub(pkg) type DepFact = DfDecl(Decl) | DfImpl(ProtoImplReg) | DfOwners([SymId]) | DfWith(SymId)
+
+#[doc("What a declaration says for itself, the declarations and names it says it with, and whether its row comes from its body.")]
+pub(pkg) type DepNode = { own: Int, syms: [SymId], words: [String], rowless: Bool }
+
+#[doc("The program's declarations indexed by identity and by name, with the digests computed so far.")]
+pub(pkg) type DepIndex = {
+  tab: SymTab,
+  roots: Roots,
+  facts: NameIndex[DepFact],
+  words: NameIndex[SymId],
+  # What a body that installs the default handlers reads: every effect and every wrapper.
+  entry: [SymId],
+  base: Int,
+  nodes: Array[NameIndex[DepNode]],
+  deep: Array[NameIndex[Int]],
+  entry_deep: Array[Option[Int]]
+}
+
+#[doc("A declaration's form with its place taken out: the digest, what it refers to, the place itself and the ids minted under a key.")]
+pub(pkg) type SiteForm = {
+  digest: Int,
+  syms: [SymId],
+  words: [String],
+  line: Int,
+  local: Int,
+  mints: [Int],
+  refined: Bool
+}
+
+fn local_span() : Int = 65536
+
+#[doc("The form of `d`: lines counted from the declaration's own, local ids from the base of its range. Whatever lies outside either keeps its value, so a form that holds one changes when the declaration moves.")]
+pub(pkg) fn site_form(d: Decl) : SiteForm / Mutable = site_form_at(d, decl_line(d), true)
+
+fn site_form_at(d: Decl, line0: Int, relative: Bool) : SiteForm / Mutable {
+  let syms = array_make(1, [])
+  let words = array_make(1, [])
+  let mints = array_make(1, [])
+  let base = array_make(1, 0)
+  let refined = array_make(1, false)
+  let pins = array_make(1, idx_empty())
+  let line = (l: Int) => if not relative { l } else if l >= line0 { l - line0 } else { 0 - 1 - l }
+  let m = SiteMap {
+    line: line,
+    pinned: (l, at, col) => pin(pins, l, var_ann_binder("", line(at), col).id),
+    local: l => {
+      let r = local_raw(l)
+      if r < 0 {
+        mints[0] := [r, ...mints[0]]
+        pin_of(pins, l)
+      } else if r == 0 {
+        l
+      } else {
+        if base[0] == 0 { base[0] := r / local_span() * local_span() }
+        if in_span(r, base[0]) { LocalId(r - base[0] + 1) } else { l }
+      }
+    },
+    sym: s => {
+      syms[0] := [s, ...syms[0]]
+    },
+    word: w => {
+      words[0] := [w, ...words[0]]
+    },
+    refined: () => {
+      refined[0] := true
+    }
+  }
+  let bytes = cache_decls_bytes([sites_map_decl(m, d)])
+  SiteForm {
+    digest: cache_fnv_bytes("", bytes),
+    syms: syms[0],
+    words: words[0],
+    line: line0,
+    local: base[0],
+    mints: mints[0],
+    refined: refined[0]
+  }
+}
+
+type Pins = Array[NameIndex[LocalId]]
+
+fn pin(pins: Pins, from: LocalId, to: LocalId) : LocalId / Mutable {
+  pins[0] := idx_prepend_local(pins[0], from, to)
+  to
+}
+
+fn pin_of(pins: Pins, l: LocalId) : LocalId = match idx_chain_local(pins[0], l) {
+  [to, ..._] -> to
+  [] -> l
+}
+
+fn in_span(raw: Int, base: Int) : Bool = raw >= base and raw < base + local_span()
+
+#[doc("The rewrite that moves a declaration typed at line `line0` with local base `local0` to the place of `to`.")]
+pub(pkg) fn site_move(line0: Int, local0: Int, to: SiteForm) : SiteMap / Mutable {
+  let pins = array_make(1, idx_empty())
+  let line = (l: Int) => if l >= line0 { l - line0 + to.line } else { l }
+  SiteMap {
+    line: line,
+    pinned: (l, at, col) => pin(pins, l, var_ann_binder("", line(at), col).id),
+    local: l => {
+      let r = local_raw(l)
+      if r > 0 and in_span(r, local0) { LocalId(r - local0 + to.local) } else { pin_of(pins, l) }
+    },
+    sym: s => (),
+    word: w => (),
+    refined: () => ()
+  }
+}
+
+fn decl_line(d: Decl) : Int = match decl_unwrap(d) {
+  DFn(_, _, _, _, _, _, _, l, _, _, _, _) -> l
+  DType(_, _, _, _, l, _, _, _, _, _) -> l
+  DTest(_, _, l, _, _) -> l
+  DBench(_, _, l, _, _) -> l
+  DCheck(_, _, _, l, _, _) -> l
+  DImport(_, l, _) -> l
+  DEffect(_, _, _, _, _, l, _, _, _, _) -> l
+  DProtocol(_, _, _, _, l, _, _, _, _) -> l
+  DImpl(_, _, _, _, l, _, _, _) -> l
+  DDerive(_, _, l, _) -> l
+  DUnstable(_, l, _) -> l
+  DConstructor(_, l, _) -> l
+  DProtoLaws(_, _, l, _, _) -> l
+  DImplAxiom(_, _, l, _, _) -> l
+  DDoc(_, _, _, l, _) -> l
+  DModuleDoc(_, _, l, _) -> l
+  DAttr(_, _, l, _) -> l
+  DMustUse(_, _) -> 0
+  DUnit(_, _, _, _, l, _, _) -> l
+  DUse(_, l, _) -> l
+  DUseKind(_, l, _, _) -> l
+  DAxiom(_, _, _, _, _, _, _, _, l, _) -> l
+  DConst(_, _, _, _, _, l, _, _, _) -> l
+  DExternType(_, _, _, l, _, _) -> l
+  DTheory(_, _, l, _, _) -> l
+  DKind(_, _, _, _, _, l, _, _) -> l
+}
+
+#[doc("The declaration `d` binds, or none for a block, an impl or a directive. `target` is the module of an untagged declaration.")]
+pub(pkg) fn dep_decl_sym(d: Decl, target: String) : SymId = match decl_unwrap(d) {
+  DFn(_, f, _, _, _, _, _, _, _, _, _, _) -> fnid_sym(f)
+  DType(_, s, _, _, _, _, _, _, _, _) -> s
+  DEffect(_, s, _, _, _, _, _, _, _, _) -> s
+  DProtocol(_, s, _, _, _, _, _, _, _) -> s
+  DConst(_, s, _, _, _, _, _, _, _) -> s
+  DExternType(_, n, _, _, _, mo) -> sym_derive(NCExternType, n, unwrap_or(mo, target))
+  DMustUse(s, _) -> s
+  _ -> sym_none()
+}
+
+# ---- the index --------------------------------------------------------
+
+#[doc("Index the program `ds`: `impls`, `owners` and `kinds` are the tables the typer reads beside it, `homes` settles the names its unions list.")]
+pub(pkg) fn dep_index(
+  ds: [Decl],
+  tab: SymTab,
+  roots: Roots,
+  target: String,
+  homes: TyHomes,
+  impls: [ProtoImplReg],
+  owners: [HeadOwnerEntry],
+  kinds: [KindTheory]
+) : DepIndex / Mutable {
+  let types = declared_types(ds)
+  let facts = foldl(ds, idx_empty(), (ix, d) => decl_facts_into(ix, d, target))
+  let facts = foldl(impls, facts, (ix, p) => impl_facts_into(ix, types, p))
+  let facts = foldl(
+    owners,
+    facts,
+    (ix, h) => match h {
+      HOE(s, ms) -> idx_prepend_sym(ix, s, DfOwners(ms))
+    }
+  )
+  let facts = foldl(collect_union_rows(ds, tab, tsh_view(homes, None)), facts, union_facts_into)
+  let ix = DepIndex {
+    tab: tab,
+    roots: roots,
+    facts: facts,
+    words: foldl(ds, idx_empty(), (ws, d) => decl_words_into(ws, d, tab, target)),
+    entry: flat_map(ds, d => entry_reads(d, tab)),
+    base: 0,
+    nodes: array_make(1, idx_empty()),
+    deep: array_make(1, idx_empty()),
+    entry_deep: array_make(1, None)
+  }
+  let units = filter(ds, is_unit)
+  DepIndex {
+    ...ix,
+    base: mix_text(
+      "#{uc_typed_key_version()}",
+      sum_ints(
+        list_append(
+          map(units, d => site_form(d).digest),
+          list_append(
+            map(kinds, k => kind_digest(k)),
+            map(flat_map(core_fns_all(), core_fn_ids), s => dep_deep(ix, s))
+          )
+        )
+      )
+    )
+  }
+}
+
+fn core_fn_ids(cf: CoreFn) : [SymId] = match core_fn_id(cf) {
+  Some(s) -> [s]
+  None -> []
+}
+
+fn kind_digest(k: KindTheory) : Int = match k {
+  KTh(a, b) -> string_hash("#{string_length(a)}:#{a}#{b}")
+}
+
+fn is_unit(d: Decl) : Bool = match d {
+  DUnit(_, _, _, _, _, _, _) -> true
+  _ -> false
+}
+
+fn entry_reads(d: Decl, tab: SymTab) : [SymId] = match decl_unwrap(d) {
+  DEffect(_, s, _, _, _, _, _, _, _, _) -> [s]
+  DFn(_, f, _, _, _, _, _, _, _, _, _, _) ->
+    if is_default_wrapper(tab, fnid_sym(f)) { [fnid_sym(f)] } else { [] }
+  _ -> []
+}
+
+fn decl_facts_into(ix: NameIndex[DepFact], d: Decl, target: String) : NameIndex[DepFact] {
+  let s = dep_decl_sym(d, target)
+  if sym_raw(s) < 0 {
+    ix
+  } else {
+    let ix1 = idx_prepend_sym(ix, s, DfDecl(d))
+    match decl_unwrap(d) {
+      DType(_, _, _, TBSum(vs), _, _, _, _, _, _) -> foldl(
+        vs,
+        ix1,
+        (a, v) => match v {
+          Var(c, _, _, _) -> idx_prepend_sym(a, c, DfWith(s))
+        }
+      )
+      DFn(_, _, _, _, Some(ret), _, _, _, _, _, _, _) -> match d {
+        # `Type(args)` calls the type's constructor function.
+        DConstructor(_, _, _) -> match ret.tkind {
+          TyName(DrSym(t), _) -> idx_prepend_sym(ix1, t, DfWith(s))
+          _ -> ix1
+        }
+        _ -> ix1
+      }
+      _ -> ix1
+    }
+  }
+}
+
+fn declared_types(ds: [Decl]) : NameIndex[Bool] = foldl(
+  ds,
+  idx_empty(),
+  (ix, d) => match decl_unwrap(d) {
+    DType(_, s, _, _, _, _, _, _, _, _) -> idx_prepend_sym(ix, s, true)
+    _ -> ix
+  }
+)
+
+# An impl belongs to its target; one for a type no declaration holds belongs to its protocol.
+fn impl_facts_into(
+  ix: NameIndex[DepFact],
+  types: NameIndex[Bool],
+  p: ProtoImplReg
+) : NameIndex[DepFact] = match p {
+  PIR(proto, target, _, _, _, _, _) -> match idx_chain_sym(types, ref_sym(target)) {
+    [_, ..._] -> idx_prepend_sym(ix, ref_sym(target), DfImpl(p))
+    [] -> idx_prepend_sym(ix, proto, DfImpl(p))
+  }
+}
+
+# A union and its components are read together, whichever of them a body names.
+fn union_facts_into(ix: NameIndex[DepFact], r: UnionRow) : NameIndex[DepFact] = match r {
+  UnionRow(t, comps, _, _) -> foldl(
+    filter(map(comps, ut_ty_sym), c => sym_raw(c) >= 0),
+    ix,
+    (a, c) => idx_prepend_sym(
+      idx_prepend_sym(a, c, DfWith(ut_ty_sym(t))),
+      ut_ty_sym(t),
+      DfWith(c)
+    )
+  )
+}
+
+# A name's own slot: the string-keyed index shares its buckets between names.
+fn word_slot(w: String) : SymId = sym_derive_word("word", w, "")
+
+fn decl_words_into(
+  ws: NameIndex[SymId],
+  d: Decl,
+  tab: SymTab,
+  target: String
+) : NameIndex[SymId] {
+  let s = dep_decl_sym(d, target)
+  if sym_raw(s) < 0 {
+    ws
+  } else {
+    let ws1 = idx_prepend_sym(ws, word_slot(written_text(decl_name(tab, s))), s)
+    match decl_unwrap(d) {
+      DType(_, _, _, TBSum(vs), _, _, _, _, _, _) -> foldl(
+        vs,
+        ws1,
+        (a, v) => match v {
+          Var(c, _, _, _) -> idx_prepend_sym(a, word_slot(written_text(decl_name(tab, c))), c)
+        }
+      )
+      DEffect(_, _, _, ops, _, _, _, _, _, _) -> foldl(
+        ops,
+        ws1,
+        (a, o) => match o {
+          EffOp(n, _, _, _, _, _) -> idx_prepend_sym(a, word_slot(n), s)
+        }
+      )
+      _ -> ws1
+    }
+  }
+}
+
+# ---- digests ----------------------------------------------------------
+
+fn mix_text(tag: String, n: Int) : Int = string_hash("#{tag}:#{n}")
+
+fn sum_ints(xs: [Int]) : Int = foldl(xs, 0, (a, b) => a + b)
+
+fn dep_node(ix: DepIndex, s: SymId) : DepNode / Mutable = match idx_chain_sym(ix.nodes[0], s) {
+  [n, ..._] -> n
+  [] -> {
+    let parts = map(idx_chain_sym(ix.facts, s), f => fact_node(ix, f))
+    let n = DepNode {
+      own: mix_text(sym_flags(ix.tab, s), sum_ints(map(parts, .own))),
+      syms: flat_map(parts, .syms),
+      words: flat_map(parts, .words),
+      rowless: any(parts, .rowless)
+    }
+    ix.nodes[0] := idx_prepend_sym(ix.nodes[0], s, n)
+    n
+  }
+}
+
+# What the symbol table alone knows of a declaration and the typer asks.
+fn sym_flags(tab: SymTab, s: SymId) : String =
+  "#{sym_raw(s)}/#{sym_contested(tab, s)}/#{sym_exported(tab, s)}/#{mint_package(sym_mint(tab, s))}/#{fn_is_c_export_in(tab, fnid_decl(s))}"
+
+fn fact_node(ix: DepIndex, f: DepFact) : DepNode / Mutable = match f {
+  DfDecl(d) -> decl_node(ix, d)
+  DfImpl(PIR(proto, target, op, impl_fn, es, ret, _)) -> {
+    let refs = [target, ret, ...es]
+    DepNode {
+      own: string_hash(
+        "impl/#{sym_raw(proto)}/#{written_text(op)}/#{sym_raw(impl_fn)}/#{string_join(map(refs, ref_key), ",")}"
+      ),
+      syms: filter(map(refs, ref_sym), s => sym_raw(s) >= 0),
+      words: [],
+      rowless: false
+    }
+  }
+  DfOwners(ms) -> DepNode {
+    own: string_hash("owners/#{string_join(map(ms, m => int_to_string(sym_raw(m))), ",")}"),
+    syms: [],
+    words: [],
+    rowless: false
+  }
+  DfWith(t) -> DepNode {
+    own: string_hash("with/#{sym_raw(t)}"),
+    syms: [t],
+    words: [],
+    rowless: false
+  }
+}
+
+#[doc("A reference as a key spells it: the declaration it names, or its text while written.")]
+pub(pkg) fn ref_key(r: DeclRef) : String = match r {
+  DrSym(s) -> "##{sym_raw(s)}"
+  DrWritten(None, n) -> written_text(n)
+  DrWritten(Some(q), n) -> "#{written_text(q)}.#{written_text(n)}"
+}
+
+# A refinement carries its predicate, lines included, into the type of whatever reads it.
+fn decl_node(ix: DepIndex, d: Decl) : DepNode / Mutable {
+  let sig = decl_map_inner(d, x => signature_of(ix.tab, x))
+  let near = site_form(sig)
+  let form = if near.refined { site_form_at(sig, near.line, false) } else { near }
+  DepNode {
+    own: form.digest,
+    syms: form.syms,
+    words: form.words,
+    rowless: is_rowless(ix, decl_unwrap(d))
+  }
+}
+
+fn is_rowless(ix: DepIndex, d: Decl) : Bool = match d {
+  DFn(ip, f, _, _, _, row, _, _, _, _, _, _) ->
+    row_inferable(ip, row, is_root_main(ix.roots, f), fn_is_c_export_in(ix.tab, f))
+  _ -> false
+}
+
+fn signature_of(tab: SymTab, d: Decl) : Decl = match d {
+  DFn(ip, f, tps, ps, rt, row, body, l, c, nl, nc, mo) ->
+    if is_default_wrapper(tab, fnid_sym(f)) {
+      d
+    } else {
+      DFn(ip, f, tps, ps, rt, row, mk_expr(EUnit, l, c), l, c, nl, nc, mo)
+    }
+  DConst(ip, s, t, _, mo, l, c, nl, nc) ->
+    DConst(ip, s, t, mk_expr(EUnit, l, c), mo, l, c, nl, nc)
+  _ -> d
+}
+
+# The digest of everything reached from `s`, `s` included. Contributions are summed, so the order
+# declarations stand in does not matter.
+fn dep_deep(ix: DepIndex, s: SymId) : Int / Mutable = match idx_chain_sym(ix.deep[0], s) {
+  [h, ..._] -> h
+  [] -> {
+    let h = dep_reach(ix, [s], idx_empty(), 0)
+    ix.deep[0] := idx_prepend_sym(ix.deep[0], s, h)
+    h
+  }
+}
+
+fn dep_reach(ix: DepIndex, todo: [SymId], seen: NameIndex[Bool], acc: Int) : Int / Mutable =
+  match todo {
+    [] -> acc
+    [s, ...rest] -> match idx_chain_sym(seen, s) {
+      [_, ..._] -> dep_reach(ix, rest, seen, acc)
+      [] -> {
+        let n = dep_node(ix, s)
+        let named = flat_map(n.words, w => idx_chain_sym(ix.words, word_slot(w)))
+        let next = foldl(n.syms, foldl(named, rest, (a, x) => [x, ...a]), (a, x) => [x, ...a])
+        dep_reach(ix, next, idx_prepend_sym(seen, s, true), acc + n.own)
+      }
+    }
+  }
+
+#[doc("The key of typing the declaration of form `f` against `env`, in a file whose scope renders as `view`: its own form and everything the typer can read for it.")]
+pub(pkg) fn dep_key(ix: DepIndex, env: TyEnv, view: String, d: Decl, f: SiteForm) : Int / Mutable {
+  let named = flat_map(f.words, w => idx_chain_sym(ix.words, word_slot(w)))
+  let refs = foldl(named, f.syms, (a, s) => [s, ...a])
+  let reads = foldl(refs, 0, (a, s) => a + dep_deep(ix, s))
+  let rows = foldl(
+    refs,
+    0,
+    (a, s) => if dep_node(ix, s).rowless {
+      a + scheme_digest(ix, env, s)
+    } else {
+      a
+    }
+  )
+  let entry = if installs_defaults(ix, decl_unwrap(d)) { entry_digest(ix) } else { 0 }
+  string_hash("#{ix.base}|#{f.digest}|#{reads}|#{rows}|#{entry}|#{view}")
+}
+
+# The settled scheme of a function whose row comes from its body, and the effects that row names.
+fn scheme_digest(ix: DepIndex, env: TyEnv, s: SymId) : Int / Mutable = match env_sym(env, s) {
+  None -> 0
+  Some(sc) -> match sc {
+    Scheme(_, _, _, _, t) ->
+      foldl(
+        sites_ty_syms(t),
+        cache_fnv_bytes("", to_bytes(canon_scheme(sc))),
+        (a, x) => a + dep_deep(ix, x)
+      )
+  }
+}
+
+fn installs_defaults(ix: DepIndex, d: Decl) : Bool = match d {
+  DFn(_, f, _, _, _, _, _, _, _, _, _, _) ->
+    is_root_main(ix.roots, f) or is_default_wrapper(ix.tab, fnid_sym(f))
+  DTest(_, _, _, _, _) -> true
+  DBench(_, _, _, _, _) -> true
+  DCheck(_, _, _, _, _, _) -> true
+  _ -> false
+}
+
+fn entry_digest(ix: DepIndex) : Int / Mutable = match ix.entry_deep[0] {
+  Some(h) -> h
+  None -> {
+    let h = foldl(ix.entry, 0, (a, s) => a + dep_deep(ix, s))
+    ix.entry_deep[0] := Some(h)
+    h
+  }
+}
