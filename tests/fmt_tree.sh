@@ -4,10 +4,13 @@
 #
 # Trees: stdlib, stage2/compiler, tools/kai, examples, demos.
 #
+# The inputs of examples/fmt are left out: their layout is what
+# tests/fmt_fixtures.sh formats.
+#
 # tests/fmt_tree_exempt.txt lists sources left as written: files `fmt`
 # refuses (negative and legacy-syntax fixtures) and fixtures whose
-# diagnostic quotes the source spelling. An exempt file that is already
-# formatted is a stale entry and fails.
+# diagnostic quotes the source spelling or whose subject is a layout. An
+# exempt file that is already formatted is a stale entry and fails.
 #
 # `kaic2 --fmt` prints to stdout; sources are never touched.
 set -eu
@@ -48,7 +51,8 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-git ls-files -- stdlib stage2/compiler tools/kai examples demos | grep '\.kai$' > "$tmp/files"
+git ls-files -- stdlib stage2/compiler tools/kai examples demos | grep '\.kai$' \
+  | grep -v '^examples/fmt/.*\.input\.kai$' > "$tmp/files"
 n="$(wc -l < "$tmp/files" | tr -d ' ')"
 
 xargs -n 100 -P "${FMT_TREE_JOBS:-4}" sh "$0" --files < "$tmp/files" > "$tmp/verdicts"

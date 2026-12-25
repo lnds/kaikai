@@ -96,8 +96,10 @@ run_negative() {
   [ -d "$abs_dir" ] || { skip "$name" "no dir $dir"; return; }
   [ -f "$abs_err" ] || { skip "$name" "no err file $err_file"; return; }
   substr="$(head -n 1 "$abs_err")"
-  out="$(cd "$abs_dir" && "$KAI" build . 2>&1)" || true
-  if echo "$out" | grep -qF "$substr"; then
+  if out="$(cd "$abs_dir" && "$KAI" build . 2>&1)"; then
+    err "$name"
+    echo "    the build succeeded; it must fail" >&2
+  elif [ -n "$substr" ] && echo "$out" | grep -qF "$substr"; then
     ok "$name"
   else
     err "$name"
@@ -132,9 +134,15 @@ run_parity() {
   # setup noise (awk warnings), which differs run-to-run (cache warm vs
   # cold) and is not program output. Drop stderr; filter any `kai:` /
   # `kai-pkg:` driver lines that reach stdout.
-  c_out="$(cd "$abs_dir" && KAI_BACKEND=c      "$KAI" run . 2>/dev/null | grep -vE '^kai(-pkg)?:' || true)"
-  n_out="$(cd "$abs_dir" && KAI_BACKEND=native "$KAI" run . 2>/dev/null | grep -vE '^kai(-pkg)?:' || true)"
-  if [ "$c_out" = "$n_out" ]; then
+  c_rc=0; n_rc=0
+  c_out="$(cd "$abs_dir" && KAI_BACKEND=c      "$KAI" run . 2>/dev/null)" || c_rc=$?
+  n_out="$(cd "$abs_dir" && KAI_BACKEND=native "$KAI" run . 2>/dev/null)" || n_rc=$?
+  c_out="$(echo "$c_out" | grep -vE '^kai(-pkg)?:' || true)"
+  n_out="$(echo "$n_out" | grep -vE '^kai(-pkg)?:' || true)"
+  if [ "$c_rc" -ne 0 ] || [ "$n_rc" -ne 0 ]; then
+    err "$name"
+    echo "    kai run failed (C exit $c_rc, native exit $n_rc)" >&2
+  elif [ "$c_out" = "$n_out" ]; then
     ok "$name"
   else
     err "$name"
@@ -162,7 +170,7 @@ xfail_issue() {
 run_check_script() {
   name="$1"; rel="$2"
   abs="$PKG_DIR/$rel"
-  [ -x "$abs" ] || { skip "$name" "no check.sh"; return; }
+  [ -x "$abs" ] || { err "$name"; echo "    $rel is missing or not executable" >&2; return; }
   issue=$(xfail_issue "$name") || issue=""
   log=$(mktemp)
   if "$abs" >"$log" 2>&1; then
@@ -257,6 +265,12 @@ run_check_script "src_layout_imports" "src_layout_imports/check.sh"
 # The law checks of an impl in a non-root module read that module's names.
 run_check_script "module_law_checks" "module_law_checks/check.sh"
 
+# A handler inherits the kaikai-bodied default of its effect across an import
+# cycle and from a library, and a `bench` or `check` entry installs one too.
+run_check_script "default_inherit_cycle" "default_inherit_cycle/check.sh"
+run_check_script "default_inherit_lib" "default_inherit_lib/check.sh"
+run_check_script "default_bench_check" "default_bench_check/check.sh"
+
 # A native frame walk ends on every stack the runtime enters.
 run_check_script "native_backtrace" "native_backtrace/check.sh"
 
@@ -314,6 +328,9 @@ run_check_script "cycle_field_read" "cycle_field_read/check.sh"
 run_positive "builtin_shadow"         "builtin_shadow"         "builtin_shadow/main.out.expected"
 run_positive "builtin_pick"           "builtin_pick"           "builtin_pick/main.out.expected"
 run_positive "builtin_import"         "builtin_import"         "builtin_import/main.out.expected"
+
+# Modules `a` and `a__b` never join into one C symbol.
+run_positive "symbol_join_injective"  "symbol_join_injective"  "symbol_join_injective/main.out.expected"
 
 # An `extern "C"` fn from another module is a first-class value; an
 # `extern "C" pub type` crosses modules, takes spread and qualified
@@ -377,17 +394,11 @@ run_check_script "native_modules" "native_modules/check.sh"
 # backends and their stdout compared. Covers the git-dep path
 # (auto_install, local_path) end to end under native through `kai run`.
 #
-# Probe native availability ONCE: a C-only kaic2 (the bootstrap `tier1`
-# uses) rejects --backend=native with a known sentinel, so the parity
-# fixtures SKIP rather than fail. The real native-vs-C run happens in
-# tier1-native, where kaic2 is built with KAI_LLVM=1.
+# On a C-only kaic2 (the bootstrap `tier1` uses) the parity fixtures SKIP
+# rather than fail. The real native-vs-C run happens in tier1-native, where
+# kaic2 is built with KAI_LLVM=1.
 NATIVE_OK=0
-_probe="$(mktemp)"; mv "$_probe" "$_probe.kai"; _probe="$_probe.kai"
-printf 'fn main() : Int = 0\n' > "$_probe"
-if "$KAI" build --backend=native "$_probe" -o "${_probe%.kai}.bin" >/dev/null 2>&1; then
-  NATIVE_OK=1
-fi
-rm -f "$_probe" "${_probe%.kai}.bin"
+[ "$RUN_BACKEND" != native ] || NATIVE_OK=1
 if [ "$NATIVE_OK" = "1" ]; then
   printf '%s\n' "-- package parity (native vs C) --"
 else

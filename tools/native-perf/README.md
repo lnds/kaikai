@@ -9,7 +9,7 @@ in native codegen quality is visible. Backs the diagnosis in
 
 ```sh
 RUNS=3 tools/native-perf/run.sh            # all benches, both backends
-tools/native-perf/run.sh benches/arith_runtime.kai   # one bench
+tools/native-perf/run.sh tools/native-perf/benches/arith_runtime.kai   # one bench
 ROUTES="native" RUNS=5 tools/native-perf/run.sh      # native only
 ```
 

@@ -172,7 +172,7 @@ elif [ "$count" -eq 0 ]; then
   # entering the front-end. It proves the binary loads, its runtime + effect
   # defaults are wired, and it runs — the LINK+RUN half of the milestone.
   echo "native-selfhost-gate: running the native compiler (--version) …"
-  vout="$("$BIN" --version 2>&1)"; vrc=$?
+  vrc=0; vout="$("$BIN" --version 2>&1)" || vrc=$?
   if [ "$vrc" -ne 0 ]; then
     echo "::error::native-selfhost-gate FAIL — the native-built compiler crashed on --version (exit $vrc)."
     echo "  It linked but does not run. Output:"; echo "$vout" | sed 's/^/    /'
@@ -193,7 +193,7 @@ elif [ "$count" -eq 0 ]; then
   # can run: a crashing compiler takes the whole gate with it and the job
   # reports a bare exit code. Guard each capture so a non-zero status is
   # data, not a fatal error, and a signal death names its signal.
-  nc="$("$BIN" --path "$ROOT/stdlib" "$SAMPLE" 2>/dev/null)" || ncrc=$?
+  nc="$("$BIN" $EDITION_FLAG --path "$ROOT/stdlib" "$SAMPLE" 2>/dev/null)" || ncrc=$?
   ncrc="${ncrc:-0}"
   if [ "$ncrc" -gt 128 ]; then
     echo "::error::native-selfhost-gate FAIL — the native-built compiler died on signal $((ncrc - 128)) compiling the sample program."
@@ -212,7 +212,7 @@ elif [ "$count" -eq 0 ]; then
   LAYOUT="$ROOT/examples/sugars/kinds_layout_derive.kai"
   lnc=""; loc=""; lncrc=0; locrc=0
   if [ -f "$LAYOUT" ]; then
-    lnc="$("$BIN" --path "$ROOT/stdlib" "$LAYOUT" 2>/dev/null)" || lncrc=$?
+    lnc="$("$BIN" $EDITION_FLAG --path "$ROOT/stdlib" "$LAYOUT" 2>/dev/null)" || lncrc=$?
     lncrc="${lncrc:-0}"
     if [ "$lncrc" -gt 128 ]; then
       echo "::error::native-selfhost-gate FAIL — the native-built compiler died on signal $((lncrc - 128)) compiling $LAYOUT."

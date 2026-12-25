@@ -26,7 +26,11 @@ rm -f "$DIR/kai.lock"
 KAIKAI_CACHE="$TMP/cache"
 export KAIKAI_CACHE
 
-out="$(cd "$DIR" && "$ROOT/bin/kai" run . 2>&1)"
+out="$(cd "$DIR" && "$ROOT/bin/kai" run . 2>&1)" || {
+  echo "git_tag_alias: FAIL — kai run failed" >&2
+  echo "$out" >&2
+  exit 1
+}
 
 if [ ! -f "$DIR/kai.lock" ]; then
   echo "git_tag_alias: FAIL — kai.lock was not created" >&2

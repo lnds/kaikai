@@ -51,15 +51,10 @@ RUN_TIMEOUT="${EFFECTS_GOLDENS_RUN_TIMEOUT:-60}"
 # A C-only kaic2 rejects the native backend; SKIP (success) so the
 # native gate runs only where libLLVM is present (tier1-native).
 probe_native_or_skip() {
-  local probe
-  probe="$(mktemp)"; mv "$probe" "$probe.kai"; probe="$probe.kai"
-  printf 'fn main() : Int = 0\n' > "$probe"
-  if ! KAI_BACKEND=native "$KAI" build "$probe" -o "${probe%.kai}.bin" >/dev/null 2>&1; then
+  if ! "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
     echo "test-effects-goldens: SKIP (native backend unavailable; rebuild kaic2 with make KAI_LLVM=1)"
-    rm -f "$probe" "${probe%.kai}.bin"
     exit 0
   fi
-  rm -f "$probe" "${probe%.kai}.bin"
 }
 
 detect_jobs() {

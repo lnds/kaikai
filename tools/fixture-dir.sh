@@ -131,7 +131,7 @@ run_one() {
   fi
 
   if [ "$BACKEND" = native ]; then
-    if mark "$f" test || mark "$f" no-stdlib; then
+    if mark "$f" test || mark "$f" no-stdlib || [ -n "$tflag" ]; then
       echo "fixture-dir: $f: marks are not supported on native" >&2; exit 2
     fi
     compile() { KAI_BACKEND=native "${FIXTURE_KAI:?native needs FIXTURE_KAI}" build "$f" -o "$b" > /dev/null 2> "$b.err"; }
@@ -188,7 +188,7 @@ run_one() {
   of="$dir/$name.warn-once.expected"
   if [ -f "$of" ] && [ "$BACKEND" != native ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-      n=$(grep -cF -- "$line" "$b.err")
+      n=$(grep -cF -- "$line" "$b.err" || true)
       [ "$n" = 1 ] \
         || { echo "$slug FAIL $name (warning not exactly once, $n times: $line)"; cat "$b.err"; exit 1; }
     done < "$of"

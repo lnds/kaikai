@@ -20,12 +20,14 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-score_of() {
-  km score "$1" 2>/dev/null | grep "Project Score:" | sed 's/.*Score: *//' || echo "n/a"
+# The value `km score` prints after a label, or n/a.
+km_field() {
+  local v
+  v="$(km score "$1" 2>/dev/null | sed -n "s/.*$2: *//p" | head -1)" || true
+  echo "${v:-n/a}"
 }
-loc_of() {
-  km score "$1" 2>/dev/null | grep "Total LOC:" | sed 's/.*: *//' || echo "n/a"
-}
+score_of() { km_field "$1" "Project Score"; }
+loc_of() { km_field "$1" "Total LOC"; }
 
 echo "km_ledger — structural debt, $(git rev-parse --short HEAD)"
 echo

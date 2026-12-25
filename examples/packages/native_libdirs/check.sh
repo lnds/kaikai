@@ -46,8 +46,7 @@ expect_run() {
 }
 
 NATIVE_OK=0
-printf 'fn main() : Int = 0\n' > "$TMP/probe.kai"
-if "$KAI" build --backend=native "$TMP/probe.kai" -o "$TMP/probe" >/dev/null 2>&1; then NATIVE_OK=1; fi
+if "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then NATIVE_OK=1; fi
 
 # The same build under the native backend must print the same.
 expect_native() {

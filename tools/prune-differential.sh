@@ -46,7 +46,7 @@ run_variant() {
   shims=$(kai_corpus_cflags "${file#"$ROOT"/}") && env+=("CFLAGS=$shims")
   threads=$(kai_corpus_meta "${file#"$ROOT"/}" KAI_THREADS) && env+=("KAI_THREADS=$threads")
   [ "$tag" = whole ] && env+=("KAI_CORE_PRUNE=off")
-  ( cd "$dir" && env "${env[@]}" timeout 300 "$KAI" "$@" </dev/null ) > "$OUT/$tag.out" 2> "$OUT/$tag.err"
+  ( cd "$dir" && env ${env[@]+"${env[@]}"} timeout 300 "$KAI" "$@" </dev/null ) > "$OUT/$tag.out" 2> "$OUT/$tag.err"
   echo $? > "$OUT/$tag.rc"
 }
 

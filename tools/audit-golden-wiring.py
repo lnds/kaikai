@@ -6,9 +6,14 @@ consumed when a harness reads it:
   - the directory has a FIXTURES manifest and the golden is `<name>.out.expected`,
     `<name>.err.expected`, `<name>.warn.expected`, `<name>.warn-native.expected`, `<name>.warn-once.expected` or `<name>.err-exact.expected` beside `<name>.kai` (tools/fixture-dir.sh);
   - a row of stage2/gate-variants.txt names `<name>.kai` and the golden is its `<name>.out.expected` (tools/fixture-gate.sh);
-  - a harness source names the golden's path or file name; or
-  - a harness source mentions the golden's suffix within WINDOW lines of a
-    mention of its directory (a glob or loop that reads the suffix there).
+  - a harness source names the golden's path, or its file name when no other
+    golden shares it;
+  - a harness source names the fixture (`<name>`, or the directory of a `main`)
+    and some harness mentions the golden's suffix and the fixture's directory; or
+  - one recipe or script that mentions the suffix enumerates the fixture: by a
+    glob that matches it, or by a `find` over a directory above it. A loop over
+    `<dir>/$name` enumerates nothing: the names it takes must be written down.
+A script or Makefile under examples/ or demos/ is a harness for the goldens below it.
 A golden no harness reads needs an entry in tools/golden-wiring-allowlist.txt.
 
 Every regex a workflow feeds to `grep -E` against changed paths, and every
@@ -28,7 +33,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
-WINDOW = 15
+# rc-leak-gate.sh builds this corpus's paths from bare names.
+WALKED = (("examples/perceus", ".out.expected"),)
+# Names directories and suffixes, yet compares no golden.
+NOT_WALKERS = ("tools/lib/corpus.sh",)
 ALLOWLIST = "tools/golden-wiring-allowlist.txt"
 ROOT_MAKEFILES = ("Makefile", "stage2/Makefile", "stage2/test-registry.txt")
 GATE_ROWS = "stage2/gate-variants.txt"
@@ -48,7 +56,9 @@ def is_harness(f):
         return True
     if f.startswith("tools/") and not f.startswith("tools/baselines/"):
         return f.endswith((".sh", ".py", ".mk", ".txt", ".pl")) and f != ALLOWLIST
-    return f.startswith("tests/") and f.endswith(".sh")
+    if f.startswith(("examples/", "demos/")):
+        return f.endswith((".sh", "/Makefile"))
+    return f.startswith("tests/") and f.endswith((".sh", ".tsv"))
 
 
 def load_allowlist():
@@ -66,42 +76,56 @@ def load_allowlist():
 
 
 class Corpus:
+    """What the harness sources say, as sets: comments and include paths do not count."""
+
+    TREE = r"(?:examples|demos|tests)"
+
     def __init__(self, harness):
-        self.lines = {h: open(h, errors="replace").read().split("\n") for h in harness}
-        self.tokens = set()
-        for ls in self.lines.values():
-            for tok in re.findall(r"[\w./-]+", "\n".join(ls)):
-                self.tokens.add(tok)
-                self.tokens.add(tok.rsplit("/", 1)[-1])
-        self._windows = {}
-        self._seen = {}
-        self._file_tokens = {h: set(re.findall(r"[\w.-]+", "\n".join(ls))) for h, ls in self.lines.items()}
+        self.units = []
+        self.paths = set()
+        self.words = set()
+        for h in harness:
+            for text in self._units(h):
+                self.words.update(re.findall(r"[\w-]+", text))
+                for p in re.findall(r"[\w./-]+", text):
+                    self.paths.add(re.sub(r"^(?:\.\./)+", "", p).lstrip("/"))
+                if "expected" in text or "forbidden" in text:
+                    self.units.append(self._scan(h, text))
+        self.basenames = {p.rsplit("/", 1)[-1] for p in self.paths}
 
-    def names(self, token):
-        return token in self.tokens
+    @staticmethod
+    def _units(h):
+        text = re.sub(r"(?m)(^|\s)#.*", "", open(h, errors="replace").read())
+        text = re.sub(r"(?:--path|-I)[ =]\S+", " ", text)
+        if not h.endswith("Makefile"):
+            return [text]
+        return re.split(r"(?m)^(?=[\w.%$()-]+[^\n=]*:(?!=))", text)
 
-    def windows(self, suffix):
-        if suffix not in self._windows:
-            wins = []
-            for ls in self.lines.values():
-                for i, line in enumerate(ls):
-                    if suffix in line:
-                        wins.append("\n".join(ls[max(0, i - WINDOW):i + WINDOW]))
-            self._windows[suffix] = wins
-        return self._windows[suffix]
+    def _scan(self, h, text):
+        own = os.path.dirname(h) + "/" if h.startswith(("examples/", "demos/")) else None
+        words = set(re.findall(r"[\w-]+", text))
+        if h in NOT_WALKERS or h.startswith(".github/"):
+            return own, text, words, set(), set()
+        globs = set(re.findall(self.TREE + r"/[\w./*-]*\*[\w./*-]*", text))
+        # A glob over a directory held in a variable: `for f in "$DIR"/*.kai`.
+        loops = re.search(r"\bfind\b|os\.walk|ls-files|[}\w)]\"?/[\w.-]*\*", text)
+        roots = set(re.findall(self.TREE + r"(?:/[\w.-]+)*(?=/?(?:[\"'\s);:|}]|$))", text)) if loops else set()
+        return own, text, words, globs, roots - {"examples", "tests"}
 
-    def file_names_dir_and_suffix(self, suffix, leaf):
-        """A harness that builds golden names from a variable names its directory and suffix."""
-        return any(leaf in toks and any(suffix in t for t in toks) for toks in self._file_tokens.values())
+    def names(self, name, leaf, suffix):
+        return name in self.words and any(
+            suffix in text and (leaf in words or re.search(self.TREE + r"/\$", text)) for _, text, words, _, _ in self.units
+        )
 
-    def suffix_near_dir(self, suffix, dir_keys):
-        wins = self.windows(suffix)
-        for key in dir_keys:
-            ck = (suffix, key)
-            if ck not in self._seen:
-                pat = re.compile(r"(?<![\w.-])" + re.escape(key) + r"(?![\w-])")
-                self._seen[ck] = any(pat.search(w) for w in wins)
-            if self._seen[ck]:
+    def enumerates(self, d, stem, golden, suffix):
+        for own, text, _, globs, roots in self.units:
+            if suffix not in text:
+                continue
+            if own and golden.startswith(own):
+                return True
+            if any(fnmatch.fnmatch(c, g) for g in globs for c in (golden, f"{d}/{stem}.kai", f"{d}/{stem}.input.kai", d, d + "/")):
+                return True
+            if any((d + "/").startswith(r + "/") for r in roots):
                 return True
         return False
 
@@ -118,7 +142,7 @@ def gate_fixtures():
 GATE_FIXTURES = gate_fixtures()
 
 
-def golden_consumed(g, corpus):
+def golden_consumed(g, corpus, unique):
     d, b = os.path.dirname(g), os.path.basename(g)
     m = SUFFIX_RE.match(b)
     if not m:
@@ -129,23 +153,20 @@ def golden_consumed(g, corpus):
         return True
     if suffix == ".out.expected" and f"{d}/{stem}.kai" in GATE_FIXTURES:
         return True
-    if corpus.names(g) or corpus.names(b):
+    if (d, suffix) in WALKED or g in corpus.paths or (unique and b in corpus.basenames):
         return True
-    parts = d.split("/")
-    keys = ["/".join(parts[:j]) for j in range(2, len(parts) + 1)]
-    if corpus.suffix_near_dir(suffix, keys):
-        return True
-    return corpus.file_names_dir_and_suffix(suffix, parts[-1])
+    name, leaf = (d.rsplit("/", 2)[-1], os.path.basename(os.path.dirname(d))) if stem == "main" else (stem, os.path.basename(d))
+    return corpus.names(name, leaf, suffix) or corpus.enumerates(d, stem, g, suffix)
 
 
 def check_goldens(files, corpus, allow):
     bad = []
     used = set()
-    for g in files:
-        if not (g.startswith(("examples/", "demos/", "tests/")) and GOLDEN_RE.search(g)):
-            continue
+    goldens = [f for f in files if f.startswith(("examples/", "demos/", "tests/")) and GOLDEN_RE.search(f)]
+    shared = collections.Counter(os.path.basename(g) for g in goldens)
+    for g in goldens:
         hit = next((p for p in allow["golden"] if fnmatch.fnmatch(g, p)), None)
-        if golden_consumed(g, corpus):
+        if golden_consumed(g, corpus, shared[os.path.basename(g)] == 1):
             if hit:
                 print(f"audit-golden-wiring FAIL: stale allowlist entry '{hit}' (golden {g} is read now)")
                 bad.append(g)
@@ -307,4 +328,5 @@ def main():
     print("audit-golden-wiring OK")
 
 
-main()
+if __name__ == "__main__":
+    main()

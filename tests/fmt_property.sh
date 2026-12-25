@@ -405,13 +405,6 @@ check_one() {
 
   # (a) fmt must not refuse.
   if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$abs" > "$p1" 2> "$b.err"; then
-    # An explicit `kai fmt:` refusal is a documented out-of-scope
-    # construct, not a failure.
-    if grep -q "kai fmt:" "$b.err"; then
-      printf 'R' >> "$results"
-      rm -f "$p1"
-      return 0
-    fi
     { echo "  FAIL $rel — (a) fmt errored:"; sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
     rm -f "$p1"
@@ -599,10 +592,9 @@ stale=$(tr -cd 'S' < "$results" | wc -c | tr -d ' ')
 negative=$(tr -cd 'N' < "$results" | wc -c | tr -d ' ')
 nonsubject=$(tr -cd 'X' < "$results" | wc -c | tr -d ' ')
 uncovered=$(tr -cd 'D' < "$results" | wc -c | tr -d ' ')
-refused=$(tr -cd 'R' < "$results" | wc -c | tr -d ' ')
 
 cat "$failures"
-echo "fmt_property: $pass passed, $excused excused (open issues), $refused refused (out of scope), $negative negative by design, $nonsubject non-subjects by design, $uncovered uncovered, $stale stale, $fail failed"
+echo "fmt_property: $pass passed, $excused excused (open issues), $negative negative by design, $nonsubject non-subjects by design, $uncovered uncovered, $stale stale, $fail failed"
 
 if [ "$stale" -gt 0 ]; then
   echo "fmt_property: an exception is listed for a file that now passes — the list must shrink to zero, not rot" >&2

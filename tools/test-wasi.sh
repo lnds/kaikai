@@ -122,12 +122,14 @@ if "$KAI" build --backend=native --target=wasm32-wasi examples/wasi/run/exit_sta
   else
     bad "a warm core cache keeps host and wasi objects apart"
   fi
-  if CFLAGS="-O2 -DKAI_HOST_FIBERS=1" "$KAI" build --backend=native --target=wasm32-wasi examples/wasi/run/exit_status.kai -o "$TMP/guard" 2>"$TMP/guard.err"; then
+  if [ ! -f stage0/runtime_llvm.wasm32-wasi.bc ]; then
+    say "skip: bitcode macro guard (no wasm32-wasi bitcode generated)"
+  elif CFLAGS="-O2 -DKAI_HOST_FIBERS=1" "$KAI" build --backend=native --target=wasm32-wasi examples/wasi/run/exit_status.kai -o "$TMP/guard" 2>"$TMP/guard.err"; then
     bad "native build with other KAI_* macros than the bitcode's"
   elif grep -q "bitcode" "$TMP/guard.err"; then
     ok "bitcode macro mismatch is refused"
   else
-    ok "bitcode absent: no macro guard to exercise"
+    bad "the bitcode macro mismatch diagnostic"; cat "$TMP/guard.err"
   fi
 elif grep -q "WebAssembly LLVM target\|native backend is not built" "$TMP/native.err"; then
   say "skip: native wasm (no WebAssembly LLVM target in this kaic2)"

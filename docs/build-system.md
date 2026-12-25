@@ -365,6 +365,7 @@ Each runs in seconds with a built kaic2. Run the ones a change can touch; a red 
 | `tools/compiler-lint-ratchet.sh` | a new `kai lint` finding in the compiler | fix the finding; its entry file goes with it |
 | `make test-walker-catchall-audit` | a new `match` over many AST constructors closed by `_` | explicit arms for a walker; a pure recognizer gets an entry in `tools/baselines/walker-catchall/` with its reason |
 | `make test-diag-channel-audit` | a function printing an `error:`/`warning:` line itself instead of building the diagnostic with `mk_diag` and printing it with `render_diag` | return the `Diagnostic`; a function that must print by hand is pinned in `tools/baselines/diag-channel/` with its reason |
+| `make test-gates-fire`, `make test-lost-status` | a gate that passes over the defect it exists to catch; a status read after `set -e` already exited | make the gate fail, and add a case to `tests/gates_fire.py` that breaks its subject |
 | `make test-errno-audit` | a raw `errno` in the runtime sources (a fiber resumes on another thread, so a cached `errno` address reads the wrong thread's value) | read it with `kai_errno()` into a local, write it with `kai_set_errno()` |
 | `tools/test-check-parity.sh` | `--diags-json` disagreeing with `kai build` on a negative fixture | report the same diagnostic on both paths |
 | `tools/test-record-layout.sh` | a `layout:` line of `stage2/runtime/record_layout.h` disagreeing with the kaikai record it mirrors | fix the line or the enumerators that read the record by slot |

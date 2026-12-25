@@ -40,8 +40,13 @@ type_ctors() {
 # least MIN_ARMS arms of one walked type and a catch-all at the same
 # indentation.
 observed() {
-  local root="$1" ty
-  for ty in $WALKED_TYPES; do observed_type "$root" "$ty" || return 1; done | sort -u
+  local root="$1" ty all="" one
+  for ty in $WALKED_TYPES; do
+    one=$(observed_type "$root" "$ty") || return 1
+    all="$all$one
+"
+  done
+  printf '%s' "$all" | sort -u
 }
 
 observed_type() {

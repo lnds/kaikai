@@ -38,7 +38,8 @@ sha_of() { git -C "$REPO" rev-parse --verify "${1:-origin/main}^{commit}"; }
 
 # The release that boots <sha> now, e.g. v0.169.0-darwin-arm64.
 boot_tag() { # sha
-  local root="$STORE/bootroot" id
+  # A directory per commit: every worktree shares the store, and this runs outside its lock.
+  local root="$STORE/bootroot/$1" id
   mkdir -p "$root"
   git -C "$REPO" show "$1:VERSION" >"$root/VERSION"
   id="$(KAIC_BOOT_ROOT="$root" "$(dirname "$0")/kaic-boot.sh" release-id 2>/dev/null)" || return 1
@@ -174,5 +175,5 @@ case "${1:-}" in
          [ -x "$STORE/$key/stage2/kaic2" ] || with_lock build_locked "$key" >&2
          complete_layout "$key"; echo "$STORE/$key" ;;
   has)   shift; key="$(key_of "${1:-origin/main}" 2>/dev/null)" && [ -x "$STORE/$key/stage2/kaic2" ] ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 2 ;;
 esac

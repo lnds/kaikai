@@ -86,6 +86,7 @@ echo "$*" | awk -v mode="$mode" -v want="$shard" -v n="$shards" -v selfhosts="${
   { m = split($0, t, " ") }
   END {
     if (n < 1 || par <= 0) { print "tier1-light-plan: bad shard count or parallelism" > "/dev/stderr"; exit 2 }
+    if (mode == "slice" && (want !~ /^[0-9]+$/ || want + 0 < 1 || want + 0 > n)) { print "tier1-light-plan: shard " want " is not in 1.." n > "/dev/stderr"; exit 2 }
     for (i = 1; i <= m; i++) {
       if (seen[t[i]]++) { print "tier1-light-plan FAIL: " t[i] " listed twice" > "/dev/stderr"; exit 1 }
       for (j = i; j > 1 && before(t[j], t[j - 1]); j--) { x = t[j]; t[j] = t[j - 1]; t[j - 1] = x }

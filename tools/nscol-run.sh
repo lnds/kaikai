@@ -3,7 +3,10 @@
 # parallel and writes the axis log that tools/nscol-ratchet.sh reads.
 #
 # Usage (from stage2/, as the Makefile targets call it):
-#   nscol-run.sh <axis> <log>
+#   nscol-run.sh <axis> <log> [--require-all]
+#
+# --require-all is for an axis with no ratchet: exit 1, printing the log,
+# unless every fixture of the list left an OK verdict.
 #
 # The fixture list comes from tests/namespace_matrix_axes.sh; the
 # `nohomespell` pseudo-axis scans the c and neg fixtures. Each fixture
@@ -199,7 +202,9 @@ if [ "${1:-}" = "--worker" ]; then
   exit 0
 fi
 
-[ $# -eq 2 ] || { echo "usage: $0 <axis> <log>" >&2; exit 2; }
+require_all=0
+[ "${3:-}" != "--require-all" ] || require_all=1
+[ $# -eq $((2 + require_all)) ] || { echo "usage: $0 <axis> <log> [--require-all]" >&2; exit 2; }
 configure "$1"
 log="$2"
 rm -rf "$OUT"
@@ -222,3 +227,15 @@ printf '%s\n' "$verdicts" \
     cat "$OUT/$d.detail"
   done
 } > "$log"
+
+if [ "$require_all" = 1 ]; then
+  awk '$2 == "OK" { print $3 }' "$OUT/verdicts" | sort > "$OUT/ok"
+  sort "$OUT/list" > "$OUT/declared"
+  unchecked="$(comm -23 "$OUT/declared" "$OUT/ok" | tr '\n' ' ')"
+  [ -s "$OUT/declared" ] || unchecked="any fixture (the list is empty)"
+  if [ -n "$unchecked" ]; then
+    cat "$log"
+    echo "$LABEL: no OK verdict for: $unchecked"
+    exit 1
+  fi
+fi

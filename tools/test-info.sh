@@ -76,7 +76,9 @@ done
 # Every lint rule the compiler emits is named by `kai lint --help` and `kai info lint`.
 lint_help="$("$KAI" lint --help 2>&1)"
 lint_page="$("$KAI" info lint 2>&1)"
-for rule in $(grep -ho 'LF("[a-z_]*"' "$ROOT"/stage2/compiler/*.kai | sed 's/LF("//; s/"//' | sort -u); do
+lint_rules="$(cat "$ROOT"/stage2/compiler/lint*.kai | tr '\n' ' ' | grep -oE 'LF\( *"[a-z_]+"' | sed 's/.*"\([a-z_]*\)"/\1/' | sort -u)"
+[ "$(printf '%s\n' "$lint_rules" | wc -l)" -ge 2 ] || fail "read no lint rule names from stage2/compiler/lint*.kai"
+for rule in $lint_rules; do
   printf '%s\n' "$lint_help" | grep -aqw "$rule" || fail "'kai lint --help' does not list rule $rule"
   printf '%s\n' "$lint_page" | grep -aqw "$rule" || fail "'kai info lint' does not describe rule $rule"
 done

@@ -18,8 +18,7 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 fail() { echo "spawn_by_types: FAIL — $1" >&2; exit 1; }
 
 backends="c"
-printf 'fn main() : Int = 0\n' > "$TMP/probe.kai"
-if "$KAI" build --backend=native "$TMP/probe.kai" -o "$TMP/probe" >/dev/null 2>&1; then
+if "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
   backends="c native"
 fi
 

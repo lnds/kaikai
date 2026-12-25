@@ -55,7 +55,7 @@ fi
 # DEFINITION (not `extern` declarations, not functions, not macros, not
 # function-local statics, not typedefs). A definition is a column-0 line,
 # optionally `static`, with a type + identifier (+ optional array dims /
-# initializer), ending in `;`. Skip: `(` on the line (function / macro),
+# initializer), ending in `;`. Skip: `(` before any `=` (function / macro),
 # `#` at column 0 (preprocessor), a leading `}` (a `} Name;` struct/enum
 # closer names a TYPE, not a variable), and `typedef` (a type alias).
 # Indented `static` is a function-local, not a global — the column-0 anchor
@@ -88,9 +88,10 @@ enumerate_plain() {
       $0 !~ /[;(){}#]/ { prev = $0; next }
     { print }
   ' "$f" \
+    | sed -E 's/__attribute__[[:space:]]*\(\(([^()]|\([^()]*\))*\)\)[[:space:]]*//g' \
     | grep -E '^(static +)?(const +)?[A-Za-z_][A-Za-z0-9_]*[A-Za-z0-9_ ]*[ *]+[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])*( *=[^;]*)?;[[:space:]]*(/\*.*)?$' \
     | grep -vE '^[[:space:]]*(extern |typedef )' \
-    | grep -vE '\(' \
+    | grep -vE '^[^=]*\(' \
     | grep -vE '^#' \
     | grep -vE '^\}' \
     | sed -E 's/^(static +)?(const +)?[A-Za-z_][A-Za-z0-9_]*[A-Za-z0-9_ ]*[ *]+([A-Za-z_][A-Za-z0-9_]*)(\[[^]]*\])*( *=.*)?;.*/\3/' \

@@ -468,8 +468,15 @@ export async function run(wasm, opts = {}) {
   return code;
 }
 
+// node resolves symlinks in import.meta.url but leaves argv[1] as typed.
+async function isEntry(path) {
+  const { realpathSync } = await import("node:fs");
+  const { pathToFileURL } = await import("node:url");
+  return import.meta.url === pathToFileURL(realpathSync(path)).href;
+}
+
 const [, entry, ...cli] = typeof process !== "undefined" ? process.argv : [];
-if (entry && import.meta.url === new URL(`file://${entry}`).href) {
+if (entry && await isEntry(entry)) {
   if (!cli.length) {
     console.error("usage: node kai_host.mjs app.wasm [args]");
     process.exit(2);

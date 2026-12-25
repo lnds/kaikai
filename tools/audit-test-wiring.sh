@@ -9,7 +9,8 @@
 #   A. Every `test-*` target defined in Makefile / stage2/Makefile is
 #      referenced somewhere outside its own definition, `.PHONY`, and
 #      comments — by an aggregate list, another recipe, a workflow, or
-#      a tools/ script.
+#      a tools/ script. So is every target a row of
+#      stage2/gate-variants.txt declares.
 #   B. Every examples/ level-1 directory containing .kai fixtures has a
 #      FIXTURES manifest or is mentioned by some harness source
 #      (Makefiles, tools/, workflows).
@@ -42,17 +43,24 @@ allow() { grep -qE "^$1:$2:" "$ALLOWLIST"; }
 
 # Two reference corpora. For targets: Makefile lines that are not a
 # test-* definition, not .PHONY, comments stripped — so a target named
-# only by .PHONY or a comment still counts as orphaned. For fixture
-# dirs: the full harness sources, comments stripped. Workflows and
+# only by .PHONY or a comment still counts as orphaned, and so does one
+# that only its own recipe names. For fixture dirs: the full harness sources, comments stripped. Workflows and
 # tools/ scripts count for both (this audit and its allowlist excluded),
 # and so does the registry the Makefile reads.
 cat .github/workflows/*.yml stage2/test-registry.txt > "$tmp/shared"
 find tools -name '*.sh' ! -name 'audit-test-wiring.sh' -exec cat {} + >> "$tmp/shared"
 
-grep -hE '\btest-[a-z0-9-]+' $MAKEFILES \
-  | grep -vE '^test-[a-z0-9-]+:' \
-  | grep -v '^\.PHONY' \
-  | sed 's/#.*//' > "$tmp/refs" || true
+# shellcheck disable=SC2086
+awk '
+  /^\.PHONY/ { next }
+  /^test-[a-z0-9-]+:/ { own = $0; sub(/:.*/, "", own); next }
+  /^[^\t#]/ { own = "" }
+  {
+    sub(/#.*/, "")
+    if (own != "") gsub("(^|[^a-z0-9-])" own "($|[^a-z0-9-])", " ")
+    if (/test-[a-z0-9-]/) print
+  }
+' $MAKEFILES > "$tmp/refs"
 cat "$tmp/shared" >> "$tmp/refs"
 
 sed 's/#.*//' $MAKEFILES > "$tmp/refs_all"
@@ -86,7 +94,11 @@ check_dir() {
 }
 
 # --- A + D: orphan targets / stale target allowlist ---
-grep -hE '^test-[a-z0-9-]+:' $MAKEFILES | sed 's/:.*//' | sort -u > "$tmp/defined"
+# shellcheck disable=SC2086
+{
+  grep -hE '^test-[a-z0-9-]+:' $MAKEFILES | sed 's/:.*//'
+  awk '!/^#/ && NF { print $1 }' stage2/gate-variants.txt
+} | sort -u > "$tmp/defined"
 while read -r t; do
   check_target "$t"
 done < "$tmp/defined"
@@ -100,7 +112,7 @@ done
 
 # --- C: package fixtures no harness enumerates ---
 for d in examples/packages/*/; do
-  ls "$d"kai.toml "$d"kai.toml.template "$d"check.sh >/dev/null 2>&1 || continue
+  [ -f "$d"kai.toml ] || [ -f "$d"kai.toml.template ] || [ -f "$d"check.sh ] || continue
   grep -qF "$(basename "$d")" "$tmp/refs_all" \
     || fail "examples/packages/$(basename "$d") is enumerated by no harness (tools/test-packages.sh lists fixtures by hand)"
 done

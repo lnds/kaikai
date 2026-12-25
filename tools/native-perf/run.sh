@@ -42,7 +42,8 @@ best_time() {
   best=""
   i=0
   while [ "$i" -lt "$RUNS" ]; do
-    t="$( { /usr/bin/time -p "$@" >/dev/null 2>/tmp/.npt; } 2>&1; grep '^real' /tmp/.npt | awk '{print $2}')"
+    /usr/bin/time -p "$@" >/dev/null 2>"$TMP/time" || return 1
+    t="$(awk '/^real/ {print $2}' "$TMP/time")"
     if [ -z "$best" ] || awk "BEGIN{exit !($t < $best)}"; then best="$t"; fi
     i=$((i + 1))
   done
@@ -55,13 +56,13 @@ for b in $BENCHES; do
   name="$(basename "$b" .kai)"
   for route in $ROUTES; do
     out="$TMP/${name}_${route}"
-    if ! KAI_BACKEND="$route" "$KAI" build "$b" -o "$out" >/tmp/.npbuild 2>&1; then
+    if ! KAI_BACKEND="$route" "$KAI" build "$b" -o "$out" >"$TMP/build" 2>&1; then
       printf '%-28s %-8s %10s %10s\n' "$name" "$route" "BUILD-FAIL" "-"
-      tail -3 /tmp/.npbuild | sed 's/^/    /'
+      tail -3 "$TMP/build" | sed 's/^/    /'
       continue
     fi
     sz="$(( $(wc -c < "$out") / 1024 ))"
-    t="$(best_time "$out")"
+    t="$(best_time "$out")" || t="RUN-FAIL"
     printf '%-28s %-8s %10s %10s\n' "$name" "$route" "$sz" "$t"
   done
 done

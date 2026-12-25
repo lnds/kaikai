@@ -23,7 +23,9 @@ if [ -n "$hits" ]; then
   bad=1
 fi
 
-for c in $(git rev-list "$base..$head"); do
+commits="$(git rev-list "$base..$head")" \
+  || { echo "check-attribution-trailers FAIL — cannot list the commits of $base..$head"; exit 1; }
+for c in $commits; do
   hits="$(git log -1 --format=%B "$c" | grep -inE "$pattern" || true)"
   if [ -n "$hits" ]; then
     printf '%s\n' "$hits" | sed "s/^/attribution trailer in commit $(git rev-parse --short "$c"), line /"

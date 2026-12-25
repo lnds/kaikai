@@ -198,6 +198,13 @@ main() {
     cat "$log"
     return 1
   fi
+  # Fixture failures are the report's subject; a harness that stopped short of
+  # its summary line compared nothing.
+  if ! grep -q '^test-backend-parity: .* pass=' "$log"; then
+    cat "$log"
+    echo "closure-shape-gen: FAIL — the parity harness never reached its summary"
+    return 1
+  fi
   if [ -n "${CLOSURE_SHAPE_LOG:-}" ]; then
     cp "$log" "$CLOSURE_SHAPE_LOG"
   fi

@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Each gate here is shown the defect it exists to catch, and must fail.
+
+A gate that cannot fail reads as coverage. A case copies the gate into a
+scratch tree, stands stubs in for the compiler, and runs it twice where it can:
+over a healthy subject (it must pass) and over a broken one (it must fail, and
+say why). No compiler is built or run, so the whole file takes seconds.
+
+Usage: gates_fire.py [<case name>...]
+"""
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+def read(path):
+    with open(os.path.join(ROOT, path), errors="replace") as f:
+        return f.read()
+
+
+class Tree:
+    """A scratch copy of a few files of the repo, plus stubs."""
+
+    def __init__(self, root, *paths):
+        self.root = root
+        for p in paths:
+            self.copy(p)
+
+    def path(self, p):
+        return os.path.join(self.root, p)
+
+    def copy(self, p):
+        src, dst = os.path.join(ROOT, p), self.path(p)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copytree(src, dst) if os.path.isdir(src) else shutil.copy2(src, dst)
+
+    def write(self, p, text, append=False):
+        os.makedirs(os.path.dirname(self.path(p)), exist_ok=True)
+        with open(self.path(p), "a" if append else "w") as f:
+            f.write(text)
+
+    def stub(self, p, body):
+        self.write(p, "#!/bin/sh\n" + body)
+        os.chmod(self.path(p), 0o755)
+
+    def run(self, *cmd, cwd=".", **env):
+        env = {**os.environ, "PATH": self.path("shim") + ":" + os.environ["PATH"], **env}
+        for k in ("KAI_LLVM", "MAKEFLAGS", "MAKELEVEL"):
+            env.pop(k, None)
+        r = subprocess.run(cmd, cwd=self.path(cwd), env=env, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+
+def passes(result, what):
+    rc, out = result
+    assert rc == 0, f"{what}: the gate fails (exit {rc}) on a healthy subject:\n{out}"
+
+
+def fails(result, what, needle):
+    rc, out = result
+    assert rc != 0, f"{what}: the gate passes over the defect:\n{out}"
+    assert needle in out, f"{what}: the gate fails without saying '{needle}':\n{out}"
+
+
+def recipe(makefile, target):
+    """A makefile holding one target of ours, without its prerequisites."""
+    m = re.search(rf"(?m)^{re.escape(target)}:.*\n((?:\t.*\n)+)", read(makefile))
+    assert m, f"{makefile} defines no {target}"
+    return f"{target}:\n{m.group(1)}"
+
+
+def step_regex(workflow, step_id):
+    """The path filter that a workflow's scope step feeds to `grep -E`."""
+    body = read(f".github/workflows/{workflow}").split(f"id: {step_id}\n", 1)[1]
+    return re.compile(re.search(r"grep -q?E '([^']+)'", body).group(1))
+
+
+def job(workflow, name):
+    return re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)", read(f".github/workflows/{workflow}")).group(1)
+
+
+@case
+def canonical_aliases_keeps_the_audit_status(tmp):
+    t = Tree(tmp, "tools/audit-canonical-aliases.sh", "stdlib")
+    t.write("Makefile", recipe("Makefile", "test-canonical-aliases"))
+    passes(t.run("make", "test-canonical-aliases"), "canonical aliases")
+    t.write("stdlib/collections/set.kai", "\npub fn set_foo() : Int = 0\n", append=True)
+    fails(t.run("make", "test-canonical-aliases"), "a legacy-only alias", "set.foo")
+
+
+@case
+def cost_ab_runs_when_a_compiler_was_not_built(_tmp):
+    text = job("tier1.yml", "cost-ab")
+    condition = re.search(r"(?m)^    if: (.*)$", text).group(1)
+    assert "!cancelled()" in condition, "cost-ab is skipped, and so satisfied, when a job it needs fails"
+    first = re.search(r"(?ms)^    steps:\n(.*?)^      - uses:", text).group(1)
+    for needed in re.search(r"needs: \[(.*)\]", text).group(1).split(", "):
+        assert f"needs.{needed}.result" in first, f"cost-ab does not check that {needed} succeeded"
+
+
+@case
+def path_filters_reach_the_split_files(_tmp):
+    reached = {
+        ("tier1-native.yml", "rcdet"): ("stage2/runtime.h", "stage2/runtime/ctors.h", "stage2/compiler/kir_lower.kai", "stage2/compiler/kir_c_ops.kai"),
+        ("tier1-native.yml", "nscol"): ("stage2/compiler/monomorph_names.kai", "stage2/compiler/driver_emit.kai", "stage2/runtime/ctors.h", "stage2/compiler/kir_c_ops.kai"),
+        ("tier1-native.yml", "wasm"): ("examples/web/hello.kai", "examples/wasi/run/exit_status.kai", "tools/lib/corpus.sh"),
+        ("tier1.yml", "wasm"): ("stage2/compiler/kir_lower.kai",),
+        ("tier1.yml", "web"): ("stage2/compiler/kir_lower.kai",),
+    }
+    for (workflow, step), files in reached.items():
+        rx = step_regex(workflow, step)
+        for f in files:
+            assert rx.search(f), f"{workflow} step {step} does not run for {f}"
+        assert not rx.search("docs/design.md"), f"{workflow} step {step} runs for any file"
+
+
+@case
+def deep_corpus_deadline_fits_its_job(_tmp):
+    text = job("tier1-mn-corpus.yml", "mn-corpus-shard")
+    deep, light = map(int, re.search(r"timeout-minutes: \$\{\{ inputs\.artifact == '' && (\d+) \|\| (\d+) \}\}", text).groups())
+    deadlines = [int(d) for d in re.findall(r"deadline=(\d+)", text)]
+    assert deadlines[0] < deep * 60 and deadlines[1] < light * 60, f"deadlines {deadlines}s do not fit {deep} and {light} min"
+
+
+@case
+def doc_blocks_failure_is_filed_after_a_timeout(_tmp):
+    text = job("doc-blocks-main.yml", "file-failure")
+    assert "needs: doc-blocks" in text and "needs.doc-blocks.result != 'success'" in text
+
+
+@case
+def evidence_frame_sees_the_walk(tmp):
+    t = Tree(tmp, "tools/evidence-frame-gate.sh", "EDITION")
+    push = 'kaix_evidence_push_with_jmp_l(&n, KAI_EFF("as#Cell"));'
+    walk = '{ const char *eff_ = KAI_EFF("Cell"); void *n = kaix_evidence_require(kaix_evidence_lookup_node_l(eff_), eff_); }'
+    gate = ("sh", "tools/evidence-frame-gate.sh")
+    t.stub("stage2/kaic2", f"echo '{push}'\n")
+    passes(t.run(*gate), "evidence frame")
+    t.stub("stage2/kaic2", f"echo '{push}'\necho '{walk}'\n")
+    fails(t.run(*gate), "a by-name walk", "by-name walk")
+    t.stub("stage2/kaic2", f"echo '{push}'\necho 'kaix_evidence_lookup_node_by_id((KaiHandlerId) 1);'\n")
+    fails(t.run(*gate), "a by-id lookup", "by-id lookup")
+    t.stub("stage2/kaic2", "echo 'int main(void) { return 0; }'\n")
+    fails(t.run(*gate), "a renamed label", "never names")
+
+
+@case
+def codegen_quality_measures_or_fails(tmp):
+    t = Tree(tmp, "tools/native-cgen-quality-gate.sh")
+    t.stub("bin/kai", "exit 0\n")
+    arm = os.uname().machine in ("arm64", "aarch64")
+    spill, plain = ("ldr x0, [sp]", "add x0, x1, x2") if arm else ("mov 8(%rsp),%rax", "add %rax,%rbx")
+
+    def listing(name, spills):
+        head = f"_{name}:" if os.uname().sysname == "Darwin" else f"0000000000001000 <{name}>:"
+        body = "\n".join(f"    {spill if i % 10 < spills else plain}" for i in range(200))
+        for tool in ("otool", "objdump"):
+            t.stub(f"shim/{tool}", f"cat <<'EOF'\n{head}\n{body}\nEOF\n")
+        return t.run("sh", "tools/native-cgen-quality-gate.sh", t.path("bin/kai"), t.path("work"))
+
+    passes(listing("kaiu_rb_tree__insert_loop", 1), "codegen quality")
+    fails(listing("kaiu_rb_tree__insert_loop", 6), "a spilling loop", "spill ratio")
+    fails(listing("renamed_loop", 1), "a missing symbol", "could not isolate")
+
+
+PARITY = ("tools/test-backend-parity.sh", "tools/lib", "tools/kaic2-native-capable.sh", "tools/fixture-meta.sh")
+# `kai build --backend/KAI_BACKEND <src> -o <bin>`: the binary exits with the status its backend's file names.
+PARITY_KAI = """here="$(cd "$(dirname "$0")/.." && pwd)"
+backend="$KAI_BACKEND"; out=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; esac; shift; done
+if [ "$backend" = c ] && [ -f "$here/c-broken" ]; then
+  [ -f "$here/c-built" ] && exit 1
+  : > "$here/c-built"
+fi
+printf '#!/bin/sh\\necho same\\nexit %s\\n' "$(cat "$here/exit-$backend")" > "$out"
+chmod +x "$out"
+"""
+
+
+@case
+def parity_ratchet_keeps_exit_codes(tmp):
+    t = Tree(tmp, *PARITY)
+    t.stub("bin/kai", PARITY_KAI)
+    t.stub("stage2/kaic2", "echo some-tag\n")
+    t.write("examples/x/one.kai", "fn main() = ()\n")
+    for f in ("tools/native-parity-baseline.txt", "tools/backend-parity-skips.txt"):
+        t.write(f, "# empty\n")
+    t.write("exit-c", "0")
+    t.write("exit-native", "0")
+    gate = ("bash", "tools/test-backend-parity.sh")
+    env = {"BACKEND_PARITY_DIRS": "examples/x", "NATIVE_PARITY_RATCHET": "1", "BACKEND_PARITY_JOBS": "1"}
+    passes(t.run(*gate, **env), "parity ratchet")
+    t.write("exit-native", "1")
+    fails(t.run(*gate, **env), "an exit-code regression", "ratchet FAIL")
+    t.write("c-broken", "")
+    fails(t.run(*gate, **env), "a failure whose oracle stops building", "ratchet FAIL")
+    t.stub("bin/kai", "exit 1\n")
+    fails(t.run(*gate, **env), "a broken native backend", "FAIL")
+
+
+@case
+def native_capability_is_not_health(tmp):
+    t = Tree(tmp, "tools/kaic2-native-capable.sh")
+    for body, capable in (("echo tag\n", True), ("exit 0\n", False), ("exit 139\n", True)):
+        t.stub("stage2/kaic2", body)
+        rc, _ = t.run("tools/kaic2-native-capable.sh")
+        assert (rc == 0) == capable, f"a kaic2 answering --backend-tag with '{body.strip()}' reads as capable={rc == 0}"
+
+
+@case
+def nohomespell_needs_every_verdict(tmp):
+    t = Tree(tmp, "tools/nscol-run.sh")
+    t.stub("tests/namespace_matrix_axes.sh", '[ "$1" = c ] && echo one || true\n')
+    t.write("examples/namespace-collisions/one/main.kai", "fn main() = ()\n")
+    os.makedirs(t.path("stage2/build"))
+
+    def scan(jobs="1", kaic2="true"):
+        return t.run("../tools/nscol-run.sh", "nohomespell", "build/log", "--require-all", cwd="stage2",
+                     NSCOL_JOBS=jobs, NSCOL_KAIC2=kaic2, NSCOL_CORE_CACHE="", NSCOL_CC="cc", NSCOL_ASAN_CC="cc", NSCOL_LDLIBS="")
+
+    passes(scan(), "nohomespell")
+    fails(scan(jobs="bogus"), "lost workers", "no OK verdict for: one")
+    t.stub("shim/homespell", "echo 'error: unknown Item__da' >&2\n")
+    fails(scan(kaic2="homespell"), "a home-spelled name", "no OK verdict for: one")
+
+
+@case
+def c_probe_reads_the_whole_body(tmp):
+    t = Tree(tmp, "tools/c-probe.sh")
+    c = "int64_t kaiu_m__loop(void) {{\n    int64_t t0;\n    {}\n    return t0;\n}}\n"
+    lacks = ("sh", "tools/c-probe.sh", "lacks", "f.c", "m__loop", r"kaix?_op_add\(")
+    t.write("f.c", c.format("t0 = 1;"))
+    passes(t.run(*lacks), "c-probe lacks")
+    t.write("f.c", c.format("kaix_op_add(a, b);"))
+    fails(t.run(*lacks), "a surviving boxed helper", "kaix_op_add")
+    t.write("f.c", "int main(void) { return 0; }\n")
+    fails(t.run(*lacks), "a function that is gone", "defines no function")
+
+
+@case
+def golden_audit_does_not_guess(_tmp):
+    spec = importlib.util.spec_from_file_location("golden_wiring", os.path.join(ROOT, "tools/audit-golden-wiring.py"))
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    corpus = audit.Corpus([f for f in audit.tracked() if audit.is_harness(f)])
+    unread = ("examples/modules/zzz_none/main.err.expected", "examples/modules/zzz_none/main.out.expected", "examples/effects/zzz_none.err.expected")
+    for g in unread:
+        assert not audit.golden_consumed(g, corpus, False), f"{g} exists nowhere, yet the audit says a harness reads it"
+    assert audit.golden_consumed("examples/modules/pub_enforced_positive/main.out.expected", corpus, False)
+
+
+@case
+def wiring_audit_sees_every_kind_of_orphan(tmp):
+    t = Tree(tmp, "tools/audit-test-wiring.sh")
+    t.write("tools/test-wiring-allowlist.txt", "")
+    t.write("tools/test-packages.sh", "run_positive known known known/main.out.expected\n")
+    t.write(".github/workflows/w.yml", "")
+    t.write("stage2/test-registry.txt", "test-a light\ntest-gate-native light\n")
+    t.write("stage2/gate-variants.txt", "test-gate-native native examples/x.kai\n")
+    t.write("Makefile", "")
+    t.write("stage2/Makefile", "test-a:\n\t@echo ok\n")
+    t.write("examples/packages/known/kai.toml", "")
+    gate = ("bash", "tools/audit-test-wiring.sh")
+    passes(t.run(*gate), "test wiring")
+    t.write("stage2/Makefile", '\ntest-b:\n\t@echo "test-b OK"\n', append=True)
+    fails(t.run(*gate), "a target only its own recipe names", "'test-b'")
+    t.write("stage2/gate-variants.txt", "test-c-asan asan examples/x.kai\n", append=True)
+    fails(t.run(*gate), "a gate row no pool runs", "'test-c-asan'")
+    t.write("examples/packages/zzz_none/check.sh", "")
+    fails(t.run(*gate), "a package fixture nobody runs", "zzz_none")
+
+
+@case
+def binserialize_budget_needs_a_run(tmp):
+    t = Tree(tmp, "tools/binserialize-budget-gate.sh", "tools/binserialize-budget.txt", "tools/bench-binserialize-roundtrip.kai")
+
+    def bench(body):
+        t.stub("bin/kai", f"printf '#!/bin/sh\\n{body}\\n' > \"$4\"; chmod +x \"$4\"\n")
+        return t.run("sh", "tools/binserialize-budget-gate.sh")
+
+    passes(bench("exit 0"), "binserialize budget")
+    fails(bench("exit 1"), "a crashing benchmark", "did not run to completion")
+
+
+@case
+def wasm_bitcode_failure_is_an_error(tmp):
+    t = Tree(tmp, "tools/gen-runtime-bc.sh")
+    for f in ("stage0/runtime_llvm.c", "stage2/runtime.h", "stage2/runtime/a.h", "stage2/llvm/a.h", "sysroot/include/wasm32-wasip1/stdio.h"):
+        t.write(f, "")
+    t.stub("tools/tls-hoist-gate.sh", "exit 0\n")
+    compile_ok = 'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n'
+    env = {"CLANG18": t.path("clang"), "LLVM_CONFIG": "/nonexistent", "WASI_SYSROOT": t.path("sysroot")}
+    t.stub("clang", compile_ok)
+    passes(t.run("sh", "tools/gen-runtime-bc.sh", "--force", **env), "runtime bitcode")
+    t.stub("clang", 'case "$*" in *--target=wasm32*) echo "wasm compile error" >&2; exit 1 ;; esac\n' + compile_ok)
+    fails(t.run("sh", "tools/gen-runtime-bc.sh", "--force", **env), "a wasm compile error", "wasm compile error")
+
+
+@case
+def fmt_pairs_must_test_something(tmp):
+    t = Tree(tmp, "tests/fmt_fixtures.sh", "EDITION", "tools/lib/timeout.sh")
+    t.stub("stage2/kaic2", 'for a; do :; done\ncat "$a"\n')
+    t.write("tests/fmt_fixtures_stable.txt", "")
+    os.makedirs(t.path("examples/fmt/width"))
+    for side in ("input", "expected"):
+        t.write(f"examples/fmt/pair.{side}.kai", "fn main() = ()\n")
+    fails(t.run("sh", "tests/fmt_fixtures.sh"), "a pair already canonical", "pair — the input is already canonical")
+
+
+@case
+def light_plan_rejects_a_foreign_shard(_tmp):
+    t = Tree(ROOT)
+    plan = ("sh", "tools/tier1-light-plan.sh")
+    passes(t.run(*plan, "1", "1", "test-a", "test-b"), "light plan")
+    fails(t.run(*plan, "2", "1", "test-a", "test-b"), "shard 2 of 1", "not in 1..1")
+
+
+@case
+def trailer_check_needs_its_commits(_tmp):
+    t = Tree(ROOT)
+    fails(t.run("sh", "tools/check-attribution-trailers.sh", "deadbeef", "cafebabe", PR_BODY=""), "unknown commits", "cannot list the commits")
+
+
+@case
+def cost_ab_refuses_trees_it_would_ignore(_tmp):
+    fails(Tree(ROOT).run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent"), "--base with --base-tree", "do not apply")
+
+
+@case
+def global_audit_reads_attributes(tmp):
+    t = Tree(tmp, "tools/runtime-global-audit.sh", "tools/lib", "tools/baselines/runtime-globals", "stage0/runtime.h", "stage0/runtime_llvm.c", "stage2/runtime.h", "stage2/runtime", "stage2/llvm")
+    passes(t.run("bash", "tools/runtime-global-audit.sh"), "runtime globals")
+    t.write("stage2/runtime.h", "\n__attribute__((weak)) int zzz_racy = 0;\n", append=True)
+    fails(t.run("bash", "tools/runtime-global-audit.sh"), "a global behind an attribute", "zzz_racy")
+
+
+@case
+def walker_audit_reports_a_failed_scan(tmp):
+    t = Tree(tmp, "tools/walker-catchall-audit.sh", "tools/lib", "tools/baselines/walker-catchall")
+    for f in ("ast.kai", "ast_decl.kai"):
+        t.write(f"stage2/compiler/{f}", read(f"stage2/compiler/{f}").replace("type Decl", "type Renamed"))
+    fails(t.run("bash", "tools/walker-catchall-audit.sh"), "a type with no constructors read", "scan errored")
+
+
+@case
+def closure_shapes_need_a_parity_summary(tmp):
+    t = Tree(tmp, "tools/closure-shape-gen.sh")
+    t.stub("tools/test-backend-parity.sh", "echo 'test-backend-parity FAIL — bin/kai not found'\nexit 1\n")
+    fails(t.run("bash", "tools/closure-shape-gen.sh"), "a parity harness that died", "never reached its summary")
+
+
+@case
+def matrix_reports_an_unknown_axis_and_goes_on(tmp):
+    t = Tree(tmp, "tests/namespace_matrix.sh")
+    corpus = "examples/namespace-collisions"
+    row = "k\t{}\tp\tshallow: one\t{}\t{}\n"
+    t.write("tests/namespace_matrix.tsv", row.format("a", "fa", "nope") + row.format("b", "missing", "c"))
+    t.write(f"{corpus}/fa/main.kai", "")
+    fails(t.run("bash", "tests/namespace_matrix.sh"), "an unknown axis", "claims 'missing'")
+
+
+@case
+def matrix_status_reads_forbidden_lines(tmp):
+    t = Tree(tmp, "tests/namespace_matrix_status.sh")
+    d = "examples/namespace-collisions/fa"
+    t.write("tests/namespace_matrix.tsv", "k\ta\tp\t-\tfa\tdiag\n")
+    t.write(f"{d}/DIAG.expected", "needle\n")
+    t.stub("bin/kai", "echo 'needle and leak' >&2\nexit 1\n")
+    _, out = t.run("bash", "tests/namespace_matrix_status.sh")
+    assert "1/1 cells" in out, out
+    t.write(f"{d}/DIAG.forbidden", "leak\n")
+    _, out = t.run("bash", "tests/namespace_matrix_status.sh")
+    assert "0/1 cells" in out, f"a forbidden line counts as passing:\n{out}"
+
+
+@case
+def web_host_runs_through_a_symlink(tmp):
+    if not shutil.which("node"):
+        return "node not on PATH"
+    t = Tree(tmp, "stage2/web/kai_host.mjs")
+    os.symlink(t.path("stage2/web"), t.path("link"))
+    for p in ("stage2/web/kai_host.mjs", "link/kai_host.mjs"):
+        rc, out = t.run("node", p)
+        assert rc == 2 and "usage:" in out, f"node {p} without arguments exits {rc}:\n{out}"
+
+
+def main():
+    wanted = set(sys.argv[1:])
+    bad = 0
+    for fn in CASES:
+        if wanted and fn.__name__ not in wanted:
+            continue
+        with tempfile.TemporaryDirectory(prefix="gates-fire.") as tmp:
+            try:
+                skipped = fn(tmp)
+            except Exception as e:  # a case that cannot even read its subject has found a change to it
+                bad += 1
+                print(f"  FAIL {fn.__name__}\n    {type(e).__name__}: " + str(e).replace("\n", "\n    "))
+                continue
+        print(f"  skip {fn.__name__} ({skipped})" if skipped else f"  ok   {fn.__name__}")
+    if bad:
+        sys.exit(f"gates_fire: FAIL ({bad} of {len(CASES)} cases)")
+    print(f"gates_fire: OK ({len(CASES)} cases)")
+
+
+if __name__ == "__main__":
+    main()

@@ -115,9 +115,8 @@ echo "edition-cache-isolation OK (c): hanga-roa runs, tongariki rejects, hanga-r
 rm -rf "$CACHE"
 
 set_edition "tongariki"
-if (cd "$PKG" && "$KAI" build --backend=native main.kai -o probe) >/dev/null 2>&1; then
-  rm -rf "$CACHE"
+if "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
   check_layer "native" "ncore-*.o" "native NCO1"
 else
-  echo "edition-cache-isolation SKIP (native NCO1): kaic2 cannot run the native backend"
+  echo "edition-cache-isolation SKIP (native NCO1): kaic2 has no native backend"
 fi

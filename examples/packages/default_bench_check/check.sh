@@ -7,6 +7,8 @@ set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
 KAI="$ROOT/bin/kai"
+backends=c
+! "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2" || backends="c native"
 
 out="$(cd "$DIR" && "$KAI" bench tests/bench_test.kai 2>&1)" || {
   echo "default_bench_check: FAIL — $out" >&2
@@ -20,7 +22,7 @@ out="$(cd "$DIR" && "$KAI" check tests/check_test.kai 2>&1)" || {
 }
 echo "$out" | grep -q "1/1 checks passed" || { echo "default_bench_check: FAIL — $out" >&2; exit 1; }
 
-for backend in c native; do
+for backend in $backends; do
   out="$(cd "$DIR" && "$KAI" test --backend=$backend tests/test_entry_test.kai 2>&1)" || {
     echo "default_bench_check: FAIL ($backend) — $out" >&2
     exit 1

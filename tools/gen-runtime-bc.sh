@@ -199,7 +199,7 @@ gen_wasm_bc() {
       # shellcheck disable=SC2086
       "$_gw_clang" $WASM_COMMON $_gw_defs --sysroot="$_gw_sysroot" -std=c99 -Wno-unused-function -Wno-unused-variable -O2 \
         -emit-llvm -c -DKAI_HOT_ONLY=1 -DKAI_SEPARATE_COMPILATION=1 \
-        -I "$ROOT/stage2" -I "$ROOT/stage0" "$RUNTIME_C" -o "$out" || { rm -f "$_gw_bc" "$_gw_inl" "$_gw_stamp"; return 0; }
+        -I "$ROOT/stage2" -I "$ROOT/stage0" "$RUNTIME_C" -o "$out" || { rm -f "$_gw_bc" "$_gw_inl" "$_gw_stamp"; return 1; }
     done
     printf '%s\n' "$_gw_defs" > "$_gw_bc.macros"
     echo "$_gw_want" > "$_gw_stamp"

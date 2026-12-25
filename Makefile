@@ -233,12 +233,12 @@ tier0: selfhost tier0-gates
 # rather than in series. Locally `tier0` stays the single pre-commit gate.
 # Gates that read only sources and scripts: no compiler is built or run, so
 # CI reports them from a job that does not wait for the build.
-FAST_GATES := test-arena test-asan-switch-gate test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-timeout-shim test-demos-deadline test-p2-status test-header-deps test-llvm-force-guard test-parity-preserve-native test-namespace-matrix test-namespace-classes test-corrective-ratchet test-km-new-files test-posix-shell test-selfhost-gate-no-rebuild test-stage2-graph test-symid-survives test-decl-symid-survives test-symid-names-static test-respelling-confined test-light-partition test-native-probe test-bin-kai-prereq test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-canonical-aliases test-release-platforms test-kaic-boot test-runtime-decls test-ci-toolchain
+FAST_GATES := test-arena test-asan-switch-gate test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-timeout-shim test-demos-deadline test-p2-status test-header-deps test-llvm-force-guard test-parity-preserve-native test-namespace-matrix test-namespace-classes test-corrective-ratchet test-km-new-files test-posix-shell test-selfhost-gate-no-rebuild test-stage2-graph test-symid-survives test-decl-symid-survives test-symid-names-static test-respelling-confined test-light-partition test-native-probe test-bin-kai-prereq test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-canonical-aliases test-release-platforms test-kaic-boot test-runtime-decls test-ci-toolchain test-gates-fire test-lost-status test-mutate-known-equivalent
 
 # The tier0 gates that need a built kaic2, cheapest first so a break reports
 # before the slow demos and cache gates.
 KAIC2_GATES_SYMID := test-symid-pipeline test-selfhost-warnings
-KAIC2_GATES_DEMOS := demos-no-regression
+KAIC2_GATES_DEMOS := demos-no-regression test-demos-behaviour
 KAIC2_GATES_REST := test-fmt-tree test-compiler-lint-ratchet test-symid-names-compiled test-builtin-table test-kai-builtins test-symtab test-resolve-sym test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-kai-namespace test-native-namespace test-module-name-ident test-rboxed-prim-scope test-evidence-frame test-tls-hoist-gate test-stdlib-naming test-core-full test-core-cache-tid
 KAIC2_GATES_SUBJECT := test-compile-alloc test-nest-alloc test-block-reuse test-heap-limit test-rc-budget
 KAIC2_GATES := $(KAIC2_GATES_REST) $(KAIC2_GATES_SUBJECT) $(KAIC2_GATES_SYMID) $(KAIC2_GATES_DEMOS)
@@ -247,6 +247,26 @@ KAIC2_GATES := $(KAIC2_GATES_REST) $(KAIC2_GATES_SUBJECT) $(KAIC2_GATES_SYMID) $
 # a user's build never runs the generator, so the committed header must match.
 test-runtime-decls:
 	@python3 tools/gen-runtime-decls.py --check
+
+.PHONY: test-gates-fire test-lost-status test-mutate-known-equivalent test-demos-behaviour
+
+# The gates themselves: each case shows one the defect it exists to catch,
+# and it must fail. Hermetic, no compiler.
+test-gates-fire:
+	@python3 tests/gates_fire.py
+
+# Under `set -e`, a status read on the line after the command is never read.
+test-lost-status:
+	@python3 tools/audit-lost-status.py
+
+# `kai mutate` matches a suppression by line; one whose line moved hides
+# whatever mutant took its place.
+test-mutate-known-equivalent:
+	@sh tests/mutate_known_equivalent.sh
+
+# The `test` blocks of the demos, and how the ones that read a file fail.
+test-demos-behaviour: kaic2
+	@sh tests/demos_behaviour.sh
 
 test-ci-toolchain:
 	@./tests/ci_install_toolchain.sh
@@ -933,7 +953,8 @@ test-private-record-shadow-audit: kaic2
 # legacy aliases. The qualified-call resolver's legacy-prefix
 # fallback was retired together with this gate flip.
 test-canonical-aliases:
-	@./tools/audit-canonical-aliases.sh | tail -6
+	@out=$$(./tools/audit-canonical-aliases.sh 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+	printf '%s\n' "$$out" | tail -6
 
 # M:N scheduler §1 — static classification gate for the runtime's mutable
 # file-scope globals. Every global in stage2/runtime.h, stage0/runtime_llvm.c,
@@ -1554,6 +1575,7 @@ TIER1_ASAN_LEGS_C := \
 	test-perceus-trmc-raw-operand-drop-asan \
 	test-perceus-pipe-borrowed-slot-alignment-asan \
 	test-trmc-slot-forms-asan \
+	test-string-inline-asan \
 	test-kai-builtins-asan
 
 tier1-asan: tier1-asan-a tier1-asan-b tier1-asan-c
@@ -1673,19 +1695,7 @@ coverage-probe:
 # to ~7 ms/decode; the budget defends that work for the cache lanes
 # (#452 Phase A.0 onwards) that build on top of this substrate).
 test-binserialize-budget: kaic2
-	@bin/kai build tools/bench-binserialize-roundtrip.kai -o /tmp/bench-binserialize >/dev/null 2>&1 \
-	  || { echo "binserialize-budget FAIL — build error"; exit 1; }
-	@ceiling=$$(grep -v '^#' tools/binserialize-budget.txt | head -1); \
-	wall_s=$$(/usr/bin/time -p /tmp/bench-binserialize > /dev/null 2>/tmp/binserialize.t \
-	  && awk '/^real/{print $$2}' /tmp/binserialize.t); \
-	wall_ms=$$(awk -v s="$$wall_s" 'BEGIN{printf "%d", s * 1000}'); \
-	per_decode=$$(awk -v ms="$$wall_ms" 'BEGIN{printf "%.2f", ms / 100.0}'); \
-	if [ "$$wall_ms" -gt "$$ceiling" ]; then \
-	  echo "binserialize-budget FAIL — 100 decodes took $${wall_ms} ms (per decode $${per_decode} ms) > ceiling $${ceiling} ms"; \
-	  echo "  expected: PR #487 baseline was ~7 ms/decode; ratchet up only with a documented justification"; \
-	  exit 1; \
-	fi; \
-	echo "binserialize-budget OK — 100 decodes in $${wall_ms} ms ($${per_decode} ms/decode <= $$((ceiling / 100)) ms ceiling)"
+	@tools/binserialize-budget-gate.sh
 
 # LLVM static prep lives in its own file so a root Makefile edit never
 # names a new prebuilt libLLVM asset — see the header there.

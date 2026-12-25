@@ -49,6 +49,10 @@ fi
 pool=$(make -s -C "$here/../stage2" "$print")
 [ -n "$pool" ] || { echo "tier1-light-costs-refresh: $print gives an empty pool" >&2; exit 2; }
 
+for log in "$@"; do
+  [ -r "$log" ] || { echo "tier1-light-costs-refresh: cannot read $log; the table is unchanged" >&2; exit 2; }
+done
+
 tmp=$(mktemp)
 trap 'rm -f "$tmp" "$tmp.rows"' EXIT
 

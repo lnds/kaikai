@@ -14,7 +14,7 @@
  * gate keys off the ratio: kaikai_ns / c_ns ≤ 5× — see
  * docs/effects-impl.md §*Open questions* #6 for the rationale.
  *
- * Run by hand: cc -O2 -I ../../stage0 bench_perform_resume.c -o /tmp/bench && /tmp/bench
+ * Run by hand: cc -O2 -I .. -I ../../stage0 bench_perform_resume.c -o /tmp/bench -lm && /tmp/bench
  * Or via: make -C stage2 bench-effects (which also enforces the gate).
  */
 
@@ -81,13 +81,13 @@ int main(int argc, char **argv) {
     ev.handler_id = kai_fresh_handler_id();
     ev.tick = &bench_clause_tick;
     KaiEvidence node;
-    kai_evidence_push_l(&node, kai_eff_intern("Counter"), &ev);
+    kai_evidence_push_l(&node, KAI_EFF("Counter"), &ev);
 
     g_count = 0;
     struct timespec e0, e1;
     clock_gettime(CLOCK_MONOTONIC, &e0);
     for (long i = 0; i < n; ++i) {
-        EvCounter *evp = (EvCounter *) kai_evidence_lookup_l(kai_eff_intern("Counter"));
+        EvCounter *evp = (EvCounter *) kai_evidence_lookup_l(KAI_EFF("Counter"));
         KaiCont k;
         kai_cont_init_identity(&k, evp->handler_id);
         evp->tick(evp, &k);
