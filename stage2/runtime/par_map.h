@@ -132,6 +132,10 @@ static void kai_par_spawn_helpers(KaiParJob *job, int64_t helpers) {
     }
     kai_decref(thunk);
 }
+
+/* Out of line: the caller can resume on another thread, so it must not hold
+ * the address of a thread-local. */
+static __attribute__((noinline)) int kai_region_open(void) { return kai_arena_sp > 0; }
 #endif
 
 KAI_SCHED_FN KaiValue *kai_core___par_map(KaiValue *xs, KaiValue *f)
@@ -140,7 +144,7 @@ KAI_SCHED_FN KaiValue *kai_core___par_map(KaiValue *xs, KaiValue *f)
 #else
 {
     /* A region's cells are freed with it, so they cannot be made immortal. */
-    if (kai_nthreads <= 1 || kai_arena_sp > 0) return kai_core_map(xs, f);
+    if (kai_nthreads <= 1 || kai_region_open()) return kai_core_map(xs, f);
     kai_freeze_job(xs, f);
 
     KaiParJob job = { .f = f };
