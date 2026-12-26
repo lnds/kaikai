@@ -1,12 +1,10 @@
 #!/bin/sh
-# Phase B user-cache invalidation fixture #5 — corrupt cache blob.
+# User-cache invalidation fixture — corrupt cache blob.
 #
-# A blob truncated or scribbled on mid-write (disk error, SIGKILL,
-# parallel writer) must never deserialise into wrong decls. The KAB2
-# header validates magic/format/version, and the AST decoder rejects a
-# payload that does not round-trip, so any corruption is a cache miss
-# that triggers a clean re-parse — a torn write is self-correcting, not
-# silently-wrong.
+# A blob truncated or scribbled on mid-write (disk error, SIGKILL, parallel
+# writer) must never deserialise into wrong decls. The KAB2 header checks the
+# key and a payload checksum, so any corruption is a cache miss that triggers a
+# clean re-parse.
 
 set -eu
 
@@ -36,10 +34,8 @@ if [ -z "$blob" ] || [ ! -f "$blob" ]; then
   exit 1
 fi
 
-# Truncate the blob to just past the 92-byte header. The header still
-# validates (magic/format/version intact) but the AST payload is gone,
-# so the decoder returns None and the loader falls back to a re-parse.
-# This is the worst case: a corruption the header alone cannot catch.
+# Truncate the blob to just past the 92-byte header. The payload checksum no
+# longer matches, so the loader falls back to a re-parse.
 head -c 100 "$blob" > "$blob.trunc"
 mv "$blob.trunc" "$blob"
 

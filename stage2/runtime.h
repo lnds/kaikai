@@ -15,17 +15,13 @@
  * and defined once, by the KAI_RUNTIME_OWNER unit.
  */
 
-/* m8.x cooperative scheduler substrate: ucontext.
+/* Cooperative scheduler substrate: ucontext.
  *
- * The _XOPEN_SOURCE feature-test macro must be defined BEFORE ANY
- * system header is included, otherwise sys/types.h (transitively
- * pulled in by stdio.h, time.h, etc.) freezes the legacy POSIX
- * ucontext_t layout (~56 bytes) instead of the full XSI shape
- * (~880 bytes on darwin arm64). swapcontext then writes 880 bytes
- * into a 56-byte buffer, silently corrupting whatever sits next to
- * the embedded ucontext_t — exactly what bit Phase 2 once
- * (the root fiber's evidence_top got clobbered to a saved register
- * value because the static evidence nodes were laid out adjacent).
+ * _XOPEN_SOURCE must be defined BEFORE ANY system header is included,
+ * otherwise sys/types.h (pulled in by stdio.h, time.h, etc.) freezes the
+ * legacy POSIX ucontext_t layout (~56 bytes) instead of the full XSI shape
+ * (~880 bytes on darwin arm64). swapcontext then writes 880 bytes into a
+ * 56-byte buffer, silently corrupting whatever sits next to it.
  * Spec: docs/fibers-impl.md §*macOS deprecation handling*.
  * A header $CFLAGS forces in ahead of this one can reach a system header
  * first, so `kai` then force-includes this block before it:
@@ -38,18 +34,17 @@
 #define _XOPEN_SOURCE 600
 /* mmap(MAP_ANON) is a BSD extension hidden by strict _XOPEN_SOURCE.
  * Re-expose it: _DARWIN_C_SOURCE on macOS, _DEFAULT_SOURCE on glibc.
- * The fiber stack allocator (m8.x guard pages) needs anonymous mmap. */
+ * The fiber stack allocator (guard pages) needs anonymous mmap. */
 #if defined(__APPLE__)
 #  define _DARWIN_C_SOURCE 1
 #endif
 #if defined(__linux__)
 #  define _DEFAULT_SOURCE 1
 /* glibc hides `dladdr` + `Dl_info` (a GNU extension, not C99) behind
- * _GNU_SOURCE; the --debug panic backtrace (#500) needs them to de-slide
- * PIE frames. Must be defined BEFORE any include, like the macros above —
- * a strict `-std=c99` C-only bootstrap rejects the implicit declaration
- * otherwise (macOS libSystem exposes them regardless, which is why a mac
- * build did not catch it). _GNU_SOURCE implies _DEFAULT_SOURCE. */
+ * _GNU_SOURCE; the --debug panic backtrace needs them to de-slide PIE frames.
+ * Must be defined BEFORE any include, like the macros above: a strict
+ * `-std=c99` build rejects the implicit declaration otherwise (macOS libSystem
+ * exposes them regardless). _GNU_SOURCE implies _DEFAULT_SOURCE. */
 #  define _GNU_SOURCE 1
 #endif
 #endif

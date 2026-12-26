@@ -227,11 +227,9 @@ leaked 30 over 10 calls. -/
 
     Note what is NOT a variant: there is no `tail` payer. A binder whose
     read is in the tail is still `exit` — `ptd_needs_drop`
-    (perceus_exit_drops.kai:122) asks the same `pcs_fate_of` and guards
+    (perceus_exit_drops.kai) asks the same `pcs_fate_of` and guards
     with `ptd_has_drop` so the drop is planted once. The tail is a
-    different SITE for the same payer, not a different payer. An earlier
-    draft of this model invented a `tail` payer; the shipped type has
-    none. -/
+    different SITE for the same payer, not a different payer. -/
 inductive Payer where
   /-- `PyExit` — the block-exit collector, or the post-tail pass when
       the read is in the tail. -/
@@ -370,18 +368,9 @@ theorem arm_binders_sound : armCounterexamples 4 = [] := by native_decide
     every reachable configuration. -/
 theorem let_binders_sound : letCounterexamples 4 4 = [] := by native_decide
 
-/-- The shape that leaked before the payer was unified, kept as the
-    regression it closes: a never-read `let` the emitter did not pay.
-
-    The defect was that the two sides asked DIFFERENT predicates —
-    `is_fresh_alloc` in the emitter, `pcs_rhs_is_bare_var` in perceus —
-    which are not complements, so every other rhs fell between them.
-    Measured then, 10 calls each, on C: an `if`, a `match`, a block, a
-    field access and a pipe rhs each leaked 30. The corpus held 8
-    programs in this class that no gate saw.
-
-    `pcs_let_paid_inline` is now the single predicate: the emitter pays
-    iff it holds, perceus iff it does not. -/
+/-- Regression case: a never-read `let` the emitter does not pay inline.
+    `pcs_let_paid_inline` is the single predicate — the emitter pays iff it
+    holds, perceus iff it does not — so it is paid exactly once. -/
 def letLeak : LetCfg :=
   { lu := .unused, inBlock := true, inTail := false, moves := false,
     forced := false, nonLamUses := 0, paidInline := false,

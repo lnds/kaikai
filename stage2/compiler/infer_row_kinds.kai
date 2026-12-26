@@ -37,10 +37,13 @@ pub type TyEnv = {
   added: Int,
   fresh: Int,
   max_local: Int,
+  # union components by declaration: the typer's authority on which types
+  # compose a union; the variant tables drive constructor lookup
   unions: UnionTable,
   # `#[constructor]` bindings: constructed type -> fn.
   constructors: [CtorEntry],
   must_use: [MustUseEntry],
+  # head type -> declaring modules, for `|` / `||` / `|?` dispatch
   head_owners: [HeadOwnerEntry],
   # per-type effect-row-kind slot table (`compute_row_kind_slots`).
   # Lets annotation resolution (`inf_resolve_ty_rk`) wrap a
@@ -748,8 +751,8 @@ fn is_implicit_tparam_candidate(name: String) : Bool {
 # Record a `#[constructor]` binding on the env. The inner `DFn`'s
 # return type names the constructed type; the fn's own id is the call
 # target. Entries accumulate (a duplicate is a second entry for the same
-# type); `check_constructor_uniqueness` reports the second as an error
-# later, where diagnostics are available.
+# type); `validate_constructor_uniqueness_decls` reports the second as an
+# error later, where diagnostics are available.
 pub(pkg) fn register_constructor(env: TyEnv, inner: Decl) : TyEnv {
   match inner {
     DFn(_, fid, _, _, ret_opt, _, _, _, _, _, _, mo) -> match ret_opt {
@@ -808,8 +811,7 @@ pub fn must_use_lookup(ms: [MustUseEntry], tsym: SymId) : Option[MustUseEntry] =
       if sym_same(t, tsym) { Some(MU(t, msg)) } else { must_use_lookup(rest, tsym) }
   }
 
-# Look up the constructor binding for a type; newest-first, so the
-# reported duplicate never masks the first-registered target.
+# Look up the constructor binding for a type; the newest entry wins.
 pub(pkg) fn constructor_lookup(cs: [CtorEntry], tsym: SymId) : Option[CtorEntry] {
   match cs {
     [] -> None
@@ -832,28 +834,14 @@ pub(pkg) fn collect_op_rvars(params: [Param], ret: TypeExpr) : [TLocalId] {
 # The substitution is indexed directly by TyVar id, so apply_ty and
 # occurs do O(1) lookups instead of walking an association list.
 #
-# ⚠️  Aliasing hazard. `Array[T]` is a provisional audited escape
-# (see CLAUDE.md Tier 1 and docs/design.md "Memory model"): the
-# mutation is not visible in the type. Every kaikai value otherwise
-# pretends to be immutable, so the usual mental model —
-# "Subst { slots: ... } builds a new record, the old subst is still
-# valid" — is WRONG here. subst_extend mutates `s.slots` in place
-# and returns a new Subst record that **aliases the same array**.
-#
-# The contract callers must obey:
-#
-#   1. Thread the substitution linearly. unify, st_set_sub,
-#      mk_fresh_subst all do this already: extend it, pass it
-#      forward, never look at the old value.
-#   2. **Never fork** a Subst between two alternative trials and
-#      compare results. Both trials will see each other's mutations
-#      and the inference will silently corrupt. If you ever need
-#      speculative unification (e.g. for typeclass resolution or
-#      intersection types), this representation must change first.
-#   3. Do not publish a Subst outside the inferencer's control flow
-#      (no storing in long-lived records, no returning via Option,
-#      no capturing in a closure that outlives the caller).
-#
+# ⚠️  Aliasing hazard: subst_extend mutates `s.slots` in place and returns a
+# new Subst record that aliases the same array, so the old value is not still
+# valid. Callers must:
+#   1. Thread the substitution linearly: extend it, pass it forward, never
+#      look at the old value.
+#   2. Never fork a Subst between alternative trials: each would see the
+#      other's mutations.
+#   3. Not retain a Subst outside the inferencer's control flow.
 #[doc("Typer-internal type `Subst` shared across the infer modules.")]
 pub type Subst = {
   slots: Array[Option[Ty]],
@@ -1024,8 +1012,7 @@ pub(pkg) fn subst_row_extend(s: Subst, v: Int, r: Row) : Subst / Mutable {
   }
 }
 
-# Allocate a fresh row variable id and bump the counter. Returned in
-# a record because kaikai stage 2 has no tuples.
+# Allocate a fresh row variable id and bump the counter.
 #[doc("Typer-internal type `FreshRow` shared across the infer modules.")]
 pub type FreshRow = { id: Int, subst: Subst }
 

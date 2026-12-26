@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/init_invalid_names — assert `kai init` rejects
-# package names that fall outside [a-z][a-z0-9_-]* (issue #419).
+# package names that fall outside [a-z][a-z0-9_-]*.
 # A bad name must:
 #   1. exit non-zero
 #   2. NOT create kai.toml

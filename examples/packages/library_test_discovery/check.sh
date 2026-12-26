@@ -1,11 +1,7 @@
 #!/bin/sh
-# examples/packages/library_test_discovery — a package with no entry
-# point must still run its tests in package mode. The failure shape
-# this guards: the entry was resolved before discovery got a chance,
-# so `kai test` died on the missing entry and `kai test ./...` skipped
-# the package, leaving a library with no package-mode way to run its
-# suite. Fixtures are generated in a tmpdir so no committed package
-# carries a deliberately failing test.
+# examples/packages/library_test_discovery — a package with no entry point
+# must still run its tests in package mode. Fixtures are generated in a
+# tmpdir so no committed package carries a deliberately failing test.
 
 set -eu
 
@@ -18,9 +14,6 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 
 fail() { echo "library_test_discovery: FAIL — $1" >&2; exit 1; }
 
-# Assertion helpers: each keeps one `kai` invocation and its
-# expectations to a single line at the call site, so the cases below
-# read as a table of behaviours rather than a chain of conditionals.
 saw() { echo "$2" | grep -q "$1" || fail "$3"; }
 missing() { echo "$2" | grep -q "$1" && fail "$3"; return 0; }
 
@@ -105,8 +98,8 @@ out="$(ok_run props bench . --iters 1)"
 saw "doubling" "$out" "'kai bench .' did not run the library's bench"
 
 # 6 — a package with neither an entry nor tests is still skipped by
-# the walk: the fix widens what `./...` reaches, it does not make
-# every directory buildable.
+# the walk: `./...` reaching libraries does not make every directory
+# buildable.
 mk_lib bare
 rm -f "$TMP/bare/ops_test.kai"
 out="$(ok_run . test ./...)"

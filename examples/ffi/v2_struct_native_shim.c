@@ -1,5 +1,5 @@
 /* Standalone clang-compiled callee for the FFI v2 struct-by-value fixture
- * on the NATIVE backend (issue #1030). Unlike v2_struct_shim.c (which
+ * on the NATIVE backend. Unlike v2_struct_shim.c (which
  * `#include`s the C-backend-generated kai_ffi.h), this names the Color /
  * Vector2 C types directly, so the native object links against a callee
  * built by clang with the real platform ABI — the parity gate that proves

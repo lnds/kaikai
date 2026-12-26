@@ -35,7 +35,7 @@ import compiler.util
 import compiler.written
 import compiler.kir_lower_sig
 
-# Materialise an effect handler as a double fork (asu review): a join
+# Materialise an effect handler as a double fork: a join
 # `result` slot, then `install eff` + `setjmp eff` + `condbr` splitting
 # the normal body path from the longjmp-discard path. The body lowers
 # INLINE (it runs in the handle's frame, capturing the whole scope), pops
@@ -505,27 +505,12 @@ fn lower_apply_borrow(x: Expr, cargs: [Expr], st: LowerSt) : LRes / Console = ma
   _ -> kir_unsupported("lower_apply_borrow with unexpected operands", x.line, x.col, st)
 }
 
-# `sym` is the already-resolved mangled symbol and `sig` the callee's
-# UFnSig: it drives BOTH ends of the P3 raw-scalar ABI at this call site.
-#
-# ARGS — lower each at the callee's PARAM slot (`lower_tcrec_args`, shared
-# with the self-tail-call back-edge): a raw param gets its arg lowered RAW
-# (`fib(n-1)` passes the `i64` directly, no `int.box` → `kaix_int_field`
-# round-trip at the callee boundary), a boxed param keeps the boxed atom.
-# Without this the args round-tripped (`int.box(n-1)` then the callee's
-# `nemit_raw_args` unbox-borrowed back) — the other half of the residual.
-#
-# RESULT — bind at the callee's RETURN slot, not the unconditional `SBoxed`
-# of `bind_op`: a raw-return UFn lands its `i64` in a raw register, so a
-# consuming `i+` reads it directly (`nemit_load_reg_as_int`) and a boxed use
-# boxes once at the border (`nemit_load_reg_boxed` → `kaix_int`, the oracle's
-# `box_wrap`). A non-raw callee (FFI wrapper, effectful / generic / proto fn
-# → `None` sig) lowers args + result exactly as before (all boxed).
-#
-# RC: a raw `i64`/`f64`/`i1` carries NO refcount. Perceus already skips a raw
-# arg / result — the unbox pass marks them `MUnboxed`, so neither the raw
-# args nor the raw result register attract a KDup/KDrop. The raw slots here
-# only change the repr, never the RC plan.
+# `sym` is the already-resolved mangled symbol and `sig` the callee's UFnSig,
+# which drives both ends of the raw-scalar ABI: args lower at the PARAM slots
+# (`lower_tcrec_args`, shared with the self-tail back-edge) and the result
+# binds at the RETURN slot. A `None` sig (FFI wrapper, effectful, generic or
+# proto fn) is all boxed. A raw `i64`/`f64`/`i1` carries NO refcount, so the
+# raw slots change the repr, never the RC plan.
 #[doc("Lower the direct call `sym(cargs)` at `x`, of a callee whose unboxed signature is `sig`.")]
 pub fn lower_direct_call(
   x: Expr,
@@ -583,15 +568,6 @@ fn lower_reg_call(x: Expr, reg: String, cargs: [Expr], st: LowerSt) : LRes / Con
 
 # --- Resume / sentinels → typed terminators ----------------------------
 
-# `resume(v)` lowers to an EXPRESSION-call (`bind_op`), NOT a terminator —
-# the block stays OPEN so a non-tail resume (`let _ = resume(()) resume(())`)
-# materialises the SECOND call in the same block; the runtime's one-shot
-# check then fires on it. The block's `KRet` is
-# supplied by the clause's `ls_finish` close, exactly as the C-direct oracle
-# lets the C function's normal return sequence the resume call. The op result
-# is the resume value (usable by a deep handler's `let x = resume(v)`).
-# The clause's tail after a non-tail `resume`, deferred to the handle's
-# exit. The runtime takes the closure's reference.
 # A handle on a stack segment: the body thunk, the return clause (unit when
 # there is none) and one closure per op clause, each consumed by the runtime.
 pub(pkg) fn lower_seg_handle(x: Expr, iargs: [Expr], st: LowerSt) : LRes / Console = match iargs {
@@ -612,6 +588,8 @@ pub(pkg) fn lower_seg_request(x: Expr, iargs: [Expr], st: LowerSt) : LRes / Cons
   [] -> lower_unhandled(x, st)
 }
 
+# The clause's tail after a non-tail `resume`, deferred to the handle's
+# exit. The runtime takes the closure's reference.
 pub(pkg) fn lower_resume_frame(x: Expr, iargs: [Expr], st: LowerSt) : LRes / Console = match iargs {
   [f] -> match lower_expr(f, st) {
     LRes(fv, st1) -> bind_op(st1, KPrim(KpResumeFramePush, [fv]), kpos_of(x))
@@ -619,6 +597,11 @@ pub(pkg) fn lower_resume_frame(x: Expr, iargs: [Expr], st: LowerSt) : LRes / Con
   _ -> lower_unhandled(x, st)
 }
 
+# `resume(v)` lowers to an EXPRESSION-call (`bind_op`), NOT a terminator: the
+# block stays OPEN so a non-tail resume (`let _ = resume(()) resume(())`)
+# materialises the SECOND call in the same block, where the runtime's
+# one-shot check fires. The clause's `ls_finish` supplies the `KRet`. The op
+# result is the resume value.
 fn lower_resume(x: Expr, cargs: [Expr], st: LowerSt) : LRes / Console = match cargs {
   [a] -> match lower_expr(a, st) {
     LRes(av, st1) ->
@@ -656,22 +639,17 @@ fn lower_tcrec(x: Expr, step: TcrecStep, cargs: [Expr], st: LowerSt) : LRes / Co
       )
   }
 
-# A `MkTrmcStep` call → KTrmcStep.
-# Same ordinal-index invariant as `lower_tcrec`: the step's `params`
-# are unused; cargs order == slot order, guaranteed by the rewrite producer.
+# A `MkTrmcStep` call → KTrmcStep. As in `lower_tcrec`, the step's `params`
+# are unused: cargs order == slot order, guaranteed by the rewrite producer.
 #
-# CRITICAL — the self-call is the back-edge, NEVER a value (mirror the C
-# oracle `emit_trmc_cons_step`/`emit_trmc_variant_step`). The ctor-args are
+# The self-call is the back-edge, NEVER a value. The ctor args are
 # `[..non-hole.., self_call, ..non-hole..]` with the self-call `ECall(_, sa)`
-# at index `hole_slot`. Lowering ALL cargs (the old bug) emits the recursion
-# `t = sym(t)` into the KIR, defeating TRMC. Instead:
-#   - the NON-hole args (the real head value(s)) lower as values → `head_vals`;
-#     the backend builds the cell from them with NULL at the hole slot.
-#   - the hole-slot arg's `ECall(_, sa)` args lower → loop-param rebinds
-#     (`assigns`), exactly as `lower_tcrec` does for an ordinary self-tail-call.
-# The dropmask threads identically to `KTcrecGoto` (it reconciles the
-# exit-drops the goto skips); the hole-slot arg is never materialised, so it
-# carries no ref to drop.
+# at index `hole_slot`:
+#   - the NON-hole args lower as values → `head_vals`; the backend builds the
+#     cell from them with NULL at the hole slot.
+#   - the self-call's args lower → loop-param rebinds (`assigns`).
+# The dropmask threads as in `KTcrecGoto` (it reconciles the exit drops the
+# goto skips); the hole-slot arg is never materialised, so it carries no ref.
 fn lower_trmc_step(x: Expr, step: TrmcStep, cargs: [Expr], st: LowerSt) : LRes / Console {
   let hole = step.hole
   let spine = trmc_spine(step.spine, st)

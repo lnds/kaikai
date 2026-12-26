@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/upgrade_preserves_installed — assert `kai upgrade`
-# does not evict binaries `kai install` put in the shared bin/ (#1724).
+# does not evict binaries `kai install` put in the shared bin/.
 #
 # `kai upgrade` replaces bin/, libexec/ and share/ wholesale so a file
 # dropped by the new release does not linger. bin/ is also where user

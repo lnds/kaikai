@@ -140,18 +140,11 @@ static int _kai_net_record_fd(KaiValue *v) {
 }
 
 /* connect(host, port) -> Result[Conn, String]. host is a hostname
- * or IPv4 dotted-quad; getaddrinfo handles both. Restricted to
- * AF_INET in v1.
+ * or IPv4 dotted-quad; getaddrinfo handles both. AF_INET only.
  *
- * Issue #630 — Phase R2: non-blocking connect. The fd is flipped to
- * O_NONBLOCK before connect(), which returns either 0 (instant
- * success — common for loopback) or -1 with errno == EINPROGRESS.
- * On EINPROGRESS the fiber parks on write-readiness; when the
- * handshake completes (or fails) the kernel marks the fd writable.
- * We read SO_ERROR to distinguish success from failure since
- * connect() itself does not run a second time. EAGAIN/EWOULDBLOCK
- * is not a documented connect() outcome and is treated identically
- * to EINPROGRESS for safety. */
+ * Non-blocking: on EINPROGRESS the fiber parks on write-readiness, then
+ * SO_ERROR tells success from failure, since connect() does not run a second
+ * time. EAGAIN/EWOULDBLOCK are treated like EINPROGRESS. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, KaiValue *port, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -293,10 +286,8 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     if (listen(fd, KAI_LISTEN_BACKLOG) < 0) {
         int e = kai_errno(); close(fd); return _kai_net_err(k, who, e);
     }
-    /* Issue #630 — Phase R2: the listener fd must be non-blocking so
-     * the parking accept() path below sees EAGAIN/EWOULDBLOCK when
-     * no connection is queued. Without this the accept() syscall
-     * would block the OS thread and starve every other fiber. */
+    /* Non-blocking, so the parking accept() path sees EAGAIN instead of
+     * blocking the OS thread. */
     kai_socket_set_nonblock(fd);
 
     /* Read back the assigned port (kernel may have picked one when
@@ -313,14 +304,9 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     return kai_cont_resume(k, ok);
 }
 
-/* accept(l) -> Result[Conn, String].
- *
- * Issue #630 — Phase R2: non-blocking accept. The listener fd was
- * flipped to O_NONBLOCK in listen(); accept() now returns -1 +
- * EAGAIN/EWOULDBLOCK when no peer is queued. The fiber parks on
- * read-readiness of the listener fd and retries on wake. The returned
- * fd is made non-blocking too, so send/recv on the Conn park rather
- * than block. */
+/* accept(l) -> Result[Conn, String]. The listener fd is non-blocking: with no
+ * peer queued the fiber parks on read-readiness and retries. The returned fd is
+ * made non-blocking too, so send/recv on the Conn park. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -351,9 +337,8 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCon
             KaiFiber *me = kai_unw_push_call(&undo);
             kai_reactor_park_socket_read(me, lfd);
             kai_unw_pop(me);
-            /* On resume, kai_sched_park runs the cancel-yield check
-             * for us (issue #679 fix) — a sibling-triggered cancel
-             * longjmps to cancel_pad before the retry below. */
+            /* On resume kai_sched_park runs the cancel-yield check: a
+             * sibling-triggered cancel longjmps before the retry. */
             continue;  /* Resume → retry accept() */
         }
         if (e == EINTR) continue;
@@ -488,17 +473,10 @@ static unsigned char *_kai_net_list_bytes(KaiValue *data, size_t *n) {
     return buf;
 }
 
-/* send(c, data) -> Result[Int, String]. data is an [Int]; each element
- * is taken mod 256 into a contiguous buffer, which is then written.
- *
- * Issue #630 — Phase R2: non-blocking send with a partial-writes
- * loop. The conn fd is already O_NONBLOCK (set by accept or
- * connect). send() may return fewer bytes than requested when the
- * kernel buffer is partially full, or -1 with EAGAIN when it is
- * completely full. The loop parks on write-readiness on EAGAIN and
- * advances on partial writes, so user code never sees a short write:
- * the returned count is the input length, and a send that fails part
- * way is an Err. */
+/* send(c, data) -> Result[Int, String]. data is a [Byte], each element taken
+ * mod 256. The fd is non-blocking: partial writes advance and EAGAIN parks on
+ * write-readiness, so the returned count is the input length; a send that fails
+ * part way is an Err. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_send(void *self, KaiValue *c, KaiValue *data, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -541,13 +519,9 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_send_bytes(void *self, KaiValue *c, Ka
  * Peer clean-close (recv == 0) returns Ok([]) so callers can
  * distinguish from "not yet" via the empty list.
  *
- * Issue #630 — Phase R2: non-blocking recv. The fd is O_NONBLOCK
- * (set by accept or connect). recv() returns >0 (bytes available),
- * 0 (peer clean-close — surfaces as Ok([])), or -1 with EAGAIN
- * when the kernel buffer is empty. On EAGAIN the fiber parks on
- * read-readiness and retries. A single recv call returns whatever
- * the kernel has buffered; callers loop at the user level if they
- * need an exact byte count (matches POSIX recv semantics). */
+ * The fd is non-blocking: on EAGAIN the fiber parks on read-readiness and
+ * retries. One call returns whatever the kernel has buffered; callers loop for
+ * an exact byte count. */
 KAI_SCHED_FN KaiValue *kai_default_nettcp_recv(void *self, KaiValue *c, KaiValue *max, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -917,14 +891,9 @@ static KaiValue *kai_default_netunix_close_listener(void *self, KaiValue *l, Kai
 }
 
 /* =================================================================
- * NetDns effect — issue #352. getaddrinfo(3) exposed as a standalone
- * capability so a component can resolve names without earning the
- * right to open sockets (NetTcp). The syscall shape is identical to
- * the one embedded in `kai_default_nettcp_connect`; the duplication
- * is small and intentional (sharing a helper is the out-of-scope
- * follow-up the issue names). AF_INET / SOCK_STREAM hints match the
- * TCP path so the address set resolve returns is the same set connect
- * would have walked — IPv4-only in v1, same limitation as NetTcp.
+ * NetDns effect: getaddrinfo(3) as its own capability, so a component can
+ * resolve names without the right to open sockets (NetTcp). The hints match
+ * connect's, so resolve returns the addresses connect would walk: IPv4 only.
  * ================================================================= */
 
 /* Build an IpAddr record `{ addr }` from an addrinfo node. The field
@@ -944,7 +913,7 @@ static KaiValue *_kai_net_make_ipaddr(struct addrinfo *p) {
 /* Build a `[IpAddr]` from the getaddrinfo result list, preserving the
  * order getaddrinfo returned (recursing tail-first keeps the cons
  * chain in source order without a reverse pass). Non-AF_INET nodes
- * are skipped — v1 is IPv4-only and the hints already filter, but
+ * are skipped — the hints already filter to IPv4, but
  * the guard keeps the inet_ntop above honest. */
 static KaiValue *_kai_net_ipaddr_list(struct addrinfo *p) {
     if (!p) return kai_nil();
@@ -985,16 +954,11 @@ static KaiValue *kai_default_netdns_resolve(void *self, KaiValue *host, KaiCont 
 }
 
 /* =================================================================
- * NetUdp default handler (issue #354)
+ * NetUdp default handler
  * =================================================================
  *
- * Mirror of the NetUdp block in stage0/runtime.h. Stage 2 keeps its
- * own copy of the runtime (Koka-style Perceus RC), so the datagram
- * UDP handlers live here verbatim alongside the NetTcp family.
- *
- * Spec: docs/effects-stdlib.md §`NetUdp`. Four ops, all blocking in
- * v1 (no reactor parking yet — the m8.x reactor lifts NetTcp and
- * NetUdp together). socket(AF_INET, SOCK_DGRAM, 0) + bind / sendto /
+ * Spec: docs/effects-stdlib.md §`NetUdp`. Four ops, all blocking the OS
+ * thread. socket(AF_INET, SOCK_DGRAM, 0) + bind / sendto /
  * recvfrom / close. Surface records:
  *
  *   UdpSocket  = { fd: Int, port: Int }

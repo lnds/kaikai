@@ -1,9 +1,8 @@
 #!/bin/sh
 # Generate bare git repos for examples/packages/ fixtures.
 #
-# Idempotent: re-running the script regenerates the bare repos
-# from scratch, ensuring SHA stability across runs of the same
-# script revision.
+# Re-running the script regenerates the bare repos from scratch. Commit SHAs
+# differ between runs (no fixed commit dates).
 #
 # Layout:
 #   tests/fixtures/git-fixtures/

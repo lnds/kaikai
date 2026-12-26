@@ -22,7 +22,7 @@ together: `nemit_fn` drives one KFn (two passes), `nemit_fill_blocks`
 runs pass 2, `nemit_stmt` lowers a statement, `nemit_term` lowers a
 terminator. All imperative over `ctx: Handle`.
 
-The TCO subtlety (asu "allocas in entry only" rule, concrete): the
+The TCO subtlety (allocas in the entry block only): the
 alloca-entry block holds ONLY allocas + param seeds + a branch to the
 first KIR block; the KIR blocks live in their own LLVM blocks. So a
 `KTcrecGoto` back-edge re-stores the param allocas and branches to the
@@ -406,7 +406,7 @@ fn nemit_seed_clause_loop(ctx: Handle, ps: [KParam], fnval: Handle, d: Int) : Un
 
 # Bind a clause's `PEnvCapture(j)` register from the Ev `env` array.
 # `kaix_clause_env_get(ptr self, i32 j) -> ptr` reads the env pointer at
-# byte 8 of `self` and returns slot `j` borrowed, as emit_c's prologue does:
+# byte 8 of `self` and returns slot `j` borrowed:
 # Perceus dups every read of a capture.
 fn nemit_seed_clause_envcap(ctx: Handle, name: String, j: Int) : Unit / Console {
   # Load the Ev from the `__self` alloca, not raw LLVM param 0 — the same
@@ -780,8 +780,8 @@ fn nemit_op_fx_slot(
   }
 
 # `KProj` at its typed binder slot: `SInt64` / `SReal` read the slot RAW inline
-# (`GEP(&v->as)[i]` + `load i64` / `load double`), mirroring emit_c's
-# `kai_var_slots(_scr)[i].i64` / `.r`; any other slot keeps the boxed shim.
+# (`GEP(&v->as)[i]` + `load i64` / `load double`); any other slot keeps the
+# boxed shim.
 fn nemit_proj_slot(ctx: Handle, v: KVal, i: Int, slot: KSlot) : Handle / Console = match slot {
   SInt64 -> {
     let sv = nemit_atom(ctx, v)
@@ -994,22 +994,18 @@ fn nemit_switch_cases(ctx: Handle, sw: Handle, cs: [KCase]) : Unit / Console = m
 # values), so collect handles first.
 #
 # The `drops` (the lowering's per-param "dead after this back-edge"
-# bitfield) is emitted between eval and store, mirroring the C oracle's
-# `tcrec_emit_drops_masked` (emit_c.kai): the OLD value of a param that is
-# (a) BOXED and (b) marked dead by the drops is `kaix_internal_drop`ed
-# before the alloca is overwritten with the reloop value (the
-# `build`/accumulator self-tail leaked one cons per iteration without it).
-# The raw/boxed distinction the C oracle reads from `pmask` is read here from
-# the param's KIR slot tag (`native_ctx_reg_slot_at` == 0 ⇒ SBoxed): a raw
-# scalar param (`SInt64`/`SReal`/`SBool`) is never dropped (a decref of a
-# scalar is an over-drop (UAF).
+# bitfield) is emitted between eval and store: the OLD value of a param that
+# is BOXED and marked dead is `kaix_internal_drop`ed before its alloca is
+# overwritten. The param's KIR slot tag (`native_ctx_reg_slot_at` == 0 ⇒
+# SBoxed) tells them apart: a raw scalar param is never dropped (a decref of
+# a scalar is a use-after-free).
 # The eval pass already materialised every reloop
 # value (reading the OLD params) into `valbuf`, so dropping the old params
 # next is safe — a value the new cell captured was already incref'd by the
 # arm's own `dup` (e.g. `kai_cons(h, acc)` over a `dup acc`).
 fn nemit_tcrec(ctx: Handle, loop_label: String, asg: [KAssign], drops: DropSet) : Unit / Console {
   # Evaluate ALL reloop values FIRST (they read the OLD param values),
-  # into a C buffer — handles never ride a kaikai list (asu "risk #1").
+  # into a C buffer — handles never ride a kaikai list.
   # The `[KAssign]` carries the param indices (plain Ints, safe in a
   # list); the materialised value handles go into `valbuf` in parallel.
   let valbuf = llvm_buf_new()
@@ -1055,19 +1051,14 @@ fn nemit_store_assigns(ctx: Handle, asg: [KAssign], valbuf: Handle, i: Int) : Un
 # A named fn `S` of arity `k` is referenced as a VALUE (a `KClosure` over
 # it) through a synthetic `_kaiu_S_thunk(ptr self, ptr* args, i32 n)` that
 # unpacks `args[0..k]` and tail-forwards to `S(args[0], …)`. The KIR does
-# not model these — they are emitted here, the native mirror of
-# `emit_c.kai`'s `emit_fn_thunk`.
+# not model these — they are emitted here.
 #
-# P3: the thunk is the boxed-ABI NET for the uniform calling convention —
-# every indirect / `KClosure` call site enters a fn through it with BOXED
-# args. When `S` has a RAW signature (`nfn_has_raw_slot`), the thunk must
-# bridge: unbox each masked arg (`args[i]` boxed → `kaix_int_field` / … →
-# raw), call `S` at its raw LLVM type, and re-box a raw return (`kaix_int`)
-# back to the boxed `ptr` the thunk ABI returns. A fully-boxed fn keeps the
-# plain load-each-arg + boxed-call + ret. The thunk ALWAYS exists (not
-# gated on capture): the direct raw call (`nemit_call_raw`) is the fast
-# path, the thunk the fallback for first-class use. Mirror of emit_c's
-# `emit_fn_thunk` UFn branch.
+# The thunk is the boxed-ABI net of the uniform calling convention: every
+# indirect / `KClosure` call site enters a fn through it with BOXED args.
+# When `S` has a RAW signature (`nfn_has_raw_slot`), the thunk unboxes each
+# masked arg, calls `S` at its raw LLVM type and re-boxes a raw return. The
+# thunk ALWAYS exists (not gated on capture): the direct raw call
+# (`nemit_call_raw`) is the fast path, the thunk serves first-class use.
 pub fn nemit_fn_thunks(ctx: Handle, fns: [KFn], fx: NFnIndex) : Unit / Console = match fns {
   [] -> ()
   [f, ...rest] -> {

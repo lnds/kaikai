@@ -1,10 +1,9 @@
 #!/bin/sh
-# Phase B user-cache invalidation fixture #3 — edit a transitive import.
+# User-cache invalidation fixture — edit a transitive import.
 #
-# The dependency hash is computed over the WHOLE transitive import
-# closure, so a change to a module two hops away (main -> mid -> leaf)
-# still changes the dependency hash of every consumer on the path. Both
-# mid and main must rebuild even though neither's own bytes changed.
+# A change two hops away (main -> mid -> leaf) must show in the output, though
+# neither mid.kai nor main.kai changed: a parse blob is keyed on its own file,
+# so nothing built over the old leaf may be served stale.
 
 set -eu
 
@@ -32,9 +31,8 @@ if [ "$out1" != "15" ]; then
   exit 1
 fi
 
-# Edit the leaf, two hops below main. Neither mid.kai nor main.kai
-# changed, but both have leaf in their transitive closure, so their
-# dependency hashes change and both miss the cache. Expect 100 + 5 = 105.
+# Edit the leaf, two hops below main; neither mid.kai nor main.kai changes.
+# Expect 100 + 5 = 105.
 cat > "$PROJ/leaf.kai" <<'EOF'
 pub fn base() : Int = 100
 EOF

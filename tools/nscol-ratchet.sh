@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # Failure ratchet for one axis of the namespace-collision corpus.
 #
-# The corpus carries fixtures whose defect is still live, so a plain
-# exit-code gate would never be green and would get switched off. Instead
-# each axis has an allowed failure count in tools/baselines/nscol/<axis>
-# (one number; a missing file means 0): more failures than the baseline is a regression and
-# fails naming the fixtures; fewer is progress and the baseline should
-# come down so it cannot bounce back.
+# Each axis has an allowed failure count in tools/baselines/nscol/<axis>
+# (one number; a missing file means 0): more failures than the baseline is a
+# regression and fails naming the fixtures; fewer is progress and the
+# baseline should come down so it cannot bounce back.
 #
 # Usage: nscol-ratchet.sh <axis> <log>
 #   <log> is the captured output of the axis target; every fixture leaves

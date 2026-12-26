@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/manifest_parse_error — assert every kai-pkg
-# subcommand bails on a broken kai.toml (issue #420). When the
+# subcommand bails on a broken kai.toml. When the
 # manifest fails to parse, `show`, `install`, `add`, and `update`
 # must each:
 #   1. exit non-zero

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Phase B user-cache POSITIVE differential fixture — cold == warm == oracle.
+# User-cache POSITIVE differential fixture — cold == warm == oracle.
 #
 # The load-bearing correctness gate. selfhost byte-identity does NOT
 # cover the user cache (the compiler is built with the cache off, so

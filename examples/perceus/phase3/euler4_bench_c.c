@@ -1,4 +1,4 @@
-/* Phase 3 unboxing benchmark reference — Euler #4 palindrome.
+/* Unboxing benchmark reference — Euler #4 palindrome.
  *
  *   clang -O2 euler4_bench_c.c -o /tmp/euler4_c
  *   /tmp/euler4_c

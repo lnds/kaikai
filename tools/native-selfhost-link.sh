@@ -2,7 +2,7 @@
 # Link a native-compiled compiler object into an executable kaic2-native.
 #
 # The native backend compiles `stage2/main.kai` to an object that merges the
-# hot runtime bitcode in-process. Since the #1234 hot/owner split that bitcode
+# hot runtime bitcode in-process. That bitcode
 # is LEAF-ONLY (value/RC/arithmetic, no scheduler, no `main`, no runtime state),
 # so the object references `main`, the singletons, the scheduler, and every
 # non-leaf `kaix_*` as EXTERNAL — they come from the cc-compiled runtime OWNER
@@ -40,7 +40,7 @@ SHIM_C="$ROOT/stage2/runtime_llvm_native_shim.c"
 # `static kai_*`). Compiled -DKAI_SEPARATE_COMPILATION so its view of the
 # runtime state globals is `external` (owned by the runtime owner object
 # below), matching the leaf bitcode merged into main.o — one shared copy, no
-# duplicate/private singletons. This TU carries ONLY the 88 libLLVM prims.
+# duplicate/private singletons. This TU carries ONLY the libLLVM prims.
 CPP="$($LLVM_CONFIG --cflags)"
 SHIM_O="$(dirname "$OUT")/native-selfhost-shim.o"
 # shellcheck disable=SC2086

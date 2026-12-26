@@ -1,33 +1,14 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ---------- binary and unary operators ---------- */
 /*
- * Linear-consumption primitives (m5.x-flip Phase 3, 2026-04-28):
- * each op reads ALL relevant fields of its arguments BEFORE decref'ing,
- * then returns a freshly-allocated result. Aliasing-safe: `kai_op_eq_v(x, x)`
- * decrefs `a` and `b` separately, but the read-then-decref ordering means
- * both reads complete on a still-alive value. This pairs with the dup
- * pass + exit drops + producer-side incref-on-extract (Steps A + B) so
- * every value is released exactly once. NOT flipped: `kai_op_field_at` (already
- * increfs its return; introspection rather than consumer), `kai_op_eq` (C-int
- * returning, used inside non-consuming match tests), `kai_apply` (closure
- * invocation; lifecycle managed at the call lowering).
+ * Linear consumption: each op reads every field it needs from its arguments
+ * BEFORE decref'ing them, then returns a fresh result, so `kai_op_eq_v(x, x)`
+ * is aliasing-safe. Non-consuming: `kai_op_eq` (C int, used in match tests),
+ * `kai_op_field_at` (increfs its return), `kai_apply` (lifecycle handled at the
+ * call lowering) and `kai_op_truthy`.
  */
 
-/* Int add, sub, and mul compute in uint64_t and cast back. kaikai's Int is a
- * wrapping two's-complement int64_t by design (CLAUDE.md Tier 1 + the
- * Int contract in docs); the polynomial/FNV hash mixing in
- * stdlib/protocols.kai relies on the wrap. Signed overflow is UB in
- * C99 (6.5) even when the hardware wraps, so doing the math directly
- * on int64_t trips `-fsanitize=undefined` (tier1-asan) the moment a
- * value overflows — which `impl Hash for Real` makes trivial (a
- * Real's bit-cast is a large Int, and `acc * 31` overflows). The
- * unsigned compute is well-defined modular arithmetic (6.3.1.3) and,
- * on every target kaikai supports (two's-complement clang/gcc),
- * produces the byte-identical result the signed form did — so this
- * silences the UB without changing any emitted output. Division and
- * comparison stay signed (their overflow is not part of the contract).
- */
-/* Fixed-width boxed arithmetic (numeric lane A). `+`/`-`/`*` over two
+/* Fixed-width boxed arithmetic. `+`/`-`/`*` over two
  * same-tag fixed-width boxes land here on both backends. Each computes in
  * the unsigned of the width (defined two's-complement wrap) and re-boxes.
  * Returns NULL when the pair is not a matching fixed-width pair, so the
@@ -69,6 +50,9 @@ static KaiValue *kai_fixed_div(KaiValue *a, KaiValue *b) {
     }
 }
 
+/* Int `+`, `-` and `*` wrap by design (hash mixing relies on it). Signed
+ * overflow is UB in C, so they compute in uint64_t and cast back; division and
+ * comparison stay signed. */
 static KaiValue *kai_op_add(KaiValue *a, KaiValue *b) {
     KaiValue *r;
     if (kai_is_int(a)  && kai_is_int(b))       r = kai_int((int64_t)((uint64_t) kai_intf(a) + (uint64_t) kai_intf(b)));
@@ -295,11 +279,10 @@ static KaiValue *kai_op_ge(KaiValue *a, KaiValue *b) {
     return r;
 }
 
-/* `kai_op_eq` does NOT consume — it is the C-int returning equality used by
- * pattern tests and other non-consuming sites. `kai_op_eq_v` / `kai_op_ne_v`
- * are the value-level wrappers used for `==` / `!=` expressions; those
- * DO consume per the m5.x flip. Self-aliasing (`kai_op_eq_v(x, x)`) is safe
- * because `kai_op_eq` reads both pointers before either decref runs.  */
+/* `kai_op_eq` does NOT consume: it is the C-int equality of pattern tests and
+ * other non-consuming sites. `kai_op_eq_v` / `kai_op_ne_v`, the value-level
+ * `==` / `!=`, DO consume. `kai_op_eq_v(x, x)` is safe because `kai_op_eq`
+ * reads both pointers before either decref runs. */
 static KaiValue *kai_op_eq_v(KaiValue *a, KaiValue *b) {
     KaiValue *r = kai_bool(kai_op_eq(a, b));
     kai_decref(a); kai_decref(b);
@@ -374,17 +357,9 @@ static KaiValue *kai_op_boolnot(KaiValue *a) {
     return r;
 }
 
-/* `kai_op_truthy` is a non-consuming C-int predicate used inside
- * `if (kai_op_truthy(...))`, ternary lowerings of `if`/`and`/`or`, and
- * `kai_assert_check`. It is intentionally NOT flipped under the
- * m5.x runtime flip: the LLVM short-circuit lowering's phi node
- * returns `lhs` itself in the early-exit branch, so consuming `lhs`
- * inside the truthiness probe would alias-free a value still
- * referenced downstream. The emitted-C path leaks the temporary
- * argument; tracked in issue #82 as future cleanup (predicate
- * consumes + emit-side incref before short-circuit). */
-/* Every boxed Bool is one of the two shared singletons, so truthiness is an
- * identity test the optimiser folds through a `kai_bool(c)` select. */
+/* `kai_op_truthy` does not consume. Every boxed Bool is one of the two shared
+ * singletons, so truthiness is an identity test the optimiser folds through a
+ * `kai_bool(c)` select. */
 static int kai_op_truthy(KaiValue *v) {
     return v == &kai_singleton_true;
 }
@@ -461,7 +436,7 @@ static KaiValue *kai_core_args(void) {
     return acc;
 }
 
-/* Issue #127: argv[0] as a kaikai String. Mirrors `kai_core_args`
+/* argv[0] as a kaikai String. Mirrors `kai_core_args`
  * in routing through the `kai_g_argv` snapshot installed by
  * `kai_set_args` at process entry. Returns the empty string when
  * argv was never captured (unit tests linking the runtime without
@@ -471,24 +446,13 @@ static KaiValue *kai_core_program_name(void) {
     return kai_str(kai_g_argv[0]);
 }
 
-/* Hanga Roa core loader: the path where `core/` lives on this
- * system, hard-coded at compile time via -DKAI_STDLIB_PATH=... in
- * stage1/stage2 Makefiles. Defaults to "stdlib" (relative to the
- * caller's cwd) when the macro is unset, which keeps in-tree
- * unit harnesses happy without the macro. Surface to kaikai code
- * via the `kai_stdlib_path` builtin. */
+/* Where the stdlib lives: the KAIKAI_STDLIB_PATH environment variable (set by
+ * `bin/kai`, for installs) overrides the compile-time KAI_STDLIB_PATH, which
+ * defaults to "stdlib", relative to the cwd. Surfaced as the `kai_stdlib_path`
+ * builtin. */
 #ifndef KAI_STDLIB_PATH
 #define KAI_STDLIB_PATH "stdlib"
 #endif
-/* The compile-time `KAI_STDLIB_PATH` macro is set by stage{1,2}/Makefile
- * to `$(abspath ../stdlib)` — an absolute path to the checkout's stdlib
- * directory. After install (brew, tarball, etc.) that path no longer
- * exists, so the env-var override `KAIKAI_STDLIB_PATH` takes precedence
- * when set. `bin/kai` exports this var pointing at the installed
- * `share/kaikai/stdlib` so users get a working compiler without
- * rebuilding from source. Direct `kaic2` invocations from a source
- * checkout leave the env unset and fall back to the macro.
- */
 static KaiValue *kai_core_stdlib_path(void) {
     const char *env = getenv("KAIKAI_STDLIB_PATH");
     if (env && *env) {
@@ -516,7 +480,7 @@ static KaiValue *kai_core_abspath(KaiValue *path) {
     return kai_str_dyn(resolved);
 }
 
-/* ---------- core: mailbox runtime (m8 #7) ---------- */
+/* ---------- core: mailbox runtime ---------- */
 
 /* User code reaches the mailbox runtime through these core
  * functions. They are wrapped in stdlib/actor.kai's `with_mailbox`
@@ -528,18 +492,17 @@ static KaiValue *kai_core_mailbox_alloc(void) {
     return kai_pid_value(kai_mailbox_alloc());
 }
 
-/* Tier 2 spawn_actor — allocate a mailbox without stamping any
+/* spawn_actor — allocate a mailbox without stamping any
  * owner. Pair with kai_core_mailbox_assign_owner to wire the
  * mailbox onto the spawned fiber before its body runs. */
 static KaiValue *kai_core_mailbox_alloc_unowned(void) {
     return kai_pid_value(kai_mailbox_alloc_unowned());
 }
 
-/* Tier 2 spawn_actor — set `pid->as.mb->owner_fiber = fiber->as.fib`
- * AND `fiber->as.fib->mailbox = pid->as.mb`. Retained for callers that
- * already hold a spawned Fiber; spawn_actor itself uses
- * kai_core_spawn_actor_fiber, which stamps the owner before the fiber is
- * enqueued so Monitor/Link resolve it synchronously with no race. */
+/* Wire an unowned mailbox to an already spawned fiber: `mb->owner_fiber` and
+ * `fib->mailbox`. spawn_actor uses kai_core_spawn_actor_fiber instead, which
+ * stamps the owner before the fiber is enqueued, so Monitor/Link resolve it
+ * with no race. */
 static KaiValue *kai_core_mailbox_assign_owner(KaiValue *pid, KaiValue *fiber) {
     if (pid && pid->tag == KAI_PID && pid->as.mb &&
         fiber && fiber->tag == KAI_FIBER && fiber->as.fib) {
@@ -550,7 +513,7 @@ static KaiValue *kai_core_mailbox_assign_owner(KaiValue *pid, KaiValue *fiber) {
         fiber->as.fib->mailbox  = pid->as.mb;
         kai_fiber_own_unlock(x);
     }
-    /* m5.x flip Phase 3 closeout (issue #82): consume input refs. */
+    /* Consume input refs. */
     if (pid)   kai_decref(pid);
     if (fiber) kai_decref(fiber);
     return kai_unit();
@@ -580,20 +543,20 @@ static KaiValue *kai_core_mailbox_alloc_bounded(KaiValue *cap, KaiValue *overflo
     int c = (kai_is_int(cap)) ? (int) kai_intf(cap) : 0;
     int o = (kai_is_int(overflow)) ? (int) kai_intf(overflow) : 0;
     KaiValue *r = kai_pid_value(kai_mailbox_alloc_bounded(c, o));
-    /* m5.x flip Phase 3 closeout (issue #82): consume input refs. */
+    /* Consume input refs. */
     if (cap)      kai_decref(cap);
     if (overflow) kai_decref(overflow);
     return r;
 }
 
-/* Issue #763 spawn_actor_policy — bounded alloc without stamping an
- * owner. Pair with kai_core_mailbox_assign_owner, same protocol
+/* Bounded alloc without stamping an owner. Pair with
+ * kai_core_mailbox_assign_owner, same protocol
  * as kai_core_mailbox_alloc_unowned. */
 static KaiValue *kai_core_mailbox_alloc_bounded_unowned(KaiValue *cap, KaiValue *overflow) {
     int c = (kai_is_int(cap)) ? (int) kai_intf(cap) : 0;
     int o = (kai_is_int(overflow)) ? (int) kai_intf(overflow) : 0;
     KaiValue *r = kai_pid_value(kai_mailbox_alloc_bounded_unowned(c, o));
-    /* Consume input refs — callee-consumes discipline (issue #82). */
+    /* Consume input refs — callee-consumes discipline. */
     if (cap)      kai_decref(cap);
     if (overflow) kai_decref(overflow);
     return r;

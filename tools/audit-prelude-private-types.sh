@@ -1,29 +1,20 @@
 #!/usr/bin/env bash
-# Issue #643 — institutional regression gate for private-type leaks.
+# Regression gate for private-type leaks.
 #
-# For every non-`pub type` declaration in stdlib/, synthesize a
-# minimal user program that redeclares that name as a sum type and
-# verify it compiles cleanly. A failure means the typer's name
-# resolution leaked the prelude's variants / fields into the user's
-# scope (the symptom that blocked book chapter 5 pre-#643).
+# For every non-`pub type` declaration in stdlib/, synthesize a minimal user
+# program that redeclares that name as a sum type and verify it compiles
+# cleanly. A failure means the typer's name resolution leaked the prelude's
+# variants / fields into the user's scope. Only the sum-type redeclaration
+# shape is probed; records have `audit-prelude-private-records.sh`.
 #
-# Today's fix lands the arity-aware discriminator on the variant
-# table; record-side collisions of identical arity are flagged in
-# the lane retro as a follow-up. The audit therefore exercises the
-# **sum-type** redeclaration path explicitly; record-shape names
-# are skipped to keep the gate stable until the record-side fix
-# lands.
-#
-# Wired into `stage2/Makefile` as `test-private-type-shadow-audit`,
+# Wired into top-level `Makefile` as `test-private-type-shadow-audit`,
 # part of the tier-1 chain.
 #
-# Parallelism (lane tier1-perf): candidate discovery (grep over
-# stdlib) is cheap and stays serial; the per-candidate `kai build`
-# invocations are independent (each writes to per-candidate temp
-# files keyed by the type name) so they fan out over `xargs -P$JOBS`.
-# A worker mode (`__probe <tmpdir> <tname> <srcfile>`) builds one
-# candidate and prints `PASS`/`SKIP`/`FAIL ...`; the summary is
-# recomputed from the collected lines. KAI_TEST_JOBS=1 → serial.
+# Parallelism: discovery is serial; the per-candidate `kai build`s are
+# independent (temp files keyed by type name) and fan out over `xargs -P$JOBS`.
+# A worker mode (`__probe <tmpdir> <tname> <srcfile>`) builds one candidate and
+# prints `PASS`/`SKIP`/`FAIL ...`; the summary is recomputed from those lines.
+# KAI_TEST_JOBS=1 → serial.
 
 set -euo pipefail
 

@@ -1,4 +1,4 @@
-/* C shim for the FFI scalar regression fixtures (#933 / #934).
+/* C shim for the FFI scalar regression fixtures.
  *
  * These are USER symbols — they have no system-header declaration, so
  * the kaikai-emitted forward declaration (`extern <ret> sym(...);`) is

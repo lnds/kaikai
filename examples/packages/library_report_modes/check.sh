@@ -1,8 +1,6 @@
 #!/bin/sh
 # examples/packages/library_report_modes — `kai typecheck` and `kai lint`
-# over a package with no entry point. The failure shape this guards: the
-# entry was resolved before the package's modules were, so a library died
-# on the missing entry and could only be checked one file at a time.
+# over a package with no entry point must check the library as a whole.
 # Fixtures are generated in a tmpdir so no committed package carries a
 # deliberately ill-typed module.
 

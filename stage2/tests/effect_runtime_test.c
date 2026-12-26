@@ -1,9 +1,5 @@
-/* m7a #5: smoke test for the handler-stack runtime primitives.
- *
- * Exercises kai_evidence_push / pop / lookup directly, without
- * any compiled kaikai code. m7a #6 (lowering) will provide the
- * end-to-end coverage; this test just confirms the C primitives
- * behave as Doc C §*Handler-stack runtime* describes.
+/* Smoke test for the handler-stack runtime primitives: drives
+ * kai_evidence_push / pop / lookup directly, without compiled kaikai code.
  */
 
 #include "runtime.h"

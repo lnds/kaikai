@@ -1,37 +1,16 @@
-/* Issue #107 — Signal trap fixture harness.
+/* Signal trap fixture harness, used by stage2/Makefile.
  *
- * Forks the kaikai binary as a child, waits for it to install its
- * signal subscription, then sends a signal. Returns the child's
- * exit status. Used by stage2/Makefile's `test-effects` rule for
- * `examples/effects/issue_107_signal_trap.kai` and
- * `m8x_signal_await_parks.kai`.
+ * Forks the kaikai binary, signals it and returns its exit status. The parent
+ * sends the signal because some sandboxes filter kill(2) across process trees,
+ * while parent -> child always works.
  *
- * Why a parent-child harness instead of a shell `kill -INT $!`:
- * macOS's Claude Code sandbox (and other sandboxes) filter
- * kill(2) across process trees. A direct parent → child kill
- * always works regardless of sandbox profile. The pattern also
- * mirrors how real supervisors (lnds/ahu's run_app,
- * lnds/manutara's server) cancel children: parent signals, child
- * cleans up.
+ * Synchronisation is on output, not a timer: the harness forwards the child's
+ * stdout and sends the signal once the child prints a "ready" line, or at EOF
+ * if it never does, so a regression surfaces instead of hanging.
  *
- * Readiness synchronisation (NOT a fixed timer). The harness pipes
- * the child's stdout, reads until the child prints a "ready" line,
- * and only THEN sends the signal — forwarding everything it reads to
- * its own stdout so the golden diff is unchanged. A fixed `usleep`
- * raced under parallel `make -j` load: when the box was busy the
- * child had not yet reached `Signal.await()` (or had not run its
- * pre-await compute steps) by the time the signal fired, so the
- * output order broke or the program hung waiting on a never-delivered
- * park. Synchronising on the marker the child already emits removes
- * the timing dependency entirely. A child that never prints "ready"
- * (EOF first) falls back to sending the signal at EOF so a regression
- * still surfaces rather than hanging the harness.
- *
- * Default signal is SIGTERM, override with `--sig INT|TERM|HUP|
- * USR1|USR2|WINCH`. SIGTERM is the default so a regression that makes
- * `Signal.await()` return without parking can't accidentally
- * pass — the fixture program prints the variant name back, and
- * a stub return value would mismatch.
+ * `--sig INT|TERM|HUP|USR1|USR2|WINCH` picks the signal. The default is SIGTERM
+ * so that a `Signal.await()` returning without parking cannot pass: the fixture
+ * prints the variant name back, and a stub value would mismatch.
  */
 
 #define _POSIX_C_SOURCE 200809L

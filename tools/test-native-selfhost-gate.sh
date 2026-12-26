@@ -17,9 +17,6 @@
 #      program and that output must be BYTE-IDENTICAL to the C-direct oracle.
 #      A native codegen bug that corrupts the emitted program shows up here.
 #
-# Milestone status (issue #1021): COMPILE + LINK + RUN + SELF-COMPILE are
-# green — the circle closes.
-#
 # Native-only: does not touch the C bootstrap or the selfhost C-byte-id
 # check. Exits 0 (SKIP) where libLLVM is absent.
 
@@ -57,12 +54,8 @@ case "$baseline" in
     exit 1 ;;
 esac
 
-# The native backend needs a kaic2 linked against libLLVM. The build job
-# already produced exactly that binary and shipped it in the artifact, so
-# rebuilding it here re-ran a `cc -O2` over the whole ~100 MB translation
-# unit for a binary that was already correct. Assert the capability
-# instead: a kaic2 without the native backend cannot emit an object, so a
-# one-line probe distinguishes the two in well under a second.
+# The build job ships a kaic2 linked against libLLVM in the artifact. Probe its
+# native capability instead of rebuilding it.
 [ -x "$KAIC2" ] || { echo "native-selfhost-gate FAIL — kaic2 not found at $KAIC2"; exit 1; }
 
 echo "native-selfhost-gate: probing the native backend …"
@@ -154,8 +147,7 @@ if [ "$count" -gt "$baseline" ]; then
   exit 1
 elif [ "$count" -eq 0 ]; then
   # COMPILE cleared: the native backend lowers the whole compiler with zero
-  # subset-gap aborts and produced main.o. Now assert LINK + RUN — the
-  # milestone this gate ratchets toward (issue #1021).
+  # subset-gap aborts and produced main.o. Now assert LINK + RUN.
   echo "native-selfhost-gate: COMPILE OK — the compiler lowers under the native backend with zero subset-gap aborts."
   echo "native-selfhost-gate: linking the native compiler object …"
   BIN="$ROOT/stage2/kaic2-native"
@@ -167,10 +159,9 @@ elif [ "$count" -eq 0 ]; then
   echo "native-selfhost-gate: LINK OK — produced $BIN"
 
   # RUN: the native-built compiler must START and execute real kaikai code.
-  # `--version` runs `fn main`'s driver far enough to print via Stdout (the
-  # inferred-row default-handler path #1021 fixed) and exit cleanly, WITHOUT
-  # entering the front-end. It proves the binary loads, its runtime + effect
-  # defaults are wired, and it runs — the LINK+RUN half of the milestone.
+  # `--version` runs `fn main`'s driver far enough to print via Stdout and exit
+  # cleanly, WITHOUT entering the front-end. It proves the binary loads, its
+  # runtime + effect defaults are wired, and it runs.
   echo "native-selfhost-gate: running the native compiler (--version) …"
   vrc=0; vout="$("$BIN" --version 2>&1)" || vrc=$?
   if [ "$vrc" -ne 0 ]; then

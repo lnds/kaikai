@@ -119,12 +119,10 @@ else
   fail=$((fail + 1))
 fi
 
-# Driver idempotency: the defect lived entirely in `bin/kai migrate`'s
-# --from default-resolution, which the raw-kaic2 fixtures above never
-# exercise. Run the real driver twice over a package directory whose
-# kai.toml declares the origin edition, and assert the second --write is
-# byte-stable. Run 1 flips to Ok-first and stamps orongo; run 2 must
-# resolve --from off the stamped manifest and apply no rule.
+# Only the real driver resolves --from from kai.toml, which the raw-kaic2
+# fixtures above never exercise: run it twice over a package declaring the
+# origin edition. Run 1 flips to Ok-first and stamps orongo; run 2 resolves
+# --from off the stamped manifest, applies no rule, and must be byte-stable.
 KAI="$ROOT/bin/kai"
 pkg="$tmp/driver-pkg"
 mkdir -p "$pkg"
@@ -157,11 +155,8 @@ else
   fail=$((fail + 1))
 fi
 
-# Dot-slash file argument: `kai migrate ./main.kai` must be treated as a
-# FILE, not a package spec — a `./`-prefixed file path routed through
-# resolve_package_spec died with "is not a directory", breaking the
-# obvious `find . -exec kai migrate {}` sweep. Assert the dry-run over a
-# dot-slash file emits the same rewrite as the bare filename.
+# `kai migrate ./main.kai` must treat the `./`-prefixed path as a FILE, not a
+# package spec: the dry-run emits the same rewrite as the bare filename.
 dsp="$tmp/dotslash-pkg"
 mkdir -p "$dsp"
 printf 'name = "repro"\nversion = "0.1.0"\nedition = "tongariki"\n' > "$dsp/kai.toml"
@@ -220,11 +215,9 @@ else
   fail=$((fail + 1))
 fi
 
-# Relative path with no manifest anywhere above the cwd: the driver's
-# manifest walk must terminate. dirname has fixed points on relative
-# paths ("." -> ".") that once spun find_manifest_dir forever — only the
-# real driver exercises that walk, and only bounded runs turn a
-# regression into a failure instead of a wedged CI job.
+# With no manifest above the cwd the driver's manifest walk must terminate:
+# dirname has a fixed point on relative paths ("." -> "."), so the run is
+# bounded to fail rather than wedge CI.
 nmp="$tmp/no-manifest"
 mkdir -p "$nmp/sub"
 printf 'fn main() : Unit = {}\n' > "$nmp/w.kai"

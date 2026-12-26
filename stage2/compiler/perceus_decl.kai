@@ -51,8 +51,6 @@ fn prc_mask_all_true(mask: [Bool]) : Bool = match mask {
 fn pcs_let_binder_names(e: Expr, acc: [Binder]) : [Binder] = pcs_lbn_kind(e.kind, acc)
 
 # Names of parameters whose declared type is a function type (`(a) -> b`).
-# A closure the runtime consumes at call_ind — excluded from the effective
-# borrow set until a borrowing call variant exists.
 fn pcs_closure_param_names(params: [Param]) : [Binder] = match params {
   [] -> []
   [p, ...rest] ->
@@ -86,15 +84,6 @@ fn pcs_params_minus(params: [Param], borrowed: [Binder]) : [Param] = match param
     }
 }
 
-# The arm-binders whose LAST use lands in a consuming slot,
-# safe to move-at-last-use (`pcs_is_non_last` consults this set). For each
-# such binder the cons/ctor at its last read takes its birth ref instead
-# of a dup, closing the `list.filter`-over-heap leak. Computed here (body
-# + cmap + uses in scope) and threaded into the rewrite as `move_last_set`.
-# Restricted to binders with >= 2 non-lam uses: a single-use binder
-# already transfers raw via the `count >= 2` fallback being false, so it
-# needs no entry; the leak is specific to the multi-use shape (predicate
-# read + cons read) where the conservative dup orphans the birth ref.
 # Binders in `xs` not present in `ys`.
 fn pcs_strs_minus(xs: [Binder], ys: [Binder]) : [Binder] = match xs {
   [] -> []
@@ -188,18 +177,12 @@ fn perceus_decl_boxed(
 ) : Decl / Console = match d {
   DFn(is_pub, fsym, tparams, params, opt_ret, row, body, ln, cl, nl, nc, mo) -> {
     let me = SelfRef(fsym)
-    # Boxed and MIXED-signature fns share this path. A mixed-sig fn
-    # (e.g. `insert_loop(t: RBTree, k: Int, v: Int)`) has BOXED params
-    # (the tree `t`) that need the full borrow + arm-top-move + exit-
-    # drop discipline — skipping it (the old all-UFn branch) left the
-    # boxed children un-dup'd in the shared branch and un-dropped at
-    # exit, leaking the spine (rb-tree: reuse 19.6M→6.2M, 19.3M
-    # leaked). The RAW params carry no rc and must NOT be dup'd/dropped
-    # (corruption), so they join the skip-set and are excluded
-    # from the unused-param drops below — exactly like a borrowed param.
-    # Capability params carry evidence, not RC'd data: out of the scope
-    # (no use is a dup/move candidate) AND into the raw set (no unused-
-    # param drop) — the same no-rc treatment as an unboxed scalar.
+    # Boxed and mixed-signature fns share this path: the BOXED params of a
+    # mixed-sig fn need the full borrow + arm-top-move + exit-drop discipline.
+    # RAW params carry no rc and must not be dup'd or dropped (corruption), so
+    # they join the skip-set and are excluded from the unused-param drops, like
+    # a borrowed param. Capability params carry evidence, not RC'd data: out of
+    # the scope and into the raw set.
     let cap_pnames = pcap_param_names(caps, mo, params)
     let raw_pnames = pcs_list_union(prc_raw_param_names(fns, fsym, params), cap_pnames)
     let pnames = pcs_strs_minus(map(params, .binder), cap_pnames)
@@ -219,20 +202,13 @@ fn perceus_decl_boxed(
     # inspected param, which is exactly the 37%-of-wall traffic the
     # rb-tree spends on is_red / comparisons.
     let borrowed = pcs_borrow_params_hybrid(is_pub, me, params, pnames, body, tab)
-    # Branch-aware skip-set: params read <= 1 time per
-    # path transfer ownership raw (no dup). Borrowed params join the
-    # skip-set too (they are never dup'd) — union the two.
-    # Plus the arm-binder per-path move set (Koka Parc per-branch
-    # ownership): pattern binders of SELF-RECURSIVE MODULO-CONS arms whose
-    # max-path count (borrow-aware, discounting is_red(l)) is <= 1,
-    # consumed-on-every-path, all-consumers-linear. Restricted to
-    # self-rec-modulo-cons arms because emit disposes only those via the
-    # borrow-model (arm-top reuse); a non-self-rec arm keeps the legacy
-    # emit and moving its binders would double-free (the regexp UAF). This
-    # is the half that lets insert_loop's Black arm move l/r instead of
-    # spuriously dup'ing them — the ~8.8-nodes-per-insert spine leak.
-    # Binder names are unique per fn, so each arm's gate decides for its
-    # own binders only.
+    # Branch-aware skip-set: params read <= 1 time per path transfer ownership
+    # raw (no dup). Borrowed params join it too (they are never dup'd).
+    # Arm binders join by the same per-path test, but only in self-recursive
+    # modulo-cons or top-level cons-overwrite arms: emit disposes those by
+    # arm-top reuse, and moving the binders of any other arm double-frees.
+    # Binder names are unique per fn, so each arm's gate decides for its own
+    # binders only.
     let arm_moves = pcs_collect_arm_skip_binders(me, true, body, bmap, cmap, borrowed, tab)
     # Goto-tail arm-binders (read once per branch, consumed
     # on every path, consuming slot): moved on EVERY use, the
@@ -264,24 +240,13 @@ fn perceus_decl_boxed(
     let owned_moves =
       pcs_owned_scope_move_params(pnames, body, skip_set0, bmap, cmap, tab)
     let skip_set = pcs_list_union(skip_set0, owned_moves)
-    # Arm-binders whose LAST use lands in a consuming slot
-    # but which are NOT in `skip_set` (so the conservative dup orphans
-    # the birth ref: the `list.filter`-over-heap leak). `pcs_is_non_last`
-    # moves the last read of these, keeping earlier reads dup'd.
-    # Excluded from `skip_set` (which moves ALL reads); this set moves
-    # only the last one.
-    # Move-at-last-use candidates. RESTRICTED to binders
-    # that live in a goto-tail arm whose cons cascade is SAFE (the
-    # `filter` `h` shape: a guard-less `[h, ...t] -> if p(h) { recur }`
-    # with no leading SLet / inner-match consuming a sibling). Only
-    # there does the #3 `kai_decref(_scr)` shallow-decref guarantee no
-    # cascade double-consume. A binder outside such an arm is left to
-    # its conservative dup (no leak win lost beyond filter/map/flat_map,
-    # which all have this shape). Then minus `skip_set` (already
-    # moved on every use).
-    # `safe_arm_binders` ⊆ `pcs_all_arm_binders` (both walk the same
-    # tree; the safe set only adds the cascade gate), so the inter
-    # never drops a safe binder the candidate set lacks.
+    # Move-at-last-use candidates: arm binders whose last read lands in a
+    # consuming slot; earlier reads stay dup'd. Restricted to goto-tail arms
+    # whose cons cascade is safe, where the shallow decref of the scrutinee
+    # cannot consume a binder twice. `skip_set` names are subtracted: they
+    # already move on every read.
+    # `safe_arm_binders` is a subset of `pcs_all_arm_binders` (same walk plus
+    # the cascade gate), so the intersection drops no safe binder.
     let safe_arm_binders = pcs_collect_safe_arm_binders(me, body, uses)
     # Params whose sole consumer is a borrow-discounted re-thread
     # (a borrow-move param). They must not dup on any read (the borrow read is
@@ -511,25 +476,13 @@ pub(pkg) fn perceus_decl_b(
       if body_is_extern(body) {
         d
       } else 
-      # UFn params are raw C scalars (`int64_t`
-      # etc.) with no reference count, so they carry NO dup/drop
-      # obligation: they must stay out of the Perceus scope (a dup
-      # against `kai_<pname>` would name a non-existent boxed alias)
-      # and never receive an unused-param drop.
+      # Raw UFn params are C scalars with no reference count: they stay out of
+      # the Perceus scope (a dup against `kai_<pname>` would name a
+      # non-existent boxed alias) and get no unused-param drop.
       #
-      # But the *body* of a UFn can still bind boxed
-      # locals (`let v = A([..])`), and the match emitter consumes
-      # (`kai_decref(_scr)`) its scrutinee on every match exit. A
-      # boxed local read by ≥ 2 matches therefore needs the same
-      # dup-at-non-last-read + exit-drop discipline as any other
-      # block-local. The previous code skipped Perceus for the
-      # *entire* UFn body, so the second `match v` dispatched on a
-      # freed chunk → "non-exhaustive match" (C honored the missing
-      # dup; LLVM happened not to). The fix runs the body rewrite
-      # with an EMPTY param scope (mirroring DTest below): in-body
-      # SLet bindings enter the scope during the walk and get their
-      # dups + exit drops, while the raw params stay untouched and
-      # take no param drops (no boxed params to reclaim).
+      # The body can still bind boxed locals, and every match exit consumes its
+      # scrutinee, so those need the usual dups and exit drops: the body is
+      # rewritten with an EMPTY param scope, as for DTest below.
       if prc_is_all_raw_ufn_decl(fns, fsym) {
         let body_borrow = pcs_paramless_body(
           body,
@@ -628,36 +581,8 @@ pub(pkg) fn perceus_decl_b(
   }
 }
 
-# ---- Perceus reuse-in-place recogniser ----
-#
-# Walks the post-`pcs_rewrite_expr` AST looking for match arms whose
-# body rebuilds a constructor of the same shape as the arm's pattern.
-# When found, the rebuild is rewritten to call one of the magic
-# `__perceus_reuse_*` helpers; the emitter (`emit_call_expr`) lowers
-# those to runtime hooks that branch on the consumed cell's RC at
-# each invocation: rewrite-in-place when unique, fall back to
-# `kai_<shape>` when shared.
-#
-# The synthetic identifier `__pcs_scr` is the recogniser's hand-off
-# to the emitter — it lowers to the literal C local `_scr` that
-# `emit_match_default` introduces for every match. The match exit
-# always `kai_decref(_scr)`s; the runtime helpers `kai_incref` the
-# reused cell so it survives the decref, leaving the caller with a
-# unique-RC result.
-#
-# v1 patterns (audit §1):
-#   - cons:    Arm(PList([_], Some(t)), None, EList([ElPlain(_), ElSpread(_)]))
-#   - variant: Arm(PVariant(_, ps), None, ECall(EName(C), args))
-#                where length(args) == length(ps)
-#   - record:  Arm(PRecord(_, _), None, ERecordLit(_, fis))
-#                where the literal has the same field count
-#
-# Out of v1 scope: PVariantRecord (named-field variants), guards,
-# blocks before the rebuild, multi-cons rebuilds (e.g. `[a, b, ...c]
-# -> [a', b', ...c']` rewrites only the outermost cons), arms whose
-# body recurses through a let-binding (not recognised).
-# The runtime `rc == 1` guard makes every fall-through case
-# safe — a missed recognition is a missed optimisation, not a bug.
+# Reuse-in-place entry point. A missed recognition is a missed optimisation,
+# not a bug: the runtime `rc == 1` guard keeps every case safe.
 
 fn pcs_recognise_reuse_expr(e: Expr, tab: SymTab) : Expr = pcs_recognise_reuse_expr_b(e, [], tab)
 

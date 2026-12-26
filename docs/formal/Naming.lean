@@ -252,8 +252,8 @@ before the slot is total would remove the only working mechanism.
 The model states the order the two halves must go in, which #2013 lists
 as unverified ("the ordering between them is unverified", item 4). -/
 
-/-- Transitivity would be the thing to fail. It does not: the weak rule
-    is not transitive, and the counterexample is the unstamped pair. -/
+/-- The weak rule is not transitive: the counterexample is the unstamped
+    pair. -/
 theorem slotCompat_is_not_transitive :
     ∃ x y z : TyCon,
       tyConUnifies x y ∧ tyConUnifies y z ∧ ¬ tyConUnifies x z := by

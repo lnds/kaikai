@@ -1,12 +1,6 @@
-/* Phase 5: smoke test for the Link runtime registry.
- *
- * Exercises kai_link_add_bidirectional + kai_link_propagate_terminate
- * directly on KaiFiber structs, without going through the scheduler
- * or kaikai compilation. Phase 5 ships the runtime primitives; an
- * end-to-end kaikai-level demo for link-driven cancel cascade
- * defers to Phase 5.5+ alongside spawn_actor (m8.x #6) — the
- * current actor surface (with_mailbox) makes pid handoff awkward
- * for a clean two-fiber link demo without it.
+/* Smoke test for the Link runtime registry: drives
+ * kai_link_add_bidirectional and kai_link_propagate_terminate on KaiFiber
+ * structs, without the scheduler or compiled kaikai code.
  */
 
 #include "runtime.h"
@@ -76,9 +70,8 @@ int main(void) {
     check("b not pre-flagged", b.cancel_requested == 0);
     check("c not pre-flagged", c.cancel_requested == 0);
 
-    /* Propagate from a (simulates trampoline termination of a).
-     * Reason CRASHED — peers without trap_exit get cancel_requested
-     * regardless, so the existing assertions hold. */
+    /* Propagate from a, simulating its trampoline termination. Reason CRASHED:
+     * peers without trap_exit get cancel_requested. */
     terminate(&a, KAI_EXIT_CRASHED);
     check("a chain emptied",      a.linked_head == NULL);
     check("b cancel_requested",   b.cancel_requested == 1);
@@ -111,12 +104,11 @@ int main(void) {
         kai_worker_here()->active = &kai_worker_here()->main_fiber;  /* restore */
     }
 
-    /* Tier 2 trap-exit propagation. Two scenarios:
+    /* Trap-exit propagation. Two scenarios:
      *   1. peer.trap_exit=1 with a mailbox: terminator pushes a
      *      "Normal"/"Crashed" string into the peer's mailbox, leaves
      *      cancel_requested unset.
-     *   2. peer.trap_exit=0 (default): terminator sets cancel_requested
-     *      (the existing v1 behaviour).
+     *   2. peer.trap_exit=0 (default): terminator sets cancel_requested.
      */
     {
         KaiFiber dying = {0}, watcher = {0};
@@ -167,7 +159,7 @@ int main(void) {
         kai_worker_here()->active = &kai_worker_here()->main_fiber;
     }
 
-    /* Tier 2: peer with trap_exit=0 still gets cancel_requested. */
+    /* Peer with trap_exit=0 still gets cancel_requested. */
     {
         KaiFiber dying = {0}, plain = {0};
         dying.state = KAI_FIBER_RUNNING;
@@ -179,7 +171,7 @@ int main(void) {
         check("plain peer chain emptied",        plain.linked_head == NULL);
     }
 
-    /* Tier 2: trap_exit=1 but no mailbox falls back to cancel. */
+    /* trap_exit=1 but no mailbox falls back to cancel. */
     {
         KaiFiber dying = {0}, watcher = {0};
         dying.state   = KAI_FIBER_RUNNING;

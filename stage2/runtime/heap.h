@@ -263,40 +263,22 @@ static void *kai_heap_realloc(void *ptr, size_t old_sz, size_t new_sz) {
 static void kai_slab_register_teardown(void) {}
 static KaiValue *kai_alloc_traced(KaiTag tag, void *site) {
 #else
-/* Issue #118 follow-up #3 — fixed-size cell free-list (Koka/mimalloc
- * model). Every KaiValue is the same size, so a freed cell can host the
- * next allocation without a malloc/free round-trip. This is the
- * size-keyed reuse Koka gets implicitly from its heap: the functional
- * rebuild's discarded spine cells are recycled by the very next
- * constructor of the same size, WITHOUT any compiler-level token
- * threading. Bounded so a transient spike does not pin memory forever.
+/* Fixed-size cell free-list (Koka/mimalloc model): every KaiValue is the same
+ * size, so a freed cell can host the next allocation without a malloc/free
+ * round-trip. Bounded so a transient spike does not pin memory forever.
  *
- * Disabled under KAI_TRACE_RC: that mode poisons freed
- * cells and relies on exact malloc/free pairing for leak attribution, so
- * recycling would corrupt its bookkeeping. The free-list is a pure
- * production-path allocator optimisation — RC semantics and emitted code
- * are byte-identical; only the malloc/free traffic changes. */
+ * Disabled under KAI_TRACE_RC: that mode poisons freed cells and relies on
+ * exact malloc/free pairing for leak attribution. */
 #if !defined(KAI_TRACE_RC) && !defined(KAI_NO_CELL_POOL)
 #define KAI_CELL_POOL_ACTIVE 1
-/* Cap sized for the functional-rebuild working set. The rb-tree churns
- * a ~1M-cell live set with a deep free/realloc cycle; a cap below the
- * peak free-list depth spills to libc and the wall destabilises around
- * the 10× target (measured: 262Ki oscillates 9.9–10.3× by run, 1Mi
- * holds a stable 9.8–9.9×). 1Mi entries (8 MB of pointers, lazy .bss)
- * keep the recycle hit-rate high; beyond it we fall through to
- * malloc/free. */
+/* Cap sized for the functional-rebuild working set: a cap below the peak
+ * free-list depth spills to libc. Beyond it we fall through to malloc/free. */
 #define KAI_CELL_POOL_CAP 1048576
-/* The free-list pools are multi-MB per thread. As a `_Thread_local` ARRAY
- * the whole table joins the TLS image, which the thread runtime
- * zero-materialises (faulting in every page) at thread creation — so the
- * full 8/72/72 MiB became resident per thread even for a program that
- * never allocates (issue #1212/#1213: hello-world 2 MiB → 162 MiB). A
- * `_Thread_local` POINTER instead is 8 bytes of TLS; the backing store is
- * a single `calloc` on first push (kai_cell_pool_ensure), which the OS
- * backs with lazy zero pages — RSS grows only with entries actually
- * written, restoring the pre-M:N footprint. Separate-compilation sharing
- * is unchanged: every TU sees the `extern` pointer; the owner TU defines
- * it; the index counter moves with the pointer. */
+/* The pool is a TLS POINTER, not a TLS array: an array joins the TLS image,
+ * which the thread runtime zero-materialises at thread creation, so its
+ * megabytes would be resident in every thread. The backing store is calloc'd
+ * on first push. Separate compilation: every TU sees the `extern` pointer; the
+ * owner TU defines it and the index counter. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KAI_TLS KaiValue **kai_cell_pool;
 extern KAI_TLS int kai_cell_pool_n;
@@ -309,13 +291,9 @@ static KAI_TLS KaiValue **kai_cell_pool = NULL;
 static KAI_TLS int kai_cell_pool_n = 0;
 #endif
 
-/* FAM lane: free-list for whole variant BLOCKS (header + n inline slots
- * in one allocation), keyed by arity. Replaces the cell_pool + slot_pool
- * pair for variants — one push/pop instead of two, one cache line per
- * node instead of a header here and a slots[] array somewhere else.
- * A pooled block already has the right byte size for its arity, so reuse
- * is size-matched by construction (the reuse recognisers only ever
- * rewrite same-arity). */
+/* Variant blocks (header + n inline slots in one allocation) are recycled
+ * through free lists keyed by arity, so reuse is size-matched by
+ * construction. */
 #define KAI_VAR_BLOCK_POOL_MAXN 255   /* every arity var_n_args can hold */
 /* Per-arity free list of whole variant blocks, threaded through the dead
  * blocks themselves: a freed block's first word holds the next one. It has
@@ -338,12 +316,8 @@ KAI_TLS KaiBlockHeap kai_bheap;
 static KAI_TLS KaiBlockHeap kai_bheap;
 #endif
 
-/* Lazy backing-store materialisation for the free-list pools. Each pool's
- * table (CAP pointers) is calloc'd on first push into it, not at thread
- * startup — the OS backs the calloc with zero pages that only become
- * resident as entries are written, so a program that allocates little
- * pays little (issue #1212/#1213). calloc failure degrades to "no pool"
- * (the caller falls through to libc malloc/free), never a crash. */
+/* calloc the pool's table on first push; a failure degrades to "no pool" (the
+ * caller falls through to libc malloc/free). */
 static inline int kai_cell_pool_ensure(void) {
     if (!kai_cell_pool) {
         kai_cell_pool = (KaiValue **) calloc(KAI_CELL_POOL_CAP, sizeof(KaiValue *));
@@ -441,30 +415,12 @@ KAI_RT_SHARED void kai_var_block_pool_push(KaiValue *v, int n) {
     h->free_head[n] = v;
 }
 
-/* ---------- variant-block slab allocator (issue: malloc 6.2% of bench) ----------
+/* ---------- variant-block slab allocator ----------
  *
- * A fresh variant block used to be `malloc(kai_var_block_size(n))` — one
- * libc allocation per node, 6.96M of them on the rb-tree bench (the tree
- * grows monotonically, so the block pool stays empty during the insert
- * phase and every new node is a real malloc). Idea adapted from Koka's
- * mimalloc segments — amortise the allocator, never hand individual cells
- * back to libc — but WITHOUT a dependency: a plain bump allocator over
- * malloc'd slabs.
- *
- * Design (slab-only, per asu): EVERY variant block comes from a slab.
- * `kai_slab_alloc(sz)` bump-allocates `sz` bytes (8-aligned) from the
- * current slab, growing a new slab when the bump pointer would overrun.
- * The free path (kai_var_block_free) NEVER calls libc free on an
- * individual block — a slab-interior pointer is not a malloc'd address,
- * so free() on it is UB/corruption. Instead a freed block goes to the
- * arity-keyed block free list, which has no cap and covers every
- * arity, so no block is stranded. The slabs themselves are tracked and freed in kai_slab_teardown
- * (registered via atexit) so ASAN sees still-reachable == 0.
- *
- * Soundness net: if any free() ever reaches a slab-interior pointer, ASAN
- * fires "free on non-malloc'd address" immediately. The self-compile gate
- * (kaic2b.c == kaic2c.c) proves no AST node — of any arity — was
- * corrupted by the size-classing. */
+ * EVERY variant block is bump-allocated (8-aligned) from a malloc'd slab, so
+ * it is a slab-interior pointer and NEVER passed to libc free(): a freed block
+ * goes to its arity's free list. kai_slab_teardown (atexit) frees the slabs so
+ * ASAN sees still-reachable == 0. */
 #define KAI_SLAB_SIZE (256u * 1024u)   /* 256 KiB per slab */
 /* One shared slab allocator across a separate-compilation build: the native-
  * modular merge inlines slab-touching helpers into partitions, so the slab
@@ -583,15 +539,8 @@ KAI_RT_SHARED KaiValue *kai_alloc(KaiTag tag) {
 
 /* Byte size of a variant block holding `n` inline slots. */
 static inline size_t kai_var_block_size(int n) {
-    /* Slots overlap the union at `offsetof(KaiValue, as)`, so the block is
-     * the header up to `as` plus n slots — NOT sizeof(KaiValue) (which
-     * counts the whole union) + n slots. A 5-slot node is offsetof(as)=8 +
-     * 40 = 48 vs the old 80. Guard: at least sizeof(KaiValue) so a node
-     * with few slots still has a valid base for the generic header reads.
-     * `offsetof(KaiValue, as)` is the UB-free spelling — the old
-     * `(char *)&((KaiValue *)1)->...var_slots[0] - (char *)1` trick formed a
-     * member access on a misaligned bogus pointer that -fsanitize=undefined
-     * flags on every variant alloc under the ASAN tier. */
+    /* Slots overlap the union at `offsetof(KaiValue, as)`, so the block is the
+     * header up to `as` plus n slots, not sizeof(KaiValue) + n slots. */
     size_t base = offsetof(KaiValue, as);
     size_t sz = base + (size_t) n * sizeof(KaiVarSlot);
 #ifndef KAI_CELL_POOL_ACTIVE
@@ -626,11 +575,9 @@ KAI_RT_SHARED KaiValue *kai_var_block_take(int n) {
 }
 #endif
 
-/* FAM lane: allocate a KAI_VARIANT block with `n` payload slots stored
- * inline (one contiguous allocation). Mirrors kai_alloc's bookkeeping
- * but draws from / returns to the per-arity block pool instead of the
- * size-uniform cell pool, and never touches the separate slot pool.
- * The trace epilogue is shared with kai_alloc via the same counters. */
+/* Allocate a KAI_VARIANT block with `n` payload slots inline. Mirrors
+ * kai_alloc's bookkeeping but draws from the per-arity block lists, not the
+ * cell pool. */
 #ifdef KAI_TRACE_RC
 static KaiValue *kai_alloc_var_traced(int n, void *site) {
 #else
@@ -665,20 +612,10 @@ static KaiValue *kai_alloc_var(int n) {
 #define kai_alloc_var(n) kai_alloc_var_traced((n), __builtin_return_address(0))
 #endif
 
-/* No-zero variant block allocator. Identical to kai_alloc_var except it
- * skips the calloc/memset zero-init: the caller (kai_variant_u_fast)
- * writes all n payload slots immediately after, so zeroing them is dead
- * work — measured 22M instructions (6%) of the rb-tree bench sat in
- * _int_malloc+calloc, the zero pass over 6.96M × 48 B nodes. malloc
- * leaves the slots indeterminate, which is sound ONLY because every slot
- * is overwritten before any read; the drop walker never sees an
- * unwritten slot. This is Koka's kk_alloc (raw malloc, no zero) — the
- * cell is fully initialised by the constructor, not by the allocator.
- *
- * The header fields the generic runtime reads (rc, tag, var_n_args,
- * variant_tag) are all written here or by the caller, so none rely on
- * the zero. Under tracing the alloc_site field is written
- * explicitly too. */
+/* No-zero variant block allocator: kai_alloc_var without the zero-init. The
+ * slots are left indeterminate, so the caller must write all `n` before any
+ * read. The header fields the runtime reads (rc, tag, var_n_args, variant_tag,
+ * and alloc_site under tracing) are written here or by the caller. */
 #ifdef KAI_TRACE_RC
 static KaiValue *kai_alloc_var_nz_traced(int n, void *site) {
 #else
@@ -753,16 +690,8 @@ static KaiValue *kai_alloc_rec(int n) {
 #define kai_alloc_rec(n) kai_alloc_rec_traced((n), __builtin_return_address(0))
 #endif
 
-/* FAM lane: return a variant block (header + inline slots) to its
- * per-arity free-list pool. Used by kai_free_value's VARIANT case in
- * place of a cell-pool return.
- *
- * Slab-only invariant: every block lives inside a malloc'd slab
- * (kai_slab_alloc), so it is NOT a standalone malloc'd address — calling
- * libc free() on it is UB/corruption. So there is NO free(v) here: the
- * block rejoins its arity's free list, and the slabs are reclaimed
- * wholesale by kai_slab_teardown at exit. If a free() ever reaches here on
- * a slab pointer, ASAN fires "free on non-malloc'd address" at once. */
+/* Return a variant block to its arity's free list. Slab blocks are interior
+ * pointers: never free() them. */
 static void kai_var_block_free(KaiValue *v, int n) {
 #ifdef KAI_CELL_POOL_ACTIVE
     kai_var_block_pool_push(v, n);
@@ -803,27 +732,9 @@ static inline void kai_caps_free(KaiValue **caps, int n) {
     kai_heap_free(caps);
 }
 
-/* m5 #7: constant pool for nullary primitives.
- *
- * `kai_unit()`, `kai_bool(true)`, `kai_bool(false)`, `kai_nil()` are
- * the four nullary constructors that dominated the per-tag alloc
- * breakdown on kaic2 self-compile (~78% combined). Returning shared
- * static singletons collapses every call to those factories into a
- * pointer to .data, eliminating the calloc and the four
- * `kai_rc_alloc_total` / `kai_rc_alloc_by_tag[]` increments per call.
- *
- * Singletons carry `rc = INT32_MAX` as a saturation sentinel.
- * `kai_incref` / `kai_decref` short-circuit when they see the
- * sentinel, so RC bookkeeping skips the singletons entirely:
- *   - incref leaves rc as-is (no overflow toward zero).
- *   - decref never triggers `kai_free_value` on a static, which
- *     would otherwise call `free()` on .data and crash.
- * The sentinel costs one extra `int` compare in the hot RC path;
- * the saved alloc/free traffic dominates by orders of magnitude.
- *
- * Selfhost stays byte-identical because the emitted text is
- * unchanged — only the runtime semantics shift.
- */
+/* Singletons for `unit`, `true`, `false` and `nil`. `rc = INT32_MAX` is the
+ * saturation sentinel `kai_incref` / `kai_decref` skip, so a static is never
+ * freed. */
 /* Singletons are returned by address (kai_unit() = &kai_singleton_unit),
  * so their identity is observable: any pointer-equality fast path breaks if
  * two TUs each hold a private copy. One shared instance (owner defines,
@@ -846,41 +757,19 @@ static KaiValue kai_singleton_false = { .rc = INT32_MAX, .tag = KAI_BOOL, .as = 
 static KaiValue kai_singleton_nil   = { .rc = INT32_MAX, .tag = KAI_NIL,  .as = { .b = 0 } };
 #endif
 
-/* issue #120 — opt-in Perceus regions: bump-arena primitive (P0).
+/* Perceus regions: bump arena. A `region { ... }` block bump-allocates every
+ * value built inside it and frees them all at once at the closing brace.
  *
- * A `region { ... }` block bump-allocates every value constructed
- * inside it into an arena and frees the whole arena in one shot when
- * the brace closes — no per-value RC traffic, no per-value free walk.
- * This pays where allocation is tight LIFO scratch (lexer / parser /
- * formatter buffers): issue #120.
+ * An arena value carries `rc = INT32_MAX`, so incref/decref skip it and
+ * kai_check_unique refuses reuse in place.
  *
- * KEY TRICK (asu + linus, docs/issue-120-regions-design.md): an arena
- * value carries `rc = INT32_MAX`, the EXISTING saturation sentinel the
- * runtime already short-circuits in kai_incref / kai_decref /
- * kai_check_unique. So to the RC machinery an arena value is
- * indistinguishable from a singleton:
- *   - decref is a no-op (kai_decref returns early on INT32_MAX) — FREE.
- *   - reuse-in-place auto-disables (kai_check_unique returns 0 for
- *     INT32_MAX) — FREE, no Perceus pass change.
- * No new tag, no new branch in the hot RC path, no struct growth.
+ * Bulk free never walks the values, so it settles kai_rc_live_now with a
+ * per-arena live count (`n_live`); kai_arena_alloc_total /
+ * kai_arena_free_total in kai_rc_report() expose a value mistakenly
+ * arena-allocated.
  *
- * BOOKKEEPING LANDMINE: because kai_arena_free reclaims in bulk
- * WITHOUT walking values, kai_rc_live_now is never decremented per
- * value. Left alone, KAI_TRACE_RC leaked-vs-iterations gates would
- * report false leaks. Fix: a SEPARATE per-arena live count
- * (`n_live`) is subtracted from kai_rc_live_now on free, and the
- * dedicated kai_arena_alloc_total / kai_arena_free_total counters are
- * surfaced in kai_rc_report() so a wrong-codegen silent leak (a
- * non-region value mistakenly arena-allocated — invisible to ASAN
- * because nothing is freed) shows up as alloc/free divergence.
- *
- * PORTABILITY: malloc-backed chunks, NOT mmap — stage0 must build on
- * any ANSI cc with zero deps (CLAUDE.md "no deps in stage0"). The
- * arena stack is a plain global, not __thread: kaikai fibers each run
- * to a suspension point on the OS thread that dispatched them, so a
- * region never spans a fiber switch in v1. A per-fiber arena stack is
- * the natural follow-up once regions are allowed to straddle await
- * (see docs/lane-experience-issue-120.md). */
+ * Chunks are malloc'd, not mmap'd, for portability. The arena stack is per
+ * thread (KAI_TLS), not per fiber: a region must not span a fiber switch. */
 
 #define KAI_ARENA_CHUNK_BYTES (64 * 1024)
 #define KAI_ARENA_ALIGN       16

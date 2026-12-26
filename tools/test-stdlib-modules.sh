@@ -15,12 +15,11 @@
 # reported per-module and the script exits non-zero. Wired into tier1
 # so stdlib drift cannot land via PR without surfacing.
 #
-# Parallelism (lane tier1-perf): each module probe is an independent
-# kaic2 invocation writing to its own per-module temp files (keyed by
-# the dotted module name), so the probes fan out over `xargs -P$JOBS`.
-# A worker mode (`__probe <tmpdir> <module-file>`) compiles one probe
-# and prints `OK <f>` or a `FAIL <f>` block; the summary is recomputed
-# from the collected lines. KAI_TEST_JOBS=1 restores serial behaviour.
+# Each module probe is an independent kaic2 invocation with its own temp files
+# (keyed by the dotted module name), so they fan out over `xargs -P$JOBS`: a
+# worker mode (`__probe <tmpdir> <module-file>`) compiles one and prints
+# `OK <f>` or a `FAIL <f>` block, and the summary is recomputed from those
+# lines. KAI_TEST_JOBS=1 is serial.
 
 set -eu
 

@@ -1,13 +1,10 @@
 #!/bin/sh
-# Phase B user-cache invalidation fixture #4 — kaikai version bump.
+# User-cache invalidation fixture — header version mismatch.
 #
-# The KAB2 header carries the kaikai version hash; cache_read_header
-# rejects any blob whose version does not match the running compiler.
-# A `brew upgrade` that changes the version hash therefore invalidates
-# every existing blob. We simulate the upgrade by rewriting the
-# version field of an on-disk blob to a value the compiler will not
-# accept, then confirm the build falls back to a fresh parse and still
-# produces the correct result (no stale decls, no fatal error).
+# cache_read_header rejects any blob whose version field differs from the
+# constant the compiler expects. We rewrite that field of an on-disk blob, then
+# confirm the build falls back to a fresh parse and still produces the correct
+# result (no stale decls, no fatal error).
 #
 # Header layout (stage2/compiler/cache.kai): magic[4] format_version[4]
 # kaikai_version[4] source_sha[64]. The kaikai_version u32 LE starts at

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Writes one program per pair of demand routes into <dir> and prints a
 # "run <file>" line for each. A route is a way a program asks the compiler
-# for core code; a pair puts two routes in one compile, the shape the corpus
-# lacked when pruning bugs hid. The set is fixed: no randomness.
+# for core code; a pair puts two routes in one compile. The set is fixed: no
+# randomness.
 #
 #   prune-combos.sh <dir> combos|combos-subset
 set -eu

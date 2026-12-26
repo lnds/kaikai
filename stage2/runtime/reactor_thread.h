@@ -42,7 +42,7 @@ static void kai_web_wake_waiters(void) {
  * dedicated event loop thread. */
 static void kai_reactor_wait(void) {
 #if KAI_HOST_REACTOR
-    /* F2: read the shared wheel + waiter lists to compute the timeout and
+    /* Read the shared wheel + waiter lists to compute the timeout and
      * build the poll set under `kai_reactor_mu` (no-op at N=1), then drop
      * the lock before poll() — poll blocks the reactor thread and must not
      * hold the mutex a committing scheduler needs. A waiter linked between
@@ -77,16 +77,10 @@ static void kai_reactor_wait(void) {
         }
     }
 
-    /* Size the pfds array: 2 self-pipes + optional stdin + N
-     * socket-read + M socket-write. Use a small stack buffer for the
-     * common case (no sockets) and fall back to a heap alloc when
-     * more than ~16 fds are live. */
+    /* Three self-pipes, stdin and one slot per socket waiter. Stack buffer,
+     * heap fallback for large sets. */
     int nread  = kai_reactor_count_socket_waiters(kai_reactor_socket_read_waiters);
     int nwrite = kai_reactor_count_socket_waiters(kai_reactor_socket_write_waiters);
-    /* 3 self-pipes (sigchld + filepool + signal) + optional stdin
-     * (R3) + optional signal-waiter pipe (R4 — same fd as the
-     * self-pipe, but kept in the count for clarity). socket waiters
-     * grow the set per (fd, direction). */
     int max_fds = 3 + 1 + nread + nwrite;
     struct pollfd  stack_pfds[16];
     struct pollfd *pfds = stack_pfds;
@@ -113,33 +107,25 @@ static void kai_reactor_wait(void) {
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #671 — Phase R4: signal self-pipe stays in the poll
-     * set for the lifetime of the process. A signal that arrives
-     * with no parked waiter is dropped by the drain — that races
-     * the v1 sigwait body exactly the same way (an unblocked signal
-     * arriving before sigwait() was lost too); the new path adds
-     * no new strand-against-handler hazard. */
+    /* The signal self-pipe stays in the poll set for the life of the process;
+     * the drain keeps an unclaimed signo for the next await. */
     if (kai_reactor_signal_pipe[0] >= 0) {
         pfds[nfds].fd = kai_reactor_signal_pipe[0];
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #620 — Phase R3: only register stdin in the poll set
-     * while a fiber is parked on it. Otherwise we would wake on
-     * every keystroke even when no one is reading, burn CPU, and
-     * have no waiter to promote. */
+    /* Register stdin only while a fiber is parked on it: otherwise every
+     * keystroke would wake the reactor with no waiter to promote. */
     if (kai_reactor_stdin_waiter != NULL) {
         pfds[nfds].fd = STDIN_FILENO;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #630 — Phase R2: register every socket waiter's fd. If
-     * the same fd shows up in both directions (a fiber reading on a
-     * fd while another writes to it — rare in v1 but legal), the fd
-     * appears twice in the poll set with disjoint event masks; POSIX
-     * permits this and reports revents per-entry. */
+    /* Register every socket waiter's fd. An fd waited on in both directions
+     * appears twice in the poll set with disjoint event masks; POSIX permits
+     * this and reports revents per entry. */
     for (KaiFiber *f = kai_reactor_socket_read_waiters; f; f = f->reactor_next) {
         pfds[nfds].fd = f->reactor_wait_pid;
         pfds[nfds].events = POLLIN;
@@ -205,10 +191,9 @@ static void kai_reactor_wait(void) {
                 kai_reactor_signal_drain();
             } else if (pfds[i].fd == STDIN_FILENO &&
                        kai_reactor_stdin_waiter != NULL) {
-                /* Issue #620 — readiness event on stdin: promote
-                 * the parked fiber. POLLHUP / POLLERR also count
-                 * as wakeups so a closed pipe (EOF) does not
-                 * strand the waiter forever. */
+                /* Readiness on stdin: promote the parked fiber. POLLHUP /
+                 * POLLERR also count, so a closed pipe (EOF) does not strand
+                 * the waiter. */
                 KaiFiber *f = kai_reactor_stdin_waiter;
                 kai_reactor_stdin_waiter = NULL;
                 kai_reactor_parked_count--;
@@ -237,8 +222,8 @@ static void kai_reactor_wait(void) {
 
     if (heap_alloced) free(pfds);
 
-    /* Unpark the batch outside `kai_reactor_mu` (each remote_unpark takes a
-     * slot lock — never nested under reactor_mu). No-op at N=1: the drains
+    /* Unpark the batch outside `kai_reactor_mu`, keeping each remote_unpark's
+     * slot-lock work out of that critical section. No-op at N=1: the drains
      * unparked inline and the batch is empty. */
     kai_reactor_flush_ready();
 #elif KAI_HOST_JS
@@ -270,13 +255,12 @@ static void kai_reactor_wait(void) {
 #endif
 }
 
-/* F2 — link a reactor-parking fiber into the waiter structure its park site
- * stamped, and mark it PARKED, both under `kai_reactor_mu`. Runs on the
- * scheduler root via `kai_drain_commit_stack` AFTER the
- * fiber's exit swap finished writing its ctx — never on the fiber's own
- * stack — so the reactor drain can never resume a half-saved context. The
- * self-pipe poke re-arms a reactor already asleep in poll() with a stale
- * timeout (the residual-deadlock fix: a timer linked while poll slept was
+/* Link a reactor-parking fiber into the waiter structure its park site stamped,
+ * and mark it PARKED, both under `kai_reactor_mu`. Runs on the scheduler root
+ * via `kai_drain_commit_stack` AFTER the fiber's exit swap finished writing its
+ * ctx — never on the fiber's own stack — so the reactor drain can never resume
+ * a half-saved context. The self-pipe poke re-arms a reactor already asleep in
+ * poll() with a stale timeout (otherwise a timer linked while poll sleeps is
  * never drained). Only reached at N>1 (the N=1 park sites link inline). */
 static void kai_reactor_thread_ensure(void);
 
@@ -430,16 +414,15 @@ static inline void kai_fiber_slot_unlock_at(int home) {
     pthread_mutex_unlock(&kai_sched_slots[home].mu);
 }
 
-/* At N>1 the ready queue lives in the slot (`steal_head`/`steal_tail`),
- * one source of truth shared between the owner (both ends) and thieves
- * (head only), serialized by the slot lock. At N=1 it is the plain TLS
- * FIFO the pre-M:N runtime used — lock-free and byte-identical. */
 /* The thread a fiber must stay on, or -1 when it may migrate. */
 static int kai_fiber_pinned_to(KaiFiber *f) {
     if (f->pinned_main) return 0;
     return f->seg_pin ? f->home_thread : -1;
 }
 
+/* At N>1 the ready queue lives in the slot (`steal_head`/`steal_tail`), one
+ * source of truth shared between the owner (both ends) and thieves (head only),
+ * serialized by the slot lock. At N=1 it is a lock-free TLS FIFO. */
 static void kai_sched_enqueue(KaiFiber *f) {
     KaiWorker *w = kai_worker_here();
     if (kai_nthreads > 1) {
@@ -542,27 +525,19 @@ static void kai_fiber_uc_link_landing(void);
 static ucontext_t *kai_uc_link_target(void);
 #endif
 
-/* Phase 5 forward decl: link propagation runs in the trampoline's
- * termination tail; the helper itself is defined alongside the
- * Link default handler further down. */
-
+/* Link propagation runs in the trampoline's termination tail; the helpers are
+ * defined alongside the Link default handler. */
 static void kai_fiber_detach_watchers(KaiFiber *self, KaiExitReason reason,
                                       KaiLinkNode **links, KaiMonitorNode **monitors);
 static void kai_link_propagate_terminate(KaiFiber *self, KaiLinkNode *ln,
                                          KaiExitReason reason);
-/* Tier 2 Monitor — observers learn about target's termination via a
- * single push of `target_pid` into observer->mailbox. Defined
- * alongside the Monitor default handler further down. */
+/* Observers learn of a target's termination through one push of `target_pid`
+ * into observer->mailbox. Defined alongside the Monitor default handler. */
 static void kai_monitor_propagate_terminate(KaiMonitorNode *mn);
 /* Eager nursery cancel-on-fail — defined alongside the nursery ops
  * further down. */
 static void kai_nursery_propagate_failure(KaiFiber *self);
 
-/* Initialise a freshly-allocated KaiFiber's ucontext + private stack.
- * Sets f->ctx so it can be a swapcontext target; fills uc_link as a
- * fallback (the trampoline always exits via setcontext, so uc_link
- * is reachable only on a runtime bug). The thunk slot must already
- * be filled by the caller before the fiber runs. */
 #if defined(__APPLE__) || defined(__clang__)
 #  pragma clang diagnostic push
 #  pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -783,6 +758,11 @@ static void kai_ctx_set_stack(ucontext_t *c, void *lo, size_t size) {
 }
 #endif
 
+/* Initialise a freshly-allocated KaiFiber's ucontext + private stack. Sets
+ * f->ctx so it can be a swapcontext target; fills uc_link as a fallback (the
+ * trampoline always exits via setcontext, so uc_link is reachable only on a
+ * runtime bug). The thunk slot must be filled by the caller before the fiber
+ * runs. */
 static void kai_fiber_init_ctx_sized(KaiFiber *f, size_t stack_size) {
 #if KAI_HOST_FIBERS
 #if defined(__wasm__)
@@ -798,14 +778,8 @@ static void kai_fiber_init_ctx_sized(KaiFiber *f, size_t stack_size) {
         if (stack_size % ps != 0) stack_size = ((stack_size / ps) + 1) * ps;
     }
     f->stack_size = stack_size;
-    /* Allocate stack + one guard page below it. Stack grows down on
-     * x86_64 / arm64, so the lowest address is the overflow target.
-     * stack_base points at the guard; the usable region starts one
-     * page above. Layout (low → high):
-     *   [ guard page (PROT_NONE) | stack_size bytes (RW) ]
-     * We store stack_base as the mmap base so munmap covers both;
-     * stack_size remains the usable size, and total = stack_size +
-     * page_size whenever we need to release the region. */
+    /* stack_base is the guard page (the mapping base); the usable region of
+     * stack_size bytes starts one page above it. */
     void *region = kai_stack_map(f->stack_size);
     f->stack_base = region;
     kai_ctx_set_stack(&f->ctx, (char *) region + kai_page_size(), f->stack_size);

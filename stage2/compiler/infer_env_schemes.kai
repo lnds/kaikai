@@ -89,35 +89,21 @@ fn scheme_of_variant(
 ) : TyScheme {
   match v {
     Var(_ctor, vargs, _, _) -> {
-      # A tparam that appears in *row* position inside a ctor field
-      # (e.g. `Stream[t, e] = Stream(((t) -> Bool / e) -> Unit / e)`)
-      # must be resolved as a row variable, not a type variable —
-      # otherwise the field's effect row is dropped and any effectful
-      # producer fails to unify (the bug behind the nominal Stream
-      # carrier). We split the declared tparams: those used in row
-      # position become `rbinds` (resolved via `resolve_ty_with_binds`,
-      # which preserves `TyFn` rows); the rest stay type-level `binds`.
+      # A tparam in *row* position inside a ctor field (`((t) -> Bool / e)`)
+      # is a row variable, else the field's row is dropped. The rest stay
+      # type-level `binds`.
       let rvar_names = row_names_of_tes(vargs, table, hv)
       let tvar_names = names_excluding(tbs_ids(tparams), rvar_names)
       let binds = mk_tpbinds(tparams)
-      # The row-var binds REUSE the ids `mk_tpbinds` already assigned to
-      # each name (rather than re-numbering from zero with `mk_rvbinds`):
-      # if `e` is the second tparam it has tpbind id 1, and the rbind for
-      # `e` must carry that same 1. Otherwise a stray `e` in *type*
-      # position would resolve via `binds` to `tv(1)` — an id that is in
-      # neither `vars` nor `rvars`, leaving an ungeneralised free type-var
-      # in the scheme. Type-var ids (for `tvar_names`) and row-var ids
-      # (for `rvar_names`) are disjoint by construction, so the
-      # type-pool / row-pool substitutions never collide.
+      # `rbinds` REUSE the ids `mk_tpbinds` gave each name: otherwise a stray
+      # `e` in type position resolves to an id in neither `vars` nor `rvars`
+      # and stays ungeneralised. Type-var and row-var ids are disjoint, so the
+      # two substitution pools never collide.
       let rbinds = map(rvar_names, n => RVB(n, tpbind_id_of(binds, n)))
       let arg_tys = map(vargs, a => resolve_ty_with_binds(a, binds, rbinds, [], hv))
-      # The result `TyCon` carries one type-arg slot per declared tparam,
-      # in declaration order, so use-site unification lines up positionally.
-      # A row-kind tparam's slot carries its effect row as a degenerate
-      # `TyFnT([], TyUnit, row)` keyed on the SAME row-var id the ctor
-      # field's `/ e` uses, so unifying the head slot threads the row (the
-      # bug behind the nominal Stream carrier was that the slot was a `tv`
-      # disjoint from that row id — the effect leaked uncheck).
+      # The result `TyCon` has one slot per tparam, in declaration order. A
+      # row-kind slot holds `TyFnT([], TyUnit, row)` on the SAME row-var id the
+      # field's `/ e` uses, so unifying the head slot threads the row.
       let ids = tparam_ids(tparams)
       let tvar_ids = map(tvar_names, n => tpbind_id_of(binds, n))
       let rvar_ids = map(rvar_names, n => tpbind_id_of(binds, n))
@@ -307,14 +293,6 @@ pub fn fn_scheme_of_decl(
       # same idea for declared type parameters (`fn id[T]...`).
       # tparam ids are 0..len(tparams)-1; row-var ids live in their
       # own dimension, so the two namespaces don't collide.
-      # also auto-collect lowercase TyName
-      # identifiers that appear in the signature but were not
-      # declared in `[T1, T2]`. Treat them as *implicit* tparams.
-      # Without this, `pub fn list_contains(xs: [a], x: a) : Bool`
-      # ends up with `a` as a nominal `TyCon` and the
-      # call site fails to unify with `[Int], Int`. The implicit
-      # set is appended to the declared one so explicit `[a]` still
-      # wins on collisions; their ids form a contiguous block.
       let rk_names = collect_rowkind_args_decl(d, row_kind_table, hv)
       let names = list_append(collect_decl_rvars(d), rk_names)
       let rbinds = mk_rvbinds(names)
@@ -331,7 +309,7 @@ pub fn fn_scheme_of_decl(
       # TyFnT tail. Effect: each call site instantiates the row to a
       # fresh free variable instead of empty-closed, so passing a pure
       # named callback to a slot expecting `(args) -> ret / e` no
-      # longer pins `e := ε`. `check_body_row` (line ~36939) still
+      # longer pins `e := ε`. `check_body_row` still
       # enforces empty-closed for the *body*, so soundness is
       # preserved: pure → effectful lifts, effectful → pure stays
       # rejected. The asymmetry holds because RClosed/ROpen signatures
@@ -438,20 +416,7 @@ fn add_effect_op_sigs(
   add_effect_op_sigs_loop(env, binds, ids, ops, [], esym, hv)
 }
 
-# register each op of `Eff[T1, T2]` with a polymorphic scheme that quantifies
-# over BOTH the effect's type parameters AND the op's own
-# per-op tparams (`op[U](...)`). Op tparam ids are
-# allocated from `next_id` so they never collide with effect
-# tparams. Stateless effects with monomorphic ops yield the same
-# monomorphic scheme as before.
-#
-# Per-op ROW generics: collect any row-variable name
-# appearing in an `ROpen(rv, _)` tail of the op's parameter or
-# return types (the analog of `collect_decl_rvars` for fns).
-# `Spawn.spawn[T](thunk: () -> T / e) : Fiber[T]` therefore picks
-# up `e` as a per-op row variable. The scheme generalises over it
-# so each call site fresh-instantiates a row var that unifies with
-# the lambda argument's row tail.
+# The op's own row: only `Spawn.spawn` performs its thunk's row.
 fn op_row(esym: SymId, op_name: String, rv_ids: [Int]) : Row = match rv_ids {
   [rv, ..._] -> if effect_is(esym, CeSpawn) and op_name == "spawn" {
     row_with_tail(rv)
@@ -461,6 +426,10 @@ fn op_row(esym: SymId, op_name: String, rv_ids: [Int]) : Row = match rv_ids {
   [] -> inf_row_empty()
 }
 
+# Register each op of an effect under a scheme quantified over the effect's
+# tparams and the op's own (`op[U](...)`), whose ids follow the effect's so
+# they never collide. Row variables in the op's parameter and return types
+# (`thunk: () -> T / e`) are generalised per op.
 fn add_effect_op_sigs_loop(
   env: TyEnv,
   binds: [TPBind],
@@ -767,20 +736,6 @@ fn hom_commit(
   }
 }
 
-# drain the deferred field-access worklist. Called by
-# `infer_decl` after `check_body_row`, so each receiver tyvar that was
-# unbound at synth time (a generic effect-op payload, the canonical
-# case) is now resolved. For each constraint, resolve the receiver:
-#   - concrete record `TyCon` with the field  -> unify the result tyvar
-#     with the field type (so the typed AST's stamped fresh var becomes
-#     concrete via the finalise pass) and the access type-checks.
-#   - concrete `TyCon` WITHOUT the field       -> the missing-field error
-#     on that type (closes the Tier 1 escape: `b.zzz` on a generic-effect
-#     payload is now rejected at compile time, not silently accepted).
-#   - any other concrete type                  -> field access on a
-#     non-record value.
-#   - still an unbound tyvar                    -> "type annotation needed"
-#     (the body never pins the receiver; mirrors OCaml's warning 18).
 #[doc("Settles the field reads whose receiver is already a type and reruns the lambda tail joins that waited on them, ahead of the body-row check.")]
 pub(pkg) fn presettle_lambda_tails(st: InferState) : InferState / Console + File + Mutable =
   if any(
@@ -849,6 +804,10 @@ fn settle_fields(
   }
 }
 
+# Drains the deferred field reads once the body row is checked. A record with
+# the field unifies the result type; one without it is a missing-field error;
+# any other type is a field access on a non-record; a receiver still unbound
+# needs a type annotation.
 pub(pkg) fn drain_deferred_fields(
   st: InferState,
   dfs: [DeferredField],
@@ -858,15 +817,9 @@ pub(pkg) fn drain_deferred_fields(
     [] -> st
     [df, ...rest] -> match df {
       DFd(recv_id, fnm, res_id, line, col, in_pat) -> {
-        # a receiver still free here had its only carrier
-        # (`Repo.find`'s `Repo[?a, Int]` label) dropped by `st_add_label`
-        # dedup against a sibling op's concrete label. Pin it from the
-        # DECLARED row — the authoritative source — by unifying the
-        # stashed op label that carries `recv_id` against its declared
-        # counterpart. A no-op when the receiver is already concrete
-        # (every other op's payload, pinned by usage) or no stashed label
-        # carries it; never touches the row partition, so it cannot
-        # perturb the row-mismatch diagnostic (row_mismatch).
+        # `st_add_label` dedup against a sibling op's label can leave the
+        # receiver free: pin it from the declared row first. This leaves the
+        # row partition, and so the row-mismatch diagnostic, untouched.
         let stp = pin_free_receiver_from_decl(st, recv_id, declared)
         let recv = apply_ty(stp.sub, TyVarT(recv_id))
         let st1 = drain_one_deferred_field(stp, recv, fnm, res_id, line, col, in_pat)

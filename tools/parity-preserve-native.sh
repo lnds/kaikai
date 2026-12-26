@@ -33,8 +33,8 @@ else
   was_native=0
 fi
 
-# Resolve llvm-config the same way stage2/Makefile does, so a keg-only
-# install found via `brew --prefix llvm` is offered rather than guessed at.
+# $LLVM_CONFIG if set, else llvm-config on PATH, else a Homebrew keg
+# (`brew --prefix llvm`, `llvm@22`).
 resolve_llvm_config() {
   if [ -n "${LLVM_CONFIG:-}" ]; then
     command -v "$LLVM_CONFIG" >/dev/null 2>&1 && { echo "$LLVM_CONFIG"; return 0; }

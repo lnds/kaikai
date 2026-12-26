@@ -4,9 +4,8 @@
 # A modulo-cons recursion like `[h+1, ...map_inc(t)]` is rewritten by the
 # frontend into a `KTrmcStep` (the cons site) + a `KTrmcApply` (the
 # terminal leaf). The native walk lowers them to a constructor-context
-# (cctx) goto-loop — the same O(1)-stack shape the C-direct backend emits
-# in `emit_trmc_cons_step` (emit_c.kai), carried through the shared
-# `kaix_cctx_*` runtime shims:
+# (cctx) goto-loop with O(1) stack, carried through the `kaix_cctx_*`
+# runtime shims:
 #
 #   `_kai_acc_res`  (ptr)       — the spine root, NULL before the first step
 #   `_kai_acc_hole` (ptr-to-ptr) — address of the open tail slot, NULL first
@@ -17,16 +16,14 @@
 # recursive call. The terminal `KTrmcApply` plugs the leaf into the open
 # hole and returns the spine root.
 #
-# Soundness (the four risks, per the TRMC design):
+# Soundness:
 #  1. Hole aliasing — the hole address is recomputed against THIS step's
 #     cell (`kaix_cons_tail_addr`) and stored back, never hoisted.
 #  2. Dropmask — carried on `KTrmcStep`; the rebind honors it like
-#     `KTcrecGoto` (subset-1 arithmetic loops are RC no-ops; a heap-param
-#     drop is the same deferred-drop case the tcrec path flags).
+#     `KTcrecGoto` (arithmetic loops are RC no-ops; a heap-param drop is the
+#     same deferred-drop case the tcrec path flags).
 #  3. Terminal leaf — `KTrmcApply` always emits `kaix_cctx_apply`, so the
 #     list never ends with a NULL hole (the easy-to-forget edge).
-#  4. i64-inline — N/A: the native walk is all-boxed; the cons cell is a
-#     real `kai_cons` with boxed head/tail, no kind-1 slot layout.
 
 import compiler.ast_ids
 import compiler.tcrec_plan
@@ -163,9 +160,9 @@ fn ntrmc_term_is_step(t: KTerm) : Bool = match t {
 # factored into a Handle-returning `match` arm.)
 # The `drops` (the lowering's per-param "dead after this back-edge"
 # bitfield) is emitted in `ntrmc_extend_and_loop` between eval and store via
-# the shared `nemit_drop_assigns_masked`, mirroring `nemit_tcrec`
-# and the C oracle's `tcrec_emit_drops_masked`: a BOXED param marked dead is
-# dropped before its alloca is overwritten; a raw scalar param is skipped.
+# the shared `nemit_drop_assigns_masked`, mirroring `nemit_tcrec`: a BOXED
+# param marked dead is dropped before its alloca is overwritten; a raw
+# scalar param is skipped.
 pub fn nemit_trmc_step(
   ctx: Handle,
   hole_slot: Int,
@@ -180,14 +177,6 @@ pub fn nemit_trmc_step(
 ) : Unit / Console =
   match spine {
     KSpineCons(_) -> ntrmc_cons_step(ctx, head_vals, asg, drops, in_region)
-    # native variant reuse leak: a self-modulo-cons variant step
-    # (`Node(c, insert_loop(l,..), ..)`) CONSUMES the matched scrutinee but the
-    # back-edge jumps over the match-exit drop. The C oracle reclaims it via an
-    # arm-top reuse token (`_arm_ru`); native fresh-allocs, so without dropping
-    # the consumed scrutinee here every descent level leaks (insert_loop alone
-    # leaked ~10x over-alloc). The kept pointer children were already incref'd
-    # by the arm's `dup` binds, so they outlive the scrutinee's recursive
-    # decref — the same discipline the cons `_s` step uses.
     KSpineCtor(cname) ->
       ntrmc_variant_step(
         ctx,
@@ -280,8 +269,7 @@ fn ntrmc_variant_step(
 # The region spine cell: bump-allocate a fresh variant in the current arena via
 # `kaix_arena_variant_masked` over an `[nslots x i64]` word buffer (the hole a
 # NULL word, every other slot at its mask kind). No arm-top reuse token — the
-# arena frees the cell wholesale, so there is no cell to donate and no per-node
-# RC. Mirrors the C oracle's `trmc_fresh_alloc` under `cx.in_region`.
+# RC.
 fn ntrmc_variant_build_arena(
   ctx: Handle,
   tag: Int,

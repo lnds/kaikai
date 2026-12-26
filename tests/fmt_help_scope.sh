@@ -1,21 +1,14 @@
 #!/bin/sh
 # tests/fmt_help_scope.sh — keep `kai fmt --help` honest about scope.
 #
-# The help text once advertised a "Tongariki MVP scope" that refused
-# effects, handlers, protocols, impls, units, dim types, refinements,
-# axioms, generic parameters, var and parametric effect rows. The
-# formatter grew past that envelope (#670 filled every refusal arm,
-# #786 ratcheted it in) and the help was never updated, so it promised
-# a guard that does not exist.
+# The help must not claim a refusal scope the formatter does not have.
 #
-# Two assertions, one per direction of the drift:
+# Two assertions:
 #
-#   1. `examples/fmt/help_scope.input.kai` — one construct per name in
-#      that list — formats and is idempotent. If a refusal comes back,
-#      the help's claim becomes true and this fails.
-#   2. The help text does not re-acquire refusal language. If someone
-#      restores the stale paragraph without restoring the guard, this
-#      fails.
+#   1. `examples/fmt/help_scope.input.kai` — effects, handlers, protocols,
+#      impls, units, dim types, refinements, axioms, generic parameters, var
+#      and parametric effect rows — formats and is idempotent.
+#   2. The help text carries no refusal language.
 
 set -eu
 

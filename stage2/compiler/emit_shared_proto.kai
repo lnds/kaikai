@@ -26,11 +26,10 @@ pub type FfiRetKind
   | FfiRetChar
   | FfiRetString
   | FfiRetFixed(FfiFixed)
-  # Numeric lane A: an honest fixed-width VALUE type (Int32/UInt32/
-  # UInt64/Int128) at the boundary. Unlike `FfiRetFixed` (the legacy
-  # I32/U32 annotation whose kaikai side is `Int`, unboxed via kai_intf),
-  # the kaikai side is a tagged fixed-width box, so marshalling reads its
-  # width field and re-boxes with the matching constructor.
+  # An honest fixed-width value type (Int32/UInt32/UInt64/Int128) at the
+  # boundary. Unlike `FfiRetFixed` (an I32/U32 annotation whose kaikai side
+  # is `Int`), the kaikai side is a tagged fixed-width box, so marshalling
+  # reads its width field and re-boxes with the matching constructor.
   | FfiRetFixedVal(Ty)
   | FfiRetStruct(SymId)
   | FfiRetForeign(SymId)
@@ -136,12 +135,12 @@ pub fn ffi_fixed_is_signed(f: FfiFixed) : Bool = match f {
   _ -> false
 }
 
-# Registry-free classifier: handles v1 scalars + fixed-width
+# Registry-free classifier: handles the primitive scalars + fixed-width
 # annotations (a closed global set). A non-primitive named type
 # becomes `FfiRetUnknown` here — the registry-AWARE classifier
-# (`ffi_kind_of_ty_reg`, compiler/ffi_v2.kai) upgrades a known extern
-# struct / opaque before the emitter consumes the result.
-#[doc("FFI marshalling helper: registry-free kind of a boundary type (v1 scalars + fixed-width). `tab` names a declared type the boundary does not support.")]
+# (`ffi_kind_of_ty_reg`, compiler/extern_type_reg.kai) upgrades a known
+# extern struct / opaque before the emitter consumes the result.
+#[doc("FFI marshalling helper: registry-free kind of a boundary type (primitive and fixed-width scalars). `tab` names a declared type the boundary does not support.")]
 pub fn ffi_kind_of_ty(t: TypeExpr, tab: SymTab) : FfiRetKind {
   match t.tkind {
     TyName(r, _) -> match resolve_ty(t) {
@@ -169,28 +168,14 @@ pub fn ffi_kind_of_ty(t: TypeExpr, tab: SymTab) : FfiRetKind {
   }
 }
 
-# Row for one impl method of a core protocol: the C symbol name, the
-# protocol, the name of the type the impl is for (its head), and the impl
-# fn's arity. Heterogeneous impls of one type collapse to the same
-# `(P, T)` dispatch key — the typer's compile-time rewrite already
-# routes the right arg-shape; the runtime only needs the head match.
-# The arity is needed by the LLVM emit to synthesise the bitcast
-# target type (`%KaiValue* (%KaiValue*, ...)*`) with the right number
-# of params — without it every impl would be bitcast to arity 1 and
-# clang rejects the mismatch (issue surfaced in release v0.83.x build).
-#
-# The fifth slot is the impl fn's unboxed signature, captured in situ
-# from the `EFn` registry by `collect_pimpl_rows`. `Some(US([Ty], Ty))`
-# means the builtin scalar impl (`Eq_Int_eq(int64_t,int64_t)`,
-# `Ord_Real_cmp(double,double)`, …) was classified by the unbox pass as
-# taking + returning raw C scalars — its C symbol does NOT have the
-# `KaiValue*(KaiValue*,KaiValue*)` shape the runtime dispatch sites
-# (`kai_op_eq` / `kai_op_lt` / `kai_op_gt`) cast to and call. Such rows
-# register a boxed shim (`&kai_<csym>__boxed`) in the impl table instead
-# of the raw pimpl; the raw pimpl stays reachable for the monomorphic
-# fast path. `None` means the impl already has the boxed
-# `KaiValue*(...)` shape (String / Unit / List / Option / Result); it is
-# registered directly unless it borrows a param. See `emit_impl_shim_defs`.
+# Rows for the impl methods of core protocols. Heterogeneous impls of one
+# type collapse to the same `(P, T)` dispatch key: the typer's rewrite
+# already routes the arg shape, so the runtime only needs the head match.
+# A row whose unboxed signature is `Some` is a raw-scalar impl, whose C
+# symbol lacks the `KaiValue *(KaiValue *, ...)` shape the runtime dispatch
+# sites call, so the impl table registers a boxed shim (`kai_<csym>__boxed`)
+# for it; a borrowing impl gets one too. The raw impl stays reachable for
+# the monomorphic fast path.
 #[doc("Row for one impl method of a core protocol: the impl function, the protocol, the type the impl targets, the impl fn's arity, its unboxed signature (Some when scalar, None when boxed), the operation's number within the protocol, and the param positions Perceus made borrowed. The function registry spells the impl's symbol where the row is emitted.")]
 pub type PimplRow = PR(FnId, CoreProto, DeclRef, Int, Option[UFnSig], Int, [Int])
 
@@ -281,7 +266,7 @@ pub fn pimpl_row_lent(pr: PimplRow) : [Int] = match pr {
 pub fn pimpl_row_needs_adapter(pr: PimplRow) : Bool =
   pimpl_row_is_unboxed(pr) or pimpl_row_lent(pr) != []
 
-#[doc("True when this pimpl row has an unboxed (raw-scalar) C signature and so needs a boxed shim before it can be registered in the impl table. A row is unboxed when the unbox pass classified it (`Some(US ...)`) AND it touches a raw scalar at the ABI boundary — either a scalar PARAM or a scalar RETURN. The return-only branch covers arity-0 impls like `Default` (`Default_Int_default() : Int` is emitted `i64 ()*` but the impl table bitcasts the slot to `%KaiValue* ()*` — clang's LLVM verifier rejects the mismatch; the C backend gets an implicit cast and only the LLVM smoke test catches it). issue fix-default-shim.")]
+#[doc("True when this pimpl row has an unboxed (raw-scalar) C signature and so needs a boxed shim before it can be registered in the impl table. A row is unboxed when the unbox pass classified it (`Some(US ...)`) AND it touches a raw scalar at the ABI boundary — either a scalar PARAM or a scalar RETURN. The return-only branch covers arity-0 impls like `Default` (`Default_Int_default() : Int` is emitted `i64 ()*` but the impl table bitcasts the slot to `%KaiValue* ()*` — clang's LLVM verifier rejects the mismatch; the C backend gets an implicit cast and only the LLVM smoke test catches it).")]
 pub fn pimpl_row_is_unboxed(pr: PimplRow) : Bool {
   match pr {
     PR(_, _, _, _, sig, _, _) -> match sig {
@@ -317,13 +302,6 @@ pub fn ty_is_scalar(t: Ty) : Bool {
   }
 }
 
-# C array body for the impl table. Each row maps the parsed proto/type
-# back to the integer constants pinned in runtime.h.
-
-# `kai_variant_to_head[]` — one int32_t per variant tag, mapping each
-# constructor to its sum-type head. The runtime indexes this array by
-# Tags are sparse (name-keyed), so no dense slot-per-tag array exists;
-# the runtime builds its indexed lookup from explicit (tag, head) pairs.
 #[doc("Variant-to-head map as flattened (variant_tag, head_tag) pairs, one pair per EVar entry. The runtime rebuilds its dense lookup from these; pairs impose no density assumption on the tag space.")]
 pub fn collect_variant_to_head(variants: [VariantEntry], decls: [Decl]) : [Int] =
   collect_v2h_pairs(variants, decls, [])

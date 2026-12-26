@@ -1,16 +1,12 @@
 #!/bin/sh
-# Issue #1430 — core-cache liveness gate for the bin/kai WRAPPER itself,
-# as opposed to corec_monolithic_hit_stats.sh (kaic2 invoked directly).
-# The wrapper captures kaic2's stderr to a file on the native paths and
-# only cats it on failure, which silently swallowed the
-# --core-cache-stats hit/miss line on every successful native build
-# (the cache stayed dead for two releases with no signal). This gate
-# builds the same file twice through `bin/kai build` with
-# KAI_CORE_CACHE_STATS=1 and asserts the second build reports a hit —
-# on the C backend and, where a native-capable kaic2 is present, on the
-# native backend too. A negative case with KAI_CORE_CACHE=0 proves the
-# gate actually fails loud when the cache cannot engage, rather than
-# passing vacuously on a missing line.
+# Core-cache liveness gate for the bin/kai WRAPPER itself, as opposed to
+# corec_monolithic_hit_stats.sh (kaic2 invoked directly). The wrapper captures
+# kaic2's stderr on the native paths, which can swallow the --core-cache-stats
+# line and leave a dead cache with no signal. This gate builds the same file
+# twice through `bin/kai build` with KAI_CORE_CACHE_STATS=1 and asserts the
+# second build reports a hit — on the C backend and, where a native-capable
+# kaic2 is present, on the native backend too. A negative case with
+# KAI_CORE_CACHE=0 shows the gate does not pass on a missing line.
 
 set -eu
 
@@ -81,16 +77,7 @@ else
   echo "wrapper_backend_hit_stats SKIP (native-backend) — kaic2 has no libLLVM native backend"
 fi
 
-# Negative proof: with KAI_CORE_CACHE=0, bin/kai never passes
-# --core-cache-stats to kaic2 at all (the cache cannot engage, so
-# there is nothing to report), so no stats line should appear. This is
-# the control that shows assert_hit_on_second_build's grep is a real
-# gate reacting to presence/absence, not one that would pass no matter
-# what kaic2 prints — manually reverting the emit_core_cache_stats
-# redirect-order fix (>&2 2>/dev/null -> 2>/dev/null >&2, which sends
-# both stdout and stderr to /dev/null) makes assert_hit_on_second_build
-# FAIL on the native case with exactly this "no stats line" symptom,
-# which is the bug this fixture exists to catch.
+# Negative control: with KAI_CORE_CACHE=0 no stats line may appear.
 rm -rf "$ccdir"
 KAI_CORE_CACHE_STATS=1 KAI_CORE_CACHE=0 \
   "$KAI" build --backend=c "$PROJ/main.kai" -o "$out" 2>"$PROJ/off.err" 1>/dev/null

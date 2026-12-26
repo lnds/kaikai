@@ -41,8 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /usr/bin/llvm-config-18 /usr/local/bin/llvm-config \
     && rm -rf /var/lib/apt/lists/*
 
-# rr needs a low perf_event_paranoid; set it defensively (the host sysctl
-# is authoritative, but this documents the requirement).
+# rr needs a low perf_event_paranoid on the host.
 ENV CC=cc
 WORKDIR /work
 

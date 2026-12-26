@@ -62,18 +62,13 @@
 # so parse-time surface fidelity is inside its view: tparam bounds,
 # block-lambda spellings, contract clauses, refinement predicates,
 # `#[doc]` text and lambda param annotations all print, and losing any
-# of them in the writer is a (c) failure. (The dumper once dropped the
-# last three and dumped post-lowering decls; both holes let a writer
-# lose a form invisibly, which is how a tparam bound could vanish with
-# every property green.)
+# of them in the writer is a (c) failure.
 #
 # Comments are not in the AST at all, so (c) cannot see a comment being
 # re-attached to the wrong element directly — it sees it only
 # when the move also perturbs structure. That is a real limit of any
 # AST-level check and is why (c) does not retire the golden fixtures:
 # goldens remain the only net over comment placement and layout.
-# Consumers of `--ast` outside this harness are exit-0 smokes and
-# positive `grep -q` marker checks, so widening the dump is safe.
 #
 # ---------------------------------------------------------------
 # Exception list
@@ -99,9 +94,8 @@ KAIC2="$ROOT/stage2/kaic2"
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 
 # Most of the corpus imports stdlib (`import spawn`, `import actor`,
-# `collections.map`, …). Without this the parse fails with "cannot open
-# module" and the file is dropped as unparseable — which silently shrank
-# coverage by roughly a quarter of the corpus before it was caught.
+# `collections.map`, …). Without --path those files fail with "cannot open
+# module" and are dropped as unparseable.
 KPATH="--path $ROOT/stdlib"
 
 # Package fixtures (examples/packages/**) import modules the driver
@@ -303,11 +297,9 @@ pkg_paths() {
   esac
 }
 
-# Jobs: parallel workers. Four kaic2 invocations per file over ~1800
-# files is ~18 minutes serial, which does not fit a Tier 1 shard; the
-# work is per-file independent, so it fans out (and FMT_PROPERTY_SHARD
-# below splits it across runners). Defaults to the host's
-# logical CPU count, same convention as tools/test-backend-parity.sh.
+# Jobs: parallel workers. The work is per-file independent, so it fans out
+# (and FMT_PROPERTY_SHARD below splits it across runners). Defaults to the
+# host's logical CPU count, same convention as tools/test-backend-parity.sh.
 if [ -n "${FMT_PROPERTY_JOBS:-}" ]; then
   JOBS="$FMT_PROPERTY_JOBS"
 elif command -v nproc >/dev/null 2>&1; then

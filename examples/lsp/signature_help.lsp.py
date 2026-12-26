@@ -26,7 +26,7 @@ send({"jsonrpc":"2.0","method":"textDocument/didOpen",
 recv()  # publishDiagnostics
 
 # Position the cursor inside `add(3, 4)` — line 4 col 25 (0-indexed)
-# is just past `add(`. The walker returns the innermost enclosing
+# is the `(` of `add(`. The walker returns the innermost enclosing
 # call, which is `add` here.
 send({"jsonrpc":"2.0","id":2,"method":"textDocument/signatureHelp",
       "params":{"textDocument":{"uri":URI},"position":{"line":4,"character":25}}})

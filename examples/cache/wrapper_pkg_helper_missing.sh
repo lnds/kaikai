@@ -1,8 +1,7 @@
 #!/bin/sh
 # A package build builds the kai-pkg helper under a lock before anything else.
-# In a tree that does not carry the helper's source that lock cannot even be
-# created; the wrapper used to read the failed mkdir as another invocation
-# holding it and waited two minutes before giving up. It must fail at once and
+# In a tree without the helper's source that lock cannot even be created: the
+# wrapper must not read the failed mkdir as a held lock, but fail at once and
 # name what is missing.
 
 set -eu

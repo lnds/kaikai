@@ -71,24 +71,15 @@ static void *kai_llvm_module_new(KaiValue *name) {
     return (void *) m;
 }
 
-/* === Parte B — the native backend context (handles live OUTSIDE the RC
- * regime). ===========================================================
+/* === The native backend context: handles live OUTSIDE the RC regime. ===
  *
- * The walk threads a lot of LLVM handles (module, builder, the cached
- * types, the current function, and per-function register / basic-block
- * tables). A handle is a raw LLVM pointer, NOT a `KaiValue *`: it carries
- * no refcount. The production kaic2 is compiled by the type-BLIND kaic1,
- * whose `kai_record` / list constructors `kai_incref` every field — which
- * on a handle dereferences an LLVM pointer's non-existent `->rc` and
- * corrupts it (the asu-reviewed "risk #1"). The defence is
- * representational: NO handle ever enters a kaikai record or list. ALL
- * backend state lives in THIS C struct, reached through one opaque
- * `:Handle` the kaikai walk passes around (excluded from Perceus as a
- * `:Handle` param). The register / block tables — `String -> handle` —
- * therefore live here in C (the same off-RC vehicle as the arg buffer),
- * with names `strdup`'d (never a borrowed kaikai pointer kept past the
- * statement) and reset per function (arena-style). The tables store + return
- * handles (stable LLVM pointers), never pointers into the table itself. */
+ * An LLVM handle is a raw pointer with no refcount, and NO handle may ever
+ * enter a kaikai record or list: their constructors and drops dup and drop
+ * the elements, which corrupts the pointed-to object. ALL backend state lives
+ * in THIS C struct behind one opaque `:Handle` (excluded from Perceus). Its
+ * register and block tables own `strdup`'d names (never a borrowed kaikai
+ * pointer kept past the statement), are reset per function, and return
+ * handles, never pointers into the table. */
 typedef struct { char *name; void *alloca; int slot; } KaiNReg;
 typedef struct { char *label; void *bb; } KaiNBlk;
 /* Evidence-frame ABI table: per fn symbol, the ordered user-effect slot
@@ -108,12 +99,10 @@ typedef struct {
     int ok;
     int in_fn;   /* begin_fn/end_fn nesting guard (fail loud, not corrupt) */
     void *pad;   /* the landing block a call unwinds to; NULL for none */
-    /* DWARF debug info (#500), populated only in --debug. `dib` is the
-     * module DIBuilder, `difile` the source DIFile, `dicu` the compile
-     * unit, `disub` the CURRENT function's DISubprogram (the scope every
-     * `set_loc` attaches to). All NULL in release/default (calloc-zeroed)
-     * — `native_di_enabled` gates the emit so a non-debug build is
-     * byte-identical to before this lane. */
+    /* DWARF debug info: `dib` is the module DIBuilder, `difile` the source
+     * DIFile, `dicu` the compile unit, `disub` the CURRENT function's
+     * DISubprogram (the scope every `set_loc` attaches to). All NULL outside
+     * --debug (calloc-zeroed); `native_di_enabled` gates the emit. */
     void *dib, *difile, *dicu, *disub;
 } KaiNativeCtx;
 
@@ -301,12 +290,10 @@ static void *kai_native_ctx_reg_at(void *cv, int64_t i) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     return (i >= 0 && i < c->nregs) ? c->regs[i].alloca : NULL;
 }
-/* The slot TAG of the i-th register (params collected first, in order),
- * so a `KTcrecGoto` reloop can re-materialise the `pN` value at the param's
- * declared slot — RAW (`i64`/`f64`/`i1`) for a P3 raw param, so the back-
- * edge store matches the alloca type (a boxed store into an `i64` alloca
- * would mis-type, and re-boxing each iteration is the regression P3 fixes).
- * -1 if out of range (a lowering bug). */
+/* The slot TAG of the i-th register (params collected first, in order), so a
+ * `KTcrecGoto` reloop can re-materialise `pN` at the param's declared slot. A
+ * raw param (`i64`/`f64`/`i1`) must be stored raw: a boxed store into an `i64`
+ * alloca mis-types. -1 if out of range (a lowering bug). */
 static int64_t kai_native_ctx_reg_slot_at(void *cv, int64_t i) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     return (i >= 0 && i < c->nregs) ? c->regs[i].slot : -1;
@@ -413,13 +400,9 @@ static KaiValue *kai_llvm_build_ret_void(void *b) {
     return kai_unit();
 }
 
-/* === Parte B: the generic KIR walk's C-API surface ===================
- * The spine (above) builds `main -> 42`. The generic walk needs the rest
- * of the IRBuilder surface: N-ary fn types + calls, the alloca/load/store
- * model (every named KIR register is an entry-block alloca, mem2reg
- * promotes it — asu review), the control terminators (br/condbr/switch),
- * constants, globals, and a few raw readers. Handles stay raw `void *`,
- * never boxed, never RC. */
+/* === The generic KIR walk's C-API surface ===
+ * Every named KIR register is an entry-block alloca that mem2reg promotes.
+ * Handles stay raw `void *`: never boxed, never RC. */
 
 /* --- N-ary function types ---
  * An arg buffer is a heap `void *[]` of LLVM handles the kaikai side
@@ -540,12 +523,10 @@ static int64_t kai_llvm_set_musttail(void *call) {
     LLVMSetTailCallKind((LLVMValueRef) call, LLVMTailCallKindMustTail);
     return 1;
 }
-/* Demote a DEFINED function to internal linkage. The modular/split root
- * partitions emit user fns raw (external) so cross-TU stdlib calls link; a
- * root-private user fn keeps a bare source name, which then overrides a libc
- * or runtime symbol the C owner TU calls (issue #1380: a user `fn read`
- * shadowed POSIX `read`). The emitter calls this on those fns so their name
- * stops participating in link-wide resolution. */
+/* Demote a DEFINED function to internal linkage. Modular/split root partitions
+ * emit user fns raw (external) so cross-TU stdlib calls link; a root-private
+ * fn keeps its bare source name, which would override a libc or runtime symbol
+ * the C owner TU calls (a user `fn read` shadowing POSIX `read`). */
 static KaiValue *kai_llvm_set_internal_linkage(void *fn) {
     LLVMSetLinkage((LLVMValueRef) fn, LLVMInternalLinkage);
     return kai_unit();
@@ -570,10 +551,10 @@ static char *kai_llvm_target_triple(void) {
     }
 }
 
-/* The target C-ABI class of the native backend's default triple: 1 =
- * AArch64 (AAPCS64), 2 = x86-64 SysV, 0 = anything else (the emitter keeps
- * the honest struct-by-value reject there). Read once at module build; the
- * object emission below pins the SAME `LLVMGetDefaultTargetTriple()`. */
+/* The C-ABI class of the target triple: 1 = AArch64 (AAPCS64), 2 = x86-64
+ * SysV, 0 = anything else (the emitter rejects struct-by-value there). Read
+ * once at module build; object emission uses the same
+ * `kai_llvm_target_triple()`. */
 static int64_t kai_native_target_abi(void) {
     char *triple = kai_llvm_target_triple();
     int64_t plat = 0;
@@ -588,18 +569,9 @@ static int64_t kai_native_target_abi(void) {
     }
     return plat;
 }
-/* Identity of everything OUTSIDE the KIR that shapes an emitted native
- * object: the target triple, the opt level, and the runtime bitcodes the
- * emit step merges. Folded into the cached core object's content key so a
- * toolchain-, target- or bitcode-level change can never resurrect a stale
- * object whose KIR text happens to match. `unshared` when the split cache
- * must not engage: an explicit KAI_NATIVE_CORE_OBJ=0, a debug build (it keeps
- * the single-object path and its dSYM flow), or the whole-program runtime
- * bitcode present without its inline twin — a split partition would then
- * leave every `kaix_*` op an out-of-line call (an order of magnitude on hot
- * loops), while the whole-program merge still inlines them. Bitcode identity
- * is mtime-size (the kaic2 toolchain-id discipline), not a content hash: a
- * regenerated identical bitcode costs one spurious miss, never a stale hit. */
+/* Bitcode identity is mtime-size (the kaic2 toolchain-id discipline), not a
+ * content hash: a regenerated identical bitcode costs one spurious miss, never
+ * a stale hit. */
 static void kai_llvm_bc_id(const char *env, char *out, size_t outsz) {
     const char *p = getenv(env);
     struct stat st;
@@ -639,8 +611,14 @@ static LLVMCodeGenOptLevel kai_llvm_cgen_level(void) {
     return (strcmp(kai_llvm_cgen_level_id(), "none") == 0)
         ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault;
 }
-/* The empty tag says one thing only: this compiler cannot emit objects for
- * the target, whatever build asks. */
+/* Identity of what shapes an emitted native object besides the KIR: target
+ * triple, opt level, codegen level and runtime bitcodes (the host CPU and
+ * features are not in it). It keys the shared core object, so a change in any
+ * of those cannot resurrect a stale one. `unshared` when the split must not
+ * engage: KAI_NATIVE_CORE_OBJ=0, a debug build, or a runtime bitcode without
+ * its inline twin (a partition would leave every `kaix_*` op an out-of-line
+ * call). The empty tag means this compiler cannot emit objects for the
+ * target. */
 #define KAI_LLVM_TAG_UNSHARED "unshared"
 static KaiValue *kai_llvm_backend_tag(void) {
 #ifndef KAI_LLVM_WEBASSEMBLY

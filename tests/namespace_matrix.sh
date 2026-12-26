@@ -31,9 +31,8 @@ axis_golden() {
   esac
 }
 
-# Thin cells are a backlog of over a hundred rows; listing them drowns the
-# structural errors, so the detail goes to a file and only the count is
-# printed here.
+# Thin cells are a backlog; listing them drowns the structural errors, so the
+# detail goes to a file and only the count is printed here.
 THIN_DETAIL="$ROOT/stage2/build/namespace-matrix-thin.txt"
 mkdir -p "$(dirname "$THIN_DETAIL")"
 : > "$THIN_DETAIL"
@@ -110,21 +109,9 @@ while IFS=$'\t' read -r class shape position polarity target axes; do
     done
   done
 
-  # Two fixtures per cell is the default, not an opt-in. One example says
-  # the shape reproduces once, which is exactly how a cell comes to look
-  # covered while its variants go untested: `module/named-like-type` was
-  # green on a fixture declaring both names in one file, while the same
-  # shape across two modules failed. The single fixture is always the
-  # benign one, because the benign one is what you reach for first.
-  #
-  # A cell that genuinely admits one arrangement says so in the polarity
-  # column as `shallow: <reason>` — the same discipline `N/A: <reason>`
-  # already uses. Depth is what you get by default; being exempt is what
-  # you have to argue for.
-  #
-  # The ceiling is not decoration: past five, a cell is being tested by
-  # accumulation rather than by design, and the extras belong in their
-  # own cells.
+  # Two fixtures per cell by default: a single one tends to cover only the benign
+  # arrangement. A cell that admits one arrangement says `shallow: <reason>` in
+  # the polarity column, as `N/A: <reason>` does. Past five, split the cell.
   case "$polarity" in
     shallow:*)
       reason="${polarity#shallow:}"

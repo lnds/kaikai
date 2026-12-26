@@ -96,9 +96,9 @@ FIXTURE_RC=0
 run_case "no v-tag in response → notag" "" "notag"
 
 # ---- the static manifest -----------------------------------------------
-# The tags API above is now the *fallback*. The preferred path resolves
-# the version from latest.json, which costs no API quota. Same technique:
-# drive the live code from bin/kai, with a file:// KAIKAI_DIST_BASE
+# The preferred path resolves the version from latest.json, which costs no API
+# quota; the tags API above is the fallback. Same technique: drive the live
+# code from tools/kai/plugins/kai-upgrade, with a file:// KAIKAI_DIST_BASE
 # standing in for the site so the whole thing runs offline.
 
 awk '/^upgrade_manifest_entry\(\) \{/{f=1} f{print} f&&/^\}/{exit}' \
@@ -165,7 +165,7 @@ if "$ROOT/scripts/gen-latest-json.sh" not-a-tag "$dist" "$work/bad.json" >/dev/n
 fi
 echo "test-upgrade-resolver: ok — generator rejects a malformed tag"
 
-# ---- #1569: a failed resolve must not exit 0 ---------------------------
+# ---- a failed resolve must not exit 0 --------------------------------
 # `tag="$(fn)"` under `set -e` terminates the shell at the assignment, so
 # the error branches below it are dead code and the user sees silence.
 grep -q 'tag="$(upgrade_latest_tag)" || true' "$ROOT/tools/kai/plugins/kai-upgrade" \

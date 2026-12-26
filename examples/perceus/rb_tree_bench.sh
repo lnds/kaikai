@@ -10,7 +10,6 @@
 # Default iterations = 3 (each implementation runs N times; we
 # report the median wall-clock).
 #
-# Output is the table format docs/benchmarks/rb_tree.md cites.
 # The benchmark is **not** wired into any tier — too slow for
 # tier0/1 and the absolute numbers are machine-dependent. Run
 # locally when investigating Perceus performance.

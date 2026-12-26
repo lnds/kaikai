@@ -3,21 +3,20 @@
 #
 # Asserts:
 #   1. `kai --help` is clean — no "command not found" / stray subprocess
-#      output leaking from an unescaped heredoc (the #807 regression).
+#      output.
 #   2. `kai doc` (no args) lists stdlib modules.
 #   3. `kai doc <module>` lists a module's pub items with synopses.
 #   4. `kai doc <module>.<symbol>` shows the signature + doc body.
 #   5. The extended --doc-json carries the `sig` field for a fn.
 #   6. A bad symbol / bad module exits non-zero with an actionable hint.
 #   8. `impl` blocks render as rows in the module page and resolve
-#      via drill-down (issue #1425).
+#      via drill-down.
 #   9. The module/item synopsis is the first SENTENCE, not physical
-#      line 1 (issue #1425).
+#      line 1.
 #
-# Catches: heredoc backtick regressions in usage(), broken cmd_doc
-# dispatch, JSON-field offset drift in the awk extractor, a dropped
-# `sig` field in doc_attr.kai, impl blocks silently dropped from the
-# doc index, a synopsis cut mid-sentence.
+# Catches: a help screen that runs commands, broken `kai doc` dispatch, a
+# drifted JSON field reader, a dropped `sig` field in doc_attr.kai, impl
+# blocks silently dropped from the doc index, a synopsis cut mid-sentence.
 
 set -eu
 
@@ -31,9 +30,8 @@ fail() {
   exit 1
 }
 
-# 1. `kai --help` must be clean. The #807 wiring left unescaped
-#    backticks in usage(), so `cat <<EOF` ran `kai build`, `kai run`,
-#    and `c`/`native`/`llvm` as commands. Assert none of that leaks.
+# 1. `kai --help` must be clean: it runs no subcommand and leaks no
+#    subprocess output.
 help_out="$("$KAI" --help 2>&1)" || fail "'kai --help' exited non-zero"
 echo "$help_out" | grep -qi "command not found" \
   && fail "'kai --help' leaks 'command not found' (unescaped heredoc backticks)"
@@ -66,7 +64,7 @@ echo "$sym_out" | grep -q "non-overlapping" || fail "missing doc body text"
 "$KAI" doc core/string.split 2>&1 | grep -q "^# core/string.split" \
   || fail "'kai doc core/string.split' (path form) did not resolve"
 
-# 5. --doc-json carries the `sig` field for a fn (issue #774 follow-up).
+# 5. --doc-json carries the `sig` field for a fn.
 if command -v python3 >/dev/null 2>&1; then
   "$ROOT/stage2/kaic2" $EDITION_FLAG --doc-json "$ROOT/examples/doc/doc_json_basic.kai" 2>/dev/null \
     | python3 -c "
@@ -99,11 +97,11 @@ fi
 "$KAI" doc nosuchmodule 2>&1 | grep -qE "no module .* in the stdlib" \
   || fail "bad module missing 'no module ... in the stdlib' hint"
 
-# 7. A PACKAGE module that imports a STDLIB module documents (issue #976).
+# 7. A PACKAGE module that imports a STDLIB module documents.
 #    `--doc-json` for a package module must see the stdlib search root the
 #    same way `kai check` / `kai build` do; otherwise `import spawn` fails
 #    to resolve, the extractor exits non-zero, and `kai doc` prints nothing
-#    — while `kai check` on the same module passes.
+#    while `kai check` on the same module passes.
 pkg_doc_dir="$ROOT/examples/packages/doc_stdlib_import"
 ( cd "$pkg_doc_dir" && "$KAI" doc pkg/clean >/dev/null 2>&1 ) \
   || fail "'kai doc pkg/clean' (no-import package module) exited non-zero"

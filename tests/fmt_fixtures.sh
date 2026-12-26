@@ -178,8 +178,8 @@ fi
 
 # The package-directory case formats the whole package: `kai fmt .`
 # and `kai fmt ./<pkg>` rewrite every .kai file the package owns, not
-# just the resolved entry point (a sibling left mangled while fmt
-# exits 0 is the #1849 regression).
+# just the resolved entry point (or a sibling stays mangled while fmt
+# exits 0).
 cp "$dsp/unformatted.kai" "$dsp/main.kai"
 if ( cd "$dsp"; "$KAI" fmt . ) 2>"$tmp/dot.err" \
    && diff -u "$tmp/canonical.kai" "$dsp/main.kai" > "$tmp/diff" \
@@ -208,8 +208,8 @@ fi
 
 # Package-mode --check: exit 1 listing the files that would change;
 # exit 0 (silent) when the whole package is canonical. Drives the
-# driver-level comparison too — a canonical file must check clean, the
-# trailing-newline comparison trap fixed alongside #1849.
+# driver-level comparison too: a canonical file must check clean (the
+# trailing-newline comparison trap).
 printf 'fn  main( ) =  ()\n' > "$dsp/sibling.kai"
 check_rc=0
 ( cd "$dsp"; "$KAI" fmt --check . >"$tmp/check.out" 2>&1 ) || check_rc=$?

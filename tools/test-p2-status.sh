@@ -97,8 +97,8 @@ make_sandbox "$TMP/none" 18 99
 check "no clang 18" "optout no-clang18" "$(status "$TMP/none" --status)"
 check_mentions "no-clang18 line" "install" "$(status "$TMP/none" --status-line)"
 
-# 2. clang 18 present, bitcode never generated. The state that bit #1339:
-#    reported as a plain opt-out, actually one command from active.
+# 2. clang 18 present, bitcode never generated: not a plain opt-out, it is one
+#    command from active.
 make_sandbox "$TMP/regen" 18
 check "clang 18, no .bc" "optout needs-regen" "$(status "$TMP/regen" --status)"
 check_mentions "needs-regen line" "make KAI_LLVM=1 kaic2" "$(status "$TMP/regen" --status-line)"

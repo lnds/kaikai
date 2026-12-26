@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build-modes acceptance check (#500). Verifies the three native build
-# profiles on the panic_trace fixture:
+# Build-modes acceptance check. Verifies the three native build profiles on the
+# panic_trace fixture:
 #   --debug   : binary (or its .dSYM) carries DWARF whose line table names
 #               the .kai source, AND a panic prints a kaikai-source stack
 #               trace naming the .kai file.

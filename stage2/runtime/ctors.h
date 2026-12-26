@@ -219,26 +219,18 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
                     }
                     v->as.fib->monitor_head = NULL;
                 }
-                /* R4 fix — when the trampoline drops the scheduler's
-                 * ref on its own wrapper at DONE/CANCELLED, the wrapper
-                 * may go to RC=0 here while we are still running on
-                 * the fiber's private stack. Freeing the stack now
-                 * would yank the ground out from under the trampoline
-                 * tail. Defer the struct + stack free to the next
-                 * fiber's drain hook (top of trampoline / post-swap
-                 * in yield/park). The single-slot pending pointer is
-                 * sufficient because the only producer is the
-                 * trampoline tail, and every consumer drains before
-                 * any other produce can run. */
+                /* The running fiber cannot free its own stack: when the
+                 * trampoline drops the last ref on its own wrapper, defer the
+                 * struct + stack free to the next fiber's drain hook. One
+                 * pending slot suffices: the trampoline tail is the only
+                 * producer and every consumer drains before the next one. */
                 if (v->as.fib == kai_current_fiber()) {
                     v->as.fib->value = NULL;
                     kai_pending_free_set(v->as.fib);
                 } else {
-                    /* m8.x: release the private stack. Main fiber has
-                     * stack_base == NULL (uses the OS thread stack)
-                     * and is statically allocated; spawned fibers own
-                     * an mmap region of stack_size + guard page bytes
-                     * and must release it via munmap. */
+                    /* Release the private stack. The main fiber uses the OS
+                     * thread stack (stack_base NULL); spawned fibers own an
+                     * mmap of stack_size plus a guard page. */
 #if KAI_HOST_STACK_GUARD
                     if (v->as.fib->stack_base) {
                         kai_stack_unmap(v->as.fib->stack_base, v->as.fib->stack_size);
@@ -339,22 +331,8 @@ slow:
     kai_decref_slow(v);
 }
 
-/* m5 #4 — Perceus dup/drop wrappers callable as KaiValue-returning fns.
- *
- * `__perceus_dup` and `__perceus_drop` are AST-level magic names the
- * `perceus_pass` rewrites onto non-last EVar reads (dup) and unused-
- * binding scope ends (drop). The emitter lowers them to these
- * wrappers so the pass operates entirely through the core path
- * without bespoke C generation.
- *
- * `kai_internal_dup` is `kai_incref` with a typed return; the AST
- * rewrite wraps `EVar(x)` as `ECall(EVar("__perceus_dup"), [EVar(x)])`
- * and the emitter sees a normal call.
- *
- * `kai_internal_drop` decrefs and returns `unit`. Drops emit as
- * `SExprStmt(ECall(EVar("__perceus_drop"), [EVar(x)]))` so the unit
- * return goes into the discarded `KaiValue *_` slot of the existing
- * `SExprStmt` lowering. */
+/* Lowering targets of the Perceus pass's `__perceus_dup` / `__perceus_drop`.
+ * Drop returns unit. */
 static KaiValue *kai_internal_dup(KaiValue *v) { return kai_incref(v); }
 static KaiValue *kai_internal_drop(KaiValue *v) { kai_decref(v); return &kai_singleton_unit; }
 
@@ -366,16 +344,8 @@ static KaiValue *kai_bool(int b) {
     return b ? &kai_singleton_true : &kai_singleton_false;
 }
 
-/* Char cache (Char is not yet a value-immediate). Every cached entry
- * carries `rc = INT32_MAX` so `kai_incref` / `kai_decref` skip them.
- *
- * The Int cache that used to live here is GONE: with the Koka
- * tagged-value Int (see the section near struct KaiValue) a small Int
- * is an immediate with no heap footprint, so there is nothing to
- * cache. The old [-65536..65535] x 48 B .bss table and its lazy-warm
- * branch were the m5.x patch that approximated value-immediates; its
- * own comment named "tagged pointers + raw-slot extract" as the real
- * follow-up, which is exactly this port. */
+/* Char cache (Char is not a value immediate). Every cached entry carries
+ * `rc = INT32_MAX` so `kai_incref` / `kai_decref` skip it. */
 #define KAI_CHAR_CACHE_HI  ((uint32_t) 127)
 #define KAI_CHAR_CACHE_SIZE 128
 
@@ -395,24 +365,6 @@ static KaiValue kai_char_cache[KAI_CHAR_CACHE_SIZE];
 static int kai_char_cache_init = 0;
 #endif
 
-/* Per-entry lazy warm for the Int cache (Phase 1.A, 2026-05-29).
- *
- * The widened range (131072 entries x 48 B = 6 MB) makes a one-shot
- * O(size) warm a 6 MB RSS hit on the FIRST in-range int — paid even
- * by a program that only ever mints `0` and `1`. Measured: a hello
- * world jumped 1.5 MB -> 6.8 MB under the eager warm.
- *
- * Instead we initialize each cache slot the first time its exact value
- * is requested. A never-warmed slot is all-zero (.bss), i.e.
- * rc == 0 != INT32_MAX, so the `rc != INT32_MAX` test detects it. This
- * touches only the OS pages (4 KB) backing the int values actually
- * used, so RSS scales with the program's working set of small ints,
- * not with the cache range. The pinned `rc = INT32_MAX` still makes
- * `kai_incref` / `kai_decref` short-circuit, and the returned pointer
- * is stable for the process lifetime (slots are never re-warmed once
- * pinned). One extra branch per in-range `kai_int`, predictably taken
- * after the slot is hot. (CPython's small-int cache warms eagerly; we
- * warm lazily because our range — and entry size — is far larger.) */
 static void kai_char_cache_warm(void) {
     for (int k = 0; k < KAI_CHAR_CACHE_SIZE; k++) {
         kai_char_cache[k].rc = INT32_MAX;
@@ -422,21 +374,10 @@ static void kai_char_cache_warm(void) {
     kai_char_cache_init = 1;
 }
 
-/* Koka kk_integer_from_small (integer.h:211-215): a small Int is an
- * immediate value — no heap, no RC. Only out-of-range Ints (Koka's
- * bigint path) heap-allocate a KAI_INT fallback. The 5 MB int cache is
- * gone; immediacy makes it pointless.
- *
- * `kai_int` is the inline fast path: a 63-bit-fitting value (the
- * overwhelming common case — every loop counter, key, index) becomes a
- * tagged immediate with one shift and no call. Only the out-of-range
- * bignum tail detours to the NOINLINE heap-alloc helper. Before this
- * split `kai_int` was wholly NOINLINE, so reading an Int back from a
- * KAI_VAR_SLOT_INT slot (`kai_int(slot.i64)`) was a real call at every
- * field touch — the round-trip that made the raw-i64 slot kind look
- * slower than the tagged-ptr slot. With the fast path inlined the slot
- * read is a shift, the slot stays KAI_VAR_SLOT_INT (so the generic drop
- * walker skips it — no decref on keys), and both wins compose. */
+/* A small Int is an immediate value: no heap, no RC. Only an Int that does not
+ * fit in 63 bits heap-allocates a KAI_INT. The fast path stays inline with a
+ * NOINLINE tail, so reading a KAI_VAR_SLOT_INT slot (`kai_int(slot.i64)`) is a
+ * shift, and the drop walker skips the slot. */
 static KAI_RC_NOINLINE KaiValue *kai_int_big(int64_t i) {
     KaiValue *v = kai_alloc(KAI_INT);
     v->as.i = i;
@@ -447,11 +388,8 @@ static inline KaiValue *kai_int(int64_t i) {
     return kai_int_big(i);
 }
 
-/* Uniform Int accessors — understand BOTH the immediate and the heap
- * fallback forms, so every hot op (kai_op_*) and every emitter unbox
- * site reads an Int the same way and the boxed↔unboxed frontier (the
- * re-box-on-every-boundary that the rb-tree bench measured) is gone.
- * Mirror of Koka's kk_integer accessors (integer.h). */
+/* Int accessors accept BOTH the immediate and the heap fallback form, so every
+ * op and emitter unbox site reads an Int the same way. */
 static inline int kai_is_int(KaiValue *v) {
     return kai_is_value(v) || (v != NULL && v->tag == KAI_INT);
 }
@@ -498,9 +436,9 @@ static KaiValue kai_byte_cache[256] = { KAI_BYTE_CELLS_ALL };
 
 static inline KaiValue *kai_byte(uint8_t n) { return &kai_byte_cache[n]; }
 
-/* Fixed-width integer boxes (numeric lane A). Used only when a raw iN
- * value must cross into a boxed slot (Show, polymorphic container);
- * arithmetic stays raw and never allocates. */
+/* Fixed-width integer boxes, used only when a raw iN value must cross into a
+ * boxed slot (Show, polymorphic container); arithmetic stays raw and never
+ * allocates. */
 static KAI_RC_NOINLINE KaiValue *kai_int32(int32_t n) {
     KaiValue *v = kai_alloc(KAI_INT32);
     v->as.i32 = n;
@@ -657,29 +595,17 @@ static KaiValue *kai_js_take_str(uint32_t n) {
 }
 #endif
 
-/* Lane FIX (top-3 leak sites): short-string interning.
+/* Short-string interning: one immortal value per content, for literals.
  *
- * `core_table()` (DIAG rank #1) reallocates ~50 strings per call —
- * every call to `core_find` rebuilds the same `.rodata`-pointed
- * literals. The strings are content-deduped by the C compiler, so
- * repeat `kai_str("print")` calls receive the *same* `cstr` pointer.
- * Interning by pointer-then-content gives an immortal singleton per
- * literal, eliminating the per-call alloc/leak the same way
- * #300 / #304 did for nullary and immortal-payload variants.
+ * An open-addressed table of KAI_STR_INTERN_BUCKETS entries keyed by a private
+ * copy of the bytes. Strings over KAI_STR_INTERN_MAXLEN bytes, and any string
+ * once the table is full, fall through to `kai_str_from_bytes`. Data-derived
+ * content must NOT come through here: every inserted string is pinned
+ * immortal, so unbounded content fills the table with never-freed values (use
+ * `kai_str_dyn`).
  *
- * Two-stage lookup (open-addressed, 1024 buckets):
- *   1. Pointer match — hits 100% of compiler-emitted literal calls
- *      because identical literals share a single .rodata entry.
- *   2. Content match (≤ 64 bytes) — backstop for a repeated literal
- *      whose .rodata pointer differs across translation units.
- *
- * Misses (long strings, full table) fall through to
- * `kai_str_from_bytes` unchanged. Data-derived content must NOT come
- * through here — every distinct string inserted is pinned immortal, so
- * unbounded content grows the table without bound (use `kai_str_dyn`).
- *
- * Cached values carry `rc = INT32_MAX` so `kai_incref` / `kai_decref`
- * short-circuit; `kai_free_value` is never reached. */
+ * Cached values carry `rc = INT32_MAX`, so `kai_incref` / `kai_decref`
+ * short-circuit and they are never freed. */
 #define KAI_STR_INTERN_BUCKETS 1024
 #define KAI_STR_INTERN_MAXLEN  64
 /* `cstr` is the bucket's publication flag as well as its key, so it is the

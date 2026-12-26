@@ -1,6 +1,6 @@
 #!/bin/sh
-# Issue #825 core-cache invalidation fixture — editing a core file
-# invalidates its blob and forces a re-parse.
+# Core-cache invalidation fixture — editing a core file invalidates its blob
+# and forces a re-parse.
 #
 # THE catastrophic failure mode for a core cache: serving a stale core
 # after a stdlib edit, so every program typechecks against old symbols.

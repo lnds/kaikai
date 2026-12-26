@@ -1,5 +1,5 @@
 #!/bin/sh
-# Issue #825 core-cache POSITIVE differential fixture — cold == warm == oracle.
+# Core-cache POSITIVE differential fixture — cold == warm == oracle.
 #
 # The load-bearing correctness gate for the core (auto-loaded stdlib)
 # post-parse cache. selfhost byte-identity does NOT cover it (the
@@ -9,8 +9,8 @@
 # [Decl] a fresh parse of the core module would, so the emitted C is
 # byte-identical whether the build was
 #
-#   - cold-cache  (cache enabled, first run, all misses -> 12 blobs written)
-#   - warm-cache  (cache enabled, second run, all hits   -> 12 blobs read)
+#   - cold-cache  (cache enabled, first run, all misses -> core blobs written)
+#   - warm-cache  (cache enabled, second run, all hits   -> core blobs read)
 #   - no-cache    (cache disabled, the oracle)
 #
 # Any divergence means the codec dropped or reordered a node and the
@@ -49,7 +49,7 @@ mkdir -p "$PROJ/.kai-cache"
 # Oracle: cache disabled — the core is lexed+parsed fresh.
 "$KAIC2" $EDITION_FLAG --path "$STDLIB" --path "$PROJ" "$PROJ/main.kai" > "$PROJ/oracle.c" 2>/dev/null
 
-# Cold: cache enabled, empty cache -> all core misses, 12 blobs written.
+# Cold: cache enabled, empty cache -> all core misses, core blobs written.
 rm -f "$PROJ/.kai-cache/core-"*.kab 2>/dev/null || true
 "$KAIC2" $EDITION_FLAG --user-cache --user-cache-dir "$PROJ/.kai-cache" --core-cache-dir "$PROJ/.kai-cache" --path "$STDLIB" --path "$PROJ" "$PROJ/main.kai" > "$PROJ/cold.c" 2>/dev/null
 
@@ -67,7 +67,7 @@ if ! cmp -s "$PROJ/warm.c" "$PROJ/oracle.c"; then
   exit 1
 fi
 
-# Sanity: the cold run actually wrote core blobs (the 12-module set).
+# Sanity: the cold run actually wrote core blobs.
 n="$(ls "$PROJ/.kai-cache/core-"*.kab 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$n" = "0" ]; then
   echo "corec_cold_warm_identical FAIL — no core blobs written, hit path never exercised"

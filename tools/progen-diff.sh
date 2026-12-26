@@ -3,13 +3,13 @@
 #
 # For each seed, tools/progen emits one well-typed, terminating program;
 # it is built with both backends, both binaries run under a timeout, and
-# stdout and exit code are compared. No expected output is needed: a
+# the combined output and exit code are compared. No expected output is needed: a
 # program that compiles on one backend only, or behaves differently on
 # the two, is a compiler bug whatever the right answer is.
 #
 # Every seed lands in one class:
 #   agree           same output, exit 0, checksum printed
-#   output-differs  both exit alike, stdout differs
+#   output-differs  both exit alike, output differs
 #   exit-differs    exit codes differ, neither a signal
 #   crash           a binary died on a signal
 #   timeout         a binary outlived the deadline

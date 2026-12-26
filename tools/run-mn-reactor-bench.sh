@@ -1,31 +1,16 @@
 #!/usr/bin/env bash
-# F2 no-starvation gate: a fiber sleeping on the reactor must wake on time
-# while CPU-bound fibers keep the scheduler threads busy.
+# No-starvation gate: a fiber sleeping on the reactor must wake on time while
+# CPU-bound fibers keep the scheduler threads busy, which requires the reactor
+# to drain its timer wheel on its own thread.
 #
-# Under F1 the reactor ran inline on the owner scheduler thread (thread 0),
-# draining the timer wheel only when THAT thread returned to its loop
-# between fibers. A CPU hog pinning thread 0 therefore stalls every
-# reactor waiter until the hog finishes, no matter how many other threads
-# are idle — the sleeper's measured elapsed balloons to a full CPU burst.
-# Under F2 the reactor drains the wheel on its own thread, independent of
-# which scheduler threads are busy, so the sleeper wakes on its deadline.
+# Calibration, why (nthreads - 1) hogs: the scheduler is COOPERATIVE and
+# non-preemptive, so a readied sleeper needs a free scheduler thread. With
+# every thread pinned (hogs >= nthreads) it waits a full burst however the
+# reactor runs. Leaving exactly one thread free isolates the reactor draining
+# regardless of what the other threads run.
 #
-# Calibration — why (nthreads - 1) hogs, not a wall of them: kaikai's
-# scheduler is COOPERATIVE and non-preemptive. Once the reactor readies
-# the sleeper it still needs a scheduler thread to run it, and a
-# non-yielding CPU fiber never relinquishes its thread mid-burst. So if
-# every scheduler thread is pinned (hogs >= nthreads), NO runtime — F1 or
-# F2 — can dispatch the woken sleeper before a hog finishes; both measure a
-# full burst and the metric cannot tell them apart. Leaving exactly one
-# free thread isolates the property F2 actually fixes: the reactor draining
-# regardless of thread 0's load. With (nthreads - 1) hogs, F1 still starves
-# whenever thread 0 draws a hog (the common case — main dispatches one
-# after it parks), while F2 wakes on time every run.
-#
-# The gate is the sleeper's measured elapsed: within a small multiple of
-# the requested sleep. Timing is machine-dependent; the ceiling is a
-# generous 4x so a slow box still separates ~20ms (F2) from a full CPU
-# burst (F1, hundreds of ms).
+# The gate is the sleeper's measured elapsed, under a generous 4x the requested
+# sleep: a slow box still separates ~20ms from a full CPU burst (hundreds of ms).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -87,8 +72,8 @@ EOF
 
 "$KAI" build "$TMP/starve.kai" -o "$TMP/starve" >/dev/null 2>&1 || { echo "BUILD FAILED"; exit 1; }
 
-# median sleeper-elapsed over 5 runs (odd count → unambiguous median; more
-# samples than the old 3 so a startup-transient outlier cannot swing it)
+# median sleeper-elapsed over 5 runs (odd count: unambiguous median, and a
+# startup-transient outlier cannot swing it)
 samples=()
 for i in 1 2 3 4 5; do
   ec=0
@@ -110,7 +95,7 @@ echo "reactor bench (KAI_THREADS=$NTH, ${HOGS} hogs): sleeper asked ${SLEEP_MS}m
 
 # Gate: the sleeper must wake within a small multiple of its request. 4x
 # the sleep (80ms for a 20ms sleep) is well above the on-time case (~22ms)
-# and far below the F1 starvation (a full CPU burst, hundreds of ms).
+# and far below starvation (a full CPU burst, hundreds of ms).
 ceiling=$((SLEEP_MS * 4))
 if [ "$med" -le "$ceiling" ]; then
   echo "run-mn-reactor-bench: OK (${med}ms <= ${ceiling}ms — reactor drains under CPU load)"

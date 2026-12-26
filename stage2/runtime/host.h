@@ -125,7 +125,7 @@
 #include <time.h>
 #include <unistd.h>
 #if KAI_HOST_BACKTRACE
-#include <execinfo.h>   /* backtrace() for the --debug panic stack trace (#500) */
+#include <execinfo.h>   /* backtrace() for the --debug panic stack trace */
 #include <dlfcn.h>      /* dladdr() — main-image load address to de-slide PIE frames */
 #endif
 
@@ -187,14 +187,8 @@ static void kai_host_absent(const char *facility) {
 #define kai_fibers_absent() kai_host_absent("fibers")
 #endif
 
-/* Purity attribute for a confirmed memory-clean fn (issue #1139): the C
- * emitter prefixes `KAI_CONST` on the signature of a fn whose lowered
- * body performs no memory access, so `cc -O2` can CSE / hoist / fold
- * calls to it. `((const))` promises the result depends only on the
- * arguments and the fn reads no memory through them — the C mirror of
- * LLVM `memory(none)`. Only GCC/Clang honour it; elsewhere it vanishes.
- * Defined unconditionally (NOT inside KAI_TRACE_RC), since every C build
- * the emitter targets references it. */
+/* `((const))` where the compiler has it: the result depends only on the
+ * arguments and the fn reads no memory through them. */
 #if defined(__GNUC__) || defined(__clang__)
 #define KAI_CONST __attribute__((const))
 #else
@@ -221,7 +215,7 @@ static void kai_host_absent(const char *facility) {
  * ledgers need no lock on the hot path. Under a single thread `_Thread_local`
  * is semantically identical to a plain global, so N=1 stays byte-identical.
  * Every global carrying KAI_TLS is classified `tls` in the audit gate
- * (tools/runtime-globals.allow).
+ * (tools/baselines/runtime-globals/).
  *
  * TRAP: the compiler treats a thread-local's address as constant for a whole
  * function activation and may keep it across any call. A fiber can park on
@@ -294,7 +288,7 @@ static void kai_host_absent(const char *facility) {
  * startup (kai_sched_bootstrap), immutable after — published before any
  * worker spawns, so no lock. Class B. Declared here, ahead of the
  * allocator, because the slab/pool hot paths branch on it (N==1 keeps
- * the pre-M:N single-thread behaviour byte-identical). */
+ * N==1 behaves as a single-threaded runtime). */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern int kai_nthreads;
 #  if defined(KAI_RUNTIME_OWNER)
@@ -304,13 +298,7 @@ int kai_nthreads = 1;
 static int kai_nthreads = 1;
 #endif
 
-/* net-tcp-v1 — sockets API for the NetTcp default handler.
- * POSIX everywhere we ship: macOS, Linux, *BSD. The handler is
- * blocking-only: the m8.x cooperative scheduler (landed v0.4.0)
- * suspends fibers on mailbox / await / yield, but we have no
- * readiness reactor yet, so socket reads/writes park the OS thread
- * rather than the fiber. kqueue / epoll integration is a Tier 2
- * follow-up tracked in docs/fibers-honesty-targets.md §Reactor. */
+/* Sockets API for the NetTcp default handler. */
 #if KAI_HOST_SOCKETS
 #include <arpa/inet.h>
 #endif
@@ -350,11 +338,8 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
 #include <sys/ucred.h>
 #endif
 
-/* Issue #611 — Phase R1 reactor support. `poll()` is the wait
- * primitive (POSIX everywhere we ship), `pthread` powers the file
- * I/O worker pool, and `fcntl` toggles O_NONBLOCK on the self-pipes
- * so the SIGCHLD handler and worker threads never block on write.
- * Sockets stay on the blocking path until R2. */
+/* `poll()` is the reactor's wait primitive, `pthread` powers the file I/O
+ * pool, `fcntl` sets O_NONBLOCK. */
 #include <fcntl.h>
 #include <limits.h>
 #if KAI_HOST_REACTOR
@@ -363,25 +348,16 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
 #include <pthread.h>
 #include <stdatomic.h>
 
-/* Stack buffer size for filesystem path operations (realpath, dirname,
- * join, etc.). Replaces the bare 4096 literal that was copy-pasted across
- * ~14 path sites. Floors at 4096 to preserve the historical buffer size
- * on every platform: darwin defines PATH_MAX as 1024 and Linux as 4096,
- * so a plain `PATH_MAX` would have *shrunk* the macOS buffer and started
- * refusing paths in [1024, 4096). The max() keeps the old behaviour
- * everywhere and only grows on systems with a larger PATH_MAX. POSIX lets
- * PATH_MAX be undefined when the max is unbounded (GNU/Hurd); the floor
- * covers that case too. */
+/* Stack buffer size for filesystem paths. At least 4096: darwin's PATH_MAX is
+ * only 1024, and POSIX allows PATH_MAX to be undefined. */
 #if defined(PATH_MAX) && PATH_MAX > 4096
 #  define KAI_PATH_BUF PATH_MAX
 #else
 #  define KAI_PATH_BUF 4096
 #endif
 
-/* Stack buffer for environment-variable *names* (get_var/set_var/unset_var).
- * 1024 was copy-pasted across the three env entry points; named here so the
- * three stay in lock-step. POSIX does not bound env name length, but 1024 is
- * far past any real variable name; a longer name is refused, never cut. */
+/* Stack buffer for environment-variable *names* (get_var/set_var/unset_var);
+ * a longer name is refused, never cut. */
 #define KAI_ENV_NAME_BUF 1024
 
 /* Stack buffer for network host strings passed to getaddrinfo or inet_pton.
@@ -395,12 +371,10 @@ static __attribute__((noinline, unused)) void kai_set_errno(int e) {
 #define KAI_READ_BUF_INIT 128
 
 /* listen(2) backlog for server sockets. Linux caps the effective value at
- * net.core.somaxconn regardless; 128 is the conservative v1 bound shared by
- * every listen site. */
+ * net.core.somaxconn regardless. */
 #define KAI_LISTEN_BACKLOG 128
 
-/* Default permission bits for directories created by dir_create (rwxr-xr-x,
- * umask-masked by the kernel). Named to document intent; value unchanged. */
+/* Default permission bits for dir_create (rwxr-xr-x, umask-masked). */
 #define KAI_DIR_MODE 0755
 
 /* The permission, set-id and sticky bits of a file mode. */

@@ -2,8 +2,7 @@
 # Symbol-table gates.
 #
 # The table assigns one opaque id per declaration and resolves it to
-# {class, name, home, scope} in O(1). Nothing consumes it yet, so these
-# in-process properties are the whole safety net:
+# {class, name, home, scope} in O(1). These in-process properties gate it:
 #
 #   - IDENTITY. Two declarations of one bare name in different homes must
 #     be different ids reporting their own homes. String comparison
@@ -13,7 +12,7 @@
 #   - INDEX FIDELITY. The bucket lookup must agree with a linear scan for
 #     every name in the table. A hash that dropped an entry would resolve
 #     a declared name to `None` — a miss that looks like an undeclared
-#     name to any future consumer.
+#     name.
 #   - DENSITY. Ids must be dense and in stream order, so the table is a
 #     function of the decl list alone.
 #
