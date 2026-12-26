@@ -398,10 +398,8 @@ static void kai_test_run_one(const char *desc, KaiValue *(*body)(void)) {
 /* Test blocks register before any runs. A grouped build links several test
    files into one binary and runs it once per file: KAI_TEST_HOMES then names,
    in run order, the modules whose blocks that file's own build would run.
-   Unset, every block runs in declaration order. The C backend registers its
-   self-contained `_kai_test_<id>`; the native one a body for run_one. */
+   Unset, every block runs in declaration order. */
 typedef struct {
-    void (*run)(void);
     const char *desc;
     KaiValue *(*body)(void);
     int line;
@@ -411,20 +409,19 @@ typedef struct {
 static KAI_TLS KaiTestEntry *kai_test_entries = NULL;
 static KAI_TLS int kai_test_nentries = 0;
 
-static void kai_test_register(void (*run)(void), const char *desc,
-                              KaiValue *(*body)(void), int line, const char *home) {
+static void kai_test_register(const char *desc, KaiValue *(*body)(void), int line,
+                              const char *home) {
     if ((kai_test_nentries & (kai_test_nentries - 1)) == 0) {
         int cap = kai_test_nentries == 0 ? 16 : kai_test_nentries * 2;
         KaiTestEntry *grown = (KaiTestEntry *)realloc(kai_test_entries, (size_t)cap * sizeof(KaiTestEntry));
         if (!grown) { kai_eprintf("kai: out of memory registering tests\n"); kai_exit(2); }
         kai_test_entries = grown;
     }
-    KaiTestEntry e = { run, desc, body, line, home ? home : "" };
+    KaiTestEntry e = { desc, body, line, home ? home : "" };
     kai_test_entries[kai_test_nentries++] = e;
 }
 
 static void kai_test_run_entry(const KaiTestEntry *e) {
-    if (e->run) { e->run(); return; }
     kai_test_line(e->line);
     kai_test_run_one(e->desc, e->body);
 }

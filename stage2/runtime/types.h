@@ -649,7 +649,7 @@ KAI_RT_SHARED_INLINE int32_t kai_head_tag(KaiValue *v) {
         case KAI_RECORD:  return v->as.rec.head_type_tag;
         case KAI_VARIANT: {
             int32_t vt = v->variant_tag;
-            if (vt >= 0 && vt < kai_variant_to_head_len) {
+            if (vt < kai_variant_to_head_len) {
                 return kai_variant_to_head[vt];
             }
             return KAI_HEAD_ANON;
@@ -736,8 +736,6 @@ typedef struct {
     int64_t alloc_by_tag[KAI_TAG_COUNT];
 } KaiRcHot;
 KAI_RT_COUNTER(KaiRcHot kai_rc_hot, {0});
-/* C emitted by an older compiler (the bootstrap hop) bumps this name directly. */
-KAI_RT_COUNTER(int64_t kai_rc_reuse_total, 0);
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiRcHot kai_rc_hot_st;
 extern int kai_rc_mt;

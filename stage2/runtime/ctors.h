@@ -760,7 +760,7 @@ static KaiValue *kai_str_intern_insert(const char *cstr, size_t len) {
             result = v;
             break;
         }
-        if (b->len == len && (bc == cstr || memcmp(bc, cstr, len) == 0)) {
+        if (b->len == len && memcmp(bc, cstr, len) == 0) {
             result = b->value;   /* a peer interned it first */
             break;
         }
@@ -782,7 +782,7 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_str(const char *cstr) {
          * and the lock-free read needs nothing more. */
         const char *bc = atomic_load_explicit(&b->cstr, memory_order_acquire);
         if (bc == NULL) return kai_str_intern_insert(cstr, len);
-        if (b->len == len && (bc == cstr || memcmp(bc, cstr, len) == 0)) {
+        if (b->len == len && memcmp(bc, cstr, len) == 0) {
             return b->value;
         }
         i = (i + 1) & (KAI_STR_INTERN_BUCKETS - 1);

@@ -81,9 +81,7 @@
 #include "runtime/core_parse.h"
 #include "runtime/kdf.h"
 #include "runtime/harness.h"
-#ifndef KAI_NO_BENCH_CHECK
 #include "runtime/harness_extra.h"
-#endif
 #include "runtime/effects.h"
 #include "runtime/descriptors.h"
 #include "runtime/net_handlers.h"

@@ -72,7 +72,6 @@ run_one() {
 
   case "$base" in
     *.run.err.expected|*.kaic1.err.expected) return ;;
-    main.err.expected)  stem="main" ;;
     *.diag.expected)    stem="${base%.diag.expected}" ;;
     *.err.expected)     stem="${base%.err.expected}" ;;
     *) return ;;

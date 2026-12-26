@@ -108,23 +108,6 @@ static KaiValue *kai_vec_field_boxed(KaiValue *v, int64_t i, int32_t fidx, int o
     return kai_vec_scalar_box(m->field_tags[fidx], bits);
 }
 
-/* The C backend's fused `vec_get(v, i).f`: consumes v and i. */
-static KaiValue *kai_vec_get_field(KaiValue *v, KaiValue *i, int32_t fidx) {
-    int64_t idx = (kai_is_int(i)) ? kai_intf(i) : 0;
-    if (i) kai_decref(i);
-    KaiValue *r = kai_vec_field_boxed(v, idx, fidx, 1);
-    kai_decref(v);
-    return r;
-}
-
-/* The borrowing form. `owned` marks a vec no binder holds: the read
- * releases it. */
-static KaiValue *kai_vec_get_field_borrow(KaiValue *v, KaiValue *i, int32_t fidx, int owned) {
-    KaiValue *r = kai_vec_field_boxed(v, (kai_is_int(i)) ? kai_intf(i) : 0, fidx, owned);
-    if (owned) kai_decref(v);
-    return r;
-}
-
 /* `owned` says the read consumes `v`; the release itself is the caller's. */
 KAI_VEC_FAST int64_t kai_vec_field_i64(KaiValue *v, int64_t i, int32_t fidx, int32_t n,
                                        int owned) {

@@ -609,7 +609,7 @@ static int kai_cancel_dispatch_user_handler(void) {
     KaiValue *op_r = ev->raise(ev, &k);
     f->in_dispatch_node = saved_disp;
 
-    if (k.status == KAI_CONT_UNRESUMED && user_node->handle_jmp != NULL) {
+    if (k.status == KAI_CONT_UNRESUMED) {
         *user_node->discard_slot = op_r;
         kai_evidence_unwind_to(user_node);
         _longjmp(*user_node->handle_jmp, 1);

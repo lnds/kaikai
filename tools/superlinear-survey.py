@@ -35,13 +35,6 @@ def split_fns(p):
     if cur:out.append(cur)
     return out
 
-def sig(b):
-    s=[]
-    for l in b:
-        s.append(l)
-        if re.search(r'\)\s*:',l):break
-    return ' '.join(s)
-
 # Keyed by (file, name): two files may each declare a helper of one name.
 FNS={};CALLERS=collections.defaultdict(set)
 def load(paths):
@@ -49,7 +42,6 @@ def load(paths):
         for n,ln,b in split_fns(p):
             t='\n'.join(b)
             FNS[(os.path.basename(p),n)]=dict(file=os.path.basename(p),line=ln,body=b,text=t,
-                lp=set(re.findall(r'([a-zA-Z_][A-Za-z0-9_]*)\s*:\s*\[',sig(b))),
                 walks=bool(re.search(r'\[\s*[a-zA-Z_][A-Za-z0-9_]*\s*,\s*\.\.\.',t)),
                 rec=len(re.findall(r'\b'+re.escape(n)+r'\s*\(',t))>1)
     homes=collections.defaultdict(list)

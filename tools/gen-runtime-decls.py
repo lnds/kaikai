@@ -19,10 +19,8 @@ OUT = os.path.join(ROOT, "stage2", "runtime", "runtime_llvm_decls.h")
 
 DEF = re.compile(r'^([A-Za-z_][^\n;{}=#]*?\b(kaix_\w+)\s*\(((?:[^()]|\([^()]*\))*)\))\s*\{(.*)$')
 THUNK = re.compile(r'^KAIX_CORE_THUNK\d\((\w+)\)')
-COLD = re.compile(r'^#\s*if\s+!defined\(KAI_HOT_ONLY\)')
 IF = re.compile(r'^#\s*if')
 ENDIF = re.compile(r'^#\s*endif')
-MACRO_USE = re.compile(r'\b[A-Z][A-Z0-9_]{2,}\b')
 ONE_LINER = re.compile(r'^\s*[^{}]*;\s*\}\s*(/\*.*\*/)?\s*$')
 
 
@@ -81,21 +79,14 @@ def render(text):
     protos = {}
     bodies = {}
     depth = 0
-    cold = []
     i = 0
     while i < len(lines_in):
         line = lines_in[i]
         i += 1
-        if COLD.match(line):
-            depth += 1
-            cold.append(depth)
-            continue
         if IF.match(line):
             depth += 1
             continue
         if ENDIF.match(line):
-            if cold and cold[-1] == depth:
-                cold.pop()
             depth -= 1
             continue
         m = DEF.match(line)
@@ -106,7 +97,7 @@ def render(text):
             name = m.group(2)
             rest = m.group(4)
             protos[name] = sig + ";"
-            if depth != 0 or cold:
+            if depth != 0:
                 continue
             if ONE_LINER.match(rest):
                 body = "{" + rest.strip()

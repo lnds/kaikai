@@ -27,7 +27,7 @@ foo = { registry = "crates.io", version = "1.0" }
 TOML
 
 set +e
-( cd "$TMP" && KAIKAI_CACHE_ROOT="$TMP/cache" \
+( cd "$TMP" && KAIKAI_CACHE="$TMP/cache" \
     "$ROOT/bin/kai" fetch >"$TMP/stdout" 2>"$TMP/stderr" )
 status=$?
 set -e

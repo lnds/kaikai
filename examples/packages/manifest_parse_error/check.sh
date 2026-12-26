@@ -33,7 +33,7 @@ cp "$TMP/kai.toml" "$TMP/kai.toml.before"
 run_one() {
   label="$1"; shift
   set +e
-  ( cd "$TMP" && KAIKAI_CACHE_ROOT="$TMP/cache" \
+  ( cd "$TMP" && KAIKAI_CACHE="$TMP/cache" \
       "$ROOT/bin/kai" "$@" >"$TMP/stdout" 2>"$TMP/stderr" )
   status=$?
   set -e

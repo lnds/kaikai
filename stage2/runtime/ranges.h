@@ -270,7 +270,7 @@ static KaiImmortalVarBucket
  * leaks wholesale.
  *
  * The compiler's Perceus recogniser already knows exactly which tags
- * are reuse targets (it emits `kai_reuse_or_alloc_variant` for them).
+ * are reuse targets.
  * It stamps that set here at startup via `kai_register_reusable_tags`.
  * `kai_variant_u` consults the set and skips immortalisation for a
  * reusable tag, leaving its cells with a real refcount so reuse can
@@ -462,10 +462,7 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *n
     v->variant_tag = tag;
     v->var_n_args = n;
     kai_slotmask_register(v->variant_tag, mask);
-    if (n > 0) {
-        for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
-    } else {
-    }
+    for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
     return v;
 }
 
@@ -902,46 +899,15 @@ static inline KaiValue *kai_rec_slot_box(KaiValue *v, int i) {
 
 /* Consume an owned boxed scalar: return its raw payload and release the
  * box. Cached and immortal boxes survive the decref unchanged. */
-static inline int64_t kai_take_int(KaiValue *v) {
-    if (kai_is_value(v)) return kai_untag_int(v);   /* immediate: no header to decref */
-    int64_t x = v->as.i;
-    kai_decref(v);
-    return x;
-}
 static inline double kai_take_real(KaiValue *v) {
     double x = v->as.r;
-    kai_decref(v);
-    return x;
-}
-static inline uint32_t kai_take_char(KaiValue *v) {
-    uint32_t x = v->as.c;
-    kai_decref(v);
-    return x;
-}
-static inline int32_t kai_take_int32(KaiValue *v) {
-    int32_t x = v->as.i32;
-    kai_decref(v);
-    return x;
-}
-static inline uint32_t kai_take_uint32(KaiValue *v) {
-    uint32_t x = v->as.u32;
-    kai_decref(v);
-    return x;
-}
-static inline uint64_t kai_take_uint64(KaiValue *v) {
-    uint64_t x = v->as.u64;
-    kai_decref(v);
-    return x;
-}
-static inline __int128 kai_take_int128(KaiValue *v) {
-    __int128 x = kai_i128_load(v);
     kai_decref(v);
     return x;
 }
 /* Enum-slot pack: read the variant_tag of a (nullary, interned) sum
  * value and release the box. The box is an immortal singleton
  * (rc == INT32_MAX), so the decref is a no-op; we keep it for symmetry
- * with kai_take_int and to stay correct if a non-interned enum value
+ * with kai_take_real and to stay correct if a non-interned enum value
  * ever reaches here. Defensive on non-variant input (returns 0). */
 static inline int64_t kai_take_enum(KaiValue *v) {
     int64_t tag = (v && kai_is_ptr(v) && v->tag == KAI_VARIANT)

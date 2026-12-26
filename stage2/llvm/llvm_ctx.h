@@ -67,7 +67,7 @@ static LLVMContextRef kai_llvm_spare_claim(void) {
 static void *kai_llvm_module_new(KaiValue *name) {
     kai_llvm_ctx = kai_spare_state == 1 ? kai_llvm_spare_claim() : LLVMContextCreate();
     LLVMModuleRef m = LLVMModuleCreateWithNameInContext(name->as.s.bytes, kai_llvm_ctx);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) m;
 }
 
@@ -170,11 +170,7 @@ static void *kai_native_ctx_new(void *m) {
     c->i128t = LLVMInt128TypeInContext(ctx);
     c->voidt = LLVMVoidTypeInContext(ctx);
     c->f64t = LLVMDoubleTypeInContext(ctx);
-    c->fnval = NULL;
-    c->regs = NULL; c->nregs = 0; c->regcap = 0;
-    c->blks = NULL; c->nblks = 0; c->blkcap = 0;
-    c->frames = NULL; c->nframes = 0; c->framecap = 0;
-    c->ok = 1; c->in_fn = 0;
+    c->ok = 1;
     return (void *) c;
 }
 /* Append `eff` to fn `sym`'s frame slot list, in canonical order. Returns
@@ -196,8 +192,8 @@ static KaiValue *kai_native_ctx_add_frame_slot(void *cv, KaiValue *symv, KaiValu
     }
     fr->slots = (char **) realloc(fr->slots, (size_t) (fr->nslots + 1) * sizeof(char *));
     fr->slots[fr->nslots++] = strdup(eff);
-    if (symv) kai_decref(symv);
-    if (effv) kai_decref(effv);
+    kai_decref(symv);
+    kai_decref(effv);
     return kai_unit();
 }
 static int64_t kai_native_ctx_frame_slot_count(void *cv, KaiValue *symv) {
@@ -206,17 +202,8 @@ static int64_t kai_native_ctx_frame_slot_count(void *cv, KaiValue *symv) {
     int64_t r = 0;
     int fi = kai_nidx_find(&c->frameix, c->frames, kai_nframe_key, sym);
     if (fi >= 0) r = (int64_t) c->frames[fi].nslots;
-    if (symv) kai_decref(symv);
+    kai_decref(symv);
     return r;
-}
-static KaiValue *kai_native_ctx_frame_slot_eff(void *cv, KaiValue *symv, int64_t j) {
-    KaiNativeCtx *c = (KaiNativeCtx *) cv;
-    const char *sym = symv->as.s.bytes;
-    const char *r = "";
-    int fi = kai_nidx_find(&c->frameix, c->frames, kai_nframe_key, sym);
-    if (fi >= 0 && j >= 0 && j < c->frames[fi].nslots) r = c->frames[fi].slots[j];
-    if (symv) kai_decref(symv);
-    return kai_str(r);
 }
 static int64_t kai_native_ctx_frame_slot_index(void *cv, KaiValue *symv, KaiValue *effv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
@@ -230,8 +217,8 @@ static int64_t kai_native_ctx_frame_slot_index(void *cv, KaiValue *symv, KaiValu
         for (int j = 0; r < 0 && j < c->frames[i].nslots; j++)
             if (kai_eff_text_match(c->frames[i].slots[j], eff)) r = (int64_t) j;
     }
-    if (symv) kai_decref(symv);
-    if (effv) kai_decref(effv);
+    kai_decref(symv);
+    kai_decref(effv);
     return r;
 }
 static void *kai_native_ctx_b(void *c)     { return ((KaiNativeCtx *) c)->b; }
@@ -288,7 +275,7 @@ static KaiValue *kai_native_ctx_add_reg(void *cv, KaiValue *name, void *alloca, 
     c->regs[c->nregs].slot = (int) slot;
     c->nregs++;
     kai_nidx_add(&c->regix, c->regs, kai_nreg_key, c->nregs);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return kai_unit();
 }
 /* Returns the alloca handle, or NULL if absent. The slot is read
@@ -297,14 +284,14 @@ static void *kai_native_ctx_find_reg(void *cv, KaiValue *name) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     int i = kai_nidx_find(&c->regix, c->regs, kai_nreg_key, name->as.s.bytes);
     void *r = i >= 0 ? c->regs[i].alloca : NULL;
-    if (name) kai_decref(name);
+    kai_decref(name);
     return r;
 }
 static int64_t kai_native_ctx_reg_slot(void *cv, KaiValue *name) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     int i = kai_nidx_find(&c->regix, c->regs, kai_nreg_key, name->as.s.bytes);
     int64_t s = i >= 0 ? c->regs[i].slot : -1;
-    if (name) kai_decref(name);
+    kai_decref(name);
     return s;
 }
 /* The alloca of the i-th register (params are collected first, in order,
@@ -334,14 +321,14 @@ static KaiValue *kai_native_ctx_add_block(void *cv, KaiValue *label, void *bb) {
     c->blks[c->nblks].bb = bb;
     c->nblks++;
     kai_nidx_add(&c->blkix, c->blks, kai_nblk_key, c->nblks);
-    if (label) kai_decref(label);
+    kai_decref(label);
     return kai_unit();
 }
 static void *kai_native_ctx_find_block(void *cv, KaiValue *label) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     int i = kai_nidx_find(&c->blkix, c->blks, kai_nblk_key, label->as.s.bytes);
     void *r = i >= 0 ? c->blks[i].bb : NULL;
-    if (label) kai_decref(label);
+    kai_decref(label);
     return r;
 }
 /* The first block (the loop header a tcrec back-edge branches to). */
@@ -351,21 +338,6 @@ static void *kai_native_ctx_first_block(void *cv) {
 }
 
 /* --- types (in the module's context) --- */
-static void *kai_llvm_int64_type(void *m) {
-    return (void *) LLVMInt64TypeInContext(LLVMGetModuleContext((LLVMModuleRef) m));
-}
-static void *kai_llvm_int32_type(void *m) {
-    return (void *) LLVMInt32TypeInContext(LLVMGetModuleContext((LLVMModuleRef) m));
-}
-static void *kai_llvm_ptr_type(void *m) {
-    /* Opaque pointer (LLVM ≥ 15): one `ptr` type, address space 0.
-     * Models `%KaiValue*` without a pointee — exactly the opaque-ptr
-     * world stage2/runtime_llvm.c already relies on. */
-    return (void *) LLVMPointerTypeInContext(LLVMGetModuleContext((LLVMModuleRef) m), 0);
-}
-static void *kai_llvm_void_type(void *m) {
-    return (void *) LLVMVoidTypeInContext(LLVMGetModuleContext((LLVMModuleRef) m));
-}
 /* Float (32-bit) type — the C `float` width an `F32` FFI arg crosses as. */
 static void *kai_llvm_float_type(void *m) {
     return (void *) LLVMFloatTypeInContext(LLVMGetModuleContext((LLVMModuleRef) m));
@@ -378,25 +350,18 @@ static void *kai_llvm_int_type(void *m, int64_t bits) {
 static void *kai_llvm_fn_type_0(void *ret) {
     return (void *) LLVMFunctionType((LLVMTypeRef) ret, NULL, 0, 0);
 }
-static void *kai_llvm_fn_type_1(void *ret, void *p0) {
-    LLVMTypeRef params[1]; params[0] = (LLVMTypeRef) p0;
-    return (void *) LLVMFunctionType((LLVMTypeRef) ret, params, 1, 0);
-}
 
 /* --- functions / blocks / builder --- */
 static void *kai_llvm_add_function(void *m, KaiValue *name, void *fnty) {
     LLVMValueRef fn = LLVMAddFunction((LLVMModuleRef) m, name->as.s.bytes, (LLVMTypeRef) fnty);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) fn;
 }
 static void *kai_llvm_append_block(void *m, void *fn, KaiValue *name) {
     LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(
         LLVMGetModuleContext((LLVMModuleRef) m), (LLVMValueRef) fn, name->as.s.bytes);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) bb;
-}
-static void *kai_llvm_builder_new(void *m) {
-    return (void *) LLVMCreateBuilderInContext(LLVMGetModuleContext((LLVMModuleRef) m));
 }
 static KaiValue *kai_llvm_position_at_end(void *b, void *bb) {
     LLVMPositionBuilderAtEnd((LLVMBuilderRef) b, (LLVMBasicBlockRef) bb);
@@ -436,15 +401,6 @@ static void *kai_llvm_const_i128_str(void *i128ty, KaiValue *s) {
     void *r = (void *) LLVMConstIntOfStringAndSize((LLVMTypeRef) i128ty, buf, (unsigned) n, radix);
     kai_decref(s);
     return r;
-}
-static void *kai_llvm_build_call_0(void *b, void *fn, void *fnty) {
-    return (void *) LLVMBuildCall2((LLVMBuilderRef) b, (LLVMTypeRef) fnty,
-                                   (LLVMValueRef) fn, NULL, 0, "");
-}
-static void *kai_llvm_build_call_1(void *b, void *fn, void *fnty, void *a0) {
-    LLVMValueRef args[1]; args[0] = (LLVMValueRef) a0;
-    return (void *) LLVMBuildCall2((LLVMBuilderRef) b, (LLVMTypeRef) fnty,
-                                   (LLVMValueRef) fn, args, 1, "");
 }
 static KaiValue *kai_llvm_build_ret(void *b, void *v) {
     LLVMBuildRet((LLVMBuilderRef) b, (LLVMValueRef) v);
@@ -766,17 +722,8 @@ static void *kai_native_build_call(void *cv, void *fn, void *fnty, void *buf) {
     LLVMPositionBuilderAtEnd(b, next);
     return (void *) r;
 }
-/* `invoke` continues at `then_bb` on return and at `unwind_bb` when an
- * unwind passes through the call; the landing pad there is a cleanup that
- * `resume`s the unwind once it has released the frame's references. */
-static void *kai_llvm_build_invoke_n(void *b, void *fn, void *fnty, void *buf,
-                                     void *then_bb, void *unwind_bb) {
-    KaiLlvmBuf *bf = (KaiLlvmBuf *) buf;
-    return (void *) LLVMBuildInvoke2((LLVMBuilderRef) b, (LLVMTypeRef) fnty,
-                                     (LLVMValueRef) fn, (LLVMValueRef *) bf->xs,
-                                     (unsigned) bf->n, (LLVMBasicBlockRef) then_bb,
-                                     (LLVMBasicBlockRef) unwind_bb, "");
-}
+/* The pad a call's `invoke` unwinds to is a cleanup: it `resume`s the
+ * unwind once it has released the frame's references. */
 static void *kai_llvm_build_landingpad_cleanup(void *b) {
     LLVMBasicBlockRef bb = LLVMGetInsertBlock((LLVMBuilderRef) b);
     LLVMContextRef ctx = LLVMGetTypeContext(LLVMTypeOf(LLVMGetBasicBlockParent(bb)));
@@ -825,7 +772,7 @@ static void *kai_llvm_get_or_declare_fn(void *m, KaiValue *name, void *fnty) {
         LLVMDisposeMessage(want);
         exit(1);
     }
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) fn;
 }
 /* The i-th parameter value of a function (PDirect param reads). */

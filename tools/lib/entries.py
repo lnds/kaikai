@@ -3,7 +3,6 @@
 
   entries.py cat <dir> <nkey>       print every row, tab-separated (key columns first)
   entries.py put <dir> <nkey> <col>...   write the entry for a row
-  entries.py name <nkey> <col>...   print the file name of a row's key
 
 A file holds one row; its name is derived from the first `nkey` columns, so two branches adding
 the same key collide on one path and two adding different keys never touch the same file. The
@@ -70,8 +69,6 @@ if __name__ == "__main__":
                 print("\t".join(r))
         elif cmd == "put":
             put(args[0], int(args[1]), args[2:])
-        elif cmd == "name":
-            print(name(tuple(args[1:1 + int(args[0])])))
         else:
             sys.exit(__doc__)
     except ValueError as e:

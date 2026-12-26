@@ -39,18 +39,6 @@ void kaix_assert_check_with_value(KaiValue *cond, const char *base_msg, const ch
 static inline KaiValue *kaix_awaited_value(KaiValue *v);
 void kaix_bench_run_one(const char *desc, KaiValue *(*body)(void));
 void kaix_bench_summary_exit(void);
-static inline KaiValue *kaix_bit_and(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_clear(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_count(KaiValue *a);
-static inline KaiValue *kaix_bit_not(KaiValue *a);
-static inline KaiValue *kaix_bit_or(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_set(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_shl(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_shr(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_test(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_toggle(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_ushr(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_bit_xor(KaiValue *a, KaiValue *b);
 static inline KaiValue *kaix_bool(int b);
 static inline int32_t kaix_bool_field(KaiValue *v);
 static inline KaiValue *kaix_bool_of_i32(int32_t i);
@@ -575,10 +563,7 @@ static inline void kaix_reuse_free(KaiReuse at);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_keep(KaiValue *at);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t tag);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_keep(KaiValue *at);
-static inline KaiValue *kaix_reuse_or_alloc_cons(KaiValue *scr, KaiValue *h, KaiValue *t);
-static inline KaiValue *kaix_reuse_or_alloc_record(KaiValue *scr, int n, KaiValue **fields, const char **names, uint64_t kept_mask);
 static inline KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVarSlot *slots, const char **names, uint64_t kept_mask, const char ***site);
-static inline KaiValue *kaix_reuse_or_alloc_variant(KaiValue *scr, int32_t tag, const char *name, int n, KaiValue **args);
 KaiValue *kaix_scrypt_thunk(KaiValue *s, KaiValue **a, int n);
 static inline void kaix_seed_nullary(int32_t tag, const char *name);
 KaiValue *kaix_seg_handle(KaiValue *body, KaiValue *ret, int32_t n, KaiValue **clauses);
@@ -760,69 +745,6 @@ static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValu
   return kai_reuse_null;
 }
 static inline KaiValue *kaix_awaited_value(KaiValue *v) {return kai_awaited_value(v); }
-static inline KaiValue *kaix_bit_and(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) & kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_clear(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) & ~(int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_count(KaiValue *a) {
-    KaiValue *r = kai_int((int64_t) __builtin_popcountll((uint64_t) kai_intf(a)));
-    kai_decref(a);
-    return r;
-}
-static inline KaiValue *kaix_bit_not(KaiValue *a) {
-    KaiValue *r = kai_int(~ kai_intf(a));
-    kai_decref(a);
-    return r;
-}
-static inline KaiValue *kaix_bit_or(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) | kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_set(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) | (int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_shl(KaiValue *a, KaiValue *b) {
-    /* Shifted-out bits wrap (uint64_t compute); count masked `& 63`. */
-    KaiValue *r = kai_int((int64_t)((uint64_t) kai_intf(a) << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_shr(KaiValue *a, KaiValue *b) {
-    /* Arithmetic shift: signed `>>` preserves the sign bit. */
-    KaiValue *r = kai_int(kai_intf(a) >> (kai_intf(b) & 63));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_test(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_bool(((kai_intf(a) >> (kai_intf(b) & 63)) & 1) != 0);
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_toggle(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) ^ (int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_ushr(KaiValue *a, KaiValue *b) {
-    /* Logical shift: cast through uint64_t to zero-fill. */
-    KaiValue *r = kai_int((int64_t)(((uint64_t) kai_intf(a)) >> (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-static inline KaiValue *kaix_bit_xor(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) ^ kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
 static inline KaiValue *kaix_bool(int b) {return kai_bool(b); }
 static inline int32_t kaix_bool_field(KaiValue *v) {return (int32_t) (v == &kai_singleton_true); }
 static inline KaiValue *kaix_bool_of_i32(int32_t i) {return kai_bool(i != 0); }
@@ -1053,31 +975,8 @@ static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_keep(KaiV
   kai_rc_count_reuse();
   return at;
 }
-static inline KaiValue *kaix_reuse_or_alloc_cons(KaiValue *scr, KaiValue *h, KaiValue *t) {
-  return kai_reuse_or_alloc_cons(scr, h, t);
-}
-static inline KaiValue *kaix_reuse_or_alloc_record(KaiValue *scr, int n, KaiValue **fields, const char **names, uint64_t kept_mask) {
-  return kai_reuse_or_alloc_record(scr, n, fields, names, kept_mask);
-}
 static inline KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVarSlot *slots, const char **names, uint64_t kept_mask, const char ***site) {
   return kai_reuse_or_alloc_record_site(scr, n, (uint32_t) mask, slots, names, kept_mask, site);
-}
-static inline KaiValue *kaix_reuse_or_alloc_variant(KaiValue *scr, int32_t tag, const char *name, int n, KaiValue **args) {
-  /* Same bridge as kaix_variant: LLVM's emit path still hands us
-   * KaiValue ** for boxed args. Stamp into the slot-mask shape with
-   * mask==0 and forward to the unified entry point. */
-  if (n <= 0) return kai_reuse_or_alloc_variant(scr, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_reuse_or_alloc_variant(scr, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
 }
 static inline void kaix_seed_nullary(int32_t tag, const char *name) {
     (void) kai_variant_u(tag, name, 0, 0, NULL);

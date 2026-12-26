@@ -1092,7 +1092,6 @@ gaps remain between the lowered code and what Doc B implies should
    four trigger conditions hold — the trigger check + slot
    replacement is the missing pass.
 
-
 ## Per-op type generics
 
 An effect op may take its own type parameters (`docs/effects.md`
@@ -1183,7 +1182,7 @@ Fiber-shaped Spawn ops now carry per-op `[t, e]` directly:
 point. Implementation: `add_effect_op_sigs_loop` collects op-level
 row-variable names from `ROpen` tails inside parameter and return
 types (mirroring `collect_decl_rvars` for fns) and quantifies the
-op's scheme over them via `mk_rvbinds_from` — the row-bind analog
+op's scheme over them via `mk_rvbinds` — the row-bind analog
 of `mk_tpbinds_from`. `builtin_spawn_decl`'s thunk parameter
 became the proper `() -> t / e` shape; the wrappers in
 `stdlib/spawn.kai` reduce to one-line aliases retained for
@@ -1770,8 +1769,7 @@ page the way they are written.
    **Landed.**
 7. **`Reader[t]` / `Writer[w]`** — new stdlib effects (Doc B
    §*Open questions* #2 resolved in their favour). The effect
-   declarations are builtin-injected by `inject_builtin_effects`
-   (since #11); `stdlib/reader.kai` and `stdlib/writer.kai` ship
+   declarations load with the core set; `stdlib/reader.kai` and `stdlib/writer.kai` ship
    the `with_reader[t, s]` / `with_writer[w]` helpers Doc B
    mandates so users do not have to inline
    `handle ... with Reader[t] { ... }` at every call site.

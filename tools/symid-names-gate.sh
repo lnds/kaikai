@@ -18,11 +18,7 @@
 # documents each ledger); check 5 runs the compiler on itself, after
 # proving on a probe that the check still sees what it must.
 #
-# A site that breaks the rule and is not converted yet is a row of
-# tools/symid-census/pending-written.txt. `--final` fails while that
-# file has a row.
-#
-# Usage: symid-names-gate.sh [--final] [--static | --compiled]
+# Usage: symid-names-gate.sh [--static | --compiled]
 #   --static    checks 1-4 only, no compiler needed
 #   --compiled  check 5 only
 set -eu
@@ -34,16 +30,15 @@ EDITION="$(cat "$ROOT/EDITION")"
 
 mode=all
 for a in "$@"; do
-  shift
   case "$a" in
     --static) mode=static ;;
     --compiled) mode=compiled ;;
-    *) set -- "$@" "$a" ;;
+    *) echo "symid-names: unknown option $a" >&2; exit 2 ;;
   esac
 done
 
 if [ "$mode" != compiled ]; then
-  python3 "$CENSUS/gate.py" "$ROOT/stage2/compiler" "$@"
+  python3 "$CENSUS/gate.py" "$ROOT/stage2/compiler"
 fi
 if [ "$mode" = static ]; then
   exit 0

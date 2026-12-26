@@ -3,11 +3,6 @@
 # `docs/cache-design.md`. Re-run after any caching lane closes to
 # verify the breakdown still holds.
 #
-# Mirrors the `--prelude` list emitted by `bin/kai`'s
-# `stdlib_prelude_flags`. Keep them in sync when a new prelude lands
-# in the driver — otherwise the bench is measuring a different
-# program than `kai build` does.
-#
 # Usage: tools/bench-phases.sh [-r]
 #   -r   also report median maximum-RSS (MB) in a second column.
 # Reqs:  stage2/kaic2 built (run `make -C stage2 kaic2` first).
@@ -31,12 +26,6 @@ SRC="$TMP/empty.kai"
 printf 'fn main() : Unit { () }\n' > "$SRC"
 
 [ -x "$KAIC2" ] || { echo "kaic2 not built; run: make -C stage2 kaic2" >&2; exit 1; }
-
-# Hanga Roa: core (core/*, protocols, effects, array) is loaded
-# automatically by the compiler via the compile-time KAI_STDLIB_PATH
-# constant. No --prelude flag is needed; opt-in modules require
-# `import` in user code.
-prelude_flags=""
 
 # /usr/bin/time -p reports `real <sec>` on stderr. On macOS the same
 # binary also accepts `-l` to print maximum-resident-set-size on a
@@ -73,8 +62,8 @@ else
   echo "stage                  median(s)"
   echo "---------------------- --------"
 fi
-run_row "tokens (lex)"       "$KAIC2 --tokens --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
-run_row "ast (parse)"        "$KAIC2 --ast --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
-run_row "check (typecheck)"  "$KAIC2 --check --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
-run_row "infer (typecheck)"  "$KAIC2 --infer --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out 2>/dev/null"
-run_row "default (emit C)"   "$KAIC2 --path $STDLIB_ROOT $prelude_flags $SRC > $TMP/out.c 2>/dev/null"
+run_row "tokens (lex)"       "$KAIC2 --tokens --path $STDLIB_ROOT $SRC > $TMP/out 2>/dev/null"
+run_row "ast (parse)"        "$KAIC2 --ast --path $STDLIB_ROOT $SRC > $TMP/out 2>/dev/null"
+run_row "check (typecheck)"  "$KAIC2 --check --path $STDLIB_ROOT $SRC > $TMP/out 2>/dev/null"
+run_row "infer (typecheck)"  "$KAIC2 --infer --path $STDLIB_ROOT $SRC > $TMP/out 2>/dev/null"
+run_row "default (emit C)"   "$KAIC2 --path $STDLIB_ROOT $SRC > $TMP/out.c 2>/dev/null"

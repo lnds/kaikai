@@ -27,7 +27,7 @@ typedef struct KaiRcLedgerBlock {
     const int64_t *alloc_by_tag;
     const int64_t *arena_alloc_total, *arena_free_total;
     const int64_t *mbox_alloc_total, *mbox_free_total;
-    const int64_t *reuse_total, *reuse_emitted, *vec_inplace_total, *vec_cow_total;
+    const int64_t *reuse_total, *vec_inplace_total, *vec_cow_total;
     const int64_t *reuse_free_total, *tok_unique, *tok_null_shared, *tok_null_mismatch;
 #ifdef KAI_TRACE_RC
     const int64_t *free_by_tag;
@@ -64,7 +64,6 @@ static void kai_rc_ledger_fill(KaiRcLedgerBlock *b) {
     b->mbox_alloc_total  = &kai_mbox_alloc_total;
     b->mbox_free_total   = &kai_mbox_free_total;
     b->reuse_total       = &kai_rc_hot.reuse_total;
-    b->reuse_emitted     = &kai_rc_reuse_total;
     b->vec_inplace_total = &kai_vec_inplace_total;
     b->vec_cow_total     = &kai_vec_cow_total;
     b->reuse_free_total  = &kai_rc_reuse_free_total;
@@ -85,7 +84,7 @@ static void kai_rc_ledger_add(KaiRcLedgerSum *s, const KaiRcLedgerBlock *b) {
     s->arena_free_total  += *b->arena_free_total;
     s->mbox_alloc_total  += *b->mbox_alloc_total;
     s->mbox_free_total   += *b->mbox_free_total;
-    s->reuse_total       += *b->reuse_total + *b->reuse_emitted;
+    s->reuse_total       += *b->reuse_total;
     s->vec_inplace_total += *b->vec_inplace_total;
     s->vec_cow_total     += *b->vec_cow_total;
     s->reuse_free_total  += *b->reuse_free_total;

@@ -118,10 +118,10 @@ keep the byte-identical baseline because the fold reduces to
 `typecheck_module(file, mod, empty_delta, …)`.
 
 **What is still missing for A.1**: the driver call site itself.
-`compile_source` (`stage2/compiler.kai:58150`) runs the 30+
+`compile_req` (`stage2/compiler/driver.kai`) runs the 30+
 pre-typer passes — `qualtype_decls`, `rqc_decls`,
 `lower_pattern_narrow_decls`, `lower_consts`, `lower_axioms`,
-`inject_builtin_effects`, `expand_aliases_in_decls`, `expand_ta_decls`,
+`expand_aliases_in_decls`, `expand_ta_decls`,
 `desugar_pos_records_with`,
 `desugar_var_decls`, `desugar_use_decls`, **`lower_protocols`**,
 `desugar_interp_decls`, `rename_proto_calls_decls`,

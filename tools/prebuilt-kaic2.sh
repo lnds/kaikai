@@ -65,13 +65,6 @@ copy_files() { # from-root to-root
   done
 }
 
-# A stored root is a dev layout of its commit: bin/kai finds stage0/, stdlib/ and stage2/kaic2
-# beside it. Idempotent, so a build stored before the layout existed is completed in place.
-complete_layout() { # key
-  [ -d "$STORE/$1/stdlib" ] && return 0
-  git -C "$REPO" archive "${1%%-*}" "${STANDALONE[@]}" | tar -x -C "$STORE/$1"
-}
-
 # Copies land with arbitrary mtimes relative to the checkout: touch the chain
 # `make kaic2` consults, inputs first, so every target is newer than its inputs.
 touch_chain() {
@@ -121,7 +114,7 @@ fixed_point() { # tree
 
 build_locked() {
   local key="$1" sha="${1%%-*}" tree out env=() native=0 line
-  [ -x "$STORE/$key/stage2/kaic2" ] && { complete_layout "$key"; echo "prebuilt-kaic2: $key already stored"; return 0; }
+  [ -x "$STORE/$key/stage2/kaic2" ] && { echo "prebuilt-kaic2: $key already stored"; return 0; }
   if out="$(llvm_env)"; then
     native=1
     while IFS= read -r line; do [ -n "$line" ] && env+=("$line"); done <<<"$out"
@@ -174,7 +167,7 @@ case "${1:-}" in
   seed)  shift; cmd_seed "$@" ;;
   path)  shift; key="$(key_of "${1:-origin/main}")"
          [ -x "$STORE/$key/stage2/kaic2" ] || with_lock build_locked "$key" >&2
-         complete_layout "$key"; echo "$STORE/$key" ;;
+         echo "$STORE/$key" ;;
   has)   shift; key="$(key_of "${1:-origin/main}" 2>/dev/null)" && [ -x "$STORE/$key/stage2/kaic2" ] ;;
   *) sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 2 ;;
 esac
