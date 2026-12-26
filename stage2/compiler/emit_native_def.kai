@@ -1,71 +1,20 @@
 #[doc("""
 Native declaration environment: references, thunks, module keys and definitions.
 
-What the bodies of a partition's functions reach outside themselves.
+A native-modular partition's object is content-addressed: a hash of the
+text of everything it is emitted from. That is the functions it defines,
+body and declaration; the declaration (call ABI and attributes) of every
+function they call or close over in another partition; the operations, in
+order, of every effect they perform; the handlers they install; and, for
+the partition that owns the program's singletons, the text of those.
+Keying on what a partition references keeps the cache incremental: a body
+edited in one module re-emits that module's partition alone. The emitter is
+handed the `NDeclEnv` the key was read from, so an object cannot depend on
+an analysis its key did not see.
 
-A partition's object depends on the declaration of each function it
-calls or closes over, on the place of each operation it performs among
-its effect's, and on each handler it installs. An indirect call carries
-a value and names no symbol. Each reference is kept once, in the order
-the bodies name it, so the text built from them is the same for the same
-functions.
-
-What a partition's object takes from the declaration of a function, and
-its text for a cache key.
-
-A partition defines its own functions and declares the ones they name in
-other partitions, in program order. A declaration is not just a symbol: it
-fixes the call ABI (the slots of the signature, and an evidence frame when
-the function carries one) and the attributes the optimiser may rely on at
-each call.
-
-The emitter is handed the `NDeclEnv` the key was read from, so an
-object cannot depend on an analysis its key did not see.
-
-The cache key of a native-modular partition.
-
-A partition's object is content-addressed: a hash of the text of
-everything it is emitted from. That is the functions it defines, body
-and declaration; the declaration of every function they call in another
-partition; the operations, in order, of every effect they perform; the
-handlers they install; and, for the partition that owns the program's
-singletons, the text of those.
-
-Keying on what a partition references, not on the whole program, keeps
-the cache incremental: a body edited in one module re-emits that
-module's partition alone, and so does a type, since a function's KIR
-already spells the layout it uses. Nothing serialised can go stale: the
-key text carries the shape of all the object depends on.
-
-compiler/emit_native_def.kai — builtin/default effect-handler install
-for the in-process libLLVM native backend. Fills
-`kai_main_install_defaults` / `kai_main_teardown_defaults` so a program
-that performs a BUILTIN effect (`Stdout.print`, the most common one)
-finds its default handler at `main` and runs to parity with the
-C-direct oracle.
-
-There is ONE class of default at emit time. The builtin effects
-(Stdout/Stderr/Stdin/…) are stdlib source `DEffect` decls
-carrying an all-`$extern_handler` `default { }` block, the same shape
-a user effect uses (Clock in stdlib/time.kai) — so `kir_default_handlers`
-(kir_lower) resolves both the same way. The
-resulting `[KDefault]` reaches us on `KProgram.defaults`, already in
-install order; we never re-walk the AST.
-
-The IR mirrors the C-direct emit (`default_setups_from_block`,
-emit_c.kai) and the LLVM-text emit (`lvm_default_install_for_effect`,
-emit_llvm.kai), translated to C-API `kai_llvm_build_*`. Per effect:
-  - a MODULE-LEVEL Ev blob + KaiEvidence node (NOT entry-block allocas:
-    the evidence stays pushed for the whole program, so it must outlive
-    this fn's frame — the C-direct oracle uses `static EvStdout` for the
-    same reason);
-  - `kaix_fresh_handler_id()` stamped into the Ev header (field 0);
-  - each op's `kaix_default_<eff>_<op>` forwarder stored at its field
-    (`nfx_op_base` + position) via `kaix_ev_set_op`;
-  - a `kaix_evidence_init_default_l(node, label, ev)` — NO jmp_buf, because a
-    default ALWAYS resumes (no discard landing pad, unlike the user
-    handler's `kaix_evidence_push_with_jmp_l` in emit_native_fx2).
-Teardown pops in reverse install order so the evidence stack drains LIFO.
+The install section fills `kai_main_install_defaults` /
+`kai_main_teardown_defaults` from `KProgram.defaults`, already in install
+order.
 
 SOUNDNESS (handle discipline): every helper here that
 returns a `Handle` (an LLVM `Value*`/`GlobalVariable*`) is listed in
@@ -369,10 +318,10 @@ fn ndef_ev_slots(ops: [KDefOp]) : Int = nfx_op_base() + list_length(ops)
 # exist before the fn bodies are walked — even for an effect main never
 # installs (a dead-code path) so its reference still links.
 #
-# The linkage follows the TU role: whole-program keeps INTERNAL (byte-id with
-# the pre-modular emitter); a modular OWNER defines the global EXTERNAL so a
-# sibling object resolves it; a modular LEAF emits an EXTERNAL declaration
-# (no initializer) referencing the owner's definition.
+# The linkage follows the TU role: whole-program keeps INTERNAL; a modular
+# OWNER defines the global EXTERNAL so a sibling object resolves it; a
+# modular LEAF emits an EXTERNAL declaration (no initializer) referencing
+# the owner's definition.
 pub fn nemit_declare_default_globals_for(
   ctx: Handle,
   tab: SymTab,
@@ -416,9 +365,8 @@ pub fn nemit_build_install_defaults(
   ()
 }
 
-# Build `void kai_main_teardown_defaults()` — now empty: a frame-supplied
-# default is never pushed, so there is nothing to pop. The symbol stays so the
-# runtime entry that calls it needs no change.
+# Build `void kai_main_teardown_defaults()`, empty because defaults are
+# never pushed; the runtime entry still calls the symbol.
 pub fn nemit_build_teardown_defaults(ctx: Handle) : Unit / Console {
   ndef_open_void_fn(ctx, "kai_main_teardown_defaults")
   llvm_build_ret_void(native_ctx_b(ctx))
@@ -519,16 +467,10 @@ fn ndef_store_ops(ctx: Handle, ev: Handle, ops: [KDefOp], i: Int) : Unit / Conso
 
 # --- perform side: synthetic handler decls for builtin dispatch --------
 #
-# A BUILTIN effect (Stdout) has NO user `KHandlerDecl`, so `nemit_perform`
-# (emit_native_fx2) would abort on its `nfx_find_handler_by_eff` miss. But
-# the dispatch is IDENTICAL once a handler exists: lookup_node → node_handler
-# → ev_op_at(field) → indirect call → op_finish, with the op fn-ptr loaded
-# from the Ev WE installed above. `nemit_perform` only needs the op's FIELD
-# INDEX from `op_thunks`; the thunk symbol it records is never called
-# (the runtime resolves the op fn-ptr from the installed Ev). So we hand
-# `nemit_perform` a SYNTHETIC `KHandlerDecl` per default whose `op_thunks`
-# carry the op names in declaration order — that alone makes the existing
-# dispatch correct for builtins, with zero change to `nemit_perform`.
+# A builtin effect has no user `KHandlerDecl`, yet `nemit_perform` needs one
+# for the op's field index. So each default gets a synthetic decl whose
+# `op_thunks` carry the op names in declaration order; the thunk symbol is
+# never called (the op fn-ptr comes from the installed Ev).
 pub fn ndef_synth_handlers(tab: SymTab, defaults: [KDefault]) : [KHandlerDecl] = match defaults {
   [] -> []
   [KDef(esym, ops), ...rest] ->

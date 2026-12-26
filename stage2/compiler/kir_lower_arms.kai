@@ -22,22 +22,10 @@ import compiler.kir_lower_sig
 # join, `tcp_after` over the whole `if` drops what either branch consumed.
 pub(pkg) fn tcp_rewind(st: LowerSt, from: LowerSt) : LowerSt = ls_set_tcpend(st, from.tcpend)
 
-# `match scr { arms }`: switch on the scrutinee tag, one block per arm,
-# each storing its body into a shared join and branching to a continuation.
-# `match scr { arms }`: read the scrutinee tag (`KTagOf`) and switch on
-# it (design §4.2 `KSwitch` over the tag atom). The scrutinee atom flows
-# to the arm bodies for `KProj` field reads; the tag atom drives the
-# switch terminator.
-# Is the match scrutinee OWNED (a freshly-produced value the match consumes)
-# or BORROWED (a value the callee inspects without taking ownership)? Perceus
-# wraps a borrowed scrutinee in `__perceus_borrow(p)`; everything else is
-# owned. This is the exact discriminant the C-direct oracle uses
-# (`emit_c.kai` `match_borrow_inner`): an owned scrutinee is `kai_decref`ed at
-# match exit, a borrowed one is not. The native path mirrored only the
-# borrowed case (no exit drop) — leaking every owned scrutinee (the
-# `variant_match` super-linear collapse). `__strip_unit` does NOT
-# count as borrow here (it erases a unit, whose decref short-circuits on the
-# rc=MAX singleton), matching the oracle's `__perceus_borrow`-only test.
+# A scrutinee is BORROWED only when perceus wrapped it in `__perceus_borrow`;
+# any other is OWNED and decref'ed at match exit. `__strip_unit` is not a
+# borrow: it erases a unit, whose decref short-circuits on the rc=MAX
+# singleton.
 pub(pkg) fn match_scr_is_borrowed(scr: Expr) : Bool = match scr.kind {
   ECall(callee, _) -> match callee.kind {
     EMark(MkBorrow) -> true
@@ -46,15 +34,13 @@ pub(pkg) fn match_scr_is_borrowed(scr: Expr) : Bool = match scr.kind {
   _ -> false
 }
 
-# Match-exit drop of the owned scrutinee, mirroring `emit_match_default_owned`
-# (`emit_c.kai`): when the scrutinee is owned, decref `__pcs_scr_drop` in the
-# continuation block (the post-dominator of every non-tail arm) before the
-# join is read. A BORROWED match drops nothing (the caller still owns the
-# value). The drop is sound with reuse arms: the runtime reuse helper increfs
-# the donor cell when unique, so the single exit decref leaves a unique-RC
-# result — identical to the C oracle. A self-tail arm seals before the
-# continuation and never reaches this drop: its goto releases the skipped
-# scrutinee via the pending-release ledger (`tcp_seed_arm`/`tcp_goto_drops`).
+# Match-exit drop of an owned scrutinee: decref `sd` in the continuation
+# block (the post-dominator of every non-tail arm) before the join is read.
+# A BORROWED match drops nothing. The drop is sound with reuse arms: the
+# reuse helper increfs the donor cell when unique, so the single exit decref
+# leaves a unique-RC result. A self-tail arm seals before the continuation:
+# its goto releases the scrutinee via the pending-release ledger
+# (`tcp_seed_arm`/`tcp_goto_drops`).
 pub(pkg) fn match_finish(owned: Bool, sd: String, r: LRes) : LRes =
   match_finish_tok(owned, sd, false, r)
 
@@ -112,8 +98,7 @@ fn kir_unw_scr_pop(sd: String, r: LRes) : LRes = match r {
   }
 }
 
-# Tcrec goto-tail pending-release ledger — the native port of the C
-# emitter's `EmitCtx.tcpend` discipline (emit_tcrec_live). A self-tail
+# Tcrec goto-tail pending-release ledger. A self-tail
 # `KTcrecGoto` seals its block before control reaches the continuation
 # where `match_finish` plants the owned-scrutinee drop, and after the arm's
 # alias-binder dups — so the goto path must itself release every enclosing
@@ -308,30 +293,12 @@ pub(pkg) fn tcp_goto_drops(args: [Expr], st: LowerSt) : LowerSt = match st.tcpen
 }
 
 # The match prologue shared by the variant-switch and list-decision-tree
-# paths: allocate the join slot, then alias the scrutinee under the
-# synthetic `__pcs_scr` / `__pcs_scr_drop` names perceus's reuse recogniser
-# refers to (the donor of a `KConReuse`). Without the alias the reuse donor
-# is a free variable in the KIR (a correctness gap, not a backend concern);
-# the direct emitters bind the same locals in their match-arm prologue
-# (emit_c / emit_llvm `push_local("__pcs_scr", scr)`). The join register is
-# materialised BEFORE the fork so a translator reads it as a mutable slot
-# (alloca) each arm's `KStore` writes — not a name to infer (Linus #1).
-# `owned` decides whether `__pcs_scr_drop` is declared: only an OWNED match
-# binds it (the scrutinee it must decref at exit), and `match_finish` drops it
-# in the continuation block. A BORROWED match never binds it (the caller still
-# owns the value), so `match_finish` is a no-op there. `__pcs_scr` (the reuse-
-# donor alias) is ALWAYS declared: perceus's reuse recogniser refers to it
-# regardless of ownership.
-# The owned scrutinee's exit-drop binder is FRESH per match (`<join>$sd`), not
-# the fixed literal `__pcs_scr_drop`. Two NESTED owned matches (e.g.
-# `list_cmp_loop`'s outer-on-`a` / inner-on-`b`) would otherwise both bind the
-# same name; the native register table dedupes by name into ONE alloca, so the
-# inner `= b` store clobbers the outer `= a`, and the outer exit drop frees `b`
-# a second time (the `max([T])` double-free vs `min([T])` survives-by-leak). The
-# C oracle avoids it via lexically-shadowed `_scr` statement-expressions; a fresh
-# per-match name gives the native flat table the same isolation. `__pcs_scr` (the
-# reuse-donor alias perceus's recogniser refers to by that exact name) stays
-# fixed — it is not the drop binder and a reuse arm has no exit drop.
+# paths. The join slot is materialised BEFORE the fork, so a translator reads
+# it as a mutable slot each arm's `KStore` writes. `__pcs_scr` is ALWAYS
+# declared under that exact name: perceus's reuse recogniser refers to it as
+# the `KConReuse` donor. The exit-drop binder is declared only by an OWNED
+# match, FRESH per match (`<join>$sd`): the register table dedupes by name,
+# so nested matches sharing one name would clobber it and double-free.
 fn scr_drop_name(join: String) : String = cat2(join, "$sd")
 
 pub(pkg) fn match_preamble(x: Expr, scrv: KVal, owned: Bool, st: LowerSt) : LSPre =
@@ -347,15 +314,10 @@ pub(pkg) fn match_preamble(x: Expr, scrv: KVal, owned: Bool, st: LowerSt) : LSPr
       # the stale nested one. Only an owned match has an exit drop; a
       # borrowed match leaves `mscr` as the enclosing one.
       let st_pub = if owned { ls_set_mscr(st_alias, sd) } else { st_alias }
-      # Exit-drop binder. The C oracle consumes the scrutinee LINEARLY — `_scr = sc`
-      # (no dup), one match-exit decref — and a live-binder scrutinee already
-      # arrives wrapped in a perceus producer-side dup, so the exit drop frees that
-      # dup and the original survives. A blanket dup here over-increfs and blocks
-      # the cons cascade (free never reaches zero). A reuse-arm match
-      # is no longer special-cased: the `KConReuse` path now grows the SHARED-donor
-      # per-child incref (`kai_incref_if_shared`), so the old scrutinee dup
-      # that masked the under-incref as a leak is dead — every owned match binds
-      # the exit-drop binder bare.
+      # Exit-drop binder, bound without a dup: a live-binder scrutinee already
+      # arrives wrapped in a perceus producer-side dup, and a blanket dup here
+      # over-increfs and blocks the cons cascade. A reuse-arm match needs none
+      # either: `KConReuse` increfs the kept children of a shared donor.
       let st_scr = if owned {
         ls_emit(st_pub, KLet(sd, SBoxed, KLitOp(scrv), kpos_of(x)))
       } else {
@@ -527,34 +489,17 @@ pub(pkg) fn arm_tag(p: Pattern, st: LowerSt) : Int = match arm_disc_pat(p).pkind
   _ -> 0 - 1
 }
 
-# Structural incref of an owned variant arm's POINTER-kind
-# sub-binders (Int/Real slots are read unboxed by the oracle, so they are
-# excluded by slot kind), mirroring the oracle's `kai_incref` on
-# `is_alias=true` pointer-slot variant-arg binds. The set is RECURSIVE
-# (`pat_alias_binders`): a binder inside a discriminating nested sub-pattern
-# is also a KProj borrow of the scrutinee's storage — a flat top-level set
-# would leave it un-dup'd, so a callee consuming it frees the still-referenced
-# slot of a live decl (use-after-free on the second lookup). Emitted after the
-# arm's binds, before the body lowers. Gated on `owned ∧ ¬arm_body_uses_reuse`
-# exactly like the list path: a reuse arm consumes the scrutinee through
-# `__perceus_reuse_*` (rb-tree `ins`), where a structural dup would
-# double-incref kept children.
-# The structural dup is required whenever the scrutinee is NOT consumed by a
-# reuse helper — for an OWNED match (the exit `__pcs_scr_drop` would free the
-# borrowed slots) AND for a BORROWED one (rule 4: a bound child
-# of a borrowed scrutinee flows to an owned position and needs its own ref,
-# exactly the C oracle's unconditional `is_alias` incref). Only a reuse arm
-# suppresses it (the reuse helper owns the kept children's RC). `owned` still
-# gates the exit-drop elsewhere; it must NOT gate this dup.
-# A ctor under a live region never reuses a cell in place — it bump-allocates
-# fresh so the arena frees it wholesale, and per-node RC vanishes. So the reuse
-# recognisers (dual-branch `KConReuse`, arm-top token) are inert under a region:
-# every arm takes the plain alias-dup path and `lower_reuse` emits a fresh arena
-# ctor. Reusing in place would fresh-alloc the shared branch on the RC heap,
-# reintroducing the per-node incref the region exists to eliminate.
+# Whether the arm rebuilds in place. Under a live region nothing does: a ctor
+# bump-allocates and the arena frees it wholesale, while reuse would
+# fresh-alloc the shared branch on the RC heap, with per-node increfs.
 pub(pkg) fn arm_reuses(body: Expr, st: LowerSt) : Bool =
   arm_body_uses_reuse(body) and site_may_reuse(arm_site(true, false, st))
 
+# Dup the POINTER-slot alias binders of a variant arm (Int/Real slots are
+# read unboxed). The set is recursive (`pat_alias_binders`): a nested binder
+# borrows the scrutinee's storage too. An owned and a BORROWED scrutinee both
+# need it; only a reuse arm does not, the reuse helper owning the kept
+# children's RC.
 fn dup_variant_arm_binders(p: Pattern, body: Expr, st: LowerSt) : LowerSt / Console =
   if not arm_reuses(body, st) {
     lm_dup_alias_binders(pat_alias_binders(p, st.ctor_ix), KAt(p.line, p.col), st)
@@ -562,7 +507,7 @@ fn dup_variant_arm_binders(p: Pattern, body: Expr, st: LowerSt) : LowerSt / Cons
     st
   }
 
-# native variant reuse leak — publish a reuse arm's scrutinee pointer
+# Publish a reuse arm's scrutinee pointer
 # binders so the `KConReuse` lowered inside `body` (possibly under an `if`)
 # emits the shared-donor incref of each embedded kept child. A non-reuse arm
 # clears the set so a sibling arm's stale names never leak in. The set carries
@@ -762,4 +707,3 @@ pub(pkg) fn match_has_discriminating_pattern(arms: [Arm]) : Bool = match arms {
       true
     }
 }
-# --- Effect handlers ----------------------------------------------------

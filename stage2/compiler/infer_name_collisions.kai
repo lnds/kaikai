@@ -23,30 +23,10 @@ import compiler.written
 import compiler.ast_build
 import compiler.type_text
 
-# Reject two declarations sharing a
-# name in the same module across the `fn`, `effect`, `const`, `axiom`
-# kinds. The resolver historically prepended decls into the env blindly
-# (see `register_one`), so a second `fn foo` (or `effect E`, `const N`,
-# `axiom A`) silently shadowed the first. Companion to
-# `validate_type_name_collisions_decls` for `type`; these walkers only
-# check same-module same-name pairs in `root_only_decls`. Cross-module
-# shadowing (`pub fn foo` in one module, `fn foo` private in another) is
-# gated by `pub` + `use` and remains permitted.
-#
-# Diagnostic shape mirrors the type case: anchor at the second site,
-# cite the earlier file:line:col in the message body, and add a help
-# line nudging the user to rename or remove the redeclaration.
-#
-# The four kinds differ only in (a) which Decl variant carries the
-# name/line/col, and (b) three words of diagnostic text. A single
-# parametric walker (`validate_name_collisions_walk`) carries the shared
-# linear scan; each public entry point supplies a pure extractor naming
-# its Decl variant plus an `EntitySpec` for the three varying words. The
-# `type` and union validators stay bespoke — `type` layers cross-module
-# / reserved-name / DDerive-DUnstable cases and a distinct message, and
-# union collision accumulates per-variant claims with builtin seeding;
-# forcing either into this mould would drag their special logic into the
-# generic path.
+# Rejects a second `fn`, `effect`, `const` or `axiom` of one name in one
+# module, which would otherwise silently shadow the first. Cross-module
+# shadowing is allowed. The diagnostic anchors at the second site and cites
+# the first.
 
 # What a declaration claims in its module: its id, which a second
 # declaration of its class and name in that module derives too; an
@@ -278,28 +258,10 @@ pub(pkg) fn validate_axiom_name_collisions_decls(
   )
 }
 
-# Run every same-module duplicate-decl validator over a single module's
-# decls. Stdlib modules (core auto-load + `import`-resolved files) bypass
-# `validate_*_collisions_decls` because those walkers only see the
-# root file's `root_only_decls`. The consequence (json_hex_digit case):
-# a duplicate `fn foo` inside a stdlib module silently overwrites the
-# first definition, the second wins at name resolution, and the codegen
-# emits two C-level definitions of `kai_<mod>__foo` that cc rejects at
-# link time — far from the kaikai source where the duplicate lives.
-#
-# This wrapper closes the gap. `load_core` (core auto-load) and
-# `resolve_module` (import) call it on every freshly-parsed module's
-# decls before tagging or appending to the global stream. Each
-# validator counts its own diagnostic emissions; the caller sums the
-# total and aborts the load when non-zero so downstream passes never
-# see the broken module.
-#
-# Pre-conditions:
-#   - decls are the just-parsed AST of one source file, NOT the global
-#     concat. Cross-module shadowing is NOT a concern here — by design,
-#     a stdlib `type Pair` and a user `type Pair` coexist (Hanga Roa
-#     decision; see `validate_one_type_decl` comments). This walker
-#     only catches same-file same-name pairs.
+# Runs the same-module duplicate validators over a freshly parsed module: the
+# root-only walkers miss stdlib modules, where a duplicate fails only at C
+# link time. `decls` must be one file's, not the global concat: cross-module
+# shadowing is allowed. Returns the error count; the caller aborts the load.
 #[doc("infer: `validate_module_same_module_collisions` — typer entry point invoked by the driver.")]
 pub(pkg) fn validate_module_same_module_collisions(
   decls: [Decl],
@@ -498,21 +460,8 @@ fn validate_one_type_decl(
         let d = report_dup_type_decl(file, name, line, col, prev)
         validate_type_name_collisions_loop(rest, tab, file, claims, [d, ...errs])
       }
-      # Hanga Roa: cross-module type-name "collision" with a core /
-      # core / imported module is NOT an error — it is shadowing,
-      # which every serious language with scoped identifiers permits.
-      # A user `type Pair = { fst: Int, snd: Int }` in their root file
-      # is welcome to coexist with `core.tuple.Pair[a, b]`: inside the
-      # user's archivo the local definition wins; the imported one
-      # stays reachable via qualified access (`tuple.Pair`). The cb4bd6b
-      # invariant ("one type name resolves to one definition") was an
-      # over-strict shortcut that traded language ergonomics for a
-      # simpler variant-table lookup — the correct fix lives in the
-      # typer's dispatch (key variants by (module, name) and resolve
-      # contextually by the scrutinee's type) and is tracked as a
-      # separate bug. Local duplicates inside the same file (the case
-      # `Some(prev)` above) remain an error — that ambiguity has no
-      # disambiguator.
+      # A name shared with a core or imported module is shadowing, not an
+      # error.
       None -> validate_type_name_collisions_loop(
         rest,
         tab,
@@ -730,26 +679,8 @@ fn variant_capacity_diag(file: String, tab: SymTab, d: Decl, n: Int) : [Diagnost
   _ -> []
 }
 
-# === D2: name-collision error semantics ===
-#
-# `type A = Foo | Bar` and `type B = Foo | Baz` are both attempting
-# to *implicitly declare* a nominal type `Foo`. D2 says: refuse, and
-# instruct the user to pre-declare `type Foo = ...` once and
-# reference it from both unions.
-#
-# Detection rule:
-#   - Walk every `TBSum` decl in source order.
-#   - For each variant name `v`:
-#       - If `v` is the name of *some* `DType` in the program (any
-#         shape — record, sum, alias, effect-alias), it is
-#         pre-declared. The TBSum *references* it. No error.
-#       - Else if `v` was already claimed by an EARLIER `TBSum` decl
-#         with a *different* parent name, that's D2 — emit an error
-#         pointing at the current decl, with a note pointing at the
-#         earlier one and a hint to pre-declare.
-#       - Else record the claim and continue.
-#   - `A | A` (same parent claiming `A` twice) is D6 idempotence,
-#     not D2 — `normalize_union` collapses the duplicate, no error.
+# `type A = Foo | Bar` and `type B = Foo | Baz` both implicitly declare a
+# nominal `Foo`: an error unless `Foo` is declared with its own `type`.
 
 type VariantClaim = VC(SymId, SymId, Int, Int)
 
@@ -1007,38 +938,6 @@ fn d2_collision_diag(
     }
   }
 }
-
-# type-name collisions across module boundaries.
-#
-# Two related contracts. Both rejected up front instead of letting
-# resolution pick one definition non-deterministically and emit
-# downstream errors that name constructors the user never wrote.
-#
-#   (a) A user `type T = ...` whose name `T` is already exported by
-#       a core or imported module. Without this check the typer's
-#       variant lookup walks both definitions and reports `match` arms
-#       as non-exhaustive against the *other* file's constructors.
-#       This validator closes the type-name path for `pub type`
-#       exported by any module in the table — auto-loaded cores
-#       and explicit `import` lines alike.
-#
-#   (b) Two `type T = ...` declarations in the SAME root file.
-#       Stage 2 silently accepts; the typer picks one nondeterm-
-#       inistically. Rejecting at the second occurrence keeps the
-#       diagnostic local.
-#
-# Diagnostic always points at the *user's* DType (the second site
-# to claim the name): `path` is the root file, line/col come from
-# the offending DType. The first claimant is named in the message
-# either by its module name (case a) or by its earlier line/col
-# (case b).
-#
-# Approach mirrors `validate_union_collisions_decls`: a small walker
-# over `root_only_decls`, two helper lookups against `module_table`
-# (case a) and an in-flight claim list (case b). No interaction with
-# the typer or pattern-exhaustiveness — that machinery keeps working
-# under the assumption that one type name resolves to one definition,
-# which is exactly what this validator enforces.
 
 # ----------------------------------------------------------------------
 # Shape-application formation pass.

@@ -262,6 +262,9 @@ fn lower_assert_with_value(
     }
   }
 
+# `if c { t } else { e }`: a raw condition lowers raw (`SBool`), so the
+# backend branches on the i32 without the `bool.box` + `kaix_truthy`
+# round-trip; a boxed condition keeps the boxed path.
 pub(pkg) fn lower_if(x: Expr, c: Expr, t: Expr, e_opt: Option[Expr], st: LowerSt) : LRes / Console {
   # The condition's reads refine the tcrec pending-release ledger before
   # either branch (and any goto inside one) lowers.
@@ -276,21 +279,10 @@ pub(pkg) fn lower_if(x: Expr, c: Expr, t: Expr, e_opt: Option[Expr], st: LowerSt
   }
 }
 
-# The `join` register is materialised with a `KLet` BEFORE the condbr so a
-# translator reads it as a mutable slot (alloca) each branch's `KStore`
-# writes — not an undeclared name to infer (Linus review #1).
-#
-# A RAW `if` (`if n<2 { n } else { fib(n-1)+fib(n-2) }` — the unbox pass
-# marks the whole `EIf` `MUnboxed` when both arms AND the cond are raw)
-# lowers the JOIN at the result's raw slot (`SInt64`/`SReal`), each arm
-# stored raw. This mirrors the C oracle's raw ternary `(cond ? a : b)`: the
-# `+`'s `i64` flows into the join WITHOUT a `kaix_int` box, and a raw-return
-# `KRet` reads the join directly (no `kaix_int_field`). The box/unbox round-
-# trip a boxed join forced on every `fib` arm is gone. A boxed `if` (the
-# default, and any Bool/Char-typed raw `if` outside the Int/Real raw KIR
-# scope) keeps the `SBoxed` join unchanged. RC: a raw join carries no
-# refcount; the arms are `MUnboxed` (perceus skipped them), so no KDup/KDrop
-# lands on the raw register.
+# The `join` register is declared with a `KLet` BEFORE the condbr, so a
+# translator reads it as a mutable slot each branch's `KStore` writes. A raw
+# `if` (`MUnboxed`) joins at the raw slot `if_join_slot` picks, each arm
+# stored raw, with no RC; any other keeps a `SBoxed` join.
 fn lower_if_blocks(x: Expr, cv: KVal, t: Expr, e_opt: Option[Expr], st: LowerSt) : LRes / Console {
   let js = if_join_slot(x)
   match ls_fresh_reg(st) {
@@ -360,7 +352,7 @@ fn lower_branch_discard(e: Expr, lcont: String, st: LowerSt) : LowerSt / Console
 # Lower one `if`-arm into the join register and branch to the continuation. A
 # raw join (`SInt64`/`SReal`) lowers the arm RAW; a boxed join keeps the
 # plain boxed `lower_expr`. The slot drives the choice so the store matches
-# the alloca. (`lower_branch_into` is the boxed-only match variant.)
+# the alloca.
 fn lower_branch_into_slot(
   e: Expr,
   join: String,
@@ -422,8 +414,8 @@ fn lower_arm_raw(e: Expr, st: LowerSt) : LRes / Console {
 # --- postfix `!` (Option/Result propagation) ----------------------------
 
 # `expr!` — unwrap the success payload of an Option/Result, or EARLY-RETURN
-# the whole `None`/`Err` from the enclosing fn (mirror of emit_c's
-# `emit_bang`). Lower the inner value, read its tag, and `condbr` on
+# the whole `None`/`Err` from the enclosing fn. Lower the inner value,
+# read its tag, and `condbr` on
 # "is it the success ctor": the success path projects slot 0 (the payload)
 # into a join register; the fail path `KRet`s the inner value verbatim — the
 # short-circuit. The success ctor (`Some` for `Option`, `Ok` for `Result`)
@@ -456,25 +448,15 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
   # before any arm seeds on top of the pending set.
   match lower_expr(scr, tcp_after(st, scr)) {
     LRes(scrv, st1) ->
-      # Each specialised path runs `match_preamble` (which mints a FRESH per-match
-      # `<join>$sd` exit-drop binder) and plants its OWN `match_finish` with that
-      # binder — so nested matches never share one drop name. `lower_match` no
-      # longer wraps a single `match_finish` here (that forced one shared literal).
-      # GUARDS / all-binder dispatch (FIRST — overrides every specialised
-      # path). A `match` arm carries an optional guard (`X if cond -> body`);
-      # any backend's tag-switch / equality-tree assumes the matched arm is
-      # the WINNER, but a guard can REJECT an arm AFTER its pattern matched,
-      # so control must fall to the NEXT arm in source order — exactly the
-      # C-direct oracle's linear `if (pat) { binds; if (truthy(g)) { … } }`
-      # fail-chain (`emit_match_arm`). The O(1) switch is sound ONLY when the
-      # tag alone decides the winner; a guard breaks that invariant. Likewise,
-      # a `match` whose arms ALL bind (no discriminating pattern — `n if … ->`
-      # / `n -> …`) has no tag to switch on: the variant path would emit
-      # `KTagOf` over a scalar scrutinee (an Int / Real), which the native
-      # backend deref-faults (`kaix_variant_tag_of` on a tagged Int → SIGSEGV).
-      # Both cases route to the linear `lower_guard_chain` (asu review: the KIR
-      # never needs to be cleverer than its oracle; exhaustivity is the typer's
-      # job, so degrading to a linear chain is always sound).
+      # Each specialised path runs `match_preamble`, which mints a FRESH
+      # `<join>$sd` exit-drop binder, and plants its OWN `match_finish` with
+      # it, so nested matches never share a drop name.
+      # GUARDS / all-binder dispatch comes FIRST, overriding every specialised
+      # path: a tag switch or equality tree assumes the matched arm wins, but
+      # a guard can reject it, so control must fall to the NEXT arm in source
+      # order. A match whose arms ALL bind has no tag either: `KTagOf` over a
+      # scalar scrutinee (Int / Real) segfaults. Both take the linear
+      # `lower_guard_chain`.
       if match_has_any_guard(arms) or (not match_has_discriminating_pattern(arms)) {
         lower_guard_chain(x, arms, scrv, owned, st1)
       } else 
@@ -488,7 +470,7 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
       # tree, not the variant tag-switch: a `PLit` is not a variant, so its
       # `arm_tag` is -1 and every literal arm would collapse into one default
       # block — an empty `KSwitch` that segfaults the native backend
-      # (kir_lower_lit.kai). Dispatched after the list test so a `PList` never
+      # Dispatched after the list test so a `PList` never
       # reaches the literal chain.
       if match_is_literal(arms) {
         lower_lit_match(x, scr, arms, scrv, owned, st1)
@@ -497,7 +479,7 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
       # tree, not the variant tag-switch: a `PRecord` is not a variant, so its
       # `arm_tag` is -1 and every record arm would collapse into one default
       # block with its field binds never projected — an empty `KSwitch` plus a
-      # free `unbound register` the native backend aborts on (kir_lower_rec.kai).
+      # free `unbound register` the native backend aborts on.
       # Dispatched after list + literal (a `PRecord` is neither) and before the
       # variant fallback; a `PVariantRecord` (`Some { x }`) is NOT a `PRecord`,
       # so it stays on the variant path below.
@@ -507,7 +489,7 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
         # The variant tag register carries `SInt32` (the raw `variant_tag`
         # word), NOT `SBoxed`: a `KSwitch` scrutinee must be an integer so the
         # native backend emits a real LLVM `switch`. The repr is decided here,
-        # in the lowering, never re-derived by a backend (asu review).
+        # in the lowering, never re-derived by a backend.
         match bind_op_slot(st1, KTagOf(scrv), SInt32, kpos_of(x)) {
           LRes(tagv, st2) ->
             lower_match_blocks(x, arms, scrv, tagv, owned, st2)
@@ -541,13 +523,8 @@ fn lower_list_match(x: Expr, arms: [Arm], scrv: KVal, owned: Bool, st: LowerSt) 
 # matches unconditionally and ends the chain (later arms are dead). With no
 # catch-all the last fail label panics.
 #
-# After `lm_emit_arm` binds the arm's alias binders (head /
-# tail / rest, all borrows of the scrutinee slots), emit a structural
-# `KDup` for each, mirroring the C-direct oracle's `kai_incref` on
-# `is_alias=true` cons binds. Gated on `owned ∧ ¬arm_body_uses_reuse`:
-# only an OWNED match plants the exit `__pcs_scr_drop` the dup balances,
-# and a reuse arm consumes the scrutinee through `__perceus_reuse_*` (which
-# owns the kept children's RC) so a dup there would double-incref.
+# Each arm's alias binders (head / tail / rest, borrows of the scrutinee
+# slots) get a `KDup` unless the arm reuses the scrutinee.
 fn lower_list_arms(
   arms: [Arm],
   scrv: KVal,
@@ -563,18 +540,14 @@ fn lower_list_arms(
     LSLabel(body_lbl, st1) ->
       match lm_emit_arm(p, scrv, body_lbl, arm_reuses(body, st1), st1) {
         LMArm(st_body, fail_lbl) -> {
-          # A non-reuse owned arm structurally dups EVERY alias binder it reaches
-          # over a borrow path — the flat cons head/tail PLUS nested-variant slot
-          # binders at any depth (`pat_alias_binders`, the sole mirror of the
-          # oracle's `emit_pat_binds` alias set). All are `KProj` borrows the exit
-          # `__pcs_scr_drop` would free before a self-tail arm body reads them. A
-          # reuse arm instead publishes its head/tail binders as the reuse-gc set
-          # so the `KConReuse` shared path increfs them (the C oracle's
-          # shared-branch `incref(_scr->head/tail)`), else the match-exit drop
-          # frees them.
+          # A non-reuse arm dups EVERY alias binder it reaches over a borrow
+          # path (`pat_alias_binders`): all are `KProj` borrows the exit drop
+          # would free before a self-tail arm body reads them. A reuse arm
+          # instead publishes its head/tail binders as the reuse-gc set, so
+          # the `KConReuse` shared path increfs them.
           let st_dup = if not arm_reuses(body, st_body) {
-            # Owned OR borrowed (rule 4): dup every alias binder so a
-            # bound child carries its own ref before flowing to an owned position.
+            # Owned OR borrowed: dup every alias binder so a bound child
+            # carries its own ref before flowing to an owned position.
             # Only a reuse arm (else) hands that RC to `__perceus_reuse_*`.
             lm_dup_alias_binders(pat_alias_binders(p, st_body.ctor_ix), KAt(p.line, p.col), st_body)
           } else {
@@ -777,7 +750,7 @@ fn lower_match_blocks(
               # One switch case per DISTINCT tag (plan_arms dedups). A tag matched
               # by one arm lowers its body directly in the case block; a tag SHARED
               # by N arms (`Exited(0)`/`Exited(_)`) opens a sub-fail-chain in the
-              # case block that discriminates on the payload (kir_lower_variant).
+              # case block that discriminates on the payload.
               let st8 = lower_variant_groups(
                 cases,
                 tagged,
@@ -803,19 +776,11 @@ fn lower_match_blocks(
       }
   }
 
-# Lower the catch-all arm's body into the default block, or a panic when
-# there is none. This path now only
-# runs for a VARIANT match with a single wildcard/binder default arm:
-# literal-discriminated dispatch (`match n { 0 -> ...; 1 -> ... }`) is
-# diverted to `lower_lit_match` (kir_lower_lit.kai) BEFORE this switch is
-# built, so multiple non-variant arms no longer collapse into one default.
-# The default arm runs when no variant case matched. Its PATTERN may bind
-# the whole scrutinee: a `PBind(s)` whole-value binder, a `PNarrow(x, T)`
-# refinement-narrowed binder (`x : LowerSlug -> shout(x)` — the typer's
-# `where`-predicate match arm), or a `PAs(name, sub)`. Before binding the
-# name to `scrv`, the body's read of the binder was an unbound register.
-# A `PWild`/`PLit` default binds nothing. Destructuring (variant / record)
-# default patterns also bind via `bind_pattern_fields_any`.
+# Lower the catch-all arm's body into the default block, or a panic when there
+# is none. Literal matches are diverted before the switch, so this is a
+# variant match with a single default arm. A `PBind`, `PNarrow` or `PAs`
+# default must bind the scrutinee before the body; variant / record patterns
+# bind via `bind_pattern_fields_any`.
 fn lower_default_arm(
   arms: [Arm],
   scrv: KVal,
@@ -1037,8 +1002,7 @@ fn lower_group_chain(
 # No `KTagOf` / `KSwitch`: the scrutinee may be a scalar (Int / Real) whose
 # `variant_tag` word is meaningless. Each arm:
 #   1. tests its pattern (`guard_emit_pat_test`); a non-discriminating
-#      pattern (PBind / PWild / PNarrow / PAs / PHole) always matches, so
-#      its "fail" label IS its body label (no branch);
+#      pattern (PBind / PWild / PNarrow / PAs / PHole) always matches;
 #   2. binds the pattern's names (`bind_pattern_fields`) — BEFORE the guard,
 #      which reads them (`n if n % 2 == 0`);
 #   3. if guarded, evaluates the guard and `condbr`s to the body on truthy /

@@ -12,22 +12,12 @@ import compiler.written
 import compiler.refine_entail
 import compiler.refine_pred
 
-# The synthesised pred-fn name for a refinement-type
-# alias. Centralised so the call-site builder and the post-parse
-# generator agree on the spelling.
 #[doc("Mint the synthesised predicate-fn name for a refinement-type alias (`__ref_pred_<Type>`).")]
 pub(pkg) fn synth_refine_pred_fn_name(tyname: String) : String =
   string_concat("__ref_pred_", tyname)
 
-# Desugar contracts into asserts inside the body. The
-# semantics are:
-#   requires P  -> assert P at function entry
-#   ensures  Q  -> assert Q after binding `result` to the body's value
-# The combined shape is a single EBlock:
+# The wrapped body is one block:
 #   { assert P1; ...; let result = body; assert Q1; ...; result }
-# The block's final expression is `result` so the function still
-# returns the body's value. When both lists are empty, the body is
-# returned unchanged so functions without contracts cost nothing.
 #[doc("Desugar a fn body, wrapping it in requires/ensures asserts; returns the body unchanged when both contract lists are empty.")]
 pub(pkg) fn wrap_with_contracts(
   body: Expr,
@@ -50,9 +40,7 @@ pub(pkg) fn wrap_with_contracts(
         mk_expr(EBlock(req_stmts, Some(body)), line, col)
       }
     } else {
-      # Bind `result` to the body's value so `ensures`
-      # predicates can reference it. The shape is
-      #   { req_asserts; let result = body; ens_asserts; result }
+      # `result` is bound so `ensures` predicates can read the body's value.
       let bind_pat = mk_pat(PBind(binder_written("result")), line, col)
       let bind = SLet(bind_pat, None, body)
       let ens_stmts = preds_to_asserts(enss, [], CkEnsures, pp, fn_name, params)
@@ -86,17 +74,10 @@ fn preds_to_asserts(
 ) : [Stmt] {
   match preds {
     [] -> list_reverse(acc)
-    # Drop trivially-true predicates at parse time.
-    # Drop a predicate that is structurally identical to
-    # some param's refinement — the type-system already guarantees
-    # it. (Caller-side narrowing into the refined type is the proof
-    # obligation; the callee body inherits the refinement for free.)
-    # build a structured message containing the
-    # clause kind, the function name, the rendered predicate text, and
-    # the decl-site line/col. The leading `"requires violated` /
-    # `"ensures violated` prefix is preserved so contract_assert_kind
-    # / extract_requires_asserts (which key off the prefix) keep
-    # working.
+    # A predicate identical to a param's refinement is dropped: the caller
+    # carries that proof obligation when it narrows into the refined type.
+    # Trivially-true predicates are dropped too. Detectors match the
+    # message's `requires violated` / `ensures violated` prefix.
     [p, ...rest] -> {
       if pred_entailed_by_params(p, param_preds) {
         preds_to_asserts(rest, acc, kind, param_preds, fn_name, params)
@@ -121,18 +102,14 @@ fn preds_to_asserts(
   }
 }
 
-# assemble the multi-line panic message for a
-# contract violation. The result is the *raw* EStr span (including
-# surrounding double quotes and backslash-escaped newlines) so the
-# emitter can pass it through as a C string literal unchanged. Format:
+# The panic message of a contract violation, as a *raw* EStr span (surrounding
+# double quotes and backslash escapes included) that the emitter passes through
+# as a C string literal. Format:
 #
 #   "requires violated in `<fn>`\nrequired: <pred>\ndeclared at line N, col C"
 #
-# When printed by `kai_core_panic` the `\n` escapes render as real
-# line breaks, producing a multi-line diagnostic. The leading
-# `"requires violated` / `"ensures violated` prefix is kept so the
-# detectors at extract_requires_asserts / contract_assert_kind still
-# classify the assert as contract-derived.
+# extract_requires_asserts / contract_assert_kind classify the assert by that
+# leading prefix.
 fn build_violation_msg_span(
   kind: ContractKind,
   fn_name: Written,
@@ -158,13 +135,10 @@ fn build_violation_msg_span(
   ])
 }
 
-# The `help: narrow` suggestion. Only a
-# `requires` clause whose predicate is the single-ident `<ident> <cmp>
-# <literal>` shape (the same shape piece-2 attaches a runtime value to)
-# carries a help line; `ensures` clauses reference `result`, not a
-# param, so they never match and fall through to "". The base type comes
-# from the offending param's declared annotation (see refine_help.kai),
-# so an unannotated param also yields "" — piece-1 with no regression.
+# The `help: narrow` suggestion. Only a `requires` clause of the single-ident
+# `<ident> <cmp> <literal>` shape carries a help line; `ensures` clauses
+# reference `result`, not a param. The base type comes from the param's
+# declared annotation, so an unannotated param yields "".
 fn violation_help_suffix(kind: ContractKind, p: Expr, params: [Param]) : String = match kind {
   CkEnsures -> ""
   CkRequires -> match contract_single_ident(p) {
@@ -292,26 +266,11 @@ fn classify_value(
   }
 }
 
-# (piece 2): when a contract predicate has the simple shape
-# `<ident> <cmp> <literal>` (e.g. `b != 0.0`, `n >= 0`, `c == 'x'`),
-# return the offending parameter so the emitter can attach the binding's
-# runtime value to the violation panic. Returns None for any other shape
-# (two idents, nested expressions, calls, unops) — the emitter then
-# falls back to the value-less `kai_assert_check`, with no regression.
-# The single-EVar / scalar-literal restriction is what lets the emitter
-# safely reference the *one* already-bound local; richer predicates
-# would need to evaluate sub-expressions, which the panic path must not
-# do (re-emitting would double-evaluate side effects and break Perceus
-# RC).
-#
-# A matched simple-shape predicate carries two nodes:
-#   - the ident node — its `mode` is the *repr oracle*. The emitter
-#     mirrors exactly what `emit_expr` would do for this same node: a
-#     raw-unboxed read comes from `kair_<name>`, a boxed one from
-#     `kai_<name>`. Using the ident node's own mode (not the literal's)
-#     guarantees the emitter and `emit_expr` agree on which C local
-#     name exists — the local's repr is a property of the *binding*,
-#     not of how the comparison happened to be lowered.
+# A predicate of the shape `<ident> <cmp> <literal>` (e.g. `b != 0.0`,
+# `n >= 0`, `c == 'x'`): the binding and its ident node, so a violated
+# `requires` can report the value. Only this shape is safe: it reads one
+# already-bound local, where re-evaluating a sub-expression would repeat side
+# effects and break Perceus RC.
 pub(pkg) type ContractIdent = CtrId(LocalId, Expr)
 
 # The operands of a simple-shape predicate: the ident node and the literal.
@@ -340,9 +299,8 @@ fn contract_single_ident(pred: Expr) : Option[Written] = match single_ident_oper
   None -> None
 }
 
-# Simple-shape detector for the C / LLVM emitters: returns the binding
-# and the ident node (repr oracle) so they can attach the binding's
-# runtime value to a contract-violation panic. Only a local binding has a value to report.
+# Returns the binding and the ident node of a simple-shape predicate. Only a
+# local binding has a value to report.
 fn contract_single_ident_node(pred: Expr) : Option[ContractIdent] = match single_ident_operands(
   pred
 ) {
@@ -369,11 +327,10 @@ pub(pkg) fn reported_binding_span(ident: String) : String =
   concat_all(["\"", escape_literal_body(ident), "\""])
 
 # Does this EStr span (raw — includes the opening quote) start with the
-# load-bearing `requires violated` contract prefix? The value-carrying
-# panic path (piece 2) is narrowed to `requires` because a
-# requires-assert runs before the body consumes any param, so the
-# offending binding's local is guaranteed live; an ensures-assert may
-# reference an already-consumed param. Shared by the C and LLVM emitters.
+# load-bearing `requires violated` contract prefix? Value reporting is
+# narrowed to `requires` because a requires-assert runs before the body
+# consumes any param, so the binding's local is guaranteed live; an
+# ensures-assert may reference an already-consumed param.
 pub(pkg) fn assert_span_is_requires(span: String) : Bool =
   assert_span_prefix_loop(span, "\"requires violated", 0)
 
@@ -466,9 +423,6 @@ fn expr_pred_is_scalar_lit(e: Expr) : Bool = match e.kind {
   _ -> false
 }
 
-# A `requires` predicate may mention any param; substitute each param
-# with the corresponding arg expression (literal or refined binding)
-# and either fold or check entailment.
 #[doc("Classify a `requires` predicate against a call's arguments: substitute every parameter, then fold or check entailment by a refined caller binding.")]
 pub(pkg) fn classify_requires_clause(
   pred: Expr,

@@ -1,59 +1,23 @@
-# compiler/kir_lower_raw.kai — raw (unboxed) Real lowering helpers.
+# compiler/kir_lower_raw.kai — raw (unboxed) classification for KIR lowering.
 #
-# The KIR is all-boxed by default (`SBoxed`). The UNBOX pass
-# (`unbox.kai`) marks an `Expr` `MUnboxed` when it is a raw C scalar and
-# every operand is raw; the C-direct oracle reads that `.mode` and emits
-# `double kair_x` raw arithmetic, boxing only at borders. Perceus, seeing a
-# raw binding, SKIPS its RC (`prc_pat_bindings_skip_raw`): a raw `double`
-# has no refcount. If the KIR ignores `.mode` and re-boxes, it inherits
-# perceus's RC-plan (which omitted the dup/drop of the raw vars) over BOXED
-# values — a use-after-free on any multi-use Real operand (the
-# `9.88131e-324` corruption). The fix (asu, Camino A): the KIR is
-# MODE-SLAVE, exactly like the C emitter — a `MUnboxed` Real lowers to a
-# raw `f64` register + native `fadd`/`fmul`/`fcmp`, boxing only at the
-# raw↔boxed border. This module owns the PURE classification half (no
-# recursion into `lower_expr`); `lower_expr_raw` lives in the Expr-SCC
-# `kir_lower_walk.kai`.
+# The KIR is boxed (`SBoxed`) by default and follows the unbox pass: a node is
+# lowered raw iff it is `MUnboxed` AND of a natively-raw FORM
+# (`kir_node_is_raw`), and is boxed only at a raw→boxed border. It must follow
+# `.mode`: Perceus skips RC on raw bindings, so re-boxing them would apply
+# that RC plan to boxed values (a use-after-free).
 #
-# SCOPE: REAL + INT + BYTE arith/cmp, CHAR literal/var. A node is
-# raw-promoted iff it is `MUnboxed` AND a natively-raw FORM in one of four
-# scalar families:
-#   - REAL (asu, Camino A — the native-parity "Real box/unbox" family): a
-#     Real literal/var, Real arith (`+ - * /`), unary `-`, a Real comparison,
-#     or a logical over raw-Real comparisons.
-#   - INT (P1, native Int unboxing): an Int literal/var, Int arith
-#     (`+ - * / %`), or an Int comparison (`< > <= >= == !=` over Int
-#     operands). `+`/`-`/`*` yield a raw `i64` (native `add`/`sub`/`mul`,
-#     wrapping, NO nsw/nuw — kaikai Int wraps); an Int comparison yields a raw
-#     i1 (signed `icmp`), boxed only at a raw→boxed border. `/` and `%` are
-#     raw too, but route through the checked helper `kai_idiv_chk`/
-#     `kai_imod_chk` (not a bare `sdiv`/`srem`) so a zero divisor or
-#     INT64_MIN/-1 traps clean instead of running hardware UB. A `math.bits`
-#     call over raw operands is one raw instruction (`KpRawBit`).
-#   - CHAR (the under-ref fix): a Char literal or var, at the literal/var
-#     FORMS only. A `MUnboxed` Char read lowers to a raw `SChar` (i32
-#     codepoint) register and boxes a FRESH `kaix_char` at each boxed use —
-#     never a shared boxed cell whose ref the consuming prims
-#     (`kai_core_char_to_int`, `kai_op_eq_v`) eat N times against 1 ref.
-#     Only chars <= 0x7F are interned immortal; a heap Char (any byte >=
-#     0x80 out of `char_at`) freed by the first extra consumption leaves
-#     later uses reading recycled memory. A Char comparison is raw over two
-#     i32 codepoints (the `ch` family); other forms stay boxed.
-#   - BYTE (`u8` op family): a Byte literal/var, Byte arith (`+ - * / %`),
-#     or a Byte comparison. The register invariant is value 0..255: `+ - *`
-#     mask at 8 bits AFTER each op, `/`/`%` widen into the checked i64
-#     helper (zero divisor traps) and truncate, cmp is a plain `icmp` over
-#     the masked values. Boxed borders box fresh (`kaix_byte`) — a Byte box
-#     is heap-RC'd (no interning), so the Char under-ref hazard applies.
-# A Bool literal/var stays on the boxed path (boxed Bool rides the singleton
-# cache — immortal, no double-free); only a Bool COMPARISON raw-izes, over
-# two i32 operands (the `b1` family).
-# The gate is the OPERAND type for a comparison/logical node, never just the
-# result type — a comparison always yields Bool, so routing by the result
-# collapses every family into one. `kir_kind_is_raw` inspects the children,
-# so a `bool or bool` from two UFn calls never enters. Each scalar family
-# needs its own rung: an operand loaded at the wrong slot reads the wrong
-# union member (a Bool through `kaix_real_field`), which LLVM rejects.
+#   - A comparison or logical node is gated on its OPERAND type: its result is
+#     always Bool. Each scalar family needs its own rung, since an operand
+#     loaded at the wrong slot reads the wrong union member.
+#   - Int `+ - *` wraps (no nsw/nuw); `/` and `%` go through the checked
+#     helpers, so a zero divisor or INT64_MIN/-1 traps.
+#   - Char and Byte boxes are minted fresh at each boxed use: a shared heap
+#     cell would be consumed more times than it is owned.
+#   - Byte arithmetic masks to 8 bits after each op.
+#   - A Bool literal or var stays boxed (an immortal singleton).
+#
+# This module is the classification half, with no recursion into `lower_expr`;
+# `lower_expr_raw` is in `kir_lower_walk.kai`.
 
 import compiler.ast
 import compiler.ast_ids
@@ -62,8 +26,7 @@ import compiler.kir
 import compiler.vec_raw
 import compiler.core_builtins
 
-# True when an optional type is `Real` (stripping Dim/Refinement wrappers) —
-# the one scalar this module raw-promotes.
+# True when an optional type is `Real` (stripping Dim/Refinement wrappers).
 pub fn kir_ty_is_real(opt_t: Option[Ty]) : Bool = match opt_t {
   Some(t) -> kir_ty_is_real_t(t)
   None -> false
@@ -76,19 +39,7 @@ fn kir_ty_is_real_t(t: Ty) : Bool = match t {
   _ -> false
 }
 
-# True when an optional type is `Int` (stripping Refinement wrappers). The
-# second scalar this module raw-promotes — but ONLY for a `let`-binder's
-# RHS / its EVar reads (a literal or a var), NEVER Int arith / bit-ops. A
-# boxed Int that escapes `let`-scope (a fn param) already rides perceus's
-# RC correctly; the gap is the `let` binding, which perceus skip-raws
-# (`prc_pat_bindings_skip_raw` sees `MUnboxed`) yet the all-boxed KIR
-# re-boxed with a SHARED cell — a use-after-free on any out-of-cache Int
-# (|n| > 65535) used twice by a consuming prim (`kaix_add` / `kaix_bit_*`
-# decref their args). Lowering the binder RAW (`SInt64`) + boxing a FRESH
-# `kaix_int` at each read (`nemit_load_reg_boxed`) matches the C-direct
-# oracle's `int64_t kair_x` + `kai_int(kair_x)` per use — no shared cell,
-# no RC, no double-free. Mirror of the Real raw path (the np-real lane),
-# extended to the Int `let`-binder FORM only.
+# True when an optional type is `Int` (stripping Dim/Refinement wrappers).
 pub fn kir_ty_is_int(opt_t: Option[Ty]) : Bool = match opt_t {
   Some(t) -> kir_ty_is_int_t(t)
   None -> false
@@ -203,28 +154,16 @@ pub fn kir_fixed_raw_scalar(opt_t: Option[Ty]) : RawScalar = match opt_t {
   None -> RwInt32
 }
 
-# An Expr the KIR raw path handles. ONLY the natively-raw FORMS — a Real
-# literal, a Real var, Real arith (`+ - * /`), unary `-`, a Real comparison,
-# or a logical / `not` over raw-Real comparisons. A Real-typed `MUnboxed`
-# node of ANOTHER form (an `if`, a call, a field read) is NOT raw-promoted:
-# lowering it boxed (its natural shape) and then unbox→rebox at the border
-# would just add a redundant `real.unbox`/`real.box` round-trip. The guard
-# gates on the FORM, so such nodes stay on the plain boxed path. The operand
-# type gates a comparison/logical (not the Bool result): a `bool or bool`
-# from two UFn calls is NOT raw, even though `or` is logical.
+# True only for an `MUnboxed` node of a natively-raw form. Other nodes stay
+# boxed, sparing an unbox/rebox round trip at the border.
 pub fn kir_node_is_raw(x: Expr) : Bool =
   match x.mode {
     MUnboxed -> kir_kind_is_raw(x)
     _ -> false
   }
 
-# The natively-raw FORMS, by `.kind`. A literal / var is raw when its type
-# is Real or Int. Arithmetic is raw when typed Real (`f+ f- f* f/`) or Int
-# (`i+ i- i*` — `/`/`%` excluded, P1 guard #2). A comparison routes by
-# OPERAND type: Real operands → the f-family (yields a raw i1), Int operands
-# → the i-family (signed `icmp`). A logical (`and`/`or`/`not`) is raw when
-# its operands are raw (a comparison over either scalar). The gate inspects
-# children so a boxed-Char / boxed-Bool node never enters the scalar path.
+# The natively-raw FORMS, by `.kind`. A comparison or logical routes by
+# OPERAND type, so a boxed operand never enters the scalar path.
 fn kir_kind_is_raw(x: Expr) : Bool = match x.kind {
   EReal(_, _) -> kir_ty_is_real(x.ty)
   EIntLit(_) -> kir_ty_is_real(x.ty)
@@ -247,7 +186,7 @@ fn kir_kind_is_raw(x: Expr) : Bool = match x.kind {
   # (`f`) and Int (`i`) families, so a type-blind `if op_is_freal { real }`
   # would reject every Int `+`/`-`/`*` (its result is Int, not Real) before
   # the Int branch ran. Gate on the type first: a Real-typed freal-arith is
-  # raw, an Int-typed iint-arith is raw (`/` excluded from the Int set).
+  # raw, an Int-typed iint-arith is raw.
   EBinop(op, a, b) ->
     if kir_ty_is_real(x.ty) {
       kir_op_is_raw_freal_arith(op)
@@ -366,7 +305,7 @@ pub fn kir_op_is_raw_freal_arith(op: BinOp) : Bool = match op {
 # Is `op` a raw-Int arithmetic operator (one `ibinop` lowers)? `+ - * / %`.
 # `/` and `%` lower to the checked helper on both backends (C emits
 # `kai_idiv_chk`/`kai_imod_chk`, native calls the shim), so div-by-zero and
-# INT64_MIN/-1 trap identically instead of diverging. Bit-ops stay boxed.
+# INT64_MIN/-1 trap identically instead of diverging.
 pub fn kir_op_is_raw_iint_arith(op: BinOp) : Bool = binop_is_arith(op)
 
 # Is `op` a comparison (one `fcmp`/`icmp`+widen lowers)? The SAME operator

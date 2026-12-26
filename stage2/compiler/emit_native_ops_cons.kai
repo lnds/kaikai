@@ -141,19 +141,14 @@ pub fn nemit_call_indirect_borrow(ctx: Handle, fv: KVal, cargs: [KVal]) : Handle
   nemit_apply_call_sym(ctx, "kaix_apply_borrow", nemit_atom(ctx, fv), nemit_atoms_buf(ctx, cargs))
 
 #[doc("""
---- mixed-signature runtime calls -------------------------------------
-
 A `KCon`, routed to the cheapest runtime entry:
-  - nullary (no slots) → `kaix_nullary_fast`: an array load from the
-    startup-seeded singleton table, skipping `kai_variant_u`'s NOINLINE call
-    (Red/Black/RBLeaf on the rb-tree).
+  - nullary (no slots) → a constant cell for a user ctor, the lazily
+    seeded `kaix_nullary_fast` singleton for a builtin one.
   - a kind-1 Int slot (`mask != 0`) → `kaix_variant_masked` over an `[n x i64]`
     word buffer: Int slots are raw `.i64` words, boxed slots `ptrtoint(ptr)`,
-    the mask telling the runtime + drop walker which is which. No box/unbox
-    round-trip on the rb-tree's key/value slots — the `#1083` lever.
-  - all-pointer payload → `kaix_variant`: its immortal-args interning is a win
-    the fast path would drop.
-Mirror of emit_c's `emit_ident_value` (nullary) + `emit_variant_call_typed`.
+    the mask telling the runtime + drop walker which is which.
+  - all-pointer payload → `kaix_variant_fresh`, which interns immortal
+    arguments.
 """)]
 pub fn nemit_con(
   ctx: Handle,
@@ -222,13 +217,9 @@ fn nemit_nullary_singleton(ctx: Handle, tag: Int, nm: String) : Handle / Console
   ncall_sig2(ctx, "kaix_nullary_fast", p, i32t, p, llvm_const_i32(i32t, tag), gname)
 }
 
-# An `[n x i64]` alloca of the slot words. The word is materialised and stored
-# IN THE SAME STEP (no `[Handle]` buffer holding it in between): a handle that
-# is the result of an `ncall` (`kaix_int_field` for a kind-1 slot) does not
-# survive sitting in a buffer across RC bookkeeping — it is stored the
-# instant it is born (the ASAN UAF was the word freed while it waited in the
-# buffer). Entry-block-scoped alloca (a loop body must not re-alloca per
-# iteration), mirroring `nemit_ptr_array`.
+# An `[n x i64]` alloca of the slot words, each stored in the step that
+# materialises it: a raw word never waits in a buffer across RC bookkeeping.
+# Entry-block-scoped (a loop body must not re-alloca per iteration).
 fn nemit_i64_slot_array(ctx: Handle, inits: [KSlotInit]) : Handle / Console {
   let n = list_length(inits)
   if n == 0 {
@@ -244,7 +235,7 @@ fn nemit_i64_slot_array(ctx: Handle, inits: [KSlotInit]) : Handle / Console {
 # Store each slot word into `arr[i]` the instant it is materialised. A kind-1
 # `SIInt64` slot is the raw `i64` (`nemit_atom_raw` absorbs the boxed→raw
 # border via `kaix_int_field`); a boxed/Real slot is `ptrtoint(ptr)` over a
-# `let`-bound boxed handle in this frame (asu "risk #1"). `arr[i]` is a fresh
+# `let`-bound boxed handle in this frame. `arr[i]` is a fresh
 # `let`-bound gep so the store's two operands are both frame-local.
 fn nemit_store_slot_words(
   ctx: Handle,
@@ -263,7 +254,7 @@ fn nemit_store_slot_words(
   }
 }
 
-# FLAT single frame (asu "risk #1"): a kind-1 Int slot returns the raw `i64`
+# FLAT single frame: a kind-1 Int slot returns the raw `i64`
 # in tail; a kind-2 Real slot the raw `f64` (its 8 bytes land in the union
 # word); a kind-3 enum slot the immediate tag as `i64`; a boxed slot captures
 # its boxed handle in a `let` in THIS frame and `ptrtoint`s it in tail.
@@ -341,9 +332,7 @@ fn nemit_variant_masked_call(
 
 # `kaix_variant(i32 tag, i8* name, i32 n, ptr* args) -> ptr`. The `args`
 # arrive in a C buffer `argvalbuf` (the materialised field atoms); they
-# become a stack `ptr[]` the runtime ctor reads. `pub` so the variant-TRMC
-# spine build (`emit_native_trmc`'s `ntrmc_variant_step`) builds its open-hole
-# `Node` cell through it (selfhost catches the privacy; bundle-concat hides it).
+# become a stack `ptr[]` the runtime ctor reads.
 pub fn nemit_variant_call(
   ctx: Handle,
   sym: String,

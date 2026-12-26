@@ -13,9 +13,9 @@ import compiler.marks
 import compiler.kir_lower_sig
 import compiler.kir_lower_litraw
 
-# compiler/kir_lower_ptest_seal.kai — the single tests pattern lowering
-# chains: a tag, a literal, a raw slot word, a cons/nil cell. Each one seals
-# the open block with a branch to its `ok` or `fail` label.
+# The single tests pattern lowering chains: a tag, a literal, a raw slot
+# word, a cons/nil cell. Each one seals the open block with a branch to its
+# `ok` or `fail` label.
 
 #[doc("Where a test goes: `ok` on a match, `fail` on a mismatch.")]
 pub(pkg) type PtTo = PtTo(String, String)
@@ -126,14 +126,10 @@ pub(pkg) fn pt_seal_raw_eq(
     }
 }
 
-# compiler/kir_lower_ptest.kai — the test half of pattern lowering.
-#
-# One recursion tests a value against every pattern shape (literal, variant,
-# variant record, record or tuple, list, as-pattern), so a shape nests under
-# any other: a list in a variant slot, a tuple in a list cell, a record arm
-# under a guard. Each test reads borrowed and routes a mismatch to the arm's
-# fail label; the binds run afterwards (`kir_lower_bind`), dominated by the
-# tests. A test that is not emitted is a silent miscompile, never a loud one.
+# The test half of pattern lowering: one recursion over every pattern shape,
+# so a shape nests under any other. Each test reads borrowed and routes a
+# mismatch to the arm's fail label; the binds run after the tests. A test that
+# is not emitted is a silent miscompile.
 
 #[doc("Test `v` against `p`: a match branches to the `ok` label, a mismatch to `fail`.")]
 pub(pkg) fn pt_seal(p: Pattern, v: KVal, to: PtTo, st: LowerSt) : LowerSt / Console =
@@ -357,23 +353,9 @@ fn pt_seal_list(
   }
 }
 
-# compiler/kir_lower_match.kai — list-pattern lowering for `match`.
-#
-# A `match` whose arms are list patterns (`[]`, `[h, ...t]`,
-# `[a, b, ...rest]`) cannot ride the variant tag-switch the rest of
-# `lower_match` uses: cons-shaped arms of different lengths all share the
-# `KAI_CONS` runtime tag, so a single `KSwitch` keyed on that tag cannot
-# tell `[h, ...t]` from `[a, b, ...rest]`. They need a length-aware
-# DECISION TREE — exactly the fail-chain the C-direct (`emit_pat_test_list`)
-# and LLVM (`llvm_emit_pat_list`) emitters build.
-#
-# This module owns the PURE half of that lowering: emitting the cons/nil
-# discrimination + the head/tail `KProj` binds for one arm into the block
-# under construction, returning the fail label the next arm reopens. It
-# never recurses into `lower_expr` (the arm BODY is lowered by the walk's
-# `lower_list_match` driver, which sits in the Expr-SCC `kir_lower_walk`).
-# Keeping the test+bind emission here keeps the recursion cycle — and the
-# file sizes — contained.
+# List-pattern lowering. Cons arms of every length share the `KAI_CONS` tag,
+# so a tag switch cannot tell them apart: they need a length-aware decision
+# tree.
 
 # A `match` is a list match iff any arm pattern is a `PList` (directly or as
 # the inner of a `name as [..]`). The typer guarantees a homogeneous
@@ -651,33 +633,16 @@ fn lm_bind_head_as(hp: Pattern, b: Binder, headv: KVal, st: LowerSt) : LowerSt /
 fn lm_bind_name(b: Binder, op: KOp, p: Pattern, st: LowerSt) : LowerSt =
   ls_let(st, b, SBoxed, op, KAt(p.line, p.col))
 
-# --- structural incref of OWNED-match alias binders ----------
+# --- structural incref of alias binders ----------
 #
-# An arm's head/tail/rest binders and pointer variant slots are ALIASES of
-# the scrutinee's storage (`KProj` / `KLitOp` over the scrutinee — a BORROW,
-# no incref). The C-direct oracle (`emit_pat_binds`) gives each such binder
-# its OWN owned reference with `kai_incref` (`is_alias=true`), so the owned
-# match's exit decref (`__pcs_scr_drop`) never frees a cell the binder
-# transferred onward. The KIR emitter omitted that structural incref, so a
-# binder moved onward and then dropped by the next level's `__pcs_scr_drop`
-# over-freed the shared cell — the use-after-free over a recursive
-# `mycontains`/`==`.
-#
-# We mirror the oracle structurally in the lowering (NOT perceus — the incref
-# is the EMITTER's). The alias set the dup ranges over is `pat_alias_binders`
-# (kir_pat_alias.kai), the sole mirror of `emit_pat_binds`; the reuse paths
-# partition it via `pat_direct_alias_slots` / `pat_decon_alias_binders`.
-# Gated OFF for a reuse arm: there the scrutinee is consumed by
-# `__perceus_reuse_*` (which increfs the kept children conditionally on the
-# shared token) and there is NO exit drop, so a structural dup would
-# double-incref on the shared path.
+# An arm's head/tail/rest binders and pointer variant slots BORROW the
+# scrutinee's storage, so each needs a `KDup` before the exit decref, or a
+# binder moved onward is freed under its new owner. The set is
+# `pat_alias_binders`. A reuse arm is excluded: the reuse helper increfs the
+# kept children and there is no exit drop, so a dup would double-incref.
 
-# Emit a structural incref (`KDup`) for each alias binder, mirroring the
-# oracle's `kai_incref` on `is_alias=true` cons head/tail binds. Emitted
-# into the arm's body block (after the binds, before the body lowers), so
-# each binder carries its OWN owned reference that the owned match's exit
-# decref balances — the fix. Gated by the caller on
-# `owned ∧ ¬list_arm_uses_reuse`.
+# Emit a `KDup` for each alias binder into the arm's block, after the binds
+# and before the body. The caller skips a reuse arm.
 # The names arrive as SURFACE binders; a binder shadowing one already in
 # scope was alpha-renamed at its bind site, so dup'ing the surface name
 # increfs the OUTER register — on a path where that one is never stored,
@@ -697,15 +662,8 @@ pub(pkg) fn lm_dup_alias_binders(names: [LocalId], pos: KPos, st: LowerSt) : Low
 #
 # A `__perceus_reuse_*` consumes the scrutinee of the NEAREST enclosing match
 # (its donor is that match's `__pcs_scr`). So the search must NOT descend into
-# a nested `EMatch`: a reuse inside an inner match consumes the inner
-# scrutinee, not this arm's — descending there suppressed the outer arm's dup
-# of its own kept children and left them under-incref'd against the arm-exit
-# cascade drop (the gap3 rotation UAF: `Node(l,k,r) -> match l { match ll {
-# Node(..) -> Node(Node(...), lk, Node(lr, k, r)) } }` reuses `ll`, but the
-# outer arm's `r` was embedded with no protecting incref, double-freed by the
-# `t` drop, and recycled into a cycle). The oracle (`emit_c`) avoids this
-# structurally: every owned arm `kai_incref`s its pointer children and only the
-# reuse arm itself borrow-binds. We stop at the `EMatch` boundary to match it.
+# a nested `EMatch`: that reuse consumes the inner scrutinee, and counting it
+# would suppress the outer arm's dup of its own kept children.
 pub(pkg) fn arm_body_uses_reuse(e: Expr) : Bool = arm_reuse_kind(e.kind)
 
 fn arm_reuse_kind(k: ExprKind) : Bool = match k {
@@ -773,24 +731,6 @@ fn arm_reuse_list_elems(elems: [ListElem]) : Bool = match elems {
     if here { true } else { arm_reuse_list_elems(rest) }
   }
 }
-
-# compiler/kir_lower_lit.kai — literal-pattern lowering for `match`.
-#
-# A `match` whose arms discriminate by LITERAL (`match n { 0 -> ..; 1 ->
-# ..; _ -> .. }`, or `'c'` / `"s"` / `true` / `false`) cannot ride the
-# variant tag-switch the rest of `lower_match` uses: a `PLit` is not a
-# variant, so `arm_tag` returns -1 for every literal arm — they all
-# collapse into the single default block, and only the FIRST default body
-# survives (the rest, plus the catch-all bind, vanish, leaving an empty
-# `KSwitch` that segfaults the native backend). They need an EQUALITY
-# DECISION TREE — the same fail-chain the C-direct (`emit_pat_test`'s
-# `kai_op_eq` arm) and list-match (`kir_lower_match.kai`) build.
-#
-# This module owns the PURE half of that lowering: emitting one literal
-# arm's equality test + catch-all bind into the block under construction,
-# returning the fail label the next arm reopens. Like `kir_lower_match`,
-# it never recurses into `lower_expr` (the arm BODY is lowered by the
-# walk's `lower_lit_match` driver in the Expr-SCC `kir_lower_walk`).
 
 # A `match` is a LITERAL match iff any arm pattern is a `PLit`. The typer
 # guarantees a homogeneous scrutinee, so literal arms never mix with
@@ -890,36 +830,8 @@ fn lit_bind_whole(p: Pattern, scrv: KVal, st: LowerSt) : LowerSt = match p.pkind
   _ -> st
 }
 
-# compiler/kir_lower_rec.kai — record-pattern lowering for `match`.
-#
-# A `match` whose arms are RECORD patterns (`{ x: 0, y }`, `{ x, y: 0 }`,
-# `{ x, y }`) cannot ride the variant tag-switch the rest of `lower_match`
-# uses: a `PRecord` is not a variant, so `arm_tag` returns -1 for every
-# record arm — they all collapse into one default block, only the FIRST
-# body survives, and no field is ever projected (the binds vanish, leaving
-# an empty `KSwitch` plus a read of an unbound field register the native backend
-# aborts on as `unbound register`). They need a FIELD-TEST decision tree —
-# the same fail-chain the C-direct (`emit_pat_test_record`) emitter builds.
-#
-# A record arm discriminates on TWO things the variant path drops:
-#   1. LITERAL-valued fields (`{ x: 0 }`): each is an equality TEST over
-#      that field — `field_read(scr, "x") == 0`. Multiple literal fields in
-#      one arm form a CONJUNCTION (all must match), and successive arms form
-#      a fail-chain decision tree, exactly like literal-match.
-#   2. BINDING fields (`{ y }` shorthand, `{ y: name }`): each must be
-#      PROJECTED — `KLet(name, field_read(scr, "y"))` — so the body's
-#      read of the binder resolves. A `PWild` field is ignored.
-#
-# So a record-pattern match IS the literal-match decision tree, but (a) each
-# equality test reads a FIELD of the scrutinee, not the scrutinee itself,
-# and (b) each arm binds its non-literal fields by projection on the success
-# path before lowering the body.
-#
-# This module owns the PURE half: emitting one record arm's field-test
-# conjunction + the field-bind projections into the block under
-# construction, returning the fail label the next arm reopens. Like its
-# siblings it never recurses into `lower_expr` (the arm BODY is lowered by
-# the walk's `lower_record_match` driver in the Expr-SCC `kir_lower_walk`).
+# Record-pattern lowering: the literal chain over field reads, binding the
+# other fields on the success path.
 
 # A `match` is a record match iff any arm pattern is a `PRecord`. The typer
 # guarantees a homogeneous scrutinee, so record arms never mix with
@@ -939,14 +851,10 @@ fn pat_is_record(p: Pattern) : Bool = match p.pkind {
   _ -> false
 }
 
-# A record arm with NO DISCRIMINATING field (`{ x, y }`, `{ _ }`) always
-# matches — it is a catch-all that ends the chain. A non-record pattern in a
-# record match (a trailing `_`, a whole-value binder, a hole) is likewise
-# unconditional. A field DISCRIMINATES when it carries a test: a literal
-# (`{ x: 0 }`), a variant (`(K1, _)` = `{ fst: PVariant(K1) }`), a nested
-# record / list (`psub_is_discriminating`). The old check counted ONLY
-# literal fields, so a tuple-of-sums arm `(K1, K2)` — all-variant fields —
-# read as a catch-all and matched everything (hashmap_collision miscompile).
+# A record arm with NO DISCRIMINATING field always matches and ends the
+# chain, as does a non-record pattern. A field discriminates when it carries a
+# test (`psub_is_discriminating`): a literal, a variant, a nested record or
+# list.
 pub(pkg) fn rec_arm_is_catchall(p: Pattern) : Bool = match p.pkind {
   PRecord(_, fields) -> not rec_has_discriminating_field(fields)
   PAs(_, inner) -> rec_arm_is_catchall(inner)
@@ -964,7 +872,7 @@ fn rec_has_discriminating_field(fields: [PField]) : Bool = match fields {
 # field mismatch to a fresh fail label. The returned state is reopened at
 # `body_lbl` WITH the arm's binding fields already projected (ready for the
 # body); the returned fail label is where the caller lowers the next arm. A
-# catch-all arm (no literal fields, or a non-record pattern) emits no test —
+# catch-all arm (no discriminating field, or a non-record pattern) emits no test —
 # it binds its fields, branches straight to the body, and its "fail" label
 # is unreachable. Mirror of `lit_emit_arm` for the record shape.
 pub(pkg) fn rec_emit_arm(

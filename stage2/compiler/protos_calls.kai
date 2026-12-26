@@ -1,5 +1,5 @@
 #[doc("""
-The call rewrite that routes protocol calls to their dispatchers, and the check for calls still reaching one.
+The call rewrite that replaces calls to protocol dispatchers with calls to the impls, and the check for calls still reaching a dispatcher.
 """)]
 
 import compiler.ast
@@ -147,7 +147,7 @@ pub(pkg) fn resolve_protocol_calls(typed: TypedProgram, reg: ProtocolReg) : Type
   }
 }
 
-#[doc("Per-decl hook of pass B; the N2 monomorph lane imports this to rewrite during monomorphisation.")]
+#[doc("Per-decl hook of pass B; `monomorph_pass` re-runs it on specialised bodies.")]
 pub(pkg) fn resolve_protocol_calls_decl(d: Decl, reg: ProtocolReg) : Decl {
   # The decl's own module scopes which protocols its calls may
   # dispatch against (`proto_visible_from`); tests and benches are
@@ -193,17 +193,9 @@ fn resolve_protocol_calls_expr(
     e.line,
     e.col
   )
-  # A `Real + Complex` binop was typed by the generic
-  # dispatcher as `Self` (the LHS head, Real) — wrong, the heterogeneous
-  # `impl Add[Complex] for Real` returns `Complex`. The rewrite above
-  # has now redirected the call to that impl's `__pimpl_*` symbol; read
-  # the impl's declared return head and, when it differs from the node's
-  # dispatcher-derived type, correct it. This runs before unboxing, so
-  # the unbox pass then sees `Complex` (boxed) instead of `Real`
-  # (unboxed) and emits a `KaiValue*` record load rather than reading
-  # the Complex record as a raw `double`. The impl's return IS the
-  # promotion target (Int -> Real -> Complex); no type hierarchy is
-  # needed beyond what the impl already declares.
+  # A heterogeneous binop (`Real + Complex`) was typed as `Self`, the LHS head:
+  # the node takes the impl's declared return type instead. This must precede
+  # unboxing, which would otherwise read a boxed record as a raw `double`.
   let new_ty = proto_rewrite_corrected_ty(new_kind, e.ty, reg)
   Expr { kind: new_kind, line: e.line, col: e.col, ty: new_ty, mode: e.mode, site: e.site }
 }
@@ -350,11 +342,6 @@ fn prc_neg_impl(reg: ProtocolReg, t: Option[Ty]) : Option[ProtoImplReg] = match 
   _ -> prc_cmp_impl(reg, CpNeg, neg_proto_method(), t)
 }
 
-# Rewrite a binop to a custom-impl call when the left operand's type has
-# one. `==`/`!=` → Eq.eq (`!=` wraps in `not`); `<`/`>`/`<=`/`>=` →
-# Ord.cmp reduced to Bool against 0; `+ - * / %` → the operator
-# protocol's op. An operand type with no custom impl keeps the builtin
-# EBinop (which lowers to kai_op_eq_v / direct compare / arithmetic).
 fn prc_op_impl(reg: ProtocolReg, bp: BinopProto, t: Option[Ty]) : Option[ProtoImplReg] =
   op_proto_core(bp) || (cp => prc_cmp_impl(reg, cp, op_proto_method(bp), t))
 
@@ -364,6 +351,11 @@ fn prc_ord_blocked(reg: ProtocolReg, ty: Option[Ty]) : Bool = match ty {
   None -> false
 }
 
+# Rewrite a binop to a custom-impl call when the left operand's type has
+# one. `==`/`!=` → Eq.eq (`!=` wraps in `not`); `<`/`>`/`<=`/`>=` →
+# Ord.cmp reduced to Bool against 0; `+ - * / %` → the operator
+# protocol's op. An operand type with no custom impl keeps the builtin
+# EBinop (which lowers to kai_op_eq_v / direct compare / arithmetic).
 fn prc_rewrite_cmp_binop(op: BinOp, l: Expr, r: Expr, reg: ProtocolReg) : ExprKind {
   if binop_is_equality(op) {
     match prc_op_impl(reg, BpEq, l.ty) {
@@ -473,10 +465,6 @@ fn prc_cmp_impl(
     _ -> None
   })
 
-# True iff `reg` holds an `impl proto for head` entry. The index
-# narrows the scan to the `(proto, head)` bucket; the same membership
-# predicate then runs over that short list (or the full table when the
-# index is the unbuilt placeholder), so the answer is unchanged.
 #[doc("True iff `reg` holds an `impl proto` entry for the receiver `h` (user or derive-synthesised); O(1) via the impl index when built.")]
 pub(pkg) fn prc_reg_has_impl(reg: ProtocolReg, proto: SymId, h: DispHead) : Bool =
   prc_impls_has(impl_pool(reg, proto, h), proto, h)
@@ -568,9 +556,8 @@ fn proto_call_cands(reg: ProtocolReg, row: DispInfo, cm: Option[String]) : [Prot
 # returning the first whose impl table has an entry for the receiver
 # type. Candidates whose Self appears only in the return position carry
 # no arg-borne Self information, so they are skipped here and left to
-# the `_with_ret` wrapper. Returning `None` when no candidate matches
-# preserves the prior single-protocol behaviour (residual dispatcher
-# kept for the polymorphic / no-impl paths).
+# the `_with_ret` wrapper. `None` keeps the residual dispatcher, for the
+# polymorphic and no-impl paths.
 fn try_rewrite_proto_candidates(
   cands: [ProtoOpReg],
   callee: Expr,
@@ -593,16 +580,8 @@ fn try_rewrite_proto_candidates(
   }
 }
 
-# Post-rewrite validation. After
-# `resolve_protocol_calls` has rewritten every dispatchable
-# `__proto_<op>(receiver, ...)` call into the matching
-# `__pimpl_<P>_<T>_<op>` direct call, walk the typed AST and report
-# any *remaining* dispatcher-shaped calls whose receiver type is
-# concrete but has no impl. This is the compile-time error the
-# negative fixtures expect.
-# Calls whose receiver is still a TyVar (the polymorphic-helper
-# fallthrough case, deliberately allowed) keep the
-# dispatcher panic at runtime.
+# Calls whose receiver is still a TyVar are deliberately allowed; they keep
+# the dispatcher panic at runtime.
 #[doc("Post-rewrite static-coherence check over the whole typed program.")]
 pub(pkg) fn validate_resolved_protocols(
   typed: TypedProgram,

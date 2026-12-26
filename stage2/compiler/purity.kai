@@ -9,34 +9,27 @@ reads the lowered body directly and never trusts the row: post-perceus
 the RC ops and the reuse-allocs are explicit mark calls, and constructors /
 list / record / range literals are the box allocations.
 
-A function earns `PConst` (→ LLVM `memory(none)`, C `__attribute__((const))`)
+A function earns `PConst` (→ LLVM `memory(none)` in the native backend)
 iff its lowered body performs NO memory access at all — no allocation, no
 RC op, no effect op, no mutation, no pointer read — so its result depends
 only on its scalar arguments. That demands an all-raw ABI (`classify_unbox_sig`
 returns a signature with every param + the return an unboxed C scalar):
 a boxed param is a pointer, and reading through it is a memory access. The
 analysis is interprocedural: `f` is `PConst` only when every user function
-it calls is already `PConst`, computed as a least fixed point from the
-bottom (`PImpure`) so a recursive SCC with one impure member never
-optimistically confirms itself pure.
+it calls is already `PConst`, computed as a greatest fixed point: every
+all-raw, locally clean candidate starts at `PConst` and is only ever
+demoted.
 
-`memory(read)` / `__attribute__((pure))` and return `noalias` are NOT in
-this pass (asu review): a "read-only" kaikai body can still write memory
-through a runtime builtin that increfs its result (`kai_op_field_at`) or
-immortalises a nullary (`kaix_nullary_fast`), and a "freshly allocated"
-return can be a recycled reuse cell that aliases an input. Both need the
-borrow-map / an aliasing oracle, a separate lane.
+`memory(read)` and return `noalias` are not inferred: a "read-only" kaikai
+body can still write memory through a runtime builtin that increfs its
+result (`kai_op_field_at`) or immortalises a nullary (`kaix_nullary_fast`),
+and a "freshly allocated" return can be a recycled reuse cell that aliases
+an input. Both would need an aliasing oracle.
 
 The pass is a PURE analysis producing a side table: it
 does not mutate the AST. It is verified by `--dump-purity`
-and the `examples/perceus/purity_*` fixtures; the emitters read the table
-to stamp attributes.
-
-Every list match carries a `_` arm that mirrors its empty case: a
-post-perceus `ECall` can hand the walk a null (not `kai_nil`) argument
-list whose tag is neither cons nor nil, which a bare `[] | [h, ...]`
-match leaves uncovered. Treating any non-cons list as empty keeps every
-walk total.
+and the `examples/perceus/purity_*` fixtures; the native emitter reads the
+table to stamp attributes.
 """)]
 
 import compiler.ast
@@ -48,7 +41,7 @@ import compiler.spec_names
 import compiler.fnreg
 import compiler.core_builtins
 
-#[doc("Confirmed purity level of a function's lowered body. `PImpure` is the bottom: it allocates, touches RC, performs an effect, mutates, reads through a pointer, or calls something not confirmed `PConst`. `PConst` reads no memory at all — its result depends only on its raw scalar arguments, so it maps to LLVM `memory(none)` / C `__attribute__((const))`.")]
+#[doc("Confirmed purity level of a function's lowered body. `PImpure` is the bottom: it allocates, touches RC, performs an effect, mutates, reads through a pointer, or calls something not confirmed `PConst`. `PConst` reads no memory at all — its result depends only on its raw scalar arguments, so it maps to LLVM `memory(none)`.")]
 pub type Purity = PImpure | PConst
 
 #[doc("One row of the purity side table: the function's identity, its module origin, and the confirmed verdict.")]
@@ -56,7 +49,7 @@ pub type PurityMark = PM(FnId, Option[String], Purity)
 
 # ---- entry point ---------------------------------------------------
 
-#[doc("Confirm the purity of every top-level function in `decls`, returning the side table both backends read to stamp attributes. Runs the intraprocedural body scan once per fn, then iterates the interprocedural call-graph constraint to a least fixed point. `entry` is the program's entry point.")]
+#[doc("Confirm the purity of every top-level function in `decls`, returning the side table the native backend reads to stamp attributes. Runs the intraprocedural body scan once per fn, then iterates the interprocedural call-graph constraint to a greatest fixed point. `entry` is the program's entry point.")]
 pub fn purity_analyze(decls: [Decl], entry: SymId) : [PurityMark] {
   let cands = list_reverse(pty_collect_candidates_rev(decls, entry, []))
   pty_purity_fixpoint(cands, list_reverse(pty_seed_verdicts_rev(cands, [])))
@@ -271,8 +264,8 @@ fn pty_scan_stmts(ss: [Stmt]) : Local = pty_merge_all(map(ss, pty_scan_stmt))
 
 # `SVar` desugars to a `State[T]` handler (a runtime install, effectful);
 # `SIndexAssign` is a `Mutable.array_set` write. Both force `LImpure`
-# regardless of the declared row (the lowered-form override the issue's
-# mechanism demands). A plain `let` / assert / expr-stmt scans its RHS.
+# regardless of the declared row. A plain `let` / assert / expr-stmt scans
+# its RHS.
 fn pty_scan_stmt(s: Stmt) : Local = match s {
   SLet(_, _, rhs) -> pty_scan_body(rhs)
   SVar(_, _, _, _, _) -> LImpure
@@ -289,7 +282,7 @@ fn pty_scan_stmt(s: Stmt) : Local = match s {
 # then iterate: a candidate stays `PConst` only while its local scan is
 # `LConst` AND every callee is currently `PConst`. Because the
 # update only ever demotes (`PConst` → `PImpure`, never the reverse),
-# the iteration is a monotone descent to a least fixed point — one full
+# the iteration is a monotone descent to the greatest fixed point — one full
 # no-change pass proves convergence.
 #
 # Accumulates newest-first; the caller reverses once. A per-step

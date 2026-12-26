@@ -217,38 +217,14 @@ fn synth_pipe_args(
   }
 }
 
-# head-owner cache.
+# Convention-based pipe dispatch.
 #
 # `synth_pipe_dispatch` rewrites `xs | f`, `xs || f`, and `xs |? p`
 # into a qualified call against the module that owns the LHS's head
 # type — `List → list.map`, `MyBox → mypkg.mybox.map`, etc.
 #
-# Earlier this was a hardcoded `if head == "List" { Some("list") }`
-# table that knew exactly one entry. That made any downstream package
-# wishing to participate in `|` (ahu.stream.Source[T], henua.EventBus,
-# manutara stream/sink types, …) require a recompile of `kaic2`.
-# Unacceptable for a downstream-package ecosystem.
-#
-# Why convention beats annotation/protocol here:
-#   * Operator protocols (`+`-style) require the op's signature to fit
-#     `(Self, X) -> Y` shapes a protocol can express. `map`'s shape is
-#     `F[A] -> (A -> B) -> F[B]` — higher-kinded. CLAUDE.md bans HKT in
-#     the typer; protocols cannot express it.
-#   * Effect rows in operator-protocol ops are also banned, but `map`
-#     against an effectful function carries the function's effect row
-#     into its own signature — protocols would have to admit row-poly
-#     ops, which they don't.
-#   * Annotations (`#pipe_dispatch`) cost a parser change and a new
-#     visible concept for ~5 stdlib + future package decls. Convention
-#     is free at the surface, costs ~70 LOC inside the compiler, and
-#     mirrors how qualified-name resolution already works for
-#     `EModCall`-driven calls.
-#
-# The cache shape: `[HOE(head type, [module_path])]`. A single-element
-# `module_path` list is the dispatchable case; a multi-element list is
-# ambiguous and the typer reports the modules at the use site so the
-# user can pick `mod.T` annotation or rename one of the conflicting
-# `pub type T` declarations.
+# Dispatch is by convention: a protocol cannot express a higher-kinded,
+# row-polymorphic `map`.
 #
 # Canonical signatures package authors must follow for their `pub type T`
 # to participate in `|` / `||` / `|?` (the LHS receiver is always the
@@ -266,21 +242,7 @@ fn synth_pipe_args(
 # slot threads via the row carrier (`row_arg_carrier`). The element
 # unifies against the first slot; the row threads as `e`.
 #
-# A package that ships `map` with a swapped argument order or a missing
-# row var still surfaces the standard call-inference signature mismatch
-# — the typer does not need a separate diagnostic for "your map shape
-# is wrong". (An extra *type* parameter that is NOT the trailing
-# effect-row slot still mismatches; only the legitimate `(element, row)`
-# shape is accepted.)
-#
-# Construction: linear over `(decls, modules)`, called once per
-# `compile_req` invocation right before `infer_program`
-# runs the typer over the same decl stream. Lookup at each pipe call
-# site is `find_head_owner` walking the cache; it is a small linear
-# list (one entry per `pub type` across all modules in scope) and the
-# constant-factor cost dominates over a hash map until the program
-# crosses ~hundreds of pub types — hello-world programs sit at <50.
-
+# An extra type parameter other than that trailing row slot mismatches.
 pub(pkg) fn synth_pipe_dispatch(
   st: InferState,
   pop: PipeOp,
@@ -507,6 +469,8 @@ fn pipe_apply(
   }
 }
 
+# A pure `map`-into-`foldl` chain rewrites to `map_foldl` / `range_map_foldl`,
+# which materialises no intermediate list.
 fn try_fuse_terminal_fold(
   st: InferState,
   lhs: Expr,
@@ -563,6 +527,9 @@ fn fuse_rewrite(
     }
   }
 
+# Peeking synths the source, which advances the fresh counter: the returned
+# state keeps it, but rolls back the deferred fields so the peek's orphan
+# receiver never reaches the worklist.
 pub(pkg) fn fuse_source_peek(
   st: InferState,
   source: Expr
@@ -673,9 +640,7 @@ pub(pkg) fn synth_field(
     # it produces a bogus diagnostic. Defer instead — record a
     # constraint keyed on the receiver tyvar, stamp the access with a
     # FRESH result tyvar (not TyAny, so downstream uses stay connected),
-    # and let `infer_decl` resolve it once the receiver settles. This is
-    # purely a timing fix in the field-access path; it touches neither
-    # effect-row inference nor the field read of resolved receivers.
+    # and let `infer_decl` resolve it once the receiver settles.
     TyVarT(recv_id) -> {
       let fr = st_fresh_ty(r.st)
       let res_id = ty_var_id(fr.ty)
@@ -686,29 +651,13 @@ pub(pkg) fn synth_field(
   }
 }
 
-# `e1[e2]` dispatches on the container's inferred
-# type. `Map[K, V]` lowers to `map.get(coll, ix)` and `HashMap[K, V]`
-# to `hashmap.get(coll, ix)` (both return `Option[V]`); any
-# other container — including unresolved type variables — falls back
-# to `array_get(coll, ix)` so the unifier produces the existing
-# "expected `Array[T]`" error message at the call site. The chosen
-# callee's scheme types the arguments, the result AND the effect row —
-# `hashmap_get`'s `/ Mutable` included. `coll` is walked exactly once:
-# the call is typed against a placeholder (`compiler.index_coll`).
-#
-# Design note (not a smell — kept as a closed 3-case dispatch on
-# purpose): a smell audit flagged the `name == "Map"` test as wanting
-# an `Index` protocol. It does not. kaikai has exactly three indexable
-# containers (Array, Map, HashMap), and the language bans
-# type-class-style resolution — a closed compile-time dispatch is
-# precisely what is preferred over a resolution mechanism. An `Index`
-# protocol
-# would not remove a hardcode, it would move it (the proto name + the
-# builtin impls) across more sites and route every `[]` through the
-# proto impl-table at runtime. Worse, it would degrade this error:
-# the Array fallback for an unresolved type var is deliberate, and a
-# protocol over `?t` can only emit a generic "no `Index` impl" or
-# re-hardcode the Array bias inside the resolver.
+# `e1[e2]` dispatches on the container's inferred type: maps, vectors and the
+# other known collections go to their getters; anything else, unresolved type
+# variables included, falls back to `array_get`, so the error reads "expected
+# `Array[T]`". The chosen callee's scheme types the arguments, the result AND
+# the effect row (`hashmap_get`'s `/ Mutable` included). `coll` is walked
+# exactly once: the call is typed against a placeholder
+# (`compiler.index_coll`). There is deliberately no `Index` protocol.
 pub(pkg) fn synth_index(
   st: InferState,
   coll: Expr,

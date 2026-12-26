@@ -489,11 +489,11 @@ pub(pkg) fn pcs_is_self_tail_call(e: Expr, fn_name: SelfRef) : Bool {
   match e.kind {
     ECall(callee, _) -> is_self_callee(callee, fn_name)
     # A `match`, `if`, or `block` body may itself host a self-tail-call
+    # A `match`, `if`, or `block` body may itself host a self-tail-call
     # in a tail-leaf position. Wrapping such a body in `__pcs_arm_ret`
     # would hide that call from `tcrec_rewrite_decls` and emit a real
-    # recursive C call — same regression worked around. Recurse
-    # into tail-leaves and decline to wrap when any leaf is a
-    # self-tail-call.
+    # recursive C call. Recurse into tail-leaves and decline to wrap when
+    # any leaf is a self-tail-call.
     EMatch(_, arms) -> pcs_arms_have_self_tail(arms, fn_name)
     EIf(_, t, opt_e) -> {
       if pcs_is_self_tail_call(t, fn_name) {
@@ -566,9 +566,10 @@ pub(pkg) fn pcs_list_union(xs: [Binder], ys: [Binder]) : [Binder] = match ys {
 }
 
 # Cons-cascade safety for a goto-tail arm whose binders may move. Freeing the
-# matched cons cell cascades `decref` to every slot, so a sibling binder
-# consumed outside the self-tail-call's args is consumed twice. A binder whose
-# last use is inside a self-call arg is safe; borrow-only reads never block.
+# matched cons cell cascades `decref` to every slot, and a move strips the dup
+# that kept a binder alive, so a sibling consumed outside the self-tail-call's
+# args is consumed twice. A binder whose last use is inside a self-call arg is
+# safe; borrow-only reads never block.
 fn pcs_cons_cascade_safe(binders: [Binder], body: Expr, self_name: SelfRef, uses: UseIx) : Bool =
   match binders {
     [] -> true
@@ -595,17 +596,11 @@ fn pcs_pos_in_self_call(self_name: SelfRef, o: Int, e: Expr) : Bool =
 # Every tail leaf of `e` is a direct self-tail-call (through EIf / EMatch /
 # EBlock tails): the goto-lowered shape, where the matched cell is freed before
 # the body runs, so moving a binder transfers a ref the cell no longer cascades
-# into. Mirrors emit_c's `tcrec_tail_always_sentinel`, duplicated to keep the
-# pass free of an emit dependency.
+# into.
 fn pcs_arm_all_tails_self_call(self_name: SelfRef, e: Expr) : Bool =
   pcs_atsc_kind(self_name, e.kind)
 
 fn pcs_atsc_kind(self_name: SelfRef, k: ExprKind) : Bool = match k {
-  # A direct self-call by bare name (pre-resolution) OR by module-
-  # qualified name (`EModCall("list", "filter_loop")`, after the resolver
-  # qualifies stdlib fns) — mirror of emit_c's `tcrec_tail_always_sentinel`
-  # which handles both. Without the EModCall arm, a resolved fn's self-
-  # call falls through and the goto-tail-move never fires for it.
   ECall(f, _) -> is_self_callee(f, self_name)
   EIf(_, t, opt_e) ->
     pcs_arm_all_tails_self_call(self_name, t)
@@ -728,9 +723,7 @@ fn pcs_gtm_arm(
     let nested = pcs_collect_goto_tail_moves(self_name, body, bmap, uses, cmap, borrowed, tab)
     let pb = prc_pat_bindings(pat, [])
     let here = match opt_g {
-      # Freeing the matched cons cell cascades `decref` to every slot; moving a
-      # binder strips the dup that kept it alive, so a sibling binder consumed
-      # outside the self-tail-call would be consumed twice. Block the whole move then.
+      # A cascade-unsafe sibling blocks the whole move (`pcs_cons_cascade_safe`).
       None -> {
         let pure_tail = pcs_arm_all_tails_self_call(self_name, body)
         let safe = pure_tail and pcs_cons_cascade_safe(pb, body, self_name, uses)
@@ -860,14 +853,10 @@ fn pcs_sab_stmts(
     (here, acc) => pcs_list_union(here, acc)
   )
 
-# Walk a fn body, collecting EVERY guard-less match arm's pattern binders
-# that pass the borrow-aware branch-aware safety check over THAT arm's body.
-# Precomputed once in perceus_decl_b (where the borrow map is in scope) and
-# unioned into the global skip-set, so pcs_rewrite_arms need not thread the
-# borrow map through all 59 rewrite call sites. A binder is added only when
-# it passes the check in its own arm body (max-path<=1 borrow-aware,
-# consumed-on-every-path, all-consumers-linear); the three conditions ARE
-# Koka's per-branch ownership reconcile and are sound on their own.
+# Every guard-less match arm's pattern binders in a fn body that may move on
+# their own arm's path: max-path <= 1 (borrow-aware), consumed on every path,
+# all consumers linear. Only reuse-shaped arms qualify (modulo-cons self-call,
+# or a top-level cons-overwrite). The result joins the skip-set.
 pub(pkg) fn pcs_collect_arm_skip_binders(
   self_name: SelfRef,
   tl: Bool,
@@ -1035,18 +1024,6 @@ fn pcs_all_slots_simple(xs: [Expr], tab: SymTab) : Bool = match xs {
   [h, ...rest] -> pcs_slot_simple(h, tab) and pcs_all_slots_simple(rest, tab)
 }
 
-# A slot of a cons-overwrite rebuild is "simple" iff it is a bare binder, a
-# scalar, or a dup of a binder — NOT a NESTED ctor that embeds a pointer
-# binder. A nested ctor (`Node(Node(lll,...), lk, Node(lr,...))`) makes the
-# rebuild NON-BIJECTIVE: the in-place overwrite (kai_check_unique) writes the
-# donor's slot 0 to a NEW node that borrows the donor's OLD children, and emit
-# does not dup those borrowed children → over-decref → a corrupted (cyclic)
-# tree (gap3_balance_minimal stack-overflows in `size`). The rb-tree's balance
-# rotations have exactly this nested shape and CORRECTLY fall to fresh-alloc
-# (emit emits no kai_check_unique there); the RSS win comes from the FLAT
-# rebuilds (recolor / the 3-arm `kai_check_unique` case) + the TRMC arm-top
-# reuse of insert_loop, not the rotations. Restricting cons-overwrite to flat
-# rebuilds keeps gap3 correct and loses nothing the rotations gave.
 fn pcs_slot_simple(e: Expr, tab: SymTab) : Bool = match e.kind {
   ELocal(_) -> true
   ESym(_, _) -> true
@@ -1060,8 +1037,7 @@ fn pcs_slot_simple(e: Expr, tab: SymTab) : Bool = match e.kind {
   EUnit -> true
   EStr(_, _) -> true
   ECall(f, xs) -> match f.kind {
-    # A dup of a binder is flat. A NULLARY ctor (Red/Black/Leaf, no slots) is
-    # flat. A ctor WITH slots embeds children → non-bijective → NOT simple.
+    # A dup of a binder, or a ctor of simple slots.
     EMark(MkDup) -> true
     _ -> pcs_callee_is_ctor(tab, f) and pcs_all_slots_simple(xs, tab)
   }

@@ -9,46 +9,26 @@ to it (`native_build_call`).
 compiler/emit_native_fx.kai — effect-node emitters for the in-process
 libLLVM native backend.
 
-The pure walk (subset 1) aborted KInstall / KSetjmp / KPop / KPerform /
-KResume / KFnClause via `nemit_unsupported`. This module fills them for
-ONE-SHOT user handlers (no state, no `as`-alias, no builtin defaults yet).
+Resume is one-shot. The runtime contract (`kaix_evidence_*` /
+`kaix_cont_*` / `kai_jmpbuf_size` / `kaix_op_finish`) lives in
+`stage0/runtime_llvm.c`; only the `setjmp` itself is emitted here.
 
-The semantics are NOT invented here — they are PORTED from the
-abandoned LLVM-text backend (`emit_llvm.kai`), whose
-`llvm_emit_handle` / `llvm_emit_op_dispatch` / `llvm_emit_clause_body`
-are validated against the C-direct oracle. The translation is
-string-`.ll` → C-API `kai_llvm_build_*`, the same mechanical shape the
-pure walk used. The runtime contract (`kaix_evidence_*` / `kaix_cont_*`
-/ `kai_jmpbuf_size` / `kaix_op_finish`) already ships in
-`stage0/runtime_llvm.c`; only the `setjmp` itself the backend emits.
+THE setjmp hazard: the optimisation pipeline runs mem2reg (`default<O2>`)
+and `_setjmp` is declared here without `returns_twice`, so a local written
+in the body path and read after a longjmp can be register-promoted to a
+stale value (the LLVM analogue of C99 §7.13.2.1 `volatile`).
+`examples/native/effect_discard.kai` is the regression guard (a resume-only
+fixture never lands on the longjmp block).
 
-THE setjmp soundness rule (asu review): mem2reg must NOT run on a fn
-containing a `setjmp` — a local written in the body path then read after
-a longjmp would be register-promoted to a stale value (the LLVM analogue
-of C99 §7.13.2.1 `volatile`). The native backend does NOT run mem2reg
-today, so this is satisfied by construction. A future mem2reg lane MUST
-exclude setjmp-bearing fns (the `examples/native/effect_discard.kai`
-fixture is the regression guard — a resume-only fixture would false-green
-the hazard since it never lands on the longjmp block).
+Ev<Eff> layout: a 3-field header `{ handler_id (i64), env (ptr),
+state (ptr) }` then one op fn-ptr per op in effect-declaration order,
+starting at field index 3. It is built as a `[3 + nops x i64]` alloca; the
+layout knowledge lives in the `kaix_ev_*` runtime helpers, never as a
+struct-nominal type in IR.
 
-Ev<Eff> layout (from the C-direct emit's `struct EvX`): a 3-field header
-`{ handler_id (i64), env (ptr), state (ptr) }` then one op fn-ptr per op
-in effect-declaration order, starting at field index 3. The walk builds
-the Ev as a `[3 + nops x ptr]` alloca; the layout knowledge lives in the
-`kaix_ev_*` runtime helpers, never as a struct-nominal type in IR.
-
-compiler/emit_native_fx2.kai — the pass-2 effect-node emitters (the
-install / setjmp / pop / perform / resume sequences) of the native
-backend's effects subset. `emit_native_fx.kai` holds the pass-1 alloca
-reservation + the handler-lookup helpers this module drives on.
-
-Each emitter is a flat sequence of `kai_llvm_build_*` calls mirroring
-the validated `emit_llvm.kai` shape , but reading the
-handle-frame allocas the pass-1 reservation registered (Ev / node /
-jmp_buf / discard / cont) instead of emitting them inline — the walk's
-"allocas only in entry" rule. All handles are captured in `let` bindings
-(the handle-binder exclusion) so Perceus
-never drops a raw LLVM `Value*`.
+Emitters read the handle-frame allocas the reservation pass registered
+instead of emitting them inline (allocas only in entry). Every handle is
+captured in a `let` binding so Perceus never drops a raw LLVM `Value*`.
 """)]
 
 import compiler.ast_ids
@@ -95,15 +75,15 @@ pub fn nfx_op_field(thunks: [KOpThunk], op: String, i: Int) : Int = match thunks
 
 # --- register names for the install-frame allocas ----------------------
 #
-# KInstall reserves four allocas in the entry block (the walk's "allocas
-# only in entry" rule): the Ev blob, the KaiEvidence node, the jmp_buf,
-# and the discard slot. Each is registered in the ctx table under a name
+# KInstall reserves five allocas in the entry block (the walk's "allocas
+# only in entry" rule): the Ev blob, the KaiEvidence node, the clause env,
+# the jmp_buf and the discard slot. Each is registered in the ctx table
+# under a name
 # derived from the install-site SYM (`_kai_handler_<line>_<col>`), NOT the
 # effect name: two nested handles of the SAME effect each own a distinct
 # frame, so a per-effect name would dedup them onto one alloca and the
 # second `kaix_evidence_push_with_jmp` would self-cycle the parent chain
-# (`node->parent == node` → infinite lookup loop). The `sym`
-# mirrors emit_c's per-`({})` lexical `_node`/`_ev`/`_jmp`/`_discard`.
+# (`node->parent == node` → infinite lookup loop).
 
 pub fn nfx_ev_reg(sym: String) : String = cat2("__ev_", sym)
 
@@ -126,8 +106,8 @@ pub fn nfx_env_reg(sym: String) : String = cat2("__env_", sym)
 # that `KVar` name byte-for-byte.
 pub fn nfx_discard_reg(sym: String) : String = cat2("__kai_discard_", sym)
 
-# The KaiCont a KPerform allocates (one per fn body; this subset has a
-# single perform per effectful fn).
+# The KaiCont a KPerform allocates: one per fn body, reused by a second
+# perform.
 pub fn nfx_cont_reg() : String = "__kai_cont"
 
 # --- pass 1: reserve the install/perform allocas in the entry block ----
@@ -218,7 +198,7 @@ fn nfx_alloca_op(ctx: Handle, op: KOp) : Unit / Console = match op {
   _ -> ()
 }
 
-# Reserve the four install-frame allocas, registered under per-install-SITE
+# Reserve the install-frame allocas, registered under per-install-SITE
 # names (derived from `sym`, the handler-decl symbol — unique per `handle`
 # site). The Ev blob is `[3 + nops x i64]` and the clause-capture env one
 # slot per handle-union capture, both sized from the handler decl. The
@@ -250,8 +230,9 @@ fn nfx_reserve_install(
   )
   native_ctx_add_reg(ctx, nfx_env_reg(sym), env, -1)
   # `kai_jmpbuf_size() -> i64`: declare it i64-returning (NOT the all-boxed
-  # `ptr()` `nemit_call0` assumes), then `alloca i8, i64 %size` — the array
-  # count MUST be an integer, never a `ptr`.
+  # `ptr()` `nemit_call0` assumes), then `alloca i32, i64 %size`: `%size` is
+  # in bytes, so this reserves four times it. The array count MUST be an
+  # integer, never a `ptr`.
   let jmpsz = ncall_sig0(ctx, "kai_jmpbuf_size", native_ctx_i64t(ctx))
   let jmpbuf = llvm_build_array_alloca(
     native_ctx_b(ctx),
@@ -290,10 +271,10 @@ fn nfx_reserve_alias(ctx: Handle, alias: Option[String]) : Unit / Console = matc
     } else {
       ()
     }
-    # §6 named instances: also reserve the bare alias name as a first-class
+    # A named instance also reserves the bare alias name as a first-class
     # capability VALUE — the evidence node itself, threadable into a call. A
     # `#<recv>` perform reads this register; the call site passes it as the
-    # callee's capability parameter. Mirrors emit_c's `kai_<a> = &_node`.
+    # callee's capability parameter.
     if native_ctx_reg_slot(ctx, a) < 0 {
       let cl = llvm_build_alloca(native_ctx_b(ctx), native_ctx_ptrt(ctx), cat2(a, ".cap.addr"))
       native_ctx_add_reg(ctx, a, cl, 0)
@@ -310,8 +291,8 @@ pub(pkg) fn nfx_node_slots() : Int = 11
 
 # Reserve the KaiCont an op dispatch initialises on the stack (`[8 x i32]`
 # = 32 bytes = sizeof(KaiCont): status + env + fn + handler_id). One cont
-# per fn body suffices for this one-shot subset (a second perform reuses
-# it sequentially), so reserve at most once — `reg_slot` returns -1 when
+# per fn body suffices (a second perform reuses it sequentially), so reserve
+# at most once — `reg_slot` returns -1 when
 # the register is absent (slot 0 marks it present).
 fn nfx_reserve_cont(ctx: Handle) : Unit / Console {
   if native_ctx_reg_slot(ctx, nfx_cont_reg()) < 0 {
@@ -329,11 +310,11 @@ fn nfx_reserve_cont(ctx: Handle) : Unit / Console {
 
 # --- KInstall: build the Ev blob + push the evidence -------------------
 #
-# Mirrors `emit_llvm.kai`'s install side: stamp `handler_id` (field 0) and
-# each op fn-ptr (field 3 + i) into the Ev blob the pass-1 reservation
-# alloca'd, then `kaix_evidence_push_with_jmp(node, eff, ev, jmp, discard)`
-# so the op site can find the landing pad on a discard. `handlers` threads
-# the program's handler decls so the op→clause-thunk map resolves.
+# Stamp `handler_id` (field 0) and each op fn-ptr (field 3 + i) into the Ev
+# blob the reservation alloca'd, then
+# `kaix_evidence_push_with_jmp(node, eff, ev, jmp, discard)` so the op site
+# can find the landing pad on a discard. `handlers` threads the program's
+# handler decls so the op→clause-thunk map resolves.
 pub fn nemit_install(
   ctx: Handle,
   eff: String,
@@ -381,7 +362,7 @@ fn nemit_install_with(
   # Stateful handler: seed the `state` slot (Ev field 2, byte 16) with the
   # `with Eff(init)` value. `kaix_clause_state_set(ev, init)` writes the
   # same offset a clause's `resume(v, ns)` later updates. Stateless
-  # handlers carry no `init` — the slot stays NULL (subset 2a unchanged).
+  # handlers carry no `init` — the slot stays NULL.
   nemit_install_state(ctx, ev, init)
   # Clause-capture env: fill the env array (one slot per handle-union
   # capture, loaded from the register the install names for it) and point
@@ -398,10 +379,10 @@ fn nemit_install_with(
   let disc = native_ctx_find_reg(ctx, nfx_discard_reg(sym))
   let effname = nemit_eff_label(ctx, eff)
   nemit_push_with_jmp(ctx, node, effname, ev, jmpbuf, disc)
-  # §6 named instances: bind the bare alias name to the node as a first-class
-  # capability value (mirror of emit_c's `kai_<a> = &_node`). `node` is the
-  # alloca holding the KaiEvidence; storing it lets a `#<recv>` perform read it
-  # and a call site pass the alias as a capability parameter.
+  # A named instance binds the bare alias name to the node as a first-class
+  # capability value. `node` is the alloca holding the KaiEvidence; storing it
+  # lets a `#<recv>` perform read it and a call site pass the alias as a
+  # capability parameter.
   nemit_install_cap_value(ctx, alias, node)
 }
 

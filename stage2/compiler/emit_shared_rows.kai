@@ -66,29 +66,12 @@ fn entry_row_labels(decls: [Decl], entry: SymId) : [SymId] {
   }
 }
 
-# Effects whose default handler is installed at the base of the
-# evidence stack UNCONDITIONALLY — present around `kai_main` whether
-# or not the effect appears in `main`'s inferred row.
-#
-# The general criterion: an effect E is *base-installable*
-# iff (a) it has a non-parametric default handler that can be installed
-# statically (no user-supplied init), AND (b) it has no per-instance
-# resources whose teardown must run before `kai_main` returns. `Mutable`
-# qualifies: its default forwards each op to a `kai_core_*` C
-# primitive, it carries no state, and a never-touched default is inert.
-# `Stdout` fails (b) — flushing must be observable per call, not deferred
-# to a base handler nobody asked for; `State` / `Spawn` / `Cancel` fail
-# (a) — they need a user-supplied initial value or scheduler.
-#
-# Installing the base default unconditionally is what makes masking
-# `Mutable` for ANY local mutable value (Array, Ref, HashMap, future
-# Matrix/Tensor) trivially sound: the masking pass may drop `Mutable`
-# from a fn's row knowing the dispatch site always finds a handler. A
-# user `handle { } with Mutable { }` pushes ABOVE this base node, so
-# LIFO dispatch still resolves a user op to the user handler.
-#
-# Generalising the unconditional install to other effects is purely
-# additive (extend this list) and deliberately out of scope here.
+# Effects whose default handler is installed at the base of the evidence
+# stack whether or not they appear in `main`'s row. An effect qualifies when
+# its default installs statically (no user-supplied init) and holds no
+# resource whose teardown must run before `kai_main` returns. The
+# unconditional `Mutable` default is what makes masking `Mutable` for a local
+# mutable value sound; a user `handle ... with Mutable` pushes above it.
 pub fn unconditional_default_effects() : [SymId] = [core_effect_id(CeMutable)]
 
 # Add every base-installable effect (`unconditional_default_effects`)
@@ -139,66 +122,11 @@ fn effect_in_row(row: [SymId], e: SymId) : Bool = match row {
   [h, ...rest] -> sym_same(h, e) or effect_in_row(rest, e)
 }
 
-# Atomic Stdout / Stderr default setups. The
-# combined `Console` is an alias `type Console = Stdout + Stderr`,
-# so a `main` declaring `/ Console` installs BOTH the Stdout and
-# Stderr default handlers via the alias-expansion path in
-# `default_setups_for`.
-#
-# The runtime `kai_default_*` handlers in stage0/runtime.h
-# take `void *self` because the runtime header cannot know the
-# emitted `EvStdout` / `EvStderr` / ... types. Casting their
-# addresses to typed function pointers (`(KaiValue *(*)(EvStdout *,
-# ...))`) is a representation-equivalent cast in C, but UBSan's
-# `-fsanitize=function` (active in clang's `-fsanitize=undefined`
-# on Linux; absent from Apple clang's default `undefined` set)
-# checks at every indirect call that the *function definition's*
-# type tag equals the function pointer's static type. The cast
-# does not change the function definition's type tag, so every
-# dispatch through `_ev_op->print(...)` etc. trips the check on
-# Linux while passing on macOS.
-#
-# Fix: emit a thin typed shim per default-op at file scope
-# (`_kai_default_<eff>_<op>_shim`). The shim has the typed
-# signature matching the struct field, forwards to the runtime
-# void-self function via a regular call (not subject to
-# `-fsanitize=function`). Setup assigns the shim's address; no
-# cast required at the assignment, no UBSan diagnostic at the
-# dispatch site.
-# Derive a default-handler shim from a user-declared
-# `default { }` block whose clause bodies are `$extern_handler("c_sym")`.
-# The shim shape mirrors the hardcoded family above:
-#     static KaiValue *_kai_default_<eff_lc>_<op>_shim(Ev<Eff> *self,
-#         KaiValue *kai_<arg>, ..., KaiCont *k) {
-#         return <c_sym>(self, kai_<arg>, ..., k);
-#     }
-# Returns "" when the effect has no default block, or when the block's
-# clauses do not all bridge to extern_handler (the latter case is a
-# user-declared effect with kaikai-bodied default; Stage C will lower
-# those, but Stage A's codegen scope is the extern_handler bridge only).
-
-# The strict test main absorption uses: every clause must bridge to an `extern_handler`
-# intrinsic. Stage A's codegen only knows how to lower those — a
-# kaikai-bodied clause has no emitter path yet (Stage C). Treating
-# effects with kaikai-bodied defaults as absorbed would type-check
-# clean and segfault at runtime, so the typer holds back until codegen
-# can match.
+# Absorbing a kaikai-bodied default into `main`'s row would type-check and
+# segfault: codegen installs only `extern_handler` clauses.
 #[doc("True when the effect `eff` declares a `default { }` block whose every clause bridges to `$extern_handler`, the only shape codegen installs.")]
 pub fn effect_default_block_all_extern(eff: SymId, decls: [Decl]) : Bool =
   effect_decl_default_all_extern(effect_decl_of(eff, decls))
-
-# Search the handle stack for the topmost frame matching `eff_name`.
-# Step 2 (clause-merge) and step 3 (handle-with-default) both require
-# the topmost frame; step 1 fires when that frame's clauses list `op`.
-
-# Assemble the full
-# setup block for the builtins listed in `main`'s row. Push order
-# Stdout → Stderr → Stdin → Env → File → Mutable → Cancel →
-# Spawn matches Doc B §*Installation order*: Spawn innermost (last
-# pushed, first looked up); Cancel the layer below it (root nursery
-# flags fibers, Cancel handler unwinds); Mutable below Cancel (I/O
-# cluster). `Console` acts as the alias `Stdout + Stderr`,
-# so a row containing it triggers both setups.
 
 #[doc("The C symbol an extern fn binds to: the body's override payload, or the kaikai name when empty; an `extern \"js\" fn` binds a symbol derived from its path and name.")]
 pub fn ffi_extern_symbol_of(body: Expr, default_name: String) : String {
@@ -270,16 +198,7 @@ pub fn hole_panic_message(tab: SymTab, nm_opt: Option[String], x: Expr) : String
   ])
 }
 
-# Extract the canonical unit symbol
-# of a dimensioned type for the `unit_name` compile-time intrinsic.
-# Bare types and unresolved unit-vars yield the empty string so the
-# emitter never produces an LLVM/C error from a missing dimension.
-
-# Extract the canonical unit symbol
-# of a dimensioned type for the `unit_name` compile-time intrinsic.
-# Bare types and unresolved unit-vars yield the empty string so the
-# emitter never produces an LLVM/C error from a missing dimension.
-#[doc("x phase 2 (Gap 1, partial): extract the canonical unit symbol of a dimensioned type for the `unit_name` compile-time intrinsic. Bare types and unresolved unit-vars yield the…")]
+#[doc("The canonical unit symbol of a dimensioned type, for the `unit_name` intrinsic; empty for a bare type or an unresolved unit var.")]
 pub fn unit_name_of_ty(ot: Option[Ty]) : String {
   match ot {
     Some(t) -> match t {
@@ -293,27 +212,6 @@ pub fn unit_name_of_ty(ot: Option[Ty]) : String {
     None -> ""
   }
 }
-
-# Name-mangling helpers for monomorphisation.
-#
-# `mangle_name(name, [Ty]) : String` produces a deterministic,
-# C-identifier-safe name for a polymorphic decl instantiated at a
-# concrete type tuple. The empty tuple maps back to `name` (no
-# instantiation, e.g. fully monomorphic decls). For non-empty tuples
-# the form is `name__mono__T1[__T2...]`, with each `Tn` rendered by
-# `mangle_ty` using bracketed sentinels (`L_..._E` for lists,
-# `_O_..._C` for type-constructor argument lists, `F_..._R_..._E`
-# for function arrows). The sentinels make the encoding unambiguous:
-# `Foo[Bar]` and a hypothetical user fn named `Foo_Bar` cannot
-# collide. Effects are erased — two instantiations that differ only
-# in the row of an inner `TyFnT` mangle the same, by design (Perceus
-# operates on values, not on rows).
-#
-# Dump the declared signature (or shape) of every top-level decl. Used
-# by `--types`; does not attempt to infer bodies, just surfaces what
-# the user wrote.
-
-# downward glue mirrors (es_ prefix) — originals in main head/driver
 
 # The effects a row's labels name. A label still written names no effect
 # (a row alias), and a parametric effect is one effect whatever it is

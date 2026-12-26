@@ -59,16 +59,16 @@ pub fn ls_fn_name(st: LowerSt, f: FnId) : String =
     written_text(spec_text(st.specs, f))
   }
 
-# Resolve a callee to its mangled symbol via the EFn table; a builtin to
-# the native entry of its row.
-# An `extern "C" fn` callee resolves to its `__ffi_<c_sym>` wrapper (NOT the
-# bare extern symbol) — see `LowerSt.ffi`. The EFn table carries the callee's
-# resolved module, so the wrapper name matches the def minted in `lower_fn`.
 fn ls_callee(st: LowerSt, fid: FnId) : Option[EFn] = fnx_of_sym(st.fx, fid)
 
 #[doc("True when `s` declares an `extern \"C\" fn`.")]
 pub fn ls_is_ffi(st: LowerSt, s: SymId) : Bool = sym_set_has(st.ffi, s)
 
+# Resolve a callee to its mangled symbol via the EFn table; a builtin to the
+# native entry of its row. An `extern "C" fn` callee resolves to its FFI
+# wrapper, NOT the bare extern symbol — see `LowerSt.ffi`. The EFn table
+# carries the callee's resolved module, so the wrapper name matches the def
+# minted in `lower_fn`.
 pub fn c_sym_of_callee_st(st: LowerSt, fid: FnId) : String =
   if ls_is_ffi(st, fnid_sym(fid)) {
     ffi_wrapper_sym(ls_fn_name(st, fid), efn_module_of(st, fid))
@@ -320,9 +320,8 @@ pub fn reopen(st: LowerSt, label: String) : LowerSt = LowerSt { ...st, cl: label
 
 # --- Type declarations --------------------------------------------------
 
-# Walk the decls collecting sum/record type declarations with resolved
-# tags. Constructors carry their slot kinds so translators never re-derive
-# boxed-vs-i64.
+# Walk the decls collecting sum/record type declarations with resolved tags.
+# Constructor slots are all `SBoxed`.
 pub fn lower_types(ds: [Decl], tab: SymTab, ctors: CtorIx, acc: [KTypeDecl]) : [KTypeDecl] =
   match ds {
     [] -> acc
@@ -603,13 +602,12 @@ pub fn kir_install_order(decls: [Decl], tab: SymTab, entry: SymId) : [String] =
 # effect with a `default { }` block (Clock in stdlib/time.kai) go
 # through the SAME path — the builtins are stdlib source `DEffect` decls
 # with default blocks, so there is no second class.
-# Mirror of emit_llvm's `lvm_default_install_for_effect` op walk, but
-# producing target-neutral `KDefault` data the native translator reads.
+# The result is target-neutral `KDefault` data.
 
 # Map the C symbol `kai_default_<eff>_<op>` carried by `$extern_handler`
 # to the LLVM-visible non-static forwarder `kaix_default_<eff>_<op>`
 # (the static runtime handler is `kai_*`; only the `kaix_*` mirror is
-# callable from emitted code). Mirror of `lvm_kaix_symbol`.
+# callable from emitted code).
 pub fn kir_kaix_symbol(c_sym: String) : String =
   if string_starts_with_q(c_sym, "kai_") {
     string_concat("kaix_", string_slice(c_sym, 4, string_length(c_sym) - 4))
@@ -732,30 +730,13 @@ fn kir_default_in_row(s: SymId, row: [SymId], decls: [Decl]) : Option[KDefault] 
     None
   }
 
-# Synthesise a `KDefault` (op→field-index map) for EVERY effect DECLARED in
-# the program — a deliberate SUPERSET of `kir_default_handlers`. The native
-# backend emits a body for every fn, so a dead fn's `KPerform <eff>` needs a
-# synth `KHandlerDecl` for its op field index, or `nemit_perform` aborts the
-# build. The actual handler resolves from the evidence stack at runtime (the
-# C-direct oracle never aborts; it null-derefs only if the dead fn runs — it
-# does not). This set feeds ONLY `ndef_synth_handlers` (dispatch shape);
-# `kir_default_handlers` stays the install/teardown set (LIFO push/pop).
-#
-# Two shapes of dead-code perform reach here:
-#   - `today : Date / Clock`, never called from a Clock-free main. `Clock`
-#     carries a `default { }` block, so its `KDefault` is the default-op map.
-#   - `pump_lines : … / File + ReadFault`, dragged into a stream program
-#     that only calls `from_list`/`take`/`count`. `ReadFault` has NO default
-#     block, so we synthesise its op→field map straight from the `effect`
-#     decl (op names in declaration order = the Ev field offset, identical to
-#     the C-direct `Ev<eff>` struct layout). The recorded thunk symbol is
-#     never called — `nemit_perform` reads only the field index — so a
-#     never-installed effect is inert; the field map merely lets the build
-#     emit the dead `KPerform` as the oracle does. This drives `from_list`-
-#     only stream programs (`stream_early_stop`) and any dead File/Net perform
-#     to C-direct byte-id parity. Iterating DECLARED effects (not
-#     `install_order`, which is builtins ∪ main_row only) is what reaches a
-#     non-main-row effect like `ReadFault`.
+# Synthesise a `KDefault` (op→field-index map) for every effect DECLARED in the
+# program, a SUPERSET of `kir_default_handlers`: a body is emitted for every
+# fn, so a dead fn's `KPerform` needs a synth `KHandlerDecl` or
+# `nemit_perform` aborts the build, even for an effect with no `default { }`
+# block. Op declaration order is the `Ev<eff>` field offset. Iterate declared
+# effects, not `install_order` (builtins ∪ main's row), to reach them all.
+# `kir_default_handlers` stays the install/teardown set.
 pub fn kir_synth_handler_effects(decls: [Decl], tab: SymTab) : [KDefault] = match decls {
   [] -> []
   [d, ...rest] -> match d {

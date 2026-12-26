@@ -1,63 +1,32 @@
 #[doc("""
 Native build entry points: owned text, core objects and separate compilation.
 
-What the partition that owns a program's singletons emits beyond the
-functions it defines, as text for its cache key: the default handlers
-it installs and the globals it defines for them, the impl table it
-registers, and the runner driver.
+The core split: every fn homing to an auto-loaded core module (plus the
+lambdas it lifts) emits into ONE core object under the shared core cache
+dir, and the user partition into its own. Instances of core generics home
+to the root, so a user program cannot perturb the core partition; its key
+folds toolchain id, edition, target triple, opt level, runtime-bitcode ids
+and core source hashes.
 
-Each part is read from the value its emitter walks, so the key moves
-whenever the object would. A singleton the owner gains belongs here in
-the same change, or two builds that differ only in it share one object.
+Separate compilation: the frontend stays whole-program and only codegen is
+partitioned, one LLVM module per `KFn.mo` plus the root. Every partition
+declares what it calls from the same whole-program fn table, so their ABIs
+agree by construction.
 
-compiler/emit_native_core.kai — the whole-program native build split into a
-cached CORE object plus a per-build USER object.
+  root TU — every fn with `mo = None`, the proto impl-table init, the
+            default install/teardown, the default-evidence global
+            definitions and the `kai_main` runner driver; it owns the
+            runtime.
+  leaf TU — the fns homing to its module; what it takes from others is an
+            external declaration.
+  Each TU carries the thunks of the fns it defines that are taken as
+  values (the core object, of all of them).
 
-Every fn homing to an auto-loaded core module (plus the lambdas those fns
-lift, whose symbols embed their enclosing module) emits into ONE core
-object, content-addressed under the shared core cache dir. The core's KIR
-is a pure function of the core sources — monomorphised instances of core
-generics home to the root, so a user program cannot perturb the partition —
-and the key folds everything else that shapes the object (toolchain id,
-edition, target triple, opt level, runtime-bitcode ids, core source
-hashes). A warm build therefore links the stored object and only lowers,
-optimises and emits the user's own partition.
-
-Soundness is the modular-cache model: a stale object cannot be linked
-because the key IS the content — any drift in what would be emitted (or in
-what emits it) produces a different filename, and a miss re-emits. Both
-partitions are raw (external-linkage) emissions of the SAME whole-program
-tables, so their ABIs agree by construction, exactly like native-modular
-partitions.
-
-compiler/emit_native_modular.kai — the native separate-compilation driver.
-
-The frontend stays whole-program: parse / infer / perceus / monomorph run
-once and produce ONE `KProgram`. This backend partitions only the CODEGEN —
-it projects that whole-program `KProgram` onto one LLVM module per `KFn.mo`
-(the `home_tu` partition L2 stamped) plus the root, emits each to its own
-object, and returns the object paths for the driver to link. The per-module
-object is a PROJECTION of the whole-program computation, never an isolated
-compile: every partition declares what it calls from the SAME whole-program
-fn table, so their ABIs agree by construction and no serialised signature can
-drift.
-
-What lands where (asu-reviewed):
-  root TU  — every fn with `mo = None` (private fns, lambdas, clauses, the
-             user `main`), the proto impl-table init, the
-             default install/teardown, the default-evidence global DEFINITIONS
-             (external), and the synthetic `kai_main` runner driver. It is the
-             runtime owner, so the runtime links against it.
-  leaf TU  — every fn homing to that module; the default globals and the other
-             modules' fns it calls are EXTERNAL declarations resolved at link.
-  Every TU carries the thunk of each fn it defines, so a closure over a fn
-  of another module resolves the definition that module's object holds.
-
-Cache: each partition's object is content-addressed on the hash of its
-projected KIR — the fns it DEFINES plus every program fn's SIGNATURE (so a
-producer's signature/ownership flip rewrites a consumer's key). With a cache
-dir, a hit reuses the stored object and SKIPS codegen; only changed partitions
-re-emit. Without one, every partition emits to `<out_dir>/<stem>.o`.
+Each object is content-addressed, so a stale one cannot be linked. The
+partition that owns the program's singletons also keys on their text, read
+from the value each emitter walks: a singleton the owner gains belongs
+there in the same change, or two builds that differ only in it share one
+object.
 """)]
 
 import compiler.ast_decl
@@ -724,8 +693,9 @@ fn nmod_emit_one(
 
 # Build the LLVM module for this partition and emit its object with the raw
 # (no runtime-bitcode-merge, no internalise) emitter so cross-TU symbols keep
-# external linkage. A hit is probed by existence, so the emitter publishes the
-# object atomically and a concurrent build never sees it half-written.
+# external linkage. A cache hit is checked against the object's recorded
+# checksum, and the emitter publishes the object atomically so a concurrent
+# build never sees it half-written.
 fn nmod_build(
   kc: NKeyCtx,
   decls: [Decl],
@@ -765,7 +735,7 @@ fn nmod_build(
   }
 }
 
-# The partition's content-addressed cache key (see emit_native_modkey). The
+# The partition's content-addressed cache key (see `nmodkey_of`). The
 # owner of the singletons emits them too, so its key folds their text; a
 # leaf's stays free of the build mode.
 fn nmod_cache_key(

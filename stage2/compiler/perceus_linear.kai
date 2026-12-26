@@ -19,30 +19,12 @@ import compiler.trmc_self_call
 import compiler.ast_map
 import compiler.anf_ops
 
-# Branch-aware max-path count for a single name in a
-# function body. Returns the maximum number of non-lambda reads of
-# `nm` on ANY linear execution path through the body, taking the max
-# over `EMatch` arms and `EIf` branches (mutually-exclusive sites)
-# and the sum over sequential composition (`EBlock`, `ECall` args,
-# `EBinop`, …).
+# Branch-aware max-path count: the maximum number of non-lambda reads of `nm`
+# on any execution path, taking the max over `EMatch` arms and `EIf` branches
+# and the sum over sequential composition.
 #
-# When the result is <= 1 the binding is read at most once on every
-# path, so the conservative-dup wrap can be skipped: the last (and
-# only) read on the executed path can transfer ownership raw.
-#
-# Lambdas contribute 0 because closure captures are RC'd separately
-# via `kai_closure`'s incref; this matches the in_lam-skip convention
-# of `pcs_count_non_lam_uses` and keeps the rule sound for
-# LUBlocked bindings.
-#
-# This function is read-only and pure (no Console effect needed) so
-# it can be called from any rewrite site without threading a new
-# parameter through every `pcs_rewrite_*` helper. It is invoked
-# lazily from `pcs_is_non_last` only for top-level fn params; per-fn
-# bodies are small enough that the O(body-size) walk per param is
-# cheap compared with the rest of the perceus pass.
-# Back-compat wrapper: the borrow-unaware count (used by the params path
-# and other call sites that have no borrow map in scope).
+# A count <= 1 means the read on the executed path can transfer ownership raw.
+# Lambdas count 0: closure captures are RC'd separately by `kai_closure`.
 pub(pkg) fn pcs_max_paths_in_expr(nm: Binder, e: Expr) : Int =
   pcs_max_paths_b_expr(nm, e, bm_empty())
 
@@ -50,18 +32,13 @@ pub(pkg) fn pcs_max_paths_in_expr(nm: Binder, e: Expr) : Int =
 # fn param whose reads can safely transfer ownership raw on every
 # execution path. The three conditions for safety:
 #
-#   1. `pcs_max_paths_in_expr <= 1` — the binding is read at most
-#      once on any single execution path (no path doubles a wrap).
-#   2. `pcs_consumed_on_every_path` — every path through the body
-#      actually consumes the binding (no exit-drop needed; the
-#      single read on the executed path transfers ownership).
-#   3. `pcs_all_consumers_linear` — every consumer of the binding
-#      is a linear consumer: a call to a user-defined fn (which
-#      pcs_pass made linear by construction) or a variant/record
-#      that owns the slot. Non-linear consumers (intrinsics,
-#      capability ops, raw field access on a borrowed record)
-#      internally incref their arg, and a raw transfer would leak or
-#      double-free.
+#   1. `pcs_max_paths_in_expr <= 1` — no execution path reads the
+#      binding twice.
+#   2. `pcs_consumed_b_expr` — every path through the body consumes
+#      the binding, so it needs no exit-drop.
+#   3. `pcs_all_consumers_linear` — no consumer is an intrinsic,
+#      capability op or other non-linear one: those incref their arg,
+#      and a raw transfer would leak or double-free.
 pub(pkg) fn pcs_branch_aware_skip_params(
   pnames: [Binder],
   body: Expr,
@@ -138,7 +115,7 @@ fn pcs_consumers_linear_kind(nm: Binder, k: ExprKind) : Bool = match k {
     }
   }
   EIndex(a, b) -> {
-    # Same as EField: index borrows the array.
+    # The index borrows the array, so a bare `nm` there is not linear.
     let a_ok = match a.kind {
       ELocal(u) -> not local_eq(u, nm.id)
       _ -> pcs_all_consumers_linear(nm, a)
@@ -216,7 +193,6 @@ fn pcs_call_consumers_linear_via(nm: Binder, f: Expr, xs: [Expr]) : Bool {
   }
 }
 
-# Recurse into each arg.
 fn pcs_all_args_consumers_linear(nm: Binder, xs: [Expr]) : Bool = match xs {
   [] -> true
   [h, ...rest] -> pcs_all_consumers_linear(nm, h)
@@ -334,7 +310,7 @@ pub(pkg) fn pcs_owned_scope_move_params(
 ) : [Binder] =
   filter(pnames, p => (not pcs_has(skip, p.id)) and pcs_owned_param_moves(p, body, bmap, cmap, tab))
 
-# The narrow-shape check for condition 4+5: `body` must be a top-level match
+# The narrow-shape check: `body` must be a top-level match
 # (peeling the exit wrap) whose scrutinee omits `p`, and every arm either
 # reads `p` zero times or consumes it exactly once with no guard read.
 fn pcs_param_arms_move_safe(p: Binder, body: Expr) : Bool =
@@ -572,10 +548,11 @@ pub(pkg) fn pcs_collect_borrow_move_last_params(
 }
 
 # True iff SOME tail position of `e` is a direct self-call — the
+# True iff SOME tail position of `e` is a direct self-call — the
 # base-plus-recursive shape (`if i>=n { acc } else { read(...) }`) that
 # `tcrec` lowers to a goto loop, moving the exit-drop wrap OUT of the
-# recursive path. The `and` variant above demands EVERY tail recurse
-# (map/filter); this `or` variant fits a fn with a non-recursing base
+# recursive path. `ppd_all_tails_self_call` demands EVERY tail recurse
+# (map/filter); this one fits a fn with a non-recursing base
 # arm. Descends only tail positions (blocks flow to their tail).
 fn pcs_body_has_tail_self_call(self_name: SelfRef, e: Expr) : Bool =
   pcs_bhtsc_kind(self_name, e.kind)
@@ -675,7 +652,7 @@ fn pcs_smc_arms(self_name: SelfRef, arms: [Arm], tab: SymTab) : Bool = match arm
 }
 
 # Returns `true` if every execution path through `body` consumes
-# `nm` exactly once on a non-lambda read. Only a position that runs
+# `nm` on a non-lambda read. Only a position that runs
 # whenever its parent runs (`XAll`) can witness consumption: a branch
 # position (`XBr` — if/match alternatives, a short-circuited `and`/`or`
 # RHS) or an assert message (`XMsg`) may never evaluate, and deferred
@@ -803,7 +780,7 @@ pub(pkg) fn pcs_is_modcons_leaf(e: Expr, fn_name: SelfRef, tab: SymTab) : Bool =
 # land in a borrowed callee slot (is_red(l) does not consume l). This is
 # what lets the rb-tree Black arm's l/r pass `mp <= 1` — without it, the
 # is_red(l) + insert_loop(l) uses sum to 2 on the descent path. `bmap` is
-# the global borrow map; pass [] for the borrow-unaware behaviour.
+# the global borrow map; `bm_empty()` discounts nothing.
 pub(pkg) fn pcs_branch_aware_skip_locals_b(
   binders: [Binder],
   body: Expr,
