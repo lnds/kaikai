@@ -75,7 +75,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
-/* Issue #611 — Phase R1 reactor support. `poll()` is the wait
+/* Phase R1 reactor support. `poll()` is the wait
  * primitive (POSIX everywhere we ship), `pthread` powers the file
  * I/O worker pool, and `fcntl` toggles O_NONBLOCK on the self-pipes
  * so the SIGCHLD handler and worker threads never block on write.
@@ -167,13 +167,13 @@ typedef enum {
     KAI_REF,        /* Ref[T]: single-cell mutable reference (Mutable effect).
                      * Distinct from KAI_ARRAY — a Ref is exactly one slot, with
                      * no length / capacity / indexing. The earlier hack backed
-                     * Ref with a length-1 KAI_ARRAY (issue #257); this is the
+                     * Ref with a length-1 KAI_ARRAY; this is the
                      * "clean fix" the #257 retro flagged. ML/OCaml `ref`,
                      * Haskell `IORef` lineage. */
     KAI_FIBER,      /* m8 #3: Spawn / Fiber[T] handle (opaque) */
     KAI_PID,        /* m8 #7: Actor[Msg] / Pid[Msg] handle (opaque) */
-    KAI_BYTE,         /* Lane 4 (#473): unsigned 8-bit integer, nominal */
-    KAI_FOREIGN,      /* FFI v2 (#417): opaque C handle (extern "C" opaque T).
+    KAI_BYTE,         /* Lane 4: unsigned 8-bit integer, nominal */
+    KAI_FOREIGN,      /* FFI v2: opaque C handle (extern "C" opaque T).
                        * Parks a raw `void *`; RC frees only the box, never
                        * the parked pointer. Identity-compared. */
     KAI_VEC           /* Vec[T]: pure value vector over one flat growable
@@ -361,7 +361,7 @@ typedef struct KaiValue KaiValue;
 /* Dynamic-dispatch signature used for closures and higher-order calls. */
 typedef KaiValue *(*KaiFn)(KaiValue *self, KaiValue **args, int n_args);
 
-/* Issue #440 — variant payload slot. One machine word. Mask bits in
+/* variant payload slot. One machine word. Mask bits in
  * `as.var.slot_mask` discriminate per-slot kind; see the `var`
  * substructure below for the encoding. Binary-compatible with
  * `KaiValue *` so legacy pointer-only callers (stage 0/1 emit,
@@ -401,7 +401,7 @@ struct KaiValue {
     uint8_t  var_n_args;
     uint16_t variant_tag;
 #ifdef KAI_TRACE_RC
-    /* issue #296 — call-site attribution. Captured at kai_alloc as
+    /* call-site attribution. Captured at kai_alloc as
      * __builtin_return_address(0); decremented from the per-site
      * histogram at kai_free_value. Only present under -DKAI_TRACE_RC=1
      * (vanilla builds keep the original two-word header — runtime
@@ -409,7 +409,7 @@ struct KaiValue {
     void   *alloc_site;
 #endif
 #ifdef KAI_TRACE_RC_LEAKSITE
-    /* Lane DIAG (#293) — kaikai-source attribution. Captured at
+    /* kaikai-source attribution. Captured at
      * kai_alloc as the value of `kai_current_scope_fn`, set by the
      * stage-1 emitter at the top of every generated kaikai function
      * via `kai_set_scope_fn(<name>)`. Pairs with `alloc_site`
@@ -423,7 +423,7 @@ struct KaiValue {
         int64_t  i;                                 /* KAI_INT */
         double   r;                                 /* KAI_REAL */
         uint32_t c;                                 /* KAI_CHAR */
-        uint8_t  byte_val;                                /* KAI_BYTE — Lane 4 (#473) */
+        uint8_t  byte_val;                                /* KAI_BYTE — Lane 4 */
         struct { size_t len; char *bytes; } s;      /* KAI_STR (heap, not NUL-terminated but we always allocate +1 byte for safety) */
         struct { KaiValue *head; KaiValue *tail; } cons;
         struct {
@@ -491,7 +491,7 @@ struct KaiValue {
          * mailbox (that happens when the with_mailbox / spawn_actor
          * scope exits). */
         struct KaiMailbox *mb;
-        /* FFI v2 (#417): opaque C handle — borrowed external pointer,
+        /* FFI v2: opaque C handle — borrowed external pointer,
          * never freed by RC (the driver owns the C resource). */
         void *foreign_ptr;
     } as;
@@ -575,7 +575,7 @@ static inline int32_t kai_head_tag(KaiValue *v) {
         case KAI_REF:     return KAI_HEAD_ANON;  /* Ref is not protocol-dispatchable */
         case KAI_FIBER:   return KAI_HEAD_FIBER;
         case KAI_PID:     return KAI_HEAD_PID;
-        case KAI_FOREIGN: return KAI_HEAD_ANON;  /* opaque handle (#417) */
+        case KAI_FOREIGN: return KAI_HEAD_ANON;  /* opaque handle */
         case KAI_BYTE:    return KAI_HEAD_BYTE;
     }
     return KAI_HEAD_ANON;
@@ -586,7 +586,7 @@ static inline int32_t kai_head_tag(KaiValue *v) {
 /* Forward declarations used across sections. */
 static int       kai_op_truthy(KaiValue *v);
 
-/* Refcount tracing (m5 #0): always-compiled counters; the per-process
+/* Refcount tracing: always-compiled counters; the per-process
    report at exit is gated on the env var KAI_TRACE_RC. The counters
    add 4 increments per kai_alloc and 2 per kai_free_value — cheap
    enough that the always-on path costs ~ns per allocation, but small
@@ -598,7 +598,7 @@ static int64_t kai_rc_live_now    = 0;
 static int64_t kai_rc_live_peak   = 0;
 #define KAI_RC_TAGS ((int) KAI_VEC + 1)
 static int64_t kai_rc_alloc_by_tag[KAI_RC_TAGS] = {0};
-/* issue #120 — opt-in Perceus regions. Dedicated arena counters,
+/* opt-in Perceus regions. Dedicated arena counters,
  * distinct from kai_rc_alloc_total / kai_rc_free_total so a region's
  * bulk lifecycle is visible without polluting the per-value RC ledger.
  * kai_arena_alloc_total counts KaiValue headers stamped by
@@ -612,7 +612,7 @@ static int64_t kai_rc_alloc_by_tag[KAI_RC_TAGS] = {0};
  * after the singletons. */
 static int64_t kai_arena_alloc_total = 0;
 static int64_t kai_arena_free_total  = 0;
-/* issue #118 — Perceus reuse-in-place counter. Bumped by every
+/* Perceus reuse-in-place counter. Bumped by every
  * successful in-place rewrite in kai_reuse_or_alloc_* (further down). */
 static int64_t kai_rc_reuse_total = 0;
 
@@ -671,7 +671,7 @@ static void kai_rc_report(void) {
                     (long long) kai_rc_alloc_by_tag[i]);
         }
     }
-    /* issue #118 — Perceus reuse-in-place counter. */
+    /* Perceus reuse-in-place counter. */
     if (kai_rc_reuse_total > 0) {
         fprintf(stderr, "[KAI_TRACE_RC]   reuse_in_place=%lld\n",
                 (long long) kai_rc_reuse_total);
@@ -685,7 +685,7 @@ static void kai_rc_report(void) {
     fprintf(stderr, "[KAI_TRACE_RC]   incref_total=%lld decref_total=%lld\n",
             (long long) kai_rc_incref_total,
             (long long) kai_rc_decref_total);
-    /* issue #120 — region arena lifecycle. arena_live != 0 at exit
+    /* region arena lifecycle. arena_live != 0 at exit
      * flags a wrong-codegen silent leak (a non-region value mistakenly
      * arena-allocated, which never frees and which ASAN cannot see). */
     if (kai_arena_alloc_total > 0 || kai_arena_free_total > 0) {
@@ -805,7 +805,7 @@ static void kai_rc_strict_report(void) {
             kai_rc_tag_name(i),
             (long long) a, (long long) f, (long long) live, flag);
     }
-    /* issue #120 — region arena lifecycle under strict tracing. A
+    /* region arena lifecycle under strict tracing. A
      * non-zero arena_live is the ONLY visible signal of a wrong-codegen
      * silent leak: arena memory is reclaimed in bulk without a free
      * walk, so ASAN sees no use-after-free and the per-tag table above
@@ -844,7 +844,7 @@ static void kai_rc_strict_register_once(void) {
     atexit(kai_rc_strict_report);
 }
 
-/* ---------- issue #296: per-call-site leak attribution ----------
+/* ---------- per-call-site leak attribution ----------
  *
  * Open-addressing hash table from caller return-address to per-site
  * (alloc, free) counters. Keyed by `void *` (the return address of
@@ -1010,7 +1010,7 @@ static void kai_rc_site_register_once(void) {
  * real emit site. Vanilla builds drop the attribute (zero overhead). */
 #define KAI_RC_NOINLINE __attribute__((noinline))
 
-/* ---------- Lane DIAG (#293): per-leak-site attribution ----------
+/* ---------- Lane DIAG: per-leak-site attribution ----------
  *
  * Aim: map every leaked chunk back to the kaikai source function that
  * allocated it, so the fix lane (Lane FIX) can rank scope_fns by leak
@@ -1230,7 +1230,7 @@ static void kai_leaksite_register_once(void) {
 #define KAI_RC_NOINLINE
 #endif
 
-/* ---------- KAI_PROFILE_RC — per-category wall breakdown (lane #426)
+/* ---------- KAI_PROFILE_RC — per-category wall breakdown
  *
  * Independent of KAI_TRACE_RC. Times the four hot RC functions with
  * `clock_gettime(CLOCK_MONOTONIC)` and prints a per-category summary
@@ -1409,7 +1409,7 @@ static void kai_prof_init(void) {
 
 #endif /* KAI_PROFILE_RC */
 
-/* ---------- variant_name histogram (issue #300, lane #297/#298 validation)
+/* ---------- variant_name histogram
  *
  * Independent of KAI_TRACE_RC. Counts variant alloc/free traffic keyed on
  * the `variant_name` string-literal pointer (stable across runs, immune to
@@ -1803,7 +1803,7 @@ static KaiValue kai_singleton_true  = { .rc = INT32_MAX, .tag = KAI_BOOL, .as = 
 static KaiValue kai_singleton_false = { .rc = INT32_MAX, .tag = KAI_BOOL, .as = { .b = 0 } };
 static KaiValue kai_singleton_nil   = { .rc = INT32_MAX, .tag = KAI_NIL,  .as = { .b = 0 } };
 
-/* issue #120 — opt-in Perceus regions: bump-arena primitive (P0).
+/* opt-in Perceus regions: bump-arena primitive (P0).
  *
  * A `region { ... }` block bump-allocates every value constructed
  * inside it into an arena and frees the whole arena in one shot when
@@ -2011,14 +2011,14 @@ typedef enum {
 } KaiFiberState;
 
 typedef struct KaiFiber   KaiFiber;
-typedef struct KaiNursery KaiNursery;     /* issue #959 — defined below */
+typedef struct KaiNursery KaiNursery;     /* defined below */
 typedef struct KaiLinkNode KaiLinkNode;  /* Phase 5 — defined below */
 typedef struct KaiMonitorNode KaiMonitorNode;  /* Tier 2 Monitor — defined below */
 
 struct KaiFiber {
     KaiEvidence    *evidence_top;
-    int             cancel_requested;  /* Spawn.cancel(target) sets this (#4) */
-    int             cancel_delivered;  /* Cancel.raise() injected once (#4)   */
+    int             cancel_requested;  /* Spawn.cancel(target) sets this */
+    int             cancel_delivered;  /* Cancel.raise() injected once   */
     KaiFiber       *sched_next;        /* intrusive ready-queue link          */
     KaiFiber       *parent;            /* spawning fiber, NULL for the root   */
     KaiFiberState   state;
@@ -2033,7 +2033,7 @@ struct KaiFiber {
     size_t          stack_size;        /* set per fiber (env-configurable) */
     KaiFiber       *awaiters_head;     /* per-fiber awaiter chain head    */
     KaiFiber       *awaiters_next;     /* link into another fiber's chain */
-    /* m8.x Phase 3 — Cancel delivery at yield points. The trampoline
+    /* Cancel delivery at yield points. The trampoline
      * sets up cancel_pad with setjmp before running the body; the
      * yield-point hook in kai_evidence_lookup* longjmps here when the
      * fiber's cancel_requested flag fires, unwinding the body to the
@@ -2113,7 +2113,7 @@ struct KaiFiber {
      * the propagation walk and as a safety net in
      * kai_free_value's KAI_FIBER branch. */
     KaiMonitorNode *monitor_head;
-    /* Issue #611 — Phase R1 reactor metadata. A parked fiber lives
+    /* Phase R1 reactor metadata. A parked fiber lives
      * on exactly one reactor list at a time (timer wheel, pid waiter
      * map, or file-pool waiter list), so a single intrusive link slot
      * is sufficient. The companion data members carry the wakeup
@@ -2133,7 +2133,7 @@ struct KaiFiber {
     int             reactor_wait_pid;
     int             reactor_wait_status;
     void           *reactor_data;
-    /* Issue #959 — structured-concurrency scope. `nursery_top` is the
+    /* structured-concurrency scope. `nursery_top` is the
      * innermost open nursery on THIS fiber (a per-fiber stack so a
      * spawned child opening its own nursery does not collide with the
      * parent's; nesting composes Trio-style). `Spawn.spawn` registers
@@ -2146,7 +2146,7 @@ struct KaiFiber {
     KaiFiber          *scope_sibling_next;
 };
 
-/* Issue #959 — one open structured-concurrency scope. Children spawned
+/* one open structured-concurrency scope. Children spawned
  * while this scope is the active fiber's `nursery_top` are pushed on
  * `children_head` (intrusive via the child's `scope_sibling_next`).
  * `parent` chains to the enclosing nursery so a nested `nursery { }`
@@ -2358,7 +2358,7 @@ struct KaiMonitorNode {
  * mailbox ops compile in their natural file location. */
 static void kai_sched_park(void);
 static void kai_sched_unpark(KaiFiber *target);
-/* Issue #679: park sites in the reactor call this after wake to
+/* park sites in the reactor call this after wake to
  * observe a sibling-triggered cancel before retrying their syscall.
  * Body lives near the op-call lookup prologue at line 8868+. */
 static void kai_check_cancel_yield_point(void);
@@ -2367,7 +2367,7 @@ static void kai_check_cancel_yield_point(void);
  * returns 0 when there is none. Body sits beside the yield-point hook. */
 static int kai_cancel_dispatch_user_handler(void);
 
-/* Issue #611 — Phase R1 reactor forward decls. The default Clock /
+/* Phase R1 reactor forward decls. The default Clock /
  * File / Process handlers live above the reactor implementation
  * but call into it through the small API below to park their
  * fibers. Bodies sit alongside the scheduler primitives a few
@@ -2383,7 +2383,7 @@ static uint64_t kai_reactor_now_ns(void);
 static void     kai_reactor_timer_insert(KaiFiber *f);
 static int      kai_reactor_timer_remove(KaiFiber *f);
 
-/* Issue #620 — Phase R3 reactor forward decls. The default Stdin
+/* Phase R3 reactor forward decls. The default Stdin
  * handlers live ~1700 lines above the reactor implementation. They
  * call into the small park-stdin helper which encapsulates the
  * single-fiber slot, the parked-count bump, and the kai_sched_park
@@ -2391,7 +2391,7 @@ static int      kai_reactor_timer_remove(KaiFiber *f);
 static int       kai_reactor_park_stdin(KaiFiber *f);
 static void      kai_reactor_stdin_set_nonblocking(void);
 
-/* Issue #630 — Phase R2 reactor forward decls. The six NetTcp
+/* Phase R2 reactor forward decls. The six NetTcp
  * default handlers live ~1000 lines above the reactor; they call
  * these helpers to park on read/write readiness of a socket fd.
  * A fiber sits on at most one socket-direction list at a time
@@ -2409,7 +2409,7 @@ static void      kai_reactor_park_socket_write(KaiFiber *f, int fd);
 static int       kai_reactor_park_socket_read_timeout(KaiFiber *f, int fd, uint64_t deadline_ns);
 static void      kai_socket_set_nonblock(int fd);
 
-/* Issue #671 — Phase R4: park `f` on the singleton signal waiter
+/* Phase R4: park `f` on the singleton signal waiter
  * slot and yield. Returns 0 on success, -1 if a second fiber is
  * already parked (concurrent `Signal.await()` is undefined — v1
  * panics at the call site with a clear diagnostic, mirroring the
@@ -2417,7 +2417,7 @@ static void      kai_socket_set_nonblock(int fd);
  * `f->reactor_wait_status`. */
 static int       kai_reactor_park_signal(KaiFiber *f);
 
-/* Issue #671 — Phase R4: async-signal-safe handler installed for
+/* Phase R4: async-signal-safe handler installed for
  * every subscribed signal. Forward-declared because it is used by
  * `kai_default_signal_on` (~line 6300) but its body lives down in
  * the reactor block (~line 7030, alongside kai_reactor_sigchld_handler). */
@@ -2684,7 +2684,7 @@ static KAI_RC_NOINLINE KaiValue *kai_pid_value(KaiMailbox *mb) {
     return v;
 }
 
-/* Issue #817 — recycle-this-cell tail shared by kai_free_value's
+/* recycle-this-cell tail shared by kai_free_value's
  * non-cons cases and kai_free_cons_spine's per-cell reclaim. (stage0
  * has no FAM variant block pool, so the recycle is the uniform
  * cell-pool-or-free.) Reads `_kc->tag` before the poison stamp. */
@@ -2728,7 +2728,7 @@ static KAI_RC_NOINLINE KaiValue *kai_pid_value(KaiMailbox *mb) {
 #define KAI_RC_RECYCLE_POOL(_kc) free(_kc)
 #endif
 
-/* Issue #817 — iterative unique-cons-spine free; O(1) stack for a long
+/* iterative unique-cons-spine free; O(1) stack for a long
  * list (the recursive `kai_decref(tail)` overflowed a 64 KiB fiber stack
  * once filter/map stopped leaking the spine). Precondition: `v` is a
  * KAI_CONS cell whose rc just hit 0. Heads and shared/non-cons tails go
@@ -2821,7 +2821,7 @@ static void kai_free_value(KaiValue *v) {
             free(v->as.s.bytes);
             break;
         case KAI_CONS:
-            /* Issue #817 — iterative spine free (reclaims v + the unique
+            /* iterative spine free (reclaims v + the unique
              * tail spine, then returns; must NOT fall to the post-switch
              * tail, which would double-free v). */
             kai_free_cons_spine(v);
@@ -2962,13 +2962,13 @@ static void kai_free_value(KaiValue *v) {
              * does not free the mailbox. */
             break;
         case KAI_BYTE:
-            /* Lane 4 (#473): Byte is a 1-byte scalar embedded directly
+            /* Lane 4: Byte is a 1-byte scalar embedded directly
              * in the KaiValue. No heap payload. The base free(v)
              * below reclaims the whole value. */
             break;
         default: break;
     }
-    /* Issue #817 — recycle this cell (trace+poison+pool+counters); the
+    /* recycle this cell (trace+poison+pool+counters); the
      * same path kai_free_cons_spine uses per spine cell. */
     KAI_RECYCLE_CELL(v);
     KAI_PROF_EXIT(free);
@@ -3108,7 +3108,7 @@ static KAI_RC_NOINLINE KaiValue *kai_real(double r) {
     return v;
 }
 
-/* Lane 4 (#473): Byte nominal scalar. No interning cache for v1 — every
+/* Lane 4: Byte nominal scalar. No interning cache for v1 — every
  * `kai_byte(n)` allocates a fresh KaiValue. Cache (analogous to
  * kai_int_cache for 0..127) is a natural Lane-4b/perf optimisation. */
 static KAI_RC_NOINLINE KaiValue *kai_foreign(void *p) {
@@ -3148,7 +3148,7 @@ static KAI_RC_NOINLINE KaiValue *kai_str_from_bytes(const char *bytes, size_t le
 
 /* Lane FIX (top-3 leak sites): short-string interning.
  *
- * `core_table()` (DIAG rank #1) reallocates ~50 strings per call —
+ * `core_table()` reallocates ~50 strings per call —
  * every call to `core_find` rebuilds the same `.rodata`-pointed
  * literals. The strings are content-deduped by the C compiler, so
  * repeat `kai_str("print")` calls receive the *same* `cstr` pointer.
@@ -3251,7 +3251,7 @@ static KAI_RC_NOINLINE KaiValue *kai_record_h(int n, KaiValue **fields, const ch
     return v;
 }
 
-/* Issue #300 — nullary variant singletons.
+/* nullary variant singletons.
  *
  * `None` alone accounts for 50.7M allocations / 50.0M leaked in
  * the kaic2 self-compile (63.8% of total live count). Every
@@ -3332,7 +3332,7 @@ static int kai_nullary_install(int32_t tag, const char *name, KaiValue *v) {
  * falls back to a fresh alloc. The 16384-bucket sizing originally
  * landed for #293 turned out to be ~16x too small for kaic2's
  * self-compile: the typer's `core_table` rebuilds 47 EP variants
- * per call × ~13K calls (issue #297 EP wave, 2026-05-07), and
+ * per call × ~13K calls, and
  * Some/Ok/TyCon-shaped immortal-payload combinations push the
  * working set past 16K well before the core entries land. The
  * larger 262144-bucket sizing absorbs the EP table outright (642K
@@ -3352,7 +3352,7 @@ typedef struct {
 static KaiImmortalVarBucket
     kai_immortal_vars[KAI_IMMORTAL_VAR_BUCKETS];
 
-/* Reusable-tag registry (issue #118 layer 3) — the immortal-args
+/* Reusable-tag registry — the immortal-args
  * cache above immortalises any variant whose slots are all immortal,
  * on the #293 premise that such a cell "can never be mutated and has
  * no observable identity". That premise is FALSE for any tag the
@@ -3391,7 +3391,7 @@ static inline int kai_tag_is_reusable(int32_t tag) {
     return (kai_reusable_tag_bits[tag >> 3] >> (tag & 7)) & 1;
 }
 
-/* Issue #688 — single variant constructor.
+/* single variant constructor.
  *
  * `kai_variant_u` is the only entry point for KAI_VARIANT construction.
  * Replaces the older `kai_variant` / `kai_variant_u` pair that diverged
@@ -3532,7 +3532,7 @@ static KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *name,
     return v;
 }
 
-/* issue #120 — opt-in Perceus regions (Phase P1): arena-backed
+/* opt-in Perceus regions (Phase P1): arena-backed
  * constructors. Mirror kai_cons / kai_record / kai_variant_u but
  * bump-allocate the header (and interior arrays) into the current
  * region arena instead of the RC heap. The emitter routes every
@@ -3584,7 +3584,7 @@ static KaiValue *kai_arena_variant(int32_t tag, const char *name, int n,
     return v;
 }
 
-/* issue #120 — deep-copy-out at the region border (Phase P1). When a
+/* deep-copy-out at the region border (Phase P1). When a
  * value built inside a `region { }` crosses out of the block (its
  * final-expression value), the emitter calls this to clone it OUT of
  * the arena onto the ordinary RC heap with rc = 1, BEFORE the arena is
@@ -3709,7 +3709,7 @@ static inline double kai_take_real(KaiValue *v) {
     return x;
 }
 
-/* ---------- Perceus reuse-in-place (issue #118 / Anga Roa wave) ----------
+/* ---------- Perceus reuse-in-place ----------
  *
  * Koka-style reuse-in-place: when a constructor consumes a value the
  * Perceus pass can prove uniquely owned (RC == 1), reuse the consumed
@@ -3838,11 +3838,11 @@ static KaiValue *kai_reuse_or_alloc_variant(KaiValue *_scr,
     return kai_variant_u(tag, name, n, mask, slots);
 }
 
-/* ---------- reuse tokens ----------
- *
+/* ---------- reuse tokens ---------- */
+
 /* Reuse token (Koka kk_datatype_ptr_reuse). The caller has already proven
- * `v` unique with kai_check_unique. Unlike kai_reuse_or_alloc_variant,
- * this does NOT decref the donor's children: the emitter MOVES them into
+ * `v` unique with kai_check_unique. This
+ * does NOT decref the donor's children: the emitter MOVES them into
  * the new node (the unique branch) or dups+decrefs explicitly (the shared
  * branch), exactly as rbtree__koka.c:268-285. Returning the raw cell lets
  * kai_variant_at overwrite it in place. */
@@ -4369,7 +4369,7 @@ static KAI_RC_NOINLINE KaiValue *kai_closure(KaiFn fn, int arity, int n_captures
 
 /* Invoke a closure dynamically.
  *
- * Issue #298 — kai_apply consumes its closure argument. Pre-fix the
+ * kai_apply consumes its closure argument. Pre-fix the
  * helper borrowed `clo`; emitters at every callsite (stage0 emit.c,
  * stage1/stage2 compiler.kai, LLVM kaix_apply) handed it the binding
  * raw and assumed the surrounding scope owned the ref. For let-bound
@@ -4396,7 +4396,7 @@ static KaiValue *kai_apply(KaiValue *clo, int argc, KaiValue **argv) {
     return r;
 }
 
-/* Borrowing indirect call (issue #1130). Invokes the closure WITHOUT
+/* Borrowing indirect call. Invokes the closure WITHOUT
  * consuming it: the caller retains the ref and drops it after its last
  * use. This is the call variant a `^`-borrowed function-typed parameter
  * routes to — the closure threaded through a tail loop pays no per-call
@@ -4542,8 +4542,8 @@ static int kai_op_eq(KaiValue *a, KaiValue *b) {
         case KAI_REF:     return 0;      /* refs are identity-compared; a==b handled above */
         case KAI_FIBER:   return a->as.fib == b->as.fib;  /* identity */
         case KAI_PID:     return a->as.mb  == b->as.mb;   /* identity */
-        case KAI_FOREIGN: return a->as.foreign_ptr == b->as.foreign_ptr; /* identity (#417) */
-        case KAI_BYTE:      return a->as.byte_val == b->as.byte_val;    /* Lane 4 (#473) */
+        case KAI_FOREIGN: return a->as.foreign_ptr == b->as.foreign_ptr; /* identity */
+        case KAI_BYTE:      return a->as.byte_val == b->as.byte_val;    /* Lane 4 */
     }
     return 0;
 }
@@ -4673,7 +4673,7 @@ static KaiValue *kai_to_string(KaiValue *v) {
         case KAI_FIBER:   return kai_str("<fiber>");
         case KAI_PID:     return kai_str("<pid>");
         case KAI_FOREIGN: return kai_str("<foreign>");
-        case KAI_BYTE:                                       /* Lane 4 (#473) */
+        case KAI_BYTE:                                       /* Lane 4 */
             snprintf(buf, sizeof(buf), "%u", (unsigned) v->as.byte_val);
             return kai_str(buf);
     }
@@ -4875,7 +4875,7 @@ static KaiValue *kai_core_real_to_int(KaiValue *v) {
     return out;
 }
 
-/* ---------- Lane 4 (#473): Byte nominal scalar conversions + ops ----- */
+/* ---------- Lane 4: Byte nominal scalar conversions + ops ----- */
 
 /* `int_to_byte(n)` returns `Result[Byte, String]` — Err if n is outside
  * 0..255, Ok otherwise. The Result is encoded as a KAI_VARIANT (Ok /
@@ -4946,7 +4946,7 @@ static KaiValue *kai_core_byte_to_string(KaiValue *v) {
     return kai_str(buf);
 }
 
-/* ---------- core: math/real libm bindings (issue #343) ----------
+/* ---------- core: math/real libm bindings ----------
  * IEEE-754 pass-through: NaN / Inf propagate per C99 <math.h>.
  * Inspect with kai_core_real_is_nan / kai_core_real_is_inf. */
 
@@ -5078,7 +5078,7 @@ static KaiValue *kai_core_array_length(KaiValue *a) {
     return r;
 }
 
-/* Borrow variant (issue #1120): read the length without consuming `a`. */
+/* Borrow variant: read the length without consuming `a`. */
 static KaiValue *kai_core_array_length_borrow(KaiValue *a) {
     int64_t len = (a && a->tag == KAI_ARRAY) ? a->as.arr.len : 0;
     return kai_int(len);
@@ -5092,7 +5092,7 @@ static KaiValue *kai_core_array_get(KaiValue *a, KaiValue *i) {
     return r;
 }
 
-/* Borrow variant (issue #1120): the container is BORROWED, not consumed —
+/* Borrow variant: the container is BORROWED, not consumed —
    the caller kept its ref (Perceus stripped the dup), so we must NOT decref
    `a`. The element still leaves the array with +1 (it escapes to the
    caller). `i` is a tagged Int and is not rc-touched. */
@@ -5195,7 +5195,7 @@ static KaiValue *kai_core_vec_from_list(KaiValue *xs) {
     return kai_vec_from_list_impl(xs);      /* consumes xs */
 }
 
-/* ---------- core: refs (issue #257) ----------
+/* ---------- core: refs ----------
  *
  * `Ref[T]` is a single-cell mutable reference in the `Mutable`
  * effect (docs/effects-stdlib.md §Mutable). Surface ops:
@@ -5207,7 +5207,7 @@ static KaiValue *kai_core_vec_from_list(KaiValue *xs) {
  * own tag (one `KaiValue *cell` field). Distinct from KAI_ARRAY: no
  * length, no capacity, no indexing — the "a Ref is exactly one slot"
  * invariant lives in the representation, not just the surface type.
- * (The earlier length-1 KAI_ARRAY hack from #257 is replaced here.)
+ *
  * RC: a Ref owns one strong reference to its cell. All three ops obey
  * the callee-consumes convention. */
 static KaiValue *kai_core_ref_make(KaiValue *init) {
@@ -5308,7 +5308,7 @@ static KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
     KaiValue *p = xs;
     while (p && p->tag == KAI_CONS) {
         KaiValue *arg0 = kai_incref(p->as.cons.head);
-        /* kai_apply consumes (#298): give it its own ref each iter. */
+        /* kai_apply consumes: give it its own ref each iter. */
         KaiValue *head = kai_apply(kai_incref(f), 1, &arg0);
         acc = kai_cons(head, acc);
         p = p->as.cons.tail;
@@ -5319,7 +5319,7 @@ static KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
     return result;
 }
 
-/* issue #201: runtime backing for the flat-map-pipe operator (`||`).
+/* runtime backing for the flat-map-pipe operator (`||`).
  * Mirrors `kai_core_map` but each `f(elem)` produces a list that
  * gets cons-prepended onto the reversed accumulator; the per-element
  * piece is decref'd in the same step. The final reverse + decref loop
@@ -5331,7 +5331,7 @@ static KaiValue *kai_core_flat_map(KaiValue *xs, KaiValue *f) {
     KaiValue *p = xs;
     while (p && p->tag == KAI_CONS) {
         KaiValue *arg0 = kai_incref(p->as.cons.head);
-        /* kai_apply consumes (#298): incref f for each iter. */
+        /* kai_apply consumes: incref f for each iter. */
         KaiValue *piece = kai_apply(kai_incref(f), 1, &arg0);
         /* Each `piece` is owned; append it onto `acc` (which is in
          * reverse order). `kai_core_list_append` consumes both
@@ -5357,7 +5357,7 @@ static KaiValue *kai_core_filter(KaiValue *xs, KaiValue *pred) {
     KaiValue *p = xs;
     while (p && p->tag == KAI_CONS) {
         KaiValue *arg0 = kai_incref(p->as.cons.head);
-        /* kai_apply consumes (#298): incref pred for each iter. */
+        /* kai_apply consumes: incref pred for each iter. */
         KaiValue *keep = kai_apply(kai_incref(pred), 1, &arg0);
         int yes = kai_op_truthy(keep);
         kai_decref(keep);
@@ -5384,7 +5384,7 @@ static KaiValue *kai_core_reduce(KaiValue *xs, KaiValue *init, KaiValue *f) {
         KaiValue *args[2];
         args[0] = acc;                              /* transfer to closure */
         args[1] = kai_incref(p->as.cons.head);      /* closure consumes */
-        /* kai_apply consumes (#298): incref f for each iter. */
+        /* kai_apply consumes: incref f for each iter. */
         acc = kai_apply(kai_incref(f), 2, args);    /* closure produces fresh acc */
         p = p->as.cons.tail;
     }
@@ -5397,7 +5397,7 @@ static KaiValue *kai_core_each(KaiValue *xs, KaiValue *f) {
     KaiValue *p = xs;
     while (p && p->tag == KAI_CONS) {
         KaiValue *arg0 = kai_incref(p->as.cons.head);
-        /* kai_apply consumes (#298): incref f for each iter. */
+        /* kai_apply consumes: incref f for each iter. */
         KaiValue *r = kai_apply(kai_incref(f), 1, &arg0);
         kai_decref(r);
         p = p->as.cons.tail;
@@ -5699,7 +5699,7 @@ static char       **kai_g_argv = NULL;
 static void kai_set_args(int argc, char **argv) {
     kai_g_argc = argc;
     kai_g_argv = argv;
-    /* Issue #678: libc defaults stdout to fully-buffered when the fd
+    /* libc defaults stdout to fully-buffered when the fd
      * is a pipe or regular file. Combined with the runtime's reliance
      * on atexit-driven flush (which signal-driven termination skips),
      * that loses every Stdout.print issued before the buffer fills or
@@ -5735,7 +5735,7 @@ static KaiValue *kai_core_args(void) {
     return acc;
 }
 
-/* Issue #127: argv[0] as a kaikai String. Mirrors `kai_core_args`
+/* argv[0] as a kaikai String. Mirrors `kai_core_args`
  * in routing through the `kai_g_argv` snapshot installed by
  * `kai_set_args` at process entry. Returns the empty string when
  * argv was never captured (unit tests linking the runtime without
@@ -5792,7 +5792,7 @@ static KaiValue *kai_core_abspath(KaiValue *path) {
     return kai_str(resolved);
 }
 
-/* ---------- core: mailbox runtime (m8 #7) ---------- */
+/* ---------- core: mailbox runtime ---------- */
 
 /* User code reaches the mailbox runtime through these core
  * functions. They are wrapped in stdlib/actor.kai's `with_mailbox`
@@ -5825,7 +5825,7 @@ static KaiValue *kai_core_mailbox_assign_owner(KaiValue *pid, KaiValue *fiber) {
         pid->as.mb->owner_fiber = fiber->as.fib;
         fiber->as.fib->mailbox  = pid->as.mb;
     }
-    /* m5.x flip Phase 3 closeout (issue #82): consume input refs. */
+    /* m5.x flip Phase 3 closeout: consume input refs. */
     if (pid)   kai_decref(pid);
     if (fiber) kai_decref(fiber);
     return kai_unit();
@@ -5835,7 +5835,7 @@ static KaiValue *kai_core_mailbox_alloc_bounded(KaiValue *cap, KaiValue *overflo
     int c = (cap && cap->tag == KAI_INT) ? (int) cap->as.i : 0;
     int o = (overflow && overflow->tag == KAI_INT) ? (int) overflow->as.i : 0;
     KaiValue *r = kai_pid_value(kai_mailbox_alloc_bounded(c, o));
-    /* m5.x flip Phase 3 closeout (issue #82): consume input refs. */
+    /* m5.x flip Phase 3 closeout: consume input refs. */
     if (cap)      kai_decref(cap);
     if (overflow) kai_decref(overflow);
     return r;
@@ -5848,7 +5848,7 @@ static KaiValue *kai_core_mailbox_alloc_bounded_unowned(KaiValue *cap, KaiValue 
     int c = (cap && cap->tag == KAI_INT) ? (int) cap->as.i : 0;
     int o = (overflow && overflow->tag == KAI_INT) ? (int) overflow->as.i : 0;
     KaiValue *r = kai_pid_value(kai_mailbox_alloc_bounded_unowned(c, o));
-    /* Consume input refs — callee-consumes discipline (issue #82). */
+    /* Consume input refs — callee-consumes discipline. */
     if (cap)      kai_decref(cap);
     if (overflow) kai_decref(overflow);
     return r;
@@ -5905,7 +5905,7 @@ static KaiValue *kai_core_mailbox_free(KaiValue *pid) {
         kai_mailbox_free(pid->as.mb);
         pid->as.mb = NULL;
     }
-    /* m5.x flip Phase 3 closeout (issue #82): consume input ref. */
+    /* m5.x flip Phase 3 closeout: consume input ref. */
     if (pid) kai_decref(pid);
     return kai_unit();
 }
@@ -6000,12 +6000,12 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
     return r;
 }
 
-/* ---------- core: chunked / streaming file io (issue #771) ----------
+/* ---------- core: chunked / streaming file io ----------
  *
  * Five primitives behind the new `File` ops `open_read` / `read_chunk` /
  * `open_write` / `write_chunk` / `close_file`. Unlike the bulk
  * `read_file` / `write_file` pair these keep an OS file descriptor open
- * across calls, so the carrier (line surface, #801) can pull a large
+ * across calls, so the carrier can pull a large
  * file chunk-by-chunk without materialising it. The handle is an opaque
  * `FileHandle` record `{ fd: Int }` — same shape as the net `Conn`.
  *
@@ -6167,7 +6167,7 @@ static KaiValue *kai_core_file_close(KaiValue *h) {
     return kai_unit();
 }
 
-/* Issue #345: file_exists / file_delete / file_rename. Each consumes
+/* file_exists / file_delete / file_rename. Each consumes
  * its String args linearly (kai_decref before allocating the result),
  * matching the core convention used by read_file/write_file above. */
 
@@ -6234,7 +6234,7 @@ static KaiValue *kai_core_file_rename(KaiValue *from, KaiValue *to) {
     return r;
 }
 
-/* Issue #482 (follow-up to #345) + Array[Byte] refactor (prereq for
+/* Issue #482 + Array[Byte] refactor (prereq for
  * #452): binary file IO. Operates on `Array[Byte]` so the buffer
  * lines up with BinSerialize post-#488 (O(1) reads, contiguous
  * storage). Both primitives consume their args linearly (kai_decref
@@ -6357,7 +6357,7 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
     return r;
 }
 
-/* Issue #344: directory ops on top of the `File` effect. Each consumes
+/* directory ops on top of the `File` effect. Each consumes
  * its String args linearly (kai_decref before allocating the result),
  * mirroring the file_exists/_delete/_rename convention. POSIX only
  * (macOS + Linux). Return shapes:
@@ -6722,7 +6722,7 @@ static KaiValue *kai_core_char_at(KaiValue *s, KaiValue *i) {
     return kai_variant_u(1, "None", 0, 0, NULL);
 }
 
-/* UTF-8 codepoint decode primitives (issue #744). `string.chars()`,
+/* UTF-8 codepoint decode primitives. `string.chars()`,
  * `char_count`, `char_indices` are written in kaikai over these two:
  * walk the byte buffer advancing `off += string_cp_len(s, off)` and
  * read the codepoint with `string_cp_at(s, off)`. Keeping the decode
@@ -6901,7 +6901,7 @@ static KaiValue *kai_core_char_to_int(KaiValue *c) {
     return kai_int(value);
 }
 
-/* Issue #744: `int_to_char` carries the `Char` scalar-value invariant.
+/* `int_to_char` carries the `Char` scalar-value invariant.
  * An argument outside 0..0x10FFFF, or in the surrogate range
  * U+D800..U+DFFF, is not a codepoint — panic (audited escape, Tier 1
  * #1) rather than build a garbage Char. Byte values 0..255 are all
@@ -6924,7 +6924,7 @@ static KaiValue *kai_core_int_to_char(KaiValue *n) {
  * `kai_to_string(KAI_CHAR)` + `Show for Char` and escape-renders any
  * byte outside ASCII [32,126] (and truncates NUL via `strlen`), this
  * builtin constructs the string via `kai_str_from_bytes` so every
- * value 0..255 round-trips byte-exact. Cache layer (issue #592) uses
+ * value 0..255 round-trips byte-exact. Cache layer uses
  * it for the KAB2 binary on-disk format. Documented limitation
  * sidebar in `stdlib/protocols.kai` (BinSerialize String/Real ASCII-
  * only) closes once Phase A/B serdes routes through this. */
@@ -6940,7 +6940,7 @@ static KaiValue *kai_core_int_to_byte_string(KaiValue *n) {
  * `match char_at(s, i) { Some(c) -> char_to_int(c); None -> -1 }`
  * because it avoids the Option allocation + Char alloc + decref
  * chain (KAI_CHAR is cached for value < 128 but still hits a load
- * + tag check). The KAB2 cache decoder (#592) calls this ~1M times
+ * + tag check). The KAB2 cache decoder calls this ~1M times
  * per warm load; replacing Option-wrapped char_at cuts decoder wall
  * from ~0.26s to under 0.04s. */
 static KaiValue *kai_core_string_byte_at_int(KaiValue *s, KaiValue *i) {
@@ -6957,11 +6957,11 @@ static KaiValue *kai_core_string_byte_at_int(KaiValue *s, KaiValue *i) {
 }
 
 /* `string_hash(s)` — full-width 64-bit FNV-1a over the raw bytes, the
- * Hash protocol's String backend (issue #373). Distinct from the
+ * Hash protocol's String backend. Distinct from the
  * interning hash `kai_str_intern_hash` above, which bucket-truncates
  * with `& (BUCKETS-1)`; here we return the *whole* 64-bit digest cast
  * to int64_t. That cast can wrap negative — that is correct and
- * intended. The future HashMap (#374) normalises to a bucket via
+ * intended. The future HashMap normalises to a bucket via
  * `((h % n) + n) % n` (or `h & (n-1)` for power-of-two n); negativity
  * is HashMap's contract to absorb, not Hash's to mask. Done in C, not
  * a kaikai byte loop, because the kaikai loop would box an Int per
@@ -6982,7 +6982,7 @@ static KaiValue *kai_core_string_hash(KaiValue *s) {
 }
 
 /* `real_bits(r)` — reinterpret a double's IEEE-754 bit pattern as an
- * Int, the Hash protocol's Real backend (issue #373). A bit-cast
+ * Int, the Hash protocol's Real backend. A bit-cast
  * rather than `int_of_real` truncation because truncation collapses
  * the fraction (1.5 and 1.9 would hash identically); the bit pattern
  * separates every distinct double. Note +0.0 and -0.0 have different
@@ -7120,7 +7120,7 @@ static int kai_test_summary(void) {
 }
 
 /* ---------- bench harness hooks (used by --bench runs) ----------
- * bench v1.x (issue #437): per-iteration timings collected into a
+ * bench v1.x: per-iteration timings collected into a
  * sample buffer; on finalize we sort and report median + MAD + mean
  * + range. The emitted bench wrapper runs KAI_BENCH_WARMUP untimed
  * iterations first to take JIT/cache effects out of the timed
@@ -7158,7 +7158,7 @@ static int kai_bench_summary(void) {
 }
 
 /* ---------- check harness hooks (used by --check runs) ----------
- * check v1 (issue #44): property-based testing. Each `check "..."
+ * check v1: property-based testing. Each `check "..."
  * [with p: T, ...] { body }` block is executed KAI_CHECK_ITERS
  * times. Each iteration generates random values for the with-clause
  * params via kai_arbitrary_<T>() and runs the body. The body must
@@ -7168,7 +7168,7 @@ static int kai_bench_summary(void) {
  * v1 reports the FIRST counterexample only (no shrinking). Shrinking
  * + median-based outlier-counterexample selection deferred to v1.x;
  * protocol-based generators (impl Arbitrary for T) deferred to v2
- * post-protocols maturity (see issue #44 split plan).
+ * post-protocols maturity.
  */
 
 #define KAI_CHECK_ITERS 100
@@ -7248,7 +7248,7 @@ static int kai_check_summary(void) {
     return (kai_check_count_passed == kai_check_count_total) ? 0 : 1;
 }
 
-/* Intrinsic generators (issue #44 path b). Each returns a fresh
+/* Intrinsic generators. Each returns a fresh
    KaiValue * with rc=1 ready for the body to consume or drop. The
    ranges are kept small so counterexamples are human-readable
    (Int in [-50, 50], String len in [0, 10], list len in [0, 7]). */
@@ -7293,7 +7293,7 @@ KAI_DEFINE_ARBITRARY_LIST(kai_arbitrary_list_char,   kai_arbitrary_char)
 KAI_DEFINE_ARBITRARY_LIST(kai_arbitrary_list_string, kai_arbitrary_string)
 #undef KAI_DEFINE_ARBITRARY_LIST
 
-/* ---------- shrinkers (issue #438) ---------------------------------
+/* ---------- shrinkers ---------------------------------
  * Each kai_shrink_<T>(v) returns a NEW KaiValue* (rc=1) that is one
  * greedy step closer to the canonical minimum, or NULL when no smaller
  * candidate exists. Callers own both the input (untouched, still must
@@ -7518,14 +7518,14 @@ static void kai_assert_check_with_value(KaiValue *cond, const char *base_msg,
 }
 
 /* =================================================================
- * Effects: handler-stack runtime (m7a #5)
+ * Effects: handler-stack runtime
  * =================================================================
  *
  * Per docs/effects-impl.md §*Handler-stack runtime*. Each fiber
  * owns a stack of Evidence nodes; m7a operates with a single
  * implicit fiber (kai_main_fiber), but the layout is per-fiber so
  * m8's real scheduler can introduce fibers without refactoring
- * this part of the runtime (Doc C OQ #3, decided).
+ * this part of the runtime.
  *
  * The Evidence node itself is intentionally untyped on the
  * `handler` slot: each effect's compiled `Ev<Eff>` struct lives
@@ -7629,7 +7629,7 @@ static KaiValue *kai_default_stderr_eprint(void *self, KaiValue *s, KaiCont *k) 
     return kai_cont_resume(k, kai_unit());
 }
 
-/* m7a #7 + Issue #620 — Phase R3 reactor: default Stdin handler.
+/* m7a #7 + Phase R3 reactor: default Stdin handler.
  * Doc B §`Stdin` declares `read_line() : Option[String] / Fail`;
  * m7a simplifies to `: Option[String]`. EOF maps to None; any byte
  * read returns Some(line) with the trailing '\n' stripped if
@@ -7775,7 +7775,7 @@ static KaiValue *kai_default_env_get(void *self, KaiValue *name, KaiCont *k) {
     return kai_cont_resume(k, some);
 }
 
-/* Issue #127: Env write side + full block enumeration. POSIX
+/* Env write side + full block enumeration. POSIX
  * `setenv(name, value, 1)` copies its arguments into libc-owned
  * storage on both glibc and Apple libc, so the local stack buffers
  * here are safe to release on return — no buffer-ownership leak
@@ -7875,7 +7875,7 @@ static KaiValue *kai_default_env_vars(void *self, KaiCont *k) {
 /* m7a #7: default File handlers. Each reuses the core helper —
  * which already produces `Result[T, String]` shapes per Doc B
  * §`File` error model — but routes the call through the Phase R1
- * reactor's file-pool worker (issue #611) so the blocking `fopen`
+ * reactor's file-pool worker so the blocking `fopen`
  * / `fread` / `fwrite` syscall runs off the scheduler thread.
  * Other fibers therefore make forward progress while one is mid
  * file op.
@@ -8017,7 +8017,7 @@ static KaiValue *kai_default_mutable_array_grow(void *self, KaiValue *a,
     return kai_cont_resume(k, kai_core_array_grow(a, n, init));
 }
 
-/* Issue #257: Ref[T] ops in the default Mutable handler. Each
+/* Ref[T] ops in the default Mutable handler. Each
  * trampolines to its core helper and resumes with the result,
  * mirroring the array_* clauses above. */
 static KaiValue *kai_default_mutable_ref_make(void *self, KaiValue *init, KaiCont *k) {
@@ -8104,7 +8104,7 @@ static KaiValue *kai_default_random_int_range(void *self, KaiValue *lo, KaiValue
  *   monotonic_now()  -> Instant  { secs, nanos } via CLOCK_MONOTONIC
  *   sleep_ns(ns)     -> Unit     via the Phase R1 reactor timer wheel
  *
- * Issue #611 — Phase R1: sleep_ns parks the calling fiber on the
+ * Phase R1: sleep_ns parks the calling fiber on the
  * reactor's timer wheel (sorted by CLOCK_MONOTONIC deadline) and
  * yields. The scheduler's poll() loop blocks until the next
  * deadline fires (or another wake source arrives) and promotes
@@ -8182,7 +8182,7 @@ static KaiValue *kai_default_clock_sleep_ns(void *self, KaiValue *ns, KaiCont *k
  * see the same N echoed back.
  *
  * v1 keeps to AF_INET (IPv4). AF_INET6 fallback waits on a separate
- * lane — calling out IPv4-only as a v1 limitation in the spec note.
+ * calling out IPv4-only as a v1 limitation in the spec note.
  */
 
 static KaiValue *_kai_net_err(KaiCont *k, int saved_errno) {
@@ -8238,7 +8238,7 @@ static int _kai_net_record_fd(KaiValue *v) {
  * or IPv4 dotted-quad; getaddrinfo handles both. Restricted to
  * AF_INET in v1.
  *
- * Issue #630 — Phase R2: non-blocking connect. The fd is flipped to
+ * Phase R2: non-blocking connect. The fd is flipped to
  * O_NONBLOCK before connect(), which returns either 0 (instant
  * success — common for loopback) or -1 with errno == EINPROGRESS.
  * On EINPROGRESS the fiber parks on write-readiness; when the
@@ -8373,7 +8373,7 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     if (listen(fd, KAI_LISTEN_BACKLOG) < 0) {
         int e = errno; close(fd); return _kai_net_err(k, e);
     }
-    /* Issue #630 — Phase R2: the listener fd must be non-blocking so
+    /* Phase R2: the listener fd must be non-blocking so
      * the parking accept() path below sees EAGAIN/EWOULDBLOCK when
      * no connection is queued. Without this the accept() syscall
      * would block the OS thread and starve every other fiber. */
@@ -8395,7 +8395,7 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
 
 /* accept(l) -> Result[Conn, String].
  *
- * Issue #630 — Phase R2: non-blocking accept. The listener fd was
+ * Phase R2: non-blocking accept. The listener fd was
  * flipped to O_NONBLOCK in listen(); accept() now returns -1 +
  * EAGAIN/EWOULDBLOCK when no peer is queued. The fiber parks on
  * read-readiness of the listener fd and retries on wake. The
@@ -8426,7 +8426,7 @@ static KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCont *k) 
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             kai_reactor_park_socket_read(kai_current_fiber(), lfd);
             /* On resume, kai_sched_park runs the cancel-yield check
-             * for us (issue #679 fix) — a sibling-triggered cancel
+             * for us — a sibling-triggered cancel
              * longjmps to cancel_pad before the retry below. */
             continue;  /* Resume → retry accept() */
         }
@@ -8439,7 +8439,7 @@ static KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCont *k) 
  * cons list; each element is taken mod 256. v1 walks the list once
  * to assemble a contiguous buffer, then writes it.
  *
- * Issue #630 — Phase R2: non-blocking send with a partial-writes
+ * Phase R2: non-blocking send with a partial-writes
  * loop. The conn fd is already O_NONBLOCK (set by accept or
  * connect). send() may return fewer bytes than requested when the
  * kernel buffer is partially full, or -1 with EAGAIN when it is
@@ -8518,7 +8518,7 @@ static KaiValue *kai_default_nettcp_send(void *self, KaiValue *c, KaiValue *data
  * Peer clean-close (recv == 0) returns Ok([]) so callers can
  * distinguish from "not yet" via the empty list.
  *
- * Issue #630 — Phase R2: non-blocking recv. The fd is O_NONBLOCK
+ * Phase R2: non-blocking recv. The fd is O_NONBLOCK
  * (set by accept or connect). recv() returns >0 (bytes available),
  * 0 (peer clean-close — surfaces as Ok([])), or -1 with EAGAIN
  * when the kernel buffer is empty. On EAGAIN the fiber parks on
@@ -8710,12 +8710,12 @@ static KaiValue *kai_default_netdns_resolve(void *self, KaiValue *host, KaiCont 
 }
 
 /* =================================================================
- * NetUdp default handler (issue #354)
+ * NetUdp default handler
  * =================================================================
  *
  * Spec: docs/effects-stdlib.md §`NetUdp`. Four ops, all blocking in
  * v1 — datagram sockets do not park the fiber the way the NetTcp R2
- * reactor (issue #630) does; the readiness reactor lifts both at
+ * reactor does; the readiness reactor lifts both at
  * once in a follow-up (m8.x). Maps directly to POSIX `SOCK_DGRAM`
  * sockets via libc, the same FFI-to-libc pattern as NetTcp above.
  * Errors return `Err(strerror(errno))`; success wraps the handle /
@@ -9066,7 +9066,7 @@ static void _kai_signal_init_subscribed(void) {
     }
 }
 
-/* Issue #671 — Phase R4: install an async-signal-safe sa_handler
+/* Phase R4: install an async-signal-safe sa_handler
  * for `signo` that writes the signo byte into the reactor's self-
  * pipe. Replaces v1's sigprocmask-only block, which relied on
  * sigwait() inside `signal_await` to dequeue. Under R4 the kernel
@@ -9263,13 +9263,13 @@ static int _kai_process_record_pid(KaiValue *v) {
  *   - #440 Phase 2: raw scalar in `.i64`, slot_mask kind-1.
  *   - #741: re-boxed to a tagged pointer (`{.ptr = kai_int(n)}`,
  *     slot_mask 0) when stage 1's emitter bound every slot via `.ptr`.
- *   - i64-inline Lane B (#741 / commit 1f4f66f): back to raw int64 in
+ *   - i64-inline Lane B: back to raw int64 in
  *     `.i64` with slot_mask kind-1. `variant_slot_kind(Int) == 1`, so
  *     the emitter constructs `Exited` as
  *     `kai_variant_u_fast(9, 1, {{.i64 = code}})` (mask 1) and the
  *     match reads `kai_var_slots(_scr)[0].i64` raw. With the old boxed
  *     mask-0 cell the match read the pointer bits as the exit code, so
- *     every `Exited(0)` looked non-zero (process_basic #741 went red).
+ *     every `Exited(0)` looked non-zero.
  * Mirror the emitter exactly: raw `.i64`, mask 1. mask 1 also keeps
  * the drop walker from decref-ing a raw int as if it were a pointer. */
 static KaiValue *_kai_process_make_exit_exited(int code) {
@@ -9326,7 +9326,7 @@ static void _kai_process_free_argv(char **argv, int n) {
  * primitive, panic with strerror — start has no Result wrapper in
  * v1 (see the divergence note in builtin_process_decl).
  *
- * Issue #611 — install the SIGCHLD handler before fork() so that
+ * install the SIGCHLD handler before fork() so that
  * a fast-exiting child cannot deliver SIGCHLD to the kernel's
  * default disposition (zombie reaper only) before the reactor is
  * armed. Idempotent. */
@@ -9781,7 +9781,7 @@ static void kai_install_fiber_sigsegv_handler(void) {
  *
  * Wait primitive is `poll()` on two self-pipes (one for SIGCHLD,
  * one for file-pool completions) plus a deadline-derived timeout.
- * The kqueue/epoll path the parent issue (#474) sketched is queued
+ * The kqueue/epoll path the parent issue sketched is queued
  * for R2 when TCP sockets need readiness notifications; R1's three
  * surfaces never wait directly on regular FDs, so the simpler
  * `poll()` shape covers them portably without per-platform
@@ -9808,7 +9808,7 @@ static void kai_install_fiber_sigsegv_handler(void) {
 static int kai_reactor_sigchld_pipe[2]  = { -1, -1 };
 static int kai_reactor_filepool_pipe[2] = { -1, -1 };
 
-/* Issue #671 — Phase R4 reactor: Signal effect self-pipe. The
+/* Phase R4 reactor: Signal effect self-pipe. The
  * sa_handler installed by `signal_on` writes the signo to
  * kai_reactor_signal_pipe[1] from signal context (one byte per
  * delivery; write(2) is async-signal-safe per POSIX). The reactor
@@ -9833,7 +9833,7 @@ static KaiFiber *kai_reactor_timer_head = NULL;
 static KaiFiber *kai_reactor_pid_waiters     = NULL;
 static KaiFiber *kai_reactor_filepool_waiters = NULL;
 
-/* Issue #620 — Phase R3 reactor: stdin slot. Singleton because
+/* Phase R3 reactor: stdin slot. Singleton because
  * STDIN_FILENO is process-shared; multiple fibers reading the same
  * pipe concurrently is a logic bug (the bytes would shred). The
  * parking op rejects with a clear panic if a second fiber tries.
@@ -9842,7 +9842,7 @@ static KaiFiber *kai_reactor_filepool_waiters = NULL;
 static KaiFiber *kai_reactor_stdin_waiter = NULL;
 static int       kai_reactor_stdin_orig_flags = -1;
 
-/* Issue #630 — Phase R2 reactor: per-direction socket waiter lists.
+/* Phase R2 reactor: per-direction socket waiter lists.
  * One fiber-per-(fd, direction); the same fd may simultaneously have
  * a reader and a writer parked (rare in v1 — typical HTTP server
  * fibers serialise send/recv on a Conn — but it is the correct
@@ -9853,7 +9853,7 @@ static int       kai_reactor_stdin_orig_flags = -1;
 static KaiFiber *kai_reactor_socket_read_waiters  = NULL;
 static KaiFiber *kai_reactor_socket_write_waiters = NULL;
 
-/* Issue #671 — Phase R4 reactor: Signal waiter slot. Singleton
+/* Phase R4 reactor: Signal waiter slot. Singleton
  * because only one fiber can sit on `Signal.await()` at a time —
  * the signo arrives in the self-pipe regardless of which fiber
  * is waiting, so multiple waiters would race over the byte. A
@@ -9918,7 +9918,7 @@ static void kai_reactor_sigchld_handler(int sig) {
     errno = saved;
 }
 
-/* Issue #671 — Phase R4: Signal-effect handler. Writes the signo
+/* Phase R4: Signal-effect handler. Writes the signo
  * to the signal self-pipe so the reactor can promote the parked
  * `Signal.await()` fiber on the next poll wake. The signo fits in
  * the bottom byte (kai_signal_entries only ever contains values
@@ -10074,7 +10074,7 @@ static int kai_reactor_filepool_drain(void) {
     return woken;
 }
 
-/* Issue #671 — Phase R4: drain the Signal self-pipe and promote
+/* Phase R4: drain the Signal self-pipe and promote
  * the parked `Signal.await()` waiter (if any). The first byte
  * pulled is the delivered signo; subsequent bytes mean another
  * signal arrived while the first one was still queued — those
@@ -10149,7 +10149,7 @@ static void *kai_filepool_worker(void *arg) {
     }
 }
 
-/* Issue #620 — restore stdin's original flags on process exit. The
+/* restore stdin's original flags on process exit. The
  * runtime flips fd 0 to O_NONBLOCK once the first stdin op runs;
  * leaving the shell's stdin in non-blocking mode after exit is a
  * subtle, hard-to-diagnose footgun (tools downstream of the kaikai
@@ -10162,7 +10162,7 @@ static void kai_reactor_stdin_restore(void) {
     }
 }
 
-/* Issue #620 — set fd 0 to O_NONBLOCK once per process. Saves the
+/* set fd 0 to O_NONBLOCK once per process. Saves the
  * original flags into kai_reactor_stdin_orig_flags so atexit can
  * restore them. No-op on subsequent calls. If F_GETFL fails (eg. fd
  * 0 closed by the parent program), the function is a no-op and the
@@ -10310,7 +10310,7 @@ static void kai_reactor_park_pid(KaiFiber *f, int pid) {
     kai_sched_park();
 }
 
-/* Issue #620 — Phase R3: park `f` on the singleton stdin slot.
+/* Phase R3: park `f` on the singleton stdin slot.
  * Returns 0 on success and -1 if another fiber already holds the
  * slot (the caller should treat that as "concurrent stdin readers
  * — undefined" and panic). The slot is cleared by `kai_reactor_wait`
@@ -10324,7 +10324,7 @@ static int kai_reactor_park_stdin(KaiFiber *f) {
     return 0;
 }
 
-/* Issue #671 — Phase R4: park `f` on the singleton Signal waiter
+/* Phase R4: park `f` on the singleton Signal waiter
  * slot. Returns 0 on success, -1 if another fiber is already
  * parked (the caller panics with a clear diagnostic, same shape
  * as the R3 stdin contract). On resume the delivered signo lives
@@ -10339,7 +10339,7 @@ static int kai_reactor_park_signal(KaiFiber *f) {
     return 0;
 }
 
-/* Issue #630 — Phase R2: set O_NONBLOCK on a socket fd. Idempotent;
+/* Phase R2: set O_NONBLOCK on a socket fd. Idempotent;
  * safe to call once per fd creation site. We do NOT save/restore the
  * original flags (unlike stdin) because the fd was just opened by us
  * — no caller cares about its pre-flag state. */
@@ -10352,7 +10352,7 @@ static void kai_socket_set_nonblock(int fd) {
     }
 }
 
-/* Issue #630 — Phase R2: park `f` waiting for read-readiness on
+/* Phase R2: park `f` waiting for read-readiness on
  * `fd` (accept on a listener, recv on a connection). Pushes the
  * fiber onto the socket_read_waiters list, stashes the fd in
  * reactor_wait_pid (slot is repurposed; pid waiters and socket
@@ -10368,7 +10368,7 @@ static void kai_reactor_park_socket_read(KaiFiber *f, int fd) {
     kai_sched_park();
 }
 
-/* Issue #630 — Phase R2: park `f` waiting for write-readiness on
+/* Phase R2: park `f` waiting for write-readiness on
  * `fd` (connect handshake completion, send when the kernel buffer is
  * full). Symmetric with kai_reactor_park_socket_read on the
  * socket_write_waiters list. */
@@ -10433,7 +10433,7 @@ static KaiValue *kai_reactor_run_in_pool(KaiValue *(*work)(void *), void *arg) {
     return r ? r : kai_unit();
 }
 
-/* Issue #630 — Phase R2: count the live socket-waiter fds in each
+/* Phase R2: count the live socket-waiter fds in each
  * direction. Two fibers parked on the same fd in the same direction
  * is impossible in v1 (every Conn / Listener belongs to a single
  * fiber under the per-fiber-arena model). Counting unique fds is
@@ -10444,7 +10444,7 @@ static int kai_reactor_count_socket_waiters(KaiFiber *head) {
     return n;
 }
 
-/* Issue #630 — Phase R2: drain one socket-direction waiter list.
+/* Phase R2: drain one socket-direction waiter list.
  * For every fiber whose fd shows up in `pfds[i].revents` with
  * POLLIN/POLLOUT/POLLHUP/POLLERR set, splice it out and unpark.
  * The handler at the park site will retry its non-blocking syscall
@@ -10577,7 +10577,7 @@ static void kai_reactor_wait(void) {
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #671 — Phase R4: signal self-pipe stays in the poll
+    /* Phase R4: signal self-pipe stays in the poll
      * set for the lifetime of the process. A signal that arrives
      * with no parked waiter is dropped by the drain — that races
      * the v1 sigwait body exactly the same way (an unblocked signal
@@ -10589,7 +10589,7 @@ static void kai_reactor_wait(void) {
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #620 — Phase R3: only register stdin in the poll set
+    /* Phase R3: only register stdin in the poll set
      * while a fiber is parked on it. Otherwise we would wake on
      * every keystroke even when no one is reading, burn CPU, and
      * have no waiter to promote. */
@@ -10599,7 +10599,7 @@ static void kai_reactor_wait(void) {
         pfds[nfds].revents = 0;
         nfds++;
     }
-    /* Issue #630 — Phase R2: register every socket waiter's fd. If
+    /* Phase R2: register every socket waiter's fd. If
      * the same fd shows up in both directions (a fiber reading on a
      * fd while another writes to it — rare in v1 but legal), the fd
      * appears twice in the poll set with disjoint event masks; POSIX
@@ -10640,7 +10640,7 @@ static void kai_reactor_wait(void) {
                 kai_reactor_signal_drain();
             } else if (pfds[i].fd == STDIN_FILENO &&
                        kai_reactor_stdin_waiter != NULL) {
-                /* Issue #620 — readiness event on stdin: promote
+                /* readiness event on stdin: promote
                  * the parked fiber. POLLHUP / POLLERR also count
                  * as wakeups so a closed pipe (EOF) does not
                  * strand the waiter forever. */
@@ -10783,7 +10783,7 @@ static void kai_sched_yield(void) {
  * list (awaiter chain, mailbox waiter list, or a reactor structure)
  * before calling park — otherwise no fiber can ever unpark it.
  *
- * Issue #611 — Phase R1 reactor integration: when the ready queue
+ * Phase R1 reactor integration: when the ready queue
  * is empty but at least one fiber is parked on the reactor (timer
  * wheel, pid waiter, file-pool waiter), block in `kai_reactor_wait`
  * until an event promotes someone, then redequeue. Deadlock is now
@@ -10817,7 +10817,7 @@ static void kai_sched_park(void) {
          * unwind the parked accounting we just bumped. */
         current->state = KAI_FIBER_RUNNING;
         kai_parked_count--;
-        /* Issue #679: also observe a sibling-triggered cancel here.
+        /* also observe a sibling-triggered cancel here.
          * The unpark path from `kai_default_spawn_cancel`'s reactor
          * detach lands here when the canceller is on the same OS
          * thread frame as the reactor wake. */
@@ -10829,7 +10829,7 @@ static void kai_sched_park(void) {
     swapcontext(&current->ctx, &next->ctx);
     /* R4 fix — see kai_sched_yield: drain pending free on resume. */
     kai_drain_pending_free();
-    /* Issue #679: every reactor-driven park resumes here. If a
+    /* every reactor-driven park resumes here. If a
      * sibling fiber called Spawn.cancel(self) while we were parked,
      * the reactor detach + unpark wakes us and we must observe the
      * cancel before retrying the syscall the park site wrapped.
@@ -10862,7 +10862,7 @@ static void kai_sched_unpark(KaiFiber *target) {
  * gate the hook reads before attempting the longjmp.
  *
  * RC contract: f->thunk is owned by f for f's entire lifetime;
- * kai_apply consumes (#298), so the trampoline incref's the thunk
+ * kai_apply consumes, so the trampoline incref's the thunk
  * before each invocation to keep f->thunk's lifetime independent of
  * the call. kai_free_value's KAI_FIBER branch decrefs both thunk and
  * result when f's RC drops. */
@@ -10875,7 +10875,7 @@ static void kai_fiber_trampoline(void) {
     kai_drain_pending_free();
     if (setjmp(self->cancel_pad) == 0) {
         self->cancel_pad_set = 1;
-        /* kai_apply consumes (#298): give it its own ref, keep f->thunk. */
+        /* kai_apply consumes: give it its own ref, keep f->thunk. */
         self->result = kai_apply(kai_incref(self->thunk), 0, NULL);
         self->cancel_pad_set = 0;
         self->state  = KAI_FIBER_DONE;
@@ -10936,7 +10936,7 @@ static void kai_fiber_trampoline(void) {
      * are now in the queue; the FIFO discipline picks the oldest
      * ready (which may be one of them, or main, or a sibling).
      *
-     * Issue #611 — if the queue is empty here but reactor waiters
+     * if the queue is empty here but reactor waiters
      * remain (timer wheel, pid map, file-pool list), block in
      * kai_reactor_wait until a wake event promotes someone before
      * declaring deadlock. */
@@ -11017,7 +11017,7 @@ static KaiValue *kai_default_spawn_spawn(void *self, KaiValue *thunk, KaiCont *k
      * trampoline's DONE/CANCELLED tail via `kai_decref(self->value)`). */
     KaiValue *v = kai_fiber_value(f);  /* RC=1, sets f->value */
     kai_incref(v);                     /* RC=2, scheduler's own ref */
-    /* Issue #959 — register on the spawning fiber's innermost open
+    /* register on the spawning fiber's innermost open
      * nursery. The scope takes its own ref (RC=3 here) so a discarded
      * `Fiber[T]` handle cannot free the wrapper before `nursery_exit`
      * joins this child; the scope releases it during the join walk. */
@@ -11039,7 +11039,7 @@ static KaiValue *kai_default_spawn_await(void *self, KaiValue *fib_v, KaiCont *k
         exit(1);
     }
     KaiFiber *f = fib_v->as.fib;
-    /* Issue #679: a fiber cancelled mid-flight (e.g. cancelled
+    /* a fiber cancelled mid-flight (e.g. cancelled
      * while parked in NetTcp.accept) terminates in state
      * CANCELLED, not DONE. Treat both as "terminated" for the
      * purposes of awaiting. The fiber's `result` is set to
@@ -11112,7 +11112,7 @@ static KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, KaiCont 
     return kai_cont_resume(k, kai_incref(head->result));
 }
 
-/* Issue #679: detach `target` from whatever reactor waiter list it
+/* detach `target` from whatever reactor waiter list it
  * sits on (if any). Returns 1 if the fiber was found and removed
  * from some list, 0 if it was already runnable / DONE / not parked
  * on the reactor. The caller is responsible for calling
@@ -11158,7 +11158,7 @@ static KaiValue *kai_default_spawn_cancel(void *self, KaiValue *fib_v, KaiCont *
     if (fib_v && fib_v->tag == KAI_FIBER && fib_v->as.fib) {
         KaiFiber *target = fib_v->as.fib;
         target->cancel_requested = 1;
-        /* Issue #679: if the target is parked on a reactor waiter
+        /* if the target is parked on a reactor waiter
          * list (e.g. NetTcp.accept blocked on the listener fd, recv
          * blocked on read-ready, timer waiting for a deadline), the
          * flag alone is not enough — the reactor would never wake
@@ -11201,7 +11201,7 @@ static KaiValue *kai_default_spawn_set_trap_exit(void *self, KaiValue *on, KaiCo
     return kai_cont_resume(k, kai_unit());
 }
 
-/* Issue #959 — open a structured-concurrency scope on the current
+/* open a structured-concurrency scope on the current
  * fiber. Subsequent `Spawn.spawn` calls register their child on this
  * scope's children list; `nursery_exit` joins them all. Scopes nest:
  * the new scope's `parent` is the fiber's previous `nursery_top`. */
@@ -11244,7 +11244,7 @@ static void kai_nursery_cancel_siblings(KaiFiber *head) {
     }
 }
 
-/* Issue #959 — close the innermost scope: join every child, then on
+/* close the innermost scope: join every child, then on
  * the first child that terminated CANCELLED cancel the remaining
  * siblings, finish the drain (waiting their unwind), release the
  * scope's refs, and re-raise via the current fiber's cancel_pad so
@@ -11429,7 +11429,7 @@ static KaiValue *kai_default_link_link(void *self, KaiValue *peer, KaiCont *k) {
     return kai_cont_resume(k, kai_unit());
 }
 
-/* Issue #103 — return 1 if `f` is bidirectionally linked to any
+/* return 1 if `f` is bidirectionally linked to any
  * peer with `trap_exit=true`. Used by the Cancel-lookup hook below
  * to decide whether `Cancel.raise()` must bypass user handlers and
  * unwind the fiber directly so the trampoline tail can convert
@@ -11447,7 +11447,7 @@ static int kai_fiber_has_trap_exit_link(KaiFiber *f) {
     return 0;
 }
 
-/* Issue #103 — bypass user-installed Cancel handlers when the
+/* bypass user-installed Cancel handlers when the
  * current fiber is linked to a trap-exit'd peer. The contract
  * documented in docs/actors.md §*Trap-exit semantics* requires
  * that a supervisor with `fiber_set_trap_exit(true)` observes a
@@ -11609,7 +11609,7 @@ static void kai_evidence_push(KaiEvidence *node, const char *eff_label, void *ha
 /* m7a #6e: like kai_evidence_push but also stamps the handle's
  * setjmp/longjmp landing pad. The op-call site uses the node's
  * `handle_jmp` to abandon the body when the clause discards
- * `resume`. Default handlers (m7a #7) always resume, so they call
+ * `resume`. Default handlers always resume, so they call
  * the simpler push variant. */
 static void kai_evidence_push_with_jmp(KaiEvidence *node, const char *eff_label,
                                         void *handler, jmp_buf *jmp,
@@ -11643,7 +11643,7 @@ static void kai_evidence_pop(void) {
  * site); strcmp is the fallback for edge cases like dynamically-
  * generated label strings. */
 
-/* Issue #682 — mirror of the compiler-emitted `struct EvCancel` so
+/* mirror of the compiler-emitted `struct EvCancel` so
  * the runtime can dispatch `Cancel.raise()` synthetically when a
  * sibling-initiated cancel lands at a yield point with a user
  * `with Cancel { raise(_) -> ... }` handler in scope. The compiler
@@ -11747,7 +11747,7 @@ static void kai_check_cancel_yield_point(void) {
 
 static void *kai_evidence_lookup(const char *eff_label) {
     kai_check_cancel_yield_point();
-    /* Issue #103 — Cancel-on-linked-trap-exit'd-peer must bypass
+    /* Cancel-on-linked-trap-exit'd-peer must bypass
      * user handlers (see kai_check_trap_exit_cancel_bypass). */
     if (eff_label && strcmp(eff_label, "Cancel") == 0) {
         kai_check_trap_exit_cancel_bypass();
@@ -11768,7 +11768,7 @@ static void *kai_evidence_lookup(const char *eff_label) {
  * site can reach the handle's jmp_buf if a discard happens. */
 static KaiEvidence *kai_evidence_lookup_node(const char *eff_label) {
     kai_check_cancel_yield_point();
-    /* Issue #103 — bypass user Cancel handlers when the current
+    /* bypass user Cancel handlers when the current
      * fiber is linked to a trap-exit'd peer (see
      * kai_check_trap_exit_cancel_bypass for rationale). */
     if (eff_label && strcmp(eff_label, "Cancel") == 0) {
@@ -11834,7 +11834,7 @@ static KaiEvidence *kai_evidence_lookup_node_by_id(KaiHandlerId id) {
         if (node == f->in_dispatch_node) { node = node->parent; continue; }
         KaiHandlerId nid = ((KaiHandlerId *) node->handler)[0];
         if (nid == id) {
-            /* Issue #103 — same Cancel bypass as the by-name path:
+            /* same Cancel bypass as the by-name path:
              * an aliased `with Cancel as e` op call on a fiber linked
              * to a trap-exit'd peer must unwind directly. */
             if (node->eff_label

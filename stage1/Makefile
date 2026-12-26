@@ -1,11 +1,13 @@
 CC      ?= cc
 CFLAGS  ?= -std=c99 -Wall -Wno-unused-function -Wno-unused-variable -g -O0
-# issue #343 — math/real libm bindings live in stage0/runtime.h.
+# libm bindings (math and real) live in stage0/runtime.h.
 # Linux glibc requires explicit `-lm` after the .c inputs; macOS
 # libSystem already exposes those symbols. Trailed at the end of
 # every $(CC) compile-and-link line that consumes runtime.h.
+.DELETE_ON_ERROR:
+
 LDLIBS_M := -lm
-# Hanga Roa: compile-time absolute path to `stdlib/` so the core
+# Compile-time absolute path to `stdlib/` so the core
 # loader can find core/*.kai, protocols.kai, effects.kai, array.kai
 # without any --prelude flag at runtime. The path is resolved from
 # this Makefile's location (../stdlib relative to stage1/).
