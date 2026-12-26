@@ -208,7 +208,7 @@ of issue #71 are now closed:
   the runtime-equivalent `nursery { ... Spawn.spawn(task) ...
   Spawn.await(f) ... }` the typer already accepts: the lambda's
   `n` parameter is stripped and every `n.<spawn|await|select|
-  cancel|yield|set_trap_exit|cancel_all>(...)` inside the body
+  cancel|yield|set_trap_exit>(...)` inside the body
   is rewritten to the corresponding `Spawn.<op>` call. Each
   rewritten site is tagged with a fresh BrandId and recorded
   in a registry the brand-mismatch checker reads. Coverage:

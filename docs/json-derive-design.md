@@ -81,6 +81,8 @@ brings the DOM, the codec, and the derive runtime into scope together.
 ## Shape
 
 ```kaikai-fragment
+import encoding.json_bind
+
 protocol Json {
   to_json(self: Self) : JsonValue
   of_json(v: JsonValue, path: String) : Result[Self, JsonError]

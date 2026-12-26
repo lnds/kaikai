@@ -14,6 +14,7 @@
 
 import compiler.util
 import compiler.lex
+import compiler.escapes
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.resolve_names
@@ -24,8 +25,8 @@ import compiler.parse_lexical
 import compiler.user_cache
 import compiler.cache_key
 
-#[doc("One import nothing in its file refers to: `UImp(written_name, origin, line, col)`, `origin` being the path of the module it loads.")]
-pub(pkg) type UnusedImport = UImp(String, String, Int, Int)
+#[doc("One import nothing in its file refers to: `UImp(written_name, origin, line, col, path)`, `origin` being the file of the module it loads and `path` the dotted one it names it by.")]
+pub(pkg) type UnusedImport = UImp(String, String, Int, Int, String)
 
 #[doc("One loaded file as the unit-wide import check sees it: its origin and diagnostic path, what a rescan of it needs (`src`, `import_lines`, the module names it binds), the modules its used imports load, its unused imports, and what would mark each of those used.")]
 pub(pkg) type FileImports = {
@@ -249,7 +250,7 @@ pub(pkg) fn file_also_mentions(f: FileImports, names: [String]) : FileImports {
 fn iu_marks(cs: [ImportCand], unused: [UnusedImport], acc: [ImportMarks]) : [ImportMarks] =
   match cs {
     [] -> acc
-    [ICand(UImp(w, _, l, c), ns), ...rest] ->
+    [ICand(UImp(w, _, l, c, _), ns), ...rest] ->
       iu_marks(rest, unused, if iu_unused_at(unused, l, c) {
         [IMarks(l, c, [w, ...ns]), ...acc]
       } else {
@@ -260,7 +261,7 @@ fn iu_marks(cs: [ImportCand], unused: [UnusedImport], acc: [ImportMarks]) : [Imp
 fn iu_marked(ms: [ImportMarks], u: UnusedImport, names: [String]) : Bool = match ms {
   [] -> false
   [IMarks(l, c, ns), ...rest] -> match u {
-    UImp(_, _, ul, uc) ->
+    UImp(_, _, ul, uc, _) ->
       (l == ul and c == uc and iu_any_in(names, ns)) or iu_marked(rest, u, names)
   }
 }
@@ -274,7 +275,7 @@ fn iu_any_in(names: [String], ns: [String]) : Bool = match names {
 fn iu_now_used(unused: [UnusedImport], still: [UnusedImport], edges: [String]) : [String] =
   match unused {
     [] -> edges
-    [UImp(_, o, l, c), ...rest] ->
+    [UImp(_, o, l, c, _), ...rest] ->
       iu_now_used(rest, still, if iu_unused_at(still, l, c) { edges } else { [o, ...edges] })
   }
 
@@ -367,7 +368,7 @@ fn iu_cands(
       acc
     } else {
       match (iu_written(ik), iu_target(targets, l, c)) {
-        (Some(w), Some(o)) -> iu_cand(UImp(w, o, l, c), bindings, table, acc)
+        (Some(w), Some(o)) -> iu_cand(UImp(w, o, l, c, iu_path(ik)), bindings, table, acc)
         _ -> acc
       }
     }
@@ -388,7 +389,7 @@ fn iu_cand(
   table: ModNamesIndex,
   acc: [ImportCand]
 ) : [ImportCand] = match u {
-  UImp(w, origin, _, _) -> match iu_binding(bindings, w, origin) {
+  UImp(w, origin, _, _, _) -> match iu_binding(bindings, w, origin) {
     None -> acc
     Some(ME(_, exports, _, _, _)) -> match mod_names_find(table, origin) {
       Some(MNames(_, _, true)) -> acc
@@ -406,6 +407,13 @@ fn iu_binding(mes: [ModuleEntry], w: String, origin: String) : Option[ModuleEntr
   }
 }
 
+fn iu_path(ik: ImportKind) : String = match ik {
+  IkPath(p) -> p
+  IkAlias(p, _) -> p
+  IkSelective(p, _) -> p
+  IkHole(_) -> ""
+}
+
 fn iu_written(ik: ImportKind) : Option[String] = match ik {
   IkPath(p) -> Some(last_segment(p))
   IkAlias(_, alias) -> Some(alias)
@@ -417,7 +425,7 @@ fn iu_written(ik: ImportKind) : Option[String] = match ik {
 # name. Its written name is also a mention of it.
 fn iu_cand_pending(cs: [ImportCand], acc: [Pending]) : [Pending] = match cs {
   [] -> list_reverse(acc)
-  [ICand(UImp(w, _, l, c), ns), ...rest] ->
+  [ICand(UImp(w, _, l, c, _), ns), ...rest] ->
     iu_cand_pending(rest, [Pend(iu_key(l, c), [w, ...ns]), ...acc])
 }
 
@@ -425,9 +433,9 @@ fn iu_key(line: Int, col: Int) : String = "#{line}:#{col}"
 
 fn iu_unused(cs: [ImportCand], left: [Pending], acc: [UnusedImport]) : [UnusedImport] = match cs {
   [] -> list_reverse(acc)
-  [ICand(UImp(w, o, l, c), _), ...rest] ->
+  [ICand(UImp(w, o, l, c, p), _), ...rest] ->
     if iu_pending_has(left, iu_key(l, c)) {
-      iu_unused(rest, left, [UImp(w, o, l, c), ...acc])
+      iu_unused(rest, left, [UImp(w, o, l, c, p), ...acc])
     } else {
       iu_unused(rest, left, acc)
     }
@@ -445,12 +453,12 @@ fn iu_edges(bindings: [ModuleEntry], unused: [UnusedImport], acc: [String]) : [S
   }
 
 fn iu_unused_binds(u: UnusedImport, w: String, origin: String) : Bool = match u {
-  UImp(uw, o, _, _) -> uw == w and o == origin
+  UImp(uw, o, _, _, _) -> uw == w and o == origin
 }
 
 fn iu_unused_at(us: [UnusedImport], line: Int, col: Int) : Bool = match us {
   [] -> false
-  [UImp(_, _, l, c), ...rest] -> (l == line and c == col) or iu_unused_at(rest, line, col)
+  [UImp(_, _, l, c, _), ...rest] -> (l == line and c == col) or iu_unused_at(rest, line, col)
 }
 
 fn iu_mod_pending(ms: [ModNames], acc: [Pending]) : [Pending] = match ms {
@@ -586,7 +594,8 @@ fn iu_text_at(cx: IuCx, i: Int, n: Int, pending: [Pending], b: Int) : [Pending] 
     iu_words(cx, i + 1, n, pending)
   }
 
-# The hole's code, `depth` braces deep; a string inside it is text.
+# The hole's code, `depth` braces deep; a string inside it is text with holes
+# of its own, and a char literal mentions nothing.
 fn iu_hole(cx: IuCx, i: Int, n: Int, depth: Int, qualified: Bool, pending: [Pending]) : [Pending] =
   if i >= n {
     pending
@@ -610,10 +619,13 @@ fn iu_hole_at(
     iu_word(cx, i, ident_end(cx.src, i + 1), n, depth, qualified, pending)
   } else if b == B_RBRACE and depth == 1 {
     iu_words(cx, i + 1, n, pending)
+  } else if b == B_DQUOTE {
+    let close = iu_string_end(cx.src, i + 1, n)
+    iu_hole(cx, close + 1, n, depth, false, iu_words(cx, i + 1, close, pending))
   } else {
     iu_hole(
       cx,
-      iu_hole_next(cx.src, i, n, b),
+      if b == B_SQUOTE { hole_char_end(cx.src, i, n) } else { i + 1 },
       n,
       depth + iu_brace(b),
       qualified and b == B_DOT,
@@ -623,20 +635,9 @@ fn iu_hole_at(
 
 fn iu_brace(b: Int) : Int = if b == B_LBRACE { 1 } else if b == B_RBRACE { 0 - 1 } else { 0 }
 
-fn iu_hole_next(src: String, i: Int, n: Int, b: Int) : Int =
-  if b == B_DQUOTE { iu_inner_end(src, i + 1, n) } else { i + 1 }
-
-fn iu_inner_end(src: String, i: Int, n: Int) : Int {
-  let b = byte_at(src, i)
-  if i >= n {
-    n
-  } else if b == B_DQUOTE {
-    i + 1
-  } else if b == B_BACKSLASH {
-    iu_inner_end(src, i + 2, n)
-  } else {
-    iu_inner_end(src, i + 1, n)
-  }
+fn iu_string_end(src: String, i: Int, n: Int) : Int = match hole_string_end(src, i, n) {
+  HoleEnd(j) -> j
+  HoleBad(_, _) -> n
 }
 
 fn iu_word(
