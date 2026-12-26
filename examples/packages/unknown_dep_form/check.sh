@@ -1,8 +1,6 @@
 #!/bin/sh
-# examples/packages/unknown_dep_form — an unrecognised dependency
-# table must fail loudly, never lock zero entries and pretend success.
-# The silent no-op was what turned a manifest typo into a confusing
-# `cannot open module` failure two commands later.
+# examples/packages/unknown_dep_form — an unrecognised dependency table must
+# fail loudly, never lock zero entries and pretend success.
 #
 # Asserts, for a dep with neither `path` nor `source`/`ref` (nor the
 # `git`/`tag` aliases):

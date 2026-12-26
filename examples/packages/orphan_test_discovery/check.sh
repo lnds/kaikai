@@ -1,10 +1,7 @@
 #!/bin/sh
-# examples/packages/orphan_test_discovery — package-mode `kai test`
-# must run *_test.kai files nothing imports. The failure shape this
-# guards: a test file outside the entry's import graph was silently
-# skipped, so `kai test .` / `kai test ./...` reported success over a
-# broken suite. Fixtures are generated in a tmpdir so no committed
-# package carries a deliberately failing test.
+# examples/packages/orphan_test_discovery — package-mode `kai test` must run
+# *_test.kai files nothing imports. Fixtures are generated in a tmpdir so no
+# committed package carries a deliberately failing test.
 
 set -eu
 

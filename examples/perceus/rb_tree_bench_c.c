@@ -11,9 +11,8 @@
  *   (a) hand-written intrusive red-black tree (closest apples-
  *       to-apples to the kaikai functional version, since both
  *       allocate a fixed-size node per insert);
- *   (b) std::set<int> via C++ (hash-randomised RB tree from libc++
- *       / libstdc++ — the typical "what does mainstream C++ do"
- *       baseline).
+ *   (b) std::set<int64_t> via C++ (the libc++ / libstdc++ RB tree —
+ *       the typical "what does mainstream C++ do" baseline).
  *
  * Build:
  *

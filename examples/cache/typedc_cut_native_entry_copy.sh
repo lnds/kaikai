@@ -1,19 +1,17 @@
 #!/bin/sh
-# The typed rebuild cut must reach the native build path.
+# The typed rebuild cut must publish into the pinned cache directory.
 #
-# The native backends compile a *copy* of the entry file from an
-# ephemeral object-cache directory, so anything the driver derives from
-# the entry's own directory lands in scratch. A publish failure is
-# swallowed by design (a cache that cannot be written is a performance
-# loss, not a correctness one), so this regresses silently: the build
-# stays correct and simply stops caching. `--user-cache-dir` pins the
+# An entry may be compiled from a generated copy outside the project, so
+# anything the driver derives from the entry's own directory lands in scratch.
+# A publish failure is swallowed by design (a cache that cannot be written is a
+# performance loss, not a correctness one), so this regresses silently: the
+# build stays correct and simply stops caching. `--user-cache-dir` pins the
 # blobs to the project regardless of where the entry is compiled from.
 #
-# Gates, on the copied-entry shape the wrapper actually uses:
+# Gates, on the copied-entry shape:
 #
 # 1. The cut publishes into the project cache, not beside the entry copy.
-# 2. Cold and warm emit byte-identical output (#1298 holds through the
-#    restored artifacts).
+# 2. Cold and warm emit byte-identical output through the restored artifacts.
 
 set -eu
 

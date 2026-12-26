@@ -35,7 +35,7 @@ if ! diff -q "$TMP/lock-1" "$TMP/lock-2" >/dev/null; then
   exit 1
 fi
 
-# Issue #421: cache must be content-addressed by SHA, so the
+# The cache must be content-addressed by SHA, so the
 # leaf directory of every git dep should equal the lockfile SHA.
 sha="$(awk -F'"' '/^sha =/ { print $2; exit }' "$TMP/lock-1")"
 if [ -z "$sha" ]; then

@@ -1,12 +1,9 @@
 #!/bin/sh
-# examples/packages/orphan_check_bench_discovery — package-mode `kai
-# check` and `kai bench` must run the blocks in *_test.kai files
-# nothing imports, the same discovery `kai test` does. The failure
-# shape this guards: a check/bench block outside the entry's import
-# graph never reached its runner, so `kai check .` printed "0/0 checks
-# passed" and exited 0 over a property that does not hold. Packages
-# are generated in a tmpdir so no committed one carries a deliberately
-# failing property.
+# examples/packages/orphan_check_bench_discovery — package-mode `kai check`
+# and `kai bench` must run the blocks in *_test.kai files nothing imports, as
+# `kai test` does; a missed block reads as "0/0 checks passed", exit 0.
+# Packages are generated in a tmpdir so no committed one carries a
+# deliberately failing property.
 
 set -eu
 
