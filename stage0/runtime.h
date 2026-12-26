@@ -596,7 +596,8 @@ static int64_t kai_rc_alloc_total = 0;
 static int64_t kai_rc_free_total  = 0;
 static int64_t kai_rc_live_now    = 0;
 static int64_t kai_rc_live_peak   = 0;
-static int64_t kai_rc_alloc_by_tag[16] = {0};
+#define KAI_RC_TAGS ((int) KAI_VEC + 1)
+static int64_t kai_rc_alloc_by_tag[KAI_RC_TAGS] = {0};
 /* issue #120 — opt-in Perceus regions. Dedicated arena counters,
  * distinct from kai_rc_alloc_total / kai_rc_free_total so a region's
  * bulk lifecycle is visible without polluting the per-value RC ledger.
@@ -647,6 +648,9 @@ static const char *kai_rc_tag_name(int t) {
         case KAI_VEC:     return "vec";
         case KAI_REF:     return "ref";
         case KAI_BYTE:      return "Byte";
+        case KAI_FIBER:   return "fiber";
+        case KAI_PID:     return "pid";
+        case KAI_FOREIGN: return "foreign";
         default:          return "?";
     }
 }
@@ -660,7 +664,7 @@ static void kai_rc_report(void) {
         (long long) kai_rc_free_total,
         (long long) leaked,
         (long long) kai_rc_live_peak);
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < KAI_RC_TAGS; i++) {
         if (kai_rc_alloc_by_tag[i] > 0) {
             fprintf(stderr, "[KAI_TRACE_RC]   tag %-7s allocs=%lld\n",
                     kai_rc_tag_name(i),
@@ -735,7 +739,7 @@ static void kai_rc_register_once(void) {
  */
 #ifdef KAI_TRACE_RC
 
-static int64_t kai_rc_free_by_tag[16] = {0};
+static int64_t kai_rc_free_by_tag[KAI_RC_TAGS] = {0};
 
 #define KAI_RC_SENTINEL_U64 ((uint64_t) 0xDEADBEEFDEADBEEFULL)
 
@@ -788,7 +792,7 @@ static void kai_rc_strict_report(void) {
         (long long) kai_rc_free_total,
         (long long) leaked,
         (long long) kai_rc_live_peak);
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < KAI_RC_TAGS; i++) {
         int64_t a = kai_rc_alloc_by_tag[i];
         int64_t f = kai_rc_free_by_tag[i];
         if (a == 0 && f == 0) continue;
@@ -1153,7 +1157,7 @@ static void kai_leaksite_report(void) {
     if (!flat) return;
     int n = 0;
     int64_t total_leak = 0;
-    int64_t per_tag_leak[16] = {0};
+    int64_t per_tag_leak[KAI_RC_TAGS] = {0};
     for (int i = 0; i < KAI_LEAKSITE_BUCKETS; i++) {
         if (kai_leaksites[i].scope_fn != NULL) {
             flat[n++] = kai_leaksites[i];
@@ -1161,7 +1165,7 @@ static void kai_leaksite_report(void) {
             if (live > 0) {
                 total_leak += live;
                 int t = kai_leaksites[i].tag;
-                if (t >= 0 && t < 16) per_tag_leak[t] += live;
+                if (t >= 0 && t < KAI_RC_TAGS) per_tag_leak[t] += live;
             }
         }
     }
@@ -1195,7 +1199,7 @@ static void kai_leaksite_report(void) {
      * can be verified at a glance from the same dump. */
     fprintf(stderr,
         "[KAI_TRACE_RC_LEAKSITE] per-tag leak totals (sum across all scope_fns):\n");
-    for (int t = 0; t < 16; t++) {
+    for (int t = 0; t < KAI_RC_TAGS; t++) {
         if (per_tag_leak[t] != 0) {
             fprintf(stderr,
                 "[KAI_TRACE_RC_LEAKSITE]   tag=%-7s leak=%lld\n",
@@ -1725,7 +1729,7 @@ static KaiValue *kai_alloc(KaiTag tag) {
     kai_rc_alloc_total++;
     kai_rc_live_now++;
     if (kai_rc_live_now > kai_rc_live_peak) kai_rc_live_peak = kai_rc_live_now;
-    if ((int) tag >= 0 && (int) tag < 16) kai_rc_alloc_by_tag[(int) tag]++;
+    if ((int) tag >= 0 && (int) tag < KAI_RC_TAGS) kai_rc_alloc_by_tag[(int) tag]++;
 #ifdef KAI_TRACE_RC
     v->alloc_site = site;
     kai_rc_site_record_alloc(site, (int32_t) tag);
@@ -1769,7 +1773,7 @@ static KaiValue *kai_alloc_var(int n) {
     kai_rc_alloc_total++;
     kai_rc_live_now++;
     if (kai_rc_live_now > kai_rc_live_peak) kai_rc_live_peak = kai_rc_live_now;
-    if ((int) KAI_VARIANT >= 0 && (int) KAI_VARIANT < 16) kai_rc_alloc_by_tag[(int) KAI_VARIANT]++;
+    if ((int) KAI_VARIANT >= 0 && (int) KAI_VARIANT < KAI_RC_TAGS) kai_rc_alloc_by_tag[(int) KAI_VARIANT]++;
     return v;
 }
 
@@ -2695,7 +2699,7 @@ static KAI_RC_NOINLINE KaiValue *kai_pid_value(KaiMailbox *mb) {
 #ifdef KAI_TRACE_RC
 #define KAI_RC_RECYCLE_TRACE(_kc) do {                                       \
     int32_t freed_tag = (_kc)->tag;                                          \
-    if (freed_tag >= 0 && freed_tag < 16) kai_rc_free_by_tag[freed_tag]++;   \
+    if (freed_tag >= 0 && freed_tag < KAI_RC_TAGS) kai_rc_free_by_tag[freed_tag]++;   \
     kai_rc_site_record_free((_kc)->alloc_site);                              \
     kai_rc_history_log((_kc), /* op=free */ 3, freed_tag);                   \
     KAI_RC_RECYCLE_LEAKSITE(_kc, freed_tag);                                 \
@@ -3267,10 +3271,11 @@ static KAI_RC_NOINLINE KaiValue *kai_record_h(int n, KaiValue **fields, const ch
  * Storage — open-addressed table keyed on (tag, name_ptr). The
  * name pointer is the address of a string literal in the binary's
  * .rodata segment, so it's stable across calls and unique per
- * distinct constructor. kaikai has on the order of 20-30 distinct
- * nullary variants; 64 buckets gives ample headroom.
+ * distinct constructor. Sized for the nullary constructors of a
+ * compiler-sized program (stage 1 declares about 70); a constructor
+ * past a full table is allocated afresh on each use.
  */
-#define KAI_NULLARY_SINGLETON_BUCKETS 64
+#define KAI_NULLARY_SINGLETON_BUCKETS 256
 typedef struct {
     int32_t       tag;
     const char   *name;     /* NULL ⇒ empty bucket */
@@ -3296,7 +3301,8 @@ static KaiValue *kai_nullary_lookup(int32_t tag, const char *name) {
     return NULL;
 }
 
-static void kai_nullary_install(int32_t tag, const char *name, KaiValue *v) {
+/* Returns 0 when the table is full: the cell then stays uncached. */
+static int kai_nullary_install(int32_t tag, const char *name, KaiValue *v) {
     size_t i = kai_nullary_hash(tag, name);
     for (size_t probe = 0; probe < KAI_NULLARY_SINGLETON_BUCKETS; probe++) {
         KaiNullarySingletonBucket *b = &kai_nullary_singletons[i];
@@ -3304,13 +3310,11 @@ static void kai_nullary_install(int32_t tag, const char *name, KaiValue *v) {
             b->tag = tag;
             b->name = name;
             b->value = v;
-            return;
+            return 1;
         }
         i = (i + 1) & (KAI_NULLARY_SINGLETON_BUCKETS - 1);
     }
-    /* Table full — fall back to non-singleton behaviour. With 64
-     * buckets and a known cap of ~30 distinct nullary variants
-     * this branch is unreachable in practice. */
+    return 0;
 }
 
 /* Issue #293 next-tier — variants whose every arg is itself an
@@ -3485,8 +3489,7 @@ static KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *name,
         v->variant_tag = tag;
         v->var_n_args = 0;
         kai_slotmask_register(v->variant_tag, 0);
-        v->rc = INT32_MAX;
-        kai_nullary_install(tag, name, v);
+        if (kai_nullary_install(tag, name, v)) v->rc = INT32_MAX;
         return v;
     }
 
@@ -3791,17 +3794,6 @@ static KaiValue *kai_reuse_or_alloc_record(KaiValue *_scr,
     return kai_record(n, fields, names);
 }
 
-/* Same as kai_reuse_or_alloc_record but stamps head_type_tag — used by
- * codegen when the record's nominal head is known at compile time. */
-static KaiValue *kai_reuse_or_alloc_record_h(KaiValue *_scr,
-                                             int n, KaiValue **fields,
-                                             const char **names,
-                                             int32_t head_tag) {
-    KaiValue *v = kai_reuse_or_alloc_record(_scr, n, fields, names);
-    v->as.rec.head_type_tag = head_tag;
-    return v;
-}
-
 static KaiValue *kai_reuse_or_alloc_variant(KaiValue *_scr,
                                             int32_t tag, const char *name,
                                             int n, uint32_t mask,
@@ -3846,59 +3838,8 @@ static KaiValue *kai_reuse_or_alloc_variant(KaiValue *_scr,
     return kai_variant_u(tag, name, n, mask, slots);
 }
 
-/* ---------- TRMC constructor-context (port of Koka types-cctx.h) ----------
+/* ---------- reuse tokens ----------
  *
- * Tail-Recursion-Modulo-Cons. Direct port of Koka's
- * `lib/std/core/inline/types-cctx.h` (Leijen & Lorenzen, "Tail Recursion
- * Modulo Context", POPL'22). A recursive spine-rebuild whose tail
- * expression is `Ctor(.., recur(child), ..)` is rewritten into a
- * `goto`-loop carrying a *constructor context* (`KaiCctx`): the partially
- * built result `res` plus a pointer `holeptr` to the open field where the
- * next node attaches. Each loop iteration builds one node with a HOLE in
- * the recursive slot, extends the cctx to point at that hole, and rebinds
- * the loop variable to the child — O(1) stack, perfect spine reuse when
- * the consumed cell is unique.
- *
- * kaikai difference from Koka: kaikai's holeptr points into the SEPARATE
- * `slots[]` array (`&kai_var_slots(node)[i].ptr`), not an inline field of
- * the block. The array stays alive and stable for the node's lifetime
- * (kai_variant_at overwrites in place; the fresh-alloc branch allocates a
- * fresh stable array), so the hole address never dangles. Koka's
- * unique-check is rc==0; kaikai's is rc==1 (see kai_check_unique).
- *
- * The `_linear` variants are what the compiler emits for affine effect
- * rows (the rb-tree's effect is total/affine). They assume `acc.res` is
- * unique — which TRMC guarantees because every node on the spine was just
- * built (or reused) by this loop and is held only by the cctx. Non-affine
- * (multi-resume) fns are NOT recognised by the TRMC pass; they fall back
- * to ordinary recursion, so the non-linear cctx path is not needed yet.
- */
-typedef KaiValue **KaiFieldAddr;                  /* &kai_var_slots(node)[i].ptr */
-typedef struct { KaiValue *res; KaiFieldAddr holeptr; } KaiCctx;
-
-static inline KaiFieldAddr kai_field_addr_create(KaiValue **p) { return p; }
-
-static inline KaiCctx kai_cctx_empty(void) { KaiCctx c = { NULL, NULL }; return c; }
-
-/* apply_linear: plug `child` into the open hole, return the spine root.
- * Empty cctx (first level) → the child IS the root. Mirrors Koka
- * kk_cctx_apply_linear (types-cctx.h:66). */
-static inline KaiValue *kai_cctx_apply_linear(KaiCctx acc, KaiValue *child) {
-    if (acc.holeptr != NULL) { *acc.holeptr = child; return acc.res; }
-    return child;
-}
-
-/* extend_linear: plug `child` into the old hole, return a new cctx whose
- * open hole is `field` (a slot inside `child`). Mirrors Koka
- * kk_cctx_extend_linear (types-cctx.h:91). */
-static inline KaiCctx kai_cctx_extend_linear(KaiCctx acc, KaiValue *child,
-                                             KaiFieldAddr field) {
-    KaiCctx c;
-    c.res = kai_cctx_apply_linear(acc, child);
-    c.holeptr = field;
-    return c;
-}
-
 /* Reuse token (Koka kk_datatype_ptr_reuse). The caller has already proven
  * `v` unique with kai_check_unique. Unlike kai_reuse_or_alloc_variant,
  * this does NOT decref the donor's children: the emitter MOVES them into
@@ -3907,7 +3848,6 @@ static inline KaiCctx kai_cctx_extend_linear(KaiCctx acc, KaiValue *child,
  * kai_variant_at overwrite it in place. */
 typedef KaiValue *KaiReuse;
 #define kai_reuse_null NULL
-static inline KaiReuse kai_ptr_reuse(KaiValue *v) { return v; }
 
 /* alloc-at: write a variant Ctor into a donated cell IN PLACE (no malloc),
  * else fall back to a fresh alloc. Move semantics — does NOT decref the
@@ -4672,9 +4612,12 @@ static KaiValue *kai_to_string(KaiValue *v) {
         case KAI_REAL:
             snprintf(buf, sizeof(buf), "%g", v->as.r);
             return kai_str(buf);
-        case KAI_CHAR:
-            snprintf(buf, sizeof(buf), "%c", (char) v->as.c);
-            return kai_str(buf);
+        case KAI_CHAR: {
+            unsigned char enc[5];
+            int w = kai_utf8_encode((uint32_t) v->as.c, enc);
+            enc[w] = '\0';
+            return kai_str((const char *) enc);
+        }
         case KAI_STR:    return kai_incref(v);
         case KAI_NIL:    return kai_str("[]");
         case KAI_CONS:   return kai_list_to_string(v);
@@ -6042,8 +5985,8 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
             r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
         } else {
             size_t wrote = fwrite(content->as.s.bytes, 1, content->as.s.len, fp);
-            fclose(fp);
-            if (wrote != content->as.s.len) {
+            int closed = fclose(fp) == 0;
+            if (wrote != content->as.s.len || !closed) {
                 KaiValue *msg = kai_str("write_file: short write");
                 r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
             } else {
@@ -6720,8 +6663,9 @@ static KaiValue *kai_core_string_to_int(KaiValue *s) {
         memcpy(buf, s->as.s.bytes, s->as.s.len);
         buf[s->as.s.len] = '\0';
         char *end = NULL;
+        errno = 0;
         long long v = strtoll(buf, &end, 10);
-        if (end && *end == '\0' && end != buf) {
+        if (end && *end == '\0' && end != buf && errno != ERANGE) {
             value = (int64_t) v;
             ok = 1;
         }
@@ -7110,14 +7054,10 @@ static KaiValue *_kai_core_string_concat_thunk(KaiValue *s, KaiValue **a, int n)
 static KaiValue *_kai_core_string_concat_all_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_concat_all(a[0]); }
 static KaiValue *_kai_core_string_join_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_string_join(a[0], a[1]); }
 static KaiValue *_kai_core_array_make_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_array_make(a[0], a[1]); }
-static KaiValue *_kai_core_array_empty_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) a; (void) n; return kai_core_array_empty(); }
 static KaiValue *_kai_core_array_length_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_array_length(a[0]); }
 static KaiValue *_kai_core_array_get_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_array_get(a[0], a[1]); }
 static KaiValue *_kai_core_array_set_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_array_set(a[0], a[1], a[2]); }
 static KaiValue *_kai_core_array_grow_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_array_grow(a[0], a[1], a[2]); }
-static KaiValue *_kai_core_ref_make_thunk(KaiValue *s, KaiValue **a, int n)      { (void) s; (void) n; return kai_core_ref_make(a[0]); }
-static KaiValue *_kai_core_ref_get_thunk(KaiValue *s, KaiValue **a, int n)       { (void) s; (void) n; return kai_core_ref_get(a[0]); }
-static KaiValue *_kai_core_ref_set_thunk(KaiValue *s, KaiValue **a, int n)       { (void) s; (void) n; return kai_core_ref_set(a[0], a[1]); }
 static KaiValue *_kai_core_list_length_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_list_length(a[0]); }
 static KaiValue *_kai_core_list_append_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_list_append(a[0], a[1]); }
 static KaiValue *_kai_core_list_reverse_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_list_reverse(a[0]); }
@@ -7127,20 +7067,11 @@ static KaiValue *_kai_core_filter_thunk(KaiValue *s, KaiValue **a, int n)       
 static KaiValue *_kai_core_reduce_thunk(KaiValue *s, KaiValue **a, int n)         { (void) s; (void) n; return kai_core_reduce(a[0], a[1], a[2]); }
 static KaiValue *_kai_core_each_thunk(KaiValue *s, KaiValue **a, int n)           { (void) s; (void) n; return kai_core_each(a[0], a[1]); }
 static KaiValue *_kai_core_args_thunk(KaiValue *s, KaiValue **a, int n)           { (void) s; (void) a; (void) n; return kai_core_args(); }
-static KaiValue *_kai_core_program_name_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) a; (void) n; return kai_core_program_name(); }
 static KaiValue *_kai_core_stdlib_path_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) a; (void) n; return kai_core_stdlib_path(); }
 static KaiValue *_kai_core_abspath_thunk(KaiValue *s, KaiValue **a, int n)        { (void) s; (void) n; return kai_core_abspath(a[0]); }
 static KaiValue *_kai_core_read_file_thunk(KaiValue *s, KaiValue **a, int n)      { (void) s; (void) n; return kai_core_read_file(a[0]); }
 static KaiValue *_kai_core_write_file_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_write_file(a[0], a[1]); }
-static KaiValue *_kai_core_file_exists_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_exists(a[0]); }
-static KaiValue *_kai_core_file_delete_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_delete(a[0]); }
 static KaiValue *_kai_core_file_rename_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_file_rename(a[0], a[1]); }
-static KaiValue *_kai_core_file_read_bytes_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_file_read_bytes(a[0]); }
-static KaiValue *_kai_core_file_write_bytes_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_file_write_bytes(a[0], a[1]); }
-static KaiValue *_kai_core_dir_list_dir_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_dir_list_dir(a[0]); }
-static KaiValue *_kai_core_dir_create_dir_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_dir_create_dir(a[0]); }
-static KaiValue *_kai_core_dir_remove_dir_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_dir_remove_dir(a[0]); }
-static KaiValue *_kai_core_dir_walk_thunk(KaiValue *s, KaiValue **a, int n)       { (void) s; (void) n; return kai_core_dir_walk(a[0]); }
 static KaiValue *_kai_core_read_line_thunk(KaiValue *s, KaiValue **a, int n)      { (void) s; (void) a; (void) n; return kai_core_read_line(); }
 static KaiValue *_kai_core_read_bytes_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_read_bytes(a[0]); }
 static KaiValue *_kai_core_string_to_int_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_string_to_int(a[0]); }
@@ -7155,15 +7086,8 @@ static KaiValue *_kai_core_int_to_byte_string_thunk(KaiValue *s, KaiValue **a, i
 static KaiValue *_kai_core_string_byte_at_int_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_byte_at_int(a[0], a[1]); }
 static KaiValue *_kai_core_string_cp_at_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_string_cp_at(a[0], a[1]); }
 static KaiValue *_kai_core_string_cp_len_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_cp_len(a[0], a[1]); }
-static KaiValue *_kai_core_string_reverse_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_reverse(a[0]); }
 static KaiValue *_kai_core_string_hash_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_hash(a[0]); }
 static KaiValue *_kai_core_real_bits_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_real_bits(a[0]); }
-static KaiValue *_kai_core_mailbox_alloc_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) a; (void) n; return kai_core_mailbox_alloc(); }
-static KaiValue *_kai_core_mailbox_alloc_bounded_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_mailbox_alloc_bounded(a[0], a[1]); }
-static KaiValue *_kai_core_mailbox_send_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_mailbox_send(a[0], a[1]); }
-static KaiValue *_kai_core_mailbox_recv_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_mailbox_recv(a[0]); }
-static KaiValue *_kai_core_mailbox_recv_timeout_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_mailbox_recv_timeout(a[0], a[1]); }
-static KaiValue *_kai_core_mailbox_free_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_mailbox_free(a[0]); }
 
 /* ---------- test harness hooks (used by --test runs) ---------- */
 
@@ -7216,123 +7140,12 @@ static int kai_bench_count_total = 0;
 static int kai_bench_iters_cached = -1;
 static int kai_bench_warmup_cached = -1;
 
-static int kai_bench_parse_int_env(const char *name, int fallback) {
-    const char *raw = getenv(name);
-    if (!raw || !*raw) return fallback;
-    long v = 0;
-    const char *p = raw;
-    int sign = 1;
-    if (*p == '-') { sign = -1; p++; }
-    if (!*p) return fallback;
-    while (*p) {
-        if (*p < '0' || *p > '9') return fallback;
-        v = v * 10 + (*p - '0');
-        if (v > 100000000L) return fallback;
-        p++;
-    }
-    v *= sign;
-    if (v < 0) return fallback;
-    return (int)v;
-}
-
-static int kai_bench_iters(void) {
-    if (kai_bench_iters_cached < 0) {
-        int v = kai_bench_parse_int_env("KAI_BENCH_ITERS", KAI_BENCH_ITERS_DEFAULT);
-        if (v < 1) v = 1;
-        kai_bench_iters_cached = v;
-    }
-    return kai_bench_iters_cached;
-}
-
-static int kai_bench_warmup(void) {
-    if (kai_bench_warmup_cached < 0) {
-        int v = kai_bench_parse_int_env("KAI_BENCH_WARMUP", KAI_BENCH_WARMUP_DEFAULT);
-        if (v < 0) v = 0;
-        kai_bench_warmup_cached = v;
-    }
-    return kai_bench_warmup_cached;
-}
-
-static long long kai_bench_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
-}
-
 /* Per-bench sample buffer. One bench at a time runs to completion
    before the next one starts (the emitted main calls them in
    sequence), so a single shared buffer is enough — we just realloc
    it lazily to the high-water mark. */
 static long long *kai_bench_samples = NULL;
 static int kai_bench_samples_cap = 0;
-
-static void kai_bench_ensure_capacity(int n) {
-    if (n <= kai_bench_samples_cap) return;
-    long long *r = (long long *)realloc(kai_bench_samples, (size_t)n * sizeof(long long));
-    if (!r) {
-        fprintf(stderr, "kai_bench: out of memory reserving %d samples\n", n);
-        exit(1);
-    }
-    kai_bench_samples = r;
-    kai_bench_samples_cap = n;
-}
-
-static void kai_bench_record(int idx, long long sample_ns) {
-    /* Caller has already ensured capacity. Out-of-range index
-       silently drops — defensive against emitter bugs that miscount
-       iterations. */
-    if (idx < 0 || idx >= kai_bench_samples_cap) return;
-    kai_bench_samples[idx] = sample_ns;
-}
-
-static int kai_bench_ll_cmp(const void *a, const void *b) {
-    long long la = *(const long long *)a;
-    long long lb = *(const long long *)b;
-    if (la < lb) return -1;
-    if (la > lb) return 1;
-    return 0;
-}
-
-static long long kai_bench_median_sorted(const long long *xs, int n) {
-    if (n <= 0) return 0;
-    return xs[n / 2];
-}
-
-static void kai_bench_finalize(const char *desc, int iters) {
-    /* Samples already populated by kai_bench_record(0..iters-1). */
-    if (iters <= 0) {
-        fprintf(stderr, "  %s: 0 iter / median 0 ns / MAD 0 ns / mean 0 ns / range [0, 0]\n",
-                desc ? desc : "(unnamed)");
-        kai_bench_count_total++;
-        return;
-    }
-    long long *xs = kai_bench_samples;
-    long long total = 0;
-    long long mn = xs[0];
-    long long mx = xs[0];
-    for (int i = 0; i < iters; i++) {
-        long long s = xs[i];
-        total += s;
-        if (s < mn) mn = s;
-        if (s > mx) mx = s;
-    }
-    long long mean = total / (long long)iters;
-    qsort(xs, (size_t)iters, sizeof(long long), kai_bench_ll_cmp);
-    long long median = kai_bench_median_sorted(xs, iters);
-    /* MAD: median(|x_i - median|). Reuse the sample buffer for the
-       deviations — we're done with the sorted samples. */
-    for (int i = 0; i < iters; i++) {
-        long long d = xs[i] - median;
-        if (d < 0) d = -d;
-        xs[i] = d;
-    }
-    qsort(xs, (size_t)iters, sizeof(long long), kai_bench_ll_cmp);
-    long long mad = kai_bench_median_sorted(xs, iters);
-    fprintf(stderr,
-            "  %s: %d iter / median %lld ns / MAD %lld ns / mean %lld ns / range [%lld, %lld]\n",
-            desc ? desc : "(unnamed)", iters, median, mad, mean, mn, mx);
-    kai_bench_count_total++;
-}
 
 static int kai_bench_summary(void) {
     fprintf(stderr, "\n%d benches\n", kai_bench_count_total);
@@ -7427,12 +7240,6 @@ static void kai_check_pass(int iters) {
     fprintf(stderr, "  %s: %d iter, OK\n",
             kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
             iters);
-}
-
-static void kai_check_fail(int iter_at) {
-    fprintf(stderr, "  %s: counterexample at iter %d: %s\n",
-            kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
-            iter_at, kai_check_cx_buf);
 }
 
 static int kai_check_summary(void) {
@@ -7603,10 +7410,6 @@ static KaiValue *kai_shrink_string(KaiValue *v) {
         }                                                                  \
         return NULL;                                                       \
     }
-KAI_DEFINE_SHRINK_LIST(kai_shrink_list_int,    kai_shrink_int)
-KAI_DEFINE_SHRINK_LIST(kai_shrink_list_bool,   kai_shrink_bool)
-KAI_DEFINE_SHRINK_LIST(kai_shrink_list_char,   kai_shrink_char)
-KAI_DEFINE_SHRINK_LIST(kai_shrink_list_string, kai_shrink_string)
 #undef KAI_DEFINE_SHRINK_LIST
 
 /* Per-process shrink-iteration cap. KAI_CHECK_SHRINK_ITERS in the env
