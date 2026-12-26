@@ -26,9 +26,12 @@ printf 'int kai_probe(void) { return 1; }\n' > "$W/probe.c"
   || { echo "native-bitcode-arch SKIP ($CLANG cannot target $other)"; exit 0; }
 
 printf 'fn main() : Unit / Console = print("other")\n' > "$W/other.kai"
-if KAI_INCLUDE="$W/inc" "$KAI" build --backend=native "$W/other.kai" -o "$W/foreign" > "$W/foreign.log" 2>&1; then
-  echo "native-bitcode-arch FAIL (bitcode for $other was merged)"; cat "$W/foreign.log"; exit 1
-fi
-grep -q "but this build targets" "$W/foreign.log" \
-  || { echo "native-bitcode-arch FAIL (refused for another reason)"; cat "$W/foreign.log"; exit 1; }
+for jobs in 1 4; do
+  if KAI_NATIVE_JOBS=$jobs KAI_INCLUDE="$W/inc" "$KAI" build --backend=native "$W/other.kai" -o "$W/foreign" \
+      > "$W/foreign.log" 2>&1; then
+    echo "native-bitcode-arch FAIL (built past bitcode for $other, $jobs emit jobs)"; cat "$W/foreign.log"; exit 1
+  fi
+  grep -q "but this build targets" "$W/foreign.log" \
+    || { echo "native-bitcode-arch FAIL (refused for another reason, $jobs emit jobs)"; cat "$W/foreign.log"; exit 1; }
+done
 echo "native-bitcode-arch OK (bitcode for $other is refused)"
