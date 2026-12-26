@@ -3,6 +3,7 @@ Library-mode probes: reading a probe's position and answering it against
 the typed module.
 """)]
 
+import compiler.diag_file
 import compiler.infer_handle_walk
 import compiler.ast_ids
 import compiler.ast_decl
@@ -10,7 +11,6 @@ import compiler.util
 import compiler.chars
 import compiler.ast
 import compiler.symtab
-import compiler.modules_paths
 import compiler.infer_holes_json
 import compiler.driver_enclosing
 import compiler.driver_def
@@ -172,7 +172,7 @@ fn lib_json_type(tab: SymTab, opt: Option[Ty]) : String {
   }
 }
 
-fn lib_run_probe(tm: TypedModule, tab: SymTab, raw_decls: [Decl], p: LibProbe) : String {
+fn lib_run_probe(tm: TypedModule, tab: SymTab, root_decls: [Decl], p: LibProbe) : String {
   match p {
     LbP(kind, line, col) -> {
       let head = concat_all([
@@ -215,7 +215,7 @@ fn lib_run_probe(tm: TypedModule, tab: SymTab, raw_decls: [Decl], p: LibProbe) :
           ", \"identifier\": ",
           nm_field,
           ", \"def\": ",
-          lib_json_def(tm.tm_file, dl),
+          lib_json_def(tm.tm_file, tm.tm_df, dl),
           "}"
         ])
       } else if kind == "complete" {
@@ -251,11 +251,11 @@ fn lib_run_probe(tm: TypedModule, tab: SymTab, raw_decls: [Decl], p: LibProbe) :
         # None). Line/col on the probe are ignored — symbols is a
         # whole-file query, not positional.
         #
-        # We walk the pre-elaboration `raw_decls` (parser shape) so
+        # We walk the pre-elaboration `root_decls` (parser shape) so
         # DType / DConst survive — the typer drops DType and reshapes
         # DConst into DAttribPure(DFn), neither of which carries the
         # parser-visible identity.
-        let syms = lib_collect_symbols(raw_decls, tab, module_name_of_path(tm.tm_file))
+        let syms = lib_collect_symbols(root_decls, tab)
         concat_all([
           head,
           ", \"symbols\": [",
@@ -280,10 +280,14 @@ fn lib_run_probe(tm: TypedModule, tab: SymTab, raw_decls: [Decl], p: LibProbe) :
 pub(pkg) fn lib_run_probes(
   tm: TypedModule,
   tab: SymTab,
-  raw_decls: [Decl],
+  root_decls: [Decl],
   ps: [LibProbe]
 ) : [String] =
-  map(ps, p => lib_run_probe(tm, tab, raw_decls, p))
+  map(ps, p => lib_run_probe(tm, tab, root_decls, p))
+
+# A position is one in the queried file, never in a module it imports.
+fn root_file_decls(tm: TypedModule) : [Decl] =
+  filter(tm.tm_decls, d => decl_diag_file(d, tm.tm_df) == df_root(tm.tm_df))
 
 # ----- signature help -----
 #
@@ -292,7 +296,7 @@ pub(pkg) fn lib_run_probes(
 # the shim can render the parameter hints. Returns the JSON literal
 # "null" when no enclosing call is found.
 fn lib_signature_at(tm: TypedModule, tab: SymTab, line: Int, col: Int) : String =
-  match find_enc_call(tm.tm_decls, line, col, None) {
+  match find_enc_call(root_file_decls(tm), line, col, None) {
     None -> "null"
     Some(EC(callee, d, _, _)) ->
       concat_all([
@@ -305,123 +309,78 @@ fn lib_signature_at(tm: TypedModule, tab: SymTab, line: Int, col: Int) : String 
   }
 
 #[doc("""
-documentSymbol. Walk the raw decls and emit a JSON entry per
-top-level decl authored in the root file — the editor only wants
-the user's own declarations in the outline panel. Root membership
-follows the origin stamps where the decl kind carries one; kinds
-without an origin slot (DUnit, DTest, DBench) attribute to the
-walk's running anchor, mirroring partition_by_homes_walk: they
-live in the same physical file as the surrounding stamped decls.
+documentSymbol: one JSON entry per top-level declaration of `ds`, those the
+root file writes. The editor wants only the user's own declarations in the
+outline panel.
 """)]
-fn lib_collect_symbols(ds: [Decl], tab: SymTab, root_mod: String) : [String] =
-  list_reverse(lib_collect_symbols_loop(ds, tab, root_mod, false, []))
-
-fn lib_collect_symbols_loop(
-  ds: [Decl],
-  tab: SymTab,
-  root_mod: String,
-  in_root: Bool,
-  acc: [String]
-) : [String] {
-  match ds {
-    [] -> acc
-    [d, ...rest] -> {
-      let root1 = lib_symbol_in_root(d, root_mod, in_root)
-      match lib_decl_to_symbol(d, tab, root1) {
-        None -> lib_collect_symbols_loop(rest, tab, root_mod, root1, acc)
-        Some(s) -> lib_collect_symbols_loop(rest, tab, root_mod, root1, [s, ...acc])
-      }
+fn lib_collect_symbols(ds: [Decl], tab: SymTab) : [String] =
+  flat_map(
+    ds,
+    d => match lib_decl_to_symbol(d, tab) {
+      Some(s) -> [s]
+      None -> []
     }
-  }
-}
+  )
 
-# The root file's own pub DFns and DTypes carry `Some(<root basename>)`
-# (tag_target_decl), so root membership is canon_mo-style: untagged or
-# tagged with the root's own name.
-fn lib_origin_is_root(mo: Option[String], root_mod: String) : Bool =
-  match mo {
-    None -> true
-    Some(m) -> m == root_mod
-  }
-
-fn lib_symbol_in_root(d: Decl, root_mod: String, in_root: Bool) : Bool {
+fn lib_decl_to_symbol(d: Decl, tab: SymTab) : Option[String] =
   match d {
-    DFn(_, _, _, _, _, _, _, _, _, _, _, mo) -> lib_origin_is_root(mo, root_mod)
-    DEffect(_, _, _, _, _, _, _, _, _, mo) -> lib_origin_is_root(mo, root_mod)
-    DProtocol(_, _, _, _, _, _, _, _, mo) -> lib_origin_is_root(mo, root_mod)
-    DConst(_, _, _, _, mo, _, _, _, _) -> lib_origin_is_root(mo, root_mod)
-    DType(_, _, _, _, _, _, _, _, mo, _) ->
-      match mo {
-        Some(m) -> m == root_mod
-        None -> in_root
+    DFn(_, f, _, _, _, _, _, line, col, _, _, _) ->
+      if is_user_pos(line) {
+        Some(lib_symbol_json("Function", export_name(tab, fnid_sym(f)), line, col))
+      } else {
+        None
       }
-    DDerive(_, inner, _, _) -> lib_symbol_in_root(inner, root_mod, in_root)
-    DUnstable(inner, _, _) -> lib_symbol_in_root(inner, root_mod, in_root)
-    DProtoLaws(_, inner, _, _, _) -> lib_symbol_in_root(inner, root_mod, in_root)
-    DImplAxiom(_, inner, _, _, _) -> lib_symbol_in_root(inner, root_mod, in_root)
-    DConstructor(inner, _, _) -> lib_symbol_in_root(inner, root_mod, in_root)
-    _ -> in_root
-  }
-}
-
-fn lib_decl_to_symbol(d: Decl, tab: SymTab, in_root: Bool) : Option[String] {
-  if not in_root {
-    None
-  } else {
-    match d {
-      DFn(_, f, _, _, _, _, _, line, col, _, _, _) ->
-        if is_user_pos(line) {
-          Some(lib_symbol_json("Function", export_name(tab, fnid_sym(f)), line, col))
-        } else {
-          None
-        }
-      DConst(_, s, _, _, _, line, col, _, _) ->
-        if is_user_pos(line) {
-          Some(lib_symbol_json("Constant", export_name(tab, s), line, col))
-        } else {
-          None
-        }
-      DType(_, s, _, _, line, col, _, _, _, _) ->
-        if is_user_pos(line) {
-          Some(lib_symbol_json("Class", export_name(tab, s), line, col))
-        } else {
-          None
-        }
-      DEffect(_, s, _, _, _, line, col, _, _, _) ->
-        if is_user_pos(line) {
-          Some(lib_symbol_json("Interface", export_name(tab, s), line, col))
-        } else {
-          None
-        }
-      DProtocol(_, s, _, ops, line, col, _, _, _) ->
-        if is_user_pos(line) {
-          Some(
-            lib_symbol_tree(
-              "Interface",
-              export_name(tab, s),
-              line,
-              col,
-              map(ops, lib_proto_op_symbol)
-            )
+    DConst(_, s, _, _, _, line, col, _, _) ->
+      if is_user_pos(line) {
+        Some(lib_symbol_json("Constant", export_name(tab, s), line, col))
+      } else {
+        None
+      }
+    DAxiom(_, _, n, _, _, _, _, _, line, col) ->
+      if is_user_pos(line) {
+        Some(lib_symbol_json("Function", n, line, col))
+      } else {
+        None
+      }
+    DType(_, s, _, _, line, col, _, _, _, _) ->
+      if is_user_pos(line) {
+        Some(lib_symbol_json("Class", export_name(tab, s), line, col))
+      } else {
+        None
+      }
+    DEffect(_, s, _, _, _, line, col, _, _, _) ->
+      if is_user_pos(line) {
+        Some(lib_symbol_json("Interface", export_name(tab, s), line, col))
+      } else {
+        None
+      }
+    DProtocol(_, s, _, ops, line, col, _, _, _) ->
+      if is_user_pos(line) {
+        Some(
+          lib_symbol_tree(
+            "Interface",
+            export_name(tab, s),
+            line,
+            col,
+            map(ops, lib_proto_op_symbol)
           )
-        } else {
-          None
-        }
-      DUnit(_, n, _, _, line, col, _) ->
-        if is_user_pos(line) { Some(lib_symbol_json("Variable", n, line, col)) } else { None }
-      DTest(name, _, line, col, _) ->
-        if is_user_pos(line) { Some(lib_symbol_json("Method", name, line, col)) } else { None }
-      DBench(name, _, line, col, _) ->
-        if is_user_pos(line) { Some(lib_symbol_json("Method", name, line, col)) } else { None }
-      DDerive(_, inner, _, _) -> lib_decl_to_symbol(inner, tab, in_root)
-      DUnstable(inner, _, _) -> lib_decl_to_symbol(inner, tab, in_root)
-      DProtoLaws(_, inner, _, _, _) -> lib_decl_to_symbol(inner, tab, in_root)
-      DImplAxiom(_, inner, _, _, _) -> lib_decl_to_symbol(inner, tab, in_root)
-      DConstructor(inner, _, _) -> lib_decl_to_symbol(inner, tab, in_root)
-      _ -> None
-    }
+        )
+      } else {
+        None
+      }
+    DUnit(_, n, _, _, line, col, _) ->
+      if is_user_pos(line) { Some(lib_symbol_json("Variable", n, line, col)) } else { None }
+    DTest(name, _, line, col, _) ->
+      if is_user_pos(line) { Some(lib_symbol_json("Method", name, line, col)) } else { None }
+    DBench(name, _, line, col, _) ->
+      if is_user_pos(line) { Some(lib_symbol_json("Method", name, line, col)) } else { None }
+    DDerive(_, inner, _, _) -> lib_decl_to_symbol(inner, tab)
+    DUnstable(inner, _, _) -> lib_decl_to_symbol(inner, tab)
+    DProtoLaws(_, inner, _, _, _) -> lib_decl_to_symbol(inner, tab)
+    DImplAxiom(_, inner, _, _, _) -> lib_decl_to_symbol(inner, tab)
+    DConstructor(inner, _, _) -> lib_decl_to_symbol(inner, tab)
+    _ -> None
   }
-}
 
 # Compiler-injected decls (builtin effects, root core, anonymous
 # axioms) carry line/col = 0 to mark their non-source origin. A

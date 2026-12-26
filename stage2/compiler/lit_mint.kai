@@ -56,11 +56,20 @@ pub fn mint_literal(value: Expr, target: Ty, bh: String) : MintResult =
 fn mint_negated(inner: Expr, value: Expr, target: Ty, bh: String) : MintResult =
   match inner.kind {
     EDecimalLit(_) -> MintNone
-    _ -> match mint_literal(inner, target, bh) {
+    _ -> match mint_magnitude(inner, target, bh) {
       MintOk(m) -> negate_minted(m, value, target)
       other -> other
     }
   }
+
+# The literal under a minus sign: `Int32` reaches one further below zero.
+fn mint_magnitude(inner: Expr, target: Ty, bh: String) : MintResult = match target {
+  TyInt32 -> match inner.kind {
+    EInt(n, span) -> mint_fixed(int_digits_of(n, span), TyInt32, inner, true)
+    _ -> mint_literal(inner, target, bh)
+  }
+  _ -> mint_literal(inner, target, bh)
+}
 
 fn negate_minted(m: Expr, value: Expr, target: Ty) : MintResult = match target {
   TyByte -> MintErr(unsigned_from_negative_error())
@@ -88,8 +97,8 @@ fn mint_int(n: Int, span: String, value: Expr, target: Ty, bh: String) : MintRes
   let ds = int_digits_of(n, span)
   match target {
     TyInt -> MintOk(with_ty(value, TyInt))
-    TyInt32 -> MintOk(mk_fixed(ds, TyInt32, value))
-    TyUInt32 -> MintOk(mk_fixed(ds, TyUInt32, value))
+    TyInt32 -> mint_fixed(ds, TyInt32, value, false)
+    TyUInt32 -> mint_fixed(ds, TyUInt32, value, false)
     TyUInt64 -> MintOk(mk_fixed(ds, TyUInt64, value))
     TyInt128 -> MintOk(mk_fixed(ds, TyInt128, value))
     TyByte -> mint_byte(n, value)
@@ -121,6 +130,12 @@ fn mint_int_carrier(ds: String, c: Option[CoreDeclTy], value: Expr, bh: String) 
     None -> MintNone
   }
 
+fn mint_fixed(ds: String, ty: Ty, value: Expr, negated: Bool) : MintResult =
+  match fixed_range_error(ds, ty, negated) {
+    Some(msg) -> MintErr(msg)
+    None -> MintOk(mk_fixed(ds, ty, value))
+  }
+
 fn mint_byte(n: Int, value: Expr) : MintResult =
   if n >= 0 and n <= 255 {
     MintOk(with_ty(mk_expr(mk_int_synth(n), value.line, value.col), TyByte))
@@ -128,15 +143,21 @@ fn mint_byte(n: Int, value: Expr) : MintResult =
     MintErr("Byte literal out of range 0..255")
   }
 
-# An integer literal past i64 (`EIntLit`). Only the arbitrary-precision
-# carriers and `Int128` accept it; a fixed carrier is an out-of-range
+# An integer literal past i64 (`EIntLit`). Only `Real`, the
+# arbitrary-precision carriers and `Int128` accept it; a fixed carrier is an out-of-range
 # error keyed to the same escape hatch the parser used to name.
 fn mint_big_int(span: String, value: Expr, target: Ty, bh: String) : MintResult =
   match target {
     TyInt128 -> mint_int128_span(int_span_digits(span), value)
+    TyReal -> mint_big_real(int_span_digits(span), value)
     TyCon(s, _) -> mint_big_carrier(span, core_decl_ty_of(s), value, bh)
     _ -> MintErr(lit_mint_int_range_error(span))
   }
+
+fn mint_big_real(ds: String, value: Expr) : MintResult = match string_to_real(ds) {
+  Some(r) -> MintOk(mk_real(r, ds, value))
+  None -> MintErr(real_range_error())
+}
 
 fn mint_big_carrier(span: String, c: Option[CoreDeclTy], value: Expr, bh: String) : MintResult =
   match c {
@@ -509,6 +530,39 @@ pub fn lit_mint_int_range_error(span: String) : String =
   }
 
 fn literal_exponent_error() : String = "literal exponent out of range"
+
+#[doc("Returns the diagnostic for a real literal outside the representable range.")]
+pub(pkg) fn real_range_error() : String = "real literal out of range for Real"
+
+#[doc("What stands for the literal `value` once `ty` rejected it: a literal of that type, so the one error is not followed by a mismatch.")]
+pub(pkg) fn lit_rejected(value: Expr, ty: Ty) : Expr = mk_fixed("0", ty, value)
+
+#[doc("The out-of-range diagnostic for the literal `span` of the fixed-width type `ty`, or `None` when it fits. Under a minus sign (`negated`) a signed type reaches one further.")]
+pub(pkg) fn fixed_range_error(span: String, ty: Ty, negated: Bool) : Option[String] =
+  fixed_max(ty, negated)
+    |> and_then(
+      top => if mag_str_gt(int_span_digits(span), top) {
+        Some(fixed_range_text(ty))
+      } else {
+        None
+      }
+    )
+
+fn fixed_max(ty: Ty, negated: Bool) : Option[String] = match ty {
+  TyInt32 -> Some(if negated { "2147483648" } else { "2147483647" })
+  TyUInt32 -> Some("4294967295")
+  TyUInt64 -> Some("18446744073709551615")
+  TyInt128 ->
+    Some(if negated { "170141183460469231731687303715884105728" } else { int128_max_digits() })
+  _ -> None
+}
+
+fn fixed_range_text(ty: Ty) : String = match ty {
+  TyInt32 -> "Int32 literal out of range -2147483648..2147483647"
+  TyUInt32 -> "UInt32 literal out of range 0..4294967295"
+  TyUInt64 -> "UInt64 literal out of range 0..18446744073709551615"
+  _ -> int128_range_error()
+}
 
 fn int128_range_error() : String =
   "integer literal exceeds Int128 range; annotate `: BigInt` or `: DecimalBig`"

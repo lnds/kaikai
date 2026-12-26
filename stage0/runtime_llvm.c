@@ -2621,7 +2621,7 @@ void kaix_panic_no_impl(const char *proto, const char *op, int32_t head) {
  * disambiguates. The cast-per-arity lives HERE, compiled and verified by the
  * C compiler, NOT reconstructed in the C-API builder: one source of truth
  * for the dispatch ABI, shared with the oracle. */
-static void *kaix_proto_resolve(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *recv) {
+void *kaix_proto_resolve(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *recv) {
     int32_t head = kai_head_tag(recv);
     void *fn = kai_lookup_impl((int32_t) pid, (int32_t) op, head);
     if (fn == NULL) {

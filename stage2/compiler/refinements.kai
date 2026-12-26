@@ -55,7 +55,11 @@ pub(pkg) fn wrap_with_contracts(
       #   { req_asserts; let result = body; ens_asserts; result }
       let bind_pat = mk_pat(PBind(binder_written("result")), line, col)
       let bind = SLet(bind_pat, None, body)
-      let ens_stmts = preds_to_asserts(enss, [], CkEnsures, pp, fn_name, params)
+      # There `result` is the returned value, so a parameter of that name
+      # proves nothing.
+      let own = filter(params, p => not same_text(p.binder.name, written("result")))
+      let ens_stmts =
+        preds_to_asserts(enss, [], CkEnsures, collect_param_preds(own, []), fn_name, params)
       if req_stmts == [] and ens_stmts == [] {
         body
       } else {
@@ -486,7 +490,7 @@ pub(pkg) fn classify_requires_clause(
       # is a comparison whose only free var is a refined caller
       # binding, ask the lattice.
       match free_var_of_pred(folded) {
-        Some(v) -> match lookup_caller_refinement(caller_refs, v) {
+        FvOne(v) -> match lookup_caller_refinement(caller_refs, v) {
           Some(caller_pred) -> {
             let caller_canon = pred_canon(caller_pred)
             if expr_struct_eq(folded, caller_canon) {
@@ -499,7 +503,7 @@ pub(pkg) fn classify_requires_clause(
           }
           None -> CSRuntime
         }
-        None -> CSRuntime
+        _ -> CSRuntime
       }
     }
   }
@@ -541,18 +545,24 @@ pub(pkg) fn arg_for_param(pnames: [LocalId], call_args: [Expr], target: LocalId)
     }
   }
 
-# Find the unique free variable of a comparison predicate, or None
-# if it has zero or more than one. Used by classify_requires_clause
-# to decide which caller refinement to consult.
-fn free_var_of_pred(e: Expr) : Option[LocalId] = match e.kind {
-  EBinop(_, a, b) -> match free_var_of_pred(a) {
-    Some(an) -> match free_var_of_pred(b) {
-      Some(bn) -> if local_eq(an, bn) { Some(an) } else { None }
-      None -> Some(an)
-    }
-    None -> free_var_of_pred(b)
-  }
+# What a predicate reads: literals alone, one variable, or something no
+# single caller refinement decides.
+type FreeVars = FvLiterals | FvOne(LocalId) | FvOther
+
+fn free_var_of_pred(e: Expr) : FreeVars = match e.kind {
+  EBinop(_, a, b) -> free_vars_join(free_var_of_pred(a), free_var_of_pred(b))
   EUnop(_, x) -> free_var_of_pred(x)
-  ELocal(l) -> Some(l)
-  _ -> None
+  ELocal(l) -> FvOne(l)
+  EStr(_, _) -> FvLiterals
+  _ -> if expr_pred_is_scalar_lit(e) { FvLiterals } else { FvOther }
+}
+
+fn free_vars_join(a: FreeVars, b: FreeVars) : FreeVars = match a {
+  FvLiterals -> b
+  FvOther -> FvOther
+  FvOne(x) -> match b {
+    FvLiterals -> a
+    FvOther -> FvOther
+    FvOne(y) -> if local_eq(x, y) { a } else { FvOther }
+  }
 }

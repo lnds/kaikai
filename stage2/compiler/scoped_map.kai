@@ -1,0 +1,78 @@
+#[doc("""
+The rewrite of the direct children of an expression that knows which names
+are bound around each child.
+
+A pass that settles written names walks with `scoped_map`: a name in the
+list handed to its callback belongs to a binder of the expression, never
+to a declaration.
+""")]
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.modules_homes
+import compiler.written
+
+#[doc("`e` with `f` applied to each direct child, handed the names bound around that child: those of `sh`, then those `e` binds.")]
+pub(pkg) fn scoped_map(e: Expr, sh: [String], f: (Expr, [String]) -> Expr) : Expr =
+  Expr { ...e, kind: scoped_kind(e.kind, sh, f) }
+
+fn scoped_kind(k: ExprKind, sh: [String], f: (Expr, [String]) -> Expr) : ExprKind = match k {
+  ELambda(ps, body) -> ELambda(ps, f(body, list_append(fn_param_names(ps), sh)))
+  EMatch(scr, arms) -> EMatch(f(scr, sh), map(arms, a => scoped_arm(a, sh, f)))
+  EBlock(ss, tail) -> match scoped_stmts(ss, sh, f, []) {
+    Scoped(ss1, inner) -> EBlock(ss1, tail | (t => f(t, inner)))
+  }
+  EHandle(body, eff, targs, init, alias, clauses, ret) ->
+    EHandle(
+      f(body, opt_name(alias, sh)),
+      eff,
+      targs,
+      init | (i => f(i, sh)),
+      alias,
+      map(clauses, c => scoped_clause(c, sh, f)),
+      ret | (r => scoped_return(r, sh, f))
+    )
+  _ -> prc_map_expr_kind(k, x => f(x, sh))
+}
+
+fn opt_name(b: Option[Binder], sh: [String]) : [String] = match b {
+  Some(x) -> [written_text(x.name), ...sh]
+  None -> sh
+}
+
+fn scoped_arm(a: Arm, sh: [String], f: (Expr, [String]) -> Expr) : Arm = match a {
+  Arm(p, guard, body) -> {
+    let inner = pat_binder_names(p, sh)
+    Arm(p, guard | (g => f(g, inner)), f(body, inner))
+  }
+}
+
+fn scoped_clause(c: HClause, sh: [String], f: (Expr, [String]) -> Expr) : HClause = match c {
+  HC(op, ps, body, l, col) ->
+    HC(op, ps, f(body, ["resume", ...list_append(fn_param_names(ps), sh)]), l, col)
+}
+
+fn scoped_return(r: HReturn, sh: [String], f: (Expr, [String]) -> Expr) : HReturn = match r {
+  HR(b, body, l, c) -> HR(b, f(body, [written_text(b.name), ...sh]), l, c)
+}
+
+# The statements rewritten, and the names in scope after the last one.
+type Scoped = Scoped([Stmt], [String])
+
+fn scoped_stmts(
+  ss: [Stmt],
+  sh: [String],
+  f: (Expr, [String]) -> Expr,
+  acc: [Stmt]
+) : Scoped = match ss {
+  [] -> Scoped(list_reverse(acc), sh)
+  [s, ...rest] ->
+    scoped_stmts(rest, stmt_names(s, sh), f, [prc_map_stmt_exprs(s, x => f(x, sh)), ...acc])
+}
+
+fn stmt_names(s: Stmt, sh: [String]) : [String] = match s {
+  SLet(p, _, _) -> pat_binder_names(p, sh)
+  SVar(b, _, _, _, _) -> [written_text(b.name), ...sh]
+  _ -> sh
+}

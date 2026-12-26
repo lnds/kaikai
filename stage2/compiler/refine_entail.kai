@@ -170,7 +170,7 @@ fn regex_pattern_contains(loose: String, strict: String) : Bool {
 }
 
 # Anchored-class shape: `^ <class> <quant>? $`. The class is a
-# 128-bool ASCII mask (string of '0'/'1'). The quant is one of "+",
+# 129-bool mask (string of '0'/'1'). The quant is one of "+",
 # "*", "?", "1" (no quant — must match exactly one char), or a
 # `{n,m}` rendered as "n,m" (or "n," for unbounded). For v1 the
 # matcher only proves containment when both sides share an
@@ -211,7 +211,7 @@ fn parse_anchored_class(pat: String) : Option[AnchoredClass] {
 # Parse a single class atom: either `[...]` (with optional `^`
 # negation), or one of the built-in escapes `\d \w \s \D \W \S`, or a
 # bare ASCII printable that is not a regex metachar. Returns the
-# resulting 128-byte mask and the byte offset just past the atom.
+# resulting mask and the byte offset just past the atom.
 pub(pkg) type ParsedClassAtom = PCA(String, Int)
 
 fn parse_class_atom(pat: String, i: Int, end: Int) : Option[ParsedClassAtom] {
@@ -225,7 +225,7 @@ fn parse_class_atom(pat: String, i: Int, end: Int) : Option[ParsedClassAtom] {
       parse_escape_atom(pat, i + 1, end)
     } else if c == '.' {
       Some(PCA(mask_dot(), i + 1))
-    } else if is_regex_meta(c) {
+    } else if is_regex_meta(c) or (not is_ascii(c)) {
       None
     } else {
       Some(PCA(mask_single(c), i + 1))
@@ -294,7 +294,7 @@ fn bracket_first(pat: String, i: Int, end: Int) : Option[BracketFirst] {
   let c = char_at_or_zero(pat, i)
   if c == '\\' {
     parse_class_escape(pat, i + 1, end)
-  } else if c == ']' or c == '[' {
+  } else if c == ']' or c == '[' or (not is_ascii(c)) {
     None
   } else {
     Some(BFirst(mask_single(c), i + 1, c))
@@ -316,7 +316,7 @@ fn bracket_extend(pat: String, f: BracketFirst, end: Int) : Option[BracketItem] 
 
 fn bracket_range(pat: String, lo: Char, after1: Int) : Option[BracketItem] {
   let c2 = char_at_or_zero(pat, after1 + 1)
-  if c2 == '\\' {
+  if c2 == '\\' or (not is_ascii(c2)) {
     None
   } else if char_to_int(c2) < char_to_int(lo) {
     None
@@ -345,13 +345,23 @@ fn parse_class_escape(pat: String, i: Int, end: Int) : Option[BracketFirst] {
       'W' -> Some(BClass(mask_invert(mask_word()), i + 1))
       's' -> Some(BClass(mask_space(), i + 1))
       'S' -> Some(BClass(mask_invert(mask_space()), i + 1))
-      'n' -> Some(BFirst(mask_single('\n'), i + 1, '\n'))
-      't' -> Some(BFirst(mask_single('\t'), i + 1, '\t'))
-      'r' -> Some(BFirst(mask_single('\r'), i + 1, '\r'))
-      _ -> Some(BFirst(mask_single(c), i + 1, c))
+      _ -> escaped_char(c) | (e => BFirst(mask_single(e), i + 1, e))
     }
   }
 }
+
+# The char `\c` stands for, as the engine's parser reads it; `None` for an
+# escape the engine rejects.
+fn escaped_char(c: Char) : Option[Char] = match c {
+  'n' -> Some('\n')
+  't' -> Some('\t')
+  'r' -> Some('\r')
+  'f' -> Some('\u{0C}')
+  'v' -> Some('\u{0B}')
+  _ -> if is_ascii(c) and ((not ch_is_alnum(c)) or c == '_') { Some(c) } else { None }
+}
+
+fn is_ascii(c: Char) : Bool = char_to_int(c) < 128
 
 # Outside a class: `\d \w \s` etc. produce a class atom with no
 # follow-on range. Other escape chars produce a single-char atom.
@@ -367,10 +377,7 @@ fn parse_escape_atom(pat: String, i: Int, end: Int) : Option[ParsedClassAtom] {
       'W' -> Some(PCA(mask_invert(mask_word()), i + 1))
       's' -> Some(PCA(mask_space(), i + 1))
       'S' -> Some(PCA(mask_invert(mask_space()), i + 1))
-      'n' -> Some(PCA(mask_single('\n'), i + 1))
-      't' -> Some(PCA(mask_single('\t'), i + 1))
-      'r' -> Some(PCA(mask_single('\r'), i + 1))
-      _ -> Some(PCA(mask_single(c), i + 1))
+      _ -> escaped_char(c) | (e => PCA(mask_single(e), i + 1))
     }
   }
 }
@@ -457,26 +464,23 @@ fn parse_pat_int_loop(pat: String, i: Int, end: Int, acc: Int, any: Bool) : Opti
   }
 }
 
-# ASCII charset masks. Stored as a string of length 128 — '1' at
-# position k means code point k is in the set.
+# Charset masks. Stored as a string of `mask_len()` flags: '1' at a
+# position k below 128 means code point k is in the set, and the last
+# position stands for every non-ASCII code point at once. A pattern that
+# names some non-ASCII code points has no mask, so it never parses.
+fn mask_len() : Int = 129
+
 fn mask_empty() : String = mask_const_loop(0, '0', "")
 
 fn mask_const_loop(i: Int, ch: Char, acc: String) : String {
-  if i >= 128 {
+  if i >= mask_len() {
     acc
   } else {
     mask_const_loop(i + 1, ch, string_concat(acc, "#{ch}"))
   }
 }
 
-fn mask_single(c: Char) : String {
-  let cp = char_to_int(c)
-  if cp < 0 or cp >= 128 {
-    mask_empty()
-  } else {
-    mask_set_bit(mask_empty(), cp)
-  }
-}
+fn mask_single(c: Char) : String = mask_set_bit(mask_empty(), char_to_int(c))
 
 fn mask_range(lo: Char, hi: Char) : String {
   let lo_i = char_to_int(lo)
@@ -485,29 +489,23 @@ fn mask_range(lo: Char, hi: Char) : String {
 }
 
 fn mask_range_loop(acc: String, i: Int, hi: Int) : String {
-  if i > hi or i >= 128 {
+  if i > hi {
     acc
-  } else if i < 0 {
-    mask_range_loop(acc, i + 1, hi)
   } else {
     mask_range_loop(mask_set_bit(acc, i), i + 1, hi)
   }
 }
 
 fn mask_set_bit(m: String, pos: Int) : String {
-  if pos < 0 or pos >= 128 {
-    m
-  } else {
-    let prefix = string_slice(m, 0, pos)
-    let suffix = string_slice(m, pos + 1, 128 - pos - 1)
-    concat_all([prefix, "1", suffix])
-  }
+  let prefix = string_slice(m, 0, pos)
+  let suffix = string_slice(m, pos + 1, mask_len() - pos - 1)
+  concat_all([prefix, "1", suffix])
 }
 
 fn mask_or(a: String, b: String) : String = mask_or_loop(a, b, 0, "")
 
 fn mask_or_loop(a: String, b: String, i: Int, acc: String) : String {
-  if i >= 128 {
+  if i >= mask_len() {
     acc
   } else {
     let ca = char_at_or_zero(a, i)
@@ -520,7 +518,7 @@ fn mask_or_loop(a: String, b: String, i: Int, acc: String) : String {
 fn mask_invert(m: String) : String = mask_invert_loop(m, 0, "")
 
 fn mask_invert_loop(m: String, i: Int, acc: String) : String {
-  if i >= 128 {
+  if i >= mask_len() {
     acc
   } else {
     let c = char_at_or_zero(m, i)
@@ -530,11 +528,11 @@ fn mask_invert_loop(m: String, i: Int, acc: String) : String {
 }
 
 # `[a-z]` ⊆ `[a-z0-9]` iff every '1' in the strict mask is also '1'
-# in the loose mask. Linear scan over 128 positions.
+# in the loose mask. Linear scan over the flags.
 fn mask_subset(strict: String, loose: String) : Bool = mask_subset_loop(strict, loose, 0)
 
 fn mask_subset_loop(strict: String, loose: String, i: Int) : Bool {
-  if i >= 128 {
+  if i >= mask_len() {
     true
   } else {
     let s = char_at_or_zero(strict, i)
@@ -560,24 +558,15 @@ fn mask_word() : String =
     char_to_int('_')
   )
 
-# `\s` -> [ \t\n\r\v\f]. We only mask the ASCII ones the v1 engine
-# actually recognises (`rx_space_ranges` in stdlib/regexp.kai).
+# `\s` -> tab, newline, form feed, carriage return, space, the set of
+# `rx_space_ranges` in stdlib/regexp/syntax.kai.
 fn mask_space() : String =
-  mask_set_bit(
-    mask_set_bit(
-      mask_set_bit(
-        mask_set_bit(
-          mask_empty(),
-          char_to_int(' ')
-        ),
-        char_to_int('\t')
-      ),
-      char_to_int('\n')
-    ),
-    char_to_int('\r')
+  mask_or(
+    mask_or(mask_range('\t', '\n'), mask_range('\u{0C}', '\r')),
+    mask_single(' ')
   )
 
-# `.` matches any non-newline ASCII char (RE2 default semantics).
+# `.` matches any non-newline char (RE2 default semantics).
 fn mask_dot() : String = mask_invert(mask_single('\n'))
 
 # Containment of two parsed AnchoredClass shapes. v1: identical
