@@ -78,7 +78,6 @@ pub fn lower_to_kir(
     ls_new(
       fns,
       fnx_build_decls(raw_decls, fns),
-      variants,
       ctors,
       lc.lams,
       lc.clauses,
@@ -88,7 +87,6 @@ pub fn lower_to_kir(
       collect_records(raw_decls),
       rec_stamps(raw_decls, stamp_ids),
       raw_binders,
-      target_origin,
       tab,
       specs
     ),
@@ -137,9 +135,7 @@ pub fn lower_to_kir(
 }
 
 # The runner KFns + the KRunner index, built together so the emitted
-# symbol and the index agree. `_kai_test_<i>` / `_kai_bench_<i>` are
-# numbered per-kind in source order (the same scheme emit_c uses), so the
-# native driver and any cross-backend reasoning name the same block.
+# symbol and the index agree.
 pub type RunnerLower = { fns: [KFn], runners: [KRunner] }
 
 fn runner_home(mo: Option[String]) : String = mo ?? ""
@@ -150,23 +146,18 @@ fn lower_runner_decls(
   st0: LowerSt,
   freg: [ExternTypeReg]
 ) : RunnerLower / Console {
-  lower_runner_loop(decls, st0, freg, st0.fns, 0, 0, [], [])
+  lower_runner_loop(decls, st0, freg, st0.fns, [], [])
 }
 
 # Walk the decls accumulating one runner KFn + KRunner per test/bench
-# block. `ti`/`bi` are the per-kind counters. The runner sym is passed as
-# the fn name with `mo = None`, so `c_sym` keeps it literal
-# (`_kai_test_0`) and the native driver names the same symbol. A check
-# body takes its `with` params as fn params; Perceus already made the body
-# borrow them, so the runtime loop keeps ownership across iterations and
-# shrink attempts.
+# block. A check body takes its `with` params as fn params; Perceus already
+# made the body borrow them, so the runtime loop keeps ownership across
+# iterations and shrink attempts.
 fn lower_runner_loop(
   decls: [Decl],
   st: LowerSt,
   freg: [ExternTypeReg],
   body_fns: [EFn],
-  ti: Int,
-  bi: Int,
   fns_acc: [KFn],
   run_acc: [KRunner]
 ) : RunnerLower / Console = match decls {
@@ -191,7 +182,7 @@ fn lower_runner_loop(
         false
       )
       let r = KRunner { sym: sym, desc: desc, kind: KRTest, line: line, home: runner_home(mo) }
-      lower_runner_loop(rest, st, freg, body_fns, ti + 1, bi, [kfn, ...fns_acc], [r, ...run_acc])
+      lower_runner_loop(rest, st, freg, body_fns, [kfn, ...fns_acc], [r, ...run_acc])
     }
     DBench(desc, body, line, col, mo) -> {
       let enc = runner_enc_fn(RkBench, mo, line, col)
@@ -210,7 +201,7 @@ fn lower_runner_loop(
         false
       )
       let r = KRunner { sym: sym, desc: desc, kind: KRBench, line: line, home: runner_home(mo) }
-      lower_runner_loop(rest, st, freg, body_fns, ti, bi + 1, [kfn, ...fns_acc], [r, ...run_acc])
+      lower_runner_loop(rest, st, freg, body_fns, [kfn, ...fns_acc], [r, ...run_acc])
     }
     DCheck(desc, ps, body, line, col, mo) -> {
       let enc = runner_enc_fn(RkCheck, mo, line, col)
@@ -235,9 +226,9 @@ fn lower_runner_loop(
         line: line,
         home: runner_home(mo)
       }
-      lower_runner_loop(rest, st, freg, body_fns, ti, bi, [kfn, ...fns_acc], [r, ...run_acc])
+      lower_runner_loop(rest, st, freg, body_fns, [kfn, ...fns_acc], [r, ...run_acc])
     }
-    _ -> lower_runner_loop(rest, st, freg, body_fns, ti, bi, fns_acc, run_acc)
+    _ -> lower_runner_loop(rest, st, freg, body_fns, fns_acc, run_acc)
   }
 }
 
@@ -386,7 +377,7 @@ fn lower_fn(
       unit: head.enc.unit,
       kind: ffi_fn_kind(c_symbol, params, ret_ty, body, FfiNames(freg, st.tab, None)),
       params: kparams,
-      ret: slot_of_ty(ret_ty),
+      ret: SBoxed,
       blocks: [],
       region_id: None,
       stateful: false,
@@ -398,7 +389,7 @@ fn lower_fn(
     # A `__proto_<op>` dispatcher's body is an `ETodo` marker that the shared
     # lowering would otherwise reduce to a panic stub (the native path then
     # aborts every protocol call). C / LLVM-text re-emit the dispatcher's body
-    # from the AST (`body_is_proto_dispatch`); the native path consumes KIR, so
+    # from the AST (`proto_dispatch_marker_in`); the native path consumes KIR, so
     # we lower the marker to a real dispatch HERE — a boxed call to the runtime
     # `kaix_proto_dispatch<N>` shim, which derives the head tag, resolves the
     # impl table, and indirect-calls (one ABI source of truth, shared with the
@@ -415,7 +406,7 @@ fn lower_fn(
     # on the fn body staying un-inlined).
     let stb = if fn_has_region_brand(params, ret_ty) { ls_set_in_region(st, true) } else { st }
     let ret_slot = ret_slot_of_sig(usig)
-    let r = if body_is_proto_dispatch(body) {
+    let r = if proto_dispatch_marker_in(body) {
       lower_proto_dispatch(proto_dispatch_parts(body), params, kpos_of(body), stb)
     } else if is_some(body_kai_builtin(body)) {
       lower_kai_forwarder(body, name, params, stb)
@@ -470,11 +461,10 @@ pub fn ffi_extern_syms(ds: [Decl], acc: [SymId]) : [SymId] = match ds {
 # shim. The shim takes the proto id (boxed Int), the proto + op names (boxed
 # Strings, for the no-impl panic message) and the op's args; it derives the
 # receiver's head tag, resolves `kai_lookup_impl`, and indirect-calls the
-# impl (mirror of `emit_proto_dispatch_shim_c`). An arity-0 op (`Default.
-# default`) has no receiver to dispatch on — the monomorphiser is meant to
-# have pinned `Self`; reaching the body is an unresolved-call bug, so we keep
-# the loud panic stub the oracle also emits. `Eq.eq` has no lookup of its
-# own: its dispatch is the `==` compare.
+# impl. An arity-0 op (`Default.default`) has no receiver to dispatch on —
+# the monomorphiser is meant to have pinned `Self`; reaching the body is an
+# unresolved-call bug, so we keep the loud panic stub the oracle also emits.
+# `Eq.eq` has no lookup of its own: its dispatch is the `==` compare.
 fn lower_proto_dispatch(
   parts: ProtoDispatchParts,
   params: [Param],
@@ -523,8 +513,7 @@ fn proto_dispatch_arg_vals(params: [Param], st: LowerSt) : [KVal] = match params
 # One `KFnLambda` per lifted lambda. Its params are the lambda's own
 # params (`PDirect`) plus its captures (`PCapture`, read from `self`);
 # the body lowers with the lambda's id as the enclosing-fn key so a
-# nested lambda resolves to ITS LamInfo (mirror of emit_c's
-# `lam_symbol` enc_fn). Same body shape as a normal fn — only the
+# nested lambda resolves to ITS LamInfo. Same body shape as a normal fn — only the
 # `kind` + param origins differ (asu review).
 fn lower_lam_fns(lams: [LamInfo], st0: LowerSt, acc: [KFn]) : [KFn] / Console = match lams {
   [] -> acc
@@ -679,7 +668,6 @@ fn lower_clause_fn(
 ) : KFn / Console = match c {
   CI(site, _, head, params, body, stateful, enc_fn, caps, _, _) -> {
     let is_fin = is_lifecycle_clause(head)
-    let sym = clause_sym(c)
     let locals = kir_body_locals(clause_locals(c))
     let owned = if is_fin { [] } else { unw_clause_seeds(c) }
     let st = kir_unw_enter(
@@ -701,14 +689,12 @@ fn lower_clause_fn(
     let kparams = list_append(own_params, lower_env_captures(caps, locals, env, []))
     match lower_expr(body, if stateful { bind_self_state(st) } else { st }) {
       LRes(val, st1) -> {
-        let blocks = ls_finish(st1, KRet(val, kpos_of(body)))
-        check_resume_one_shot(sym, blocks)
         KFn {
           unit: clause_unit(c).unit,
           kind: if is_fin { KFnCleanup } else { KFnClause },
           params: kparams,
           ret: SBoxed,
-          blocks: blocks,
+          blocks: ls_finish(st1, KRet(val, kpos_of(body))),
           region_id: None,
           stateful: stateful,
           mo: None,
@@ -887,8 +873,7 @@ fn handle_sites(handles: [HandleInfo], acc: [HandlerSite]) : [HandlerSite] = mat
           decl: KHandlerDecl {
             eff_sym: esym,
             sym: user_handler_sym(enc.sym, site),
-            op_thunks: [],
-            ret_thunk: None
+            op_thunks: []
           }
         }
       ])
@@ -926,63 +911,6 @@ fn site_add(acc: [HandlerSite], enc: EncFn, site: Int, ot: KOpThunk) : [HandlerS
         [h, ...site_add(rest, enc, site, ot)]
       }
   }
-
-# One-shot resume is PINNED (design decision): a clause must not resume
-# the continuation more than once on any path. A `resume` is now a
-# `KResumeOp`/`KResume2Op` STATEMENT (an expression-call, mirror of the
-# C-direct oracle), so a LINEAR multi-resume (`let _ = resume(()) resume(())`)
-# is left to the runtime one-shot check (`kai_cont_resume` aborts on the
-# second), which is EXACTLY what the oracle does.
-# The structural check stays only for the shape the runtime cannot phrase as
-# helpfully: a resume reachable via a BACK-EDGE (a loop re-entering a block
-# that already resumed). Flag a clause that has BOTH a resume op and a
-# loop-forming terminator (loud, not silent).
-fn check_resume_one_shot(sym: String, blocks: [KBlock]) : Unit / Console =
-  if resume_count(blocks, 0) > 1 and blocks_have_backedge(blocks) {
-    eprint(
-      concat_all([
-        "kir: one-shot resume violation in clause ", sym,
-        " (resume reachable more than once)"
-      ])
-    )
-  } else {
-    ()
-  }
-
-# Count `resume` ops across every block's statements (a resume is no longer a
-# terminator). A `KResumeOp`/`KResume2Op` only appears as a `KLet`/`KDo` RHS.
-fn resume_count(blocks: [KBlock], acc: Int) : Int = match blocks {
-  [] -> acc
-  [b, ...rest] -> resume_count(rest, acc + stmts_resume_count(b.stmts, 0))
-}
-
-fn stmts_resume_count(stmts: [KStmt], acc: Int) : Int = match stmts {
-  [] -> acc
-  [s, ...rest] -> stmts_resume_count(rest, acc + stmt_is_resume(s))
-}
-
-fn stmt_is_resume(s: KStmt) : Int = match s {
-  KLet(_, _, op, _) -> op_is_resume(op)
-  KDo(op, _) -> op_is_resume(op)
-  _ -> 0
-}
-
-fn op_is_resume(op: KOp) : Int = match op {
-  KResumeOp(_, _) -> 1
-  KResume2Op(_, _, _) -> 1
-  _ -> 0
-}
-
-# A back-edge is a tcrec/trmc goto (the only loop-forming terminators the
-# lowering emits); a plain `KBr` always targets a forward continuation.
-fn blocks_have_backedge(blocks: [KBlock]) : Bool = match blocks {
-  [] -> false
-  [b, ...rest] -> match b.term {
-    KTcrecGoto(_, _, _, _) -> true
-    KTrmcStep(_, _, _, _, _, _, _, _, _, _, _) -> true
-    _ -> blocks_have_backedge(rest)
-  }
-}
 
 # The native backend asks for landing pads; `--emit=kir` shows the brackets alone.
 fn kir_unw_root(ucx: UnwCx, traps: Bool) : UnwFrame =

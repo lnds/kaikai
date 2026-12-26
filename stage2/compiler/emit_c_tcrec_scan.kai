@@ -3,8 +3,6 @@
 import compiler.ast
 import compiler.ast_ids
 import compiler.ctor_ix
-import compiler.expr_positions
-import compiler.marks
 import compiler.ret_slots
 import compiler.tail_pos
 import compiler.trmc_self_call
@@ -35,10 +33,9 @@ pub(pkg) fn tcrec_has_tail_self_call(
   body: Expr,
   me: SelfRef,
   arity: Int,
-  cons_ok: Bool,
   tab: SymTab
 ) : Bool =
-  any(tail_leaves(body), leaf => tcrec_leaf_is_step(leaf, me, arity, cons_ok, tab))
+  any(tail_leaves(body), leaf => tcrec_leaf_is_step(leaf, me, arity, tab))
 
 #
 # The dominant list-build idiom is the cons literal, not a user ctor:
@@ -94,33 +91,23 @@ pub(pkg) fn trmc_reuse_cons_modcons(xs: [Expr], me: SelfRef, arity: Int) : Optio
     _ -> None
   }
 
-# True when a reuse-cons call over `xs` is a modulo-cons tail and the
-# builtin cons shapes are enabled.
-fn trmc_reuse_cons_tail(xs: [Expr], me: SelfRef, arity: Int, cons_ok: Bool) : Bool =
-  cons_ok
-    and (match trmc_reuse_cons_modcons(xs, me, arity) {
-      Some(_) -> true
-      None -> false
-    })
-
 fn tcrec_walk_call(
   f: Expr,
   xs: [Expr],
   me: SelfRef,
   arity: Int,
-  cons_ok: Bool,
   tab: SymTab
 ) : Bool =
   match f.kind {
-    EMark(MkReuseCons) -> trmc_reuse_cons_tail(xs, me, arity, cons_ok)
+    EMark(MkReuseCons) -> is_some(trmc_reuse_cons_modcons(xs, me, arity))
     _ -> (tcrec_callee_is_self(f, me) and list_length(xs) == arity)
       or (tcrec_names_ctor(tab, f) and is_some(tcrec_ctor_modcons_slot(xs, me, arity)))
   }
 
-fn tcrec_leaf_is_step(leaf: Expr, me: SelfRef, arity: Int, cons_ok: Bool, tab: SymTab) : Bool =
+fn tcrec_leaf_is_step(leaf: Expr, me: SelfRef, arity: Int, tab: SymTab) : Bool =
   match leaf.kind {
-    ECall(f, xs) -> tcrec_walk_call(f, xs, me, arity, cons_ok, tab)
-    EList(els) -> cons_ok and is_some(trmc_list_cons_modcons(els, me, arity))
+    ECall(f, xs) -> tcrec_walk_call(f, xs, me, arity, tab)
+    EList(els) -> is_some(trmc_list_cons_modcons(els, me, arity))
     _ -> false
   }
 
@@ -137,55 +124,49 @@ pub(pkg) fn trmc_row_is_affine(row: RowExpr) : Bool = match row {
 
 # Does the body have at least one modulo-cons tail leaf? (a ctor in
 # tail position with a self-call slot). Distinguishes a TRMC fn from a
-# direct-tail-self-call fn so the right rewrite fires. `cons_ok` enables
-# the builtin-cons shapes (`[h, ...self(t)]` / reuse-cons); it is false on
-# the LLVM/KIR/native backends, whose step lowering builds a variant node
-# and has no cons cell path yet (those fns fall back to ordinary recursion
-# there — correct, just stack-growing; native has no cons-TRMC).
+# direct-tail-self-call fn so the right rewrite fires.
 pub(pkg) fn trmc_body_has_modcons(
   body: Expr,
   me: SelfRef,
   arity: Int,
-  cons_ok: Bool,
   tab: SymTab
 ) : Bool =
-  trmc_walk_modcons(trmc_unwrap_ret(body).kind, me, arity, cons_ok, tab)
+  trmc_walk_modcons(trmc_unwrap_ret(body).kind, me, arity, tab)
 
 fn trmc_walk_modcons_opt(
   o: Option[Expr],
   me: SelfRef,
   arity: Int,
-  cons_ok: Bool,
   tab: SymTab
 ) : Bool = match o {
   None -> false
-  Some(e) -> trmc_walk_modcons(trmc_unwrap_ret(e).kind, me, arity, cons_ok, tab)
+  Some(e) -> trmc_walk_modcons(trmc_unwrap_ret(e).kind, me, arity, tab)
 }
 
-fn trmc_walk_modcons(k: ExprKind, me: SelfRef, arity: Int, cons_ok: Bool, tab: SymTab) : Bool {
+fn trmc_walk_modcons(k: ExprKind, me: SelfRef, arity: Int, tab: SymTab) : Bool {
   match k {
     ECall(f, xs) -> match f.kind {
-      EMark(MkReuseCons) -> trmc_reuse_cons_tail(xs, me, arity, cons_ok)
+      EMark(MkReuseCons) -> is_some(trmc_reuse_cons_modcons(xs, me, arity))
       _ -> tcrec_names_ctor(tab, f) and is_some(tcrec_ctor_modcons_slot(xs, me, arity))
     }
-    EList(els) -> cons_ok and is_some(trmc_list_cons_modcons(els, me, arity))
+    EList(els) -> is_some(trmc_list_cons_modcons(els, me, arity))
     EIf(_, t, opt_e) ->
-      trmc_walk_modcons(trmc_unwrap_ret(t).kind, me, arity, cons_ok, tab)
-        or trmc_walk_modcons_opt(opt_e, me, arity, cons_ok, tab)
-    EMatch(_, arms) -> trmc_walk_modcons_arms(arms, me, arity, cons_ok, tab)
-    EBlock(_, opt_tail) -> trmc_walk_modcons_opt(opt_tail, me, arity, cons_ok, tab)
+      trmc_walk_modcons(trmc_unwrap_ret(t).kind, me, arity, tab)
+        or trmc_walk_modcons_opt(opt_e, me, arity, tab)
+    EMatch(_, arms) -> trmc_walk_modcons_arms(arms, me, arity, tab)
+    EBlock(_, opt_tail) -> trmc_walk_modcons_opt(opt_tail, me, arity, tab)
     _ -> false
   }
 }
 
-fn trmc_walk_modcons_arms(arms: [Arm], me: SelfRef, arity: Int, cons_ok: Bool, tab: SymTab) : Bool {
+fn trmc_walk_modcons_arms(arms: [Arm], me: SelfRef, arity: Int, tab: SymTab) : Bool {
   match arms {
     [] -> false
     [Arm(_, _, body), ...rest] -> {
-      if trmc_walk_modcons(trmc_unwrap_ret(body).kind, me, arity, cons_ok, tab) {
+      if trmc_walk_modcons(trmc_unwrap_ret(body).kind, me, arity, tab) {
         true
       } else {
-        trmc_walk_modcons_arms(rest, me, arity, cons_ok, tab)
+        trmc_walk_modcons_arms(rest, me, arity, tab)
       }
     }
   }
@@ -243,90 +224,4 @@ pub(pkg) fn tcrec_ctor_callee(tab: SymTab, f: Expr) : Option[SymId] = match f.ki
 pub(pkg) fn tcrec_names_ctor(tab: SymTab, f: Expr) : Bool = match tcrec_ctor_callee(tab, f) {
   Some(_) -> true
   None -> false
-}
-
-# Recognition predicate used by `emit_fn_body` to decide whether to
-# plant the goto label. Recurses into every sub-expression, not just
-# tail position, because a sentinel can sit anywhere the rewrite
-# placed one (currently always tail; future relaxations may place
-# them elsewhere).
-pub(pkg) fn tcrec_body_has_sentinel(body: Expr) : Bool = tcrec_scan_has(body, false)
-
-#[doc("True when `body` holds a self tail call that became a back-edge: the function needs its entry label.")]
-pub(pkg) fn tcrec_body_has_loop(body: Expr) : Bool = tcrec_scan_has(body, true)
-
-#[doc("True when `body` holds a tail call to another function that releases parameters before it jumps: the releases go through the parameter pointers.")]
-pub(pkg) fn tcrec_body_has_dropping_jump(body: Expr) : Bool =
-  xp_exists(body, true, tcrec_is_dropping_jump)
-
-fn tcrec_is_dropping_jump(e: Expr) : Bool = match e.kind {
-  ECall(f, _) -> match f.kind {
-    EMark(MkTailStep(s)) -> not drops_empty(s.drops)
-    _ -> false
-  }
-  _ -> false
-}
-
-fn tcrec_scan_has(body: Expr, lp: Bool) : Bool = tcrec_scan_kind(body.kind, lp)
-
-fn tcrec_sentinel_opt(o: Option[Expr], lp: Bool) : Bool = match o {
-  None -> false
-  Some(e) -> tcrec_scan_has(e, lp)
-}
-
-fn tcrec_scan_kind(k: ExprKind, lp: Bool) : Bool {
-  match k {
-    ECall(f, xs) -> match f.kind {
-      EMark(m) ->
-        (if lp { mark_is_tail_step(m) } else { mark_is_jump(m) }) or tcrec_scan_exprs(xs, lp)
-      _ -> tcrec_scan_has(f, lp) or tcrec_scan_exprs(xs, lp)
-    }
-    EIf(c, t, opt_e) ->
-      tcrec_scan_has(c, lp) or tcrec_scan_has(t, lp) or tcrec_sentinel_opt(opt_e, lp)
-    EMatch(s, arms) -> tcrec_scan_has(s, lp) or tcrec_scan_arms(arms, lp)
-    EBlock(stmts, opt_tail) -> tcrec_scan_stmts(stmts, lp) or tcrec_sentinel_opt(opt_tail, lp)
-    EBinop(_, l, r) -> tcrec_scan_has(l, lp) or tcrec_scan_has(r, lp)
-    EUnop(_, x) -> tcrec_scan_has(x, lp)
-    EField(x, _) -> tcrec_scan_has(x, lp)
-    EIndex(x, i) -> tcrec_scan_has(x, lp) or tcrec_scan_has(i, lp)
-    EPipe(l, r) -> tcrec_scan_has(l, lp) or tcrec_scan_has(r, lp)
-    EDispatchPipe(_, l, r) -> tcrec_scan_has(l, lp) or tcrec_scan_has(r, lp)
-    _ -> false
-  }
-}
-
-fn tcrec_scan_exprs(es: [Expr], lp: Bool) : Bool {
-  match es {
-    [] -> false
-    [h, ...rest] ->
-      if tcrec_scan_has(h, lp) { true } else { tcrec_scan_exprs(rest, lp) }
-  }
-}
-
-fn tcrec_scan_arms(arms: [Arm], lp: Bool) : Bool {
-  match arms {
-    [] -> false
-    [a, ...rest] -> match a {
-      Arm(_, _, body) ->
-        if tcrec_scan_has(body, lp) { true } else { tcrec_scan_arms(rest, lp) }
-    }
-  }
-}
-
-fn tcrec_scan_stmt(s: Stmt, lp: Bool) : Bool = match s {
-  SLet(_, _, e) -> tcrec_scan_has(e, lp)
-  SVar(_, _, e, _, _) -> tcrec_scan_has(e, lp)
-  SAssert(c, opt_m) -> tcrec_scan_has(c, lp) or tcrec_sentinel_opt(opt_m, lp)
-  SExprStmt(e) -> tcrec_scan_has(e, lp)
-  SIndexAssign(b, i, v, _, _) ->
-    tcrec_scan_has(b, lp) or tcrec_scan_has(i, lp) or tcrec_scan_has(v, lp)
-  SAssign(b, v, _, _) -> tcrec_scan_has(b, lp) or tcrec_scan_has(v, lp)
-  SUse(_, _, _) -> false
-}
-
-fn tcrec_scan_stmts(stmts: [Stmt], lp: Bool) : Bool {
-  match stmts {
-    [] -> false
-    [s, ...rest] -> if tcrec_scan_stmt(s, lp) { true } else { tcrec_scan_stmts(rest, lp) }
-  }
 }

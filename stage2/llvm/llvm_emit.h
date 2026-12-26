@@ -547,12 +547,8 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
      * all-but-main); 2 = modular partition (merge the SEPARATE-COMPILATION
      * runtime bc whose state globals are external-owned, internalise only the
      * merged runtime FUNCTIONS so O2 inlines the `kaix_*` ops without
-     * duplicating runtime state or stripping cross-TU user linkage); 0 = no
-     * merge (the runtime is one owner TU linked by cc). */
-    int merge_rc = 0;
-    if (link_runtime == 1)      merge_rc = kai_llvm_link_runtime_bc(m);
-    else if (link_runtime == 2) merge_rc = kai_llvm_link_runtime_bc_modular(m);
-    if (merge_rc) {
+     * duplicating runtime state or stripping cross-TU user linkage). */
+    if (link_runtime == 2 ? kai_llvm_link_runtime_bc_modular(m) : kai_llvm_link_runtime_bc(m)) {
         LLVMDisposeTargetMachine(tm);
         LLVMDisposeMessage(triple);
         return 1;
@@ -568,7 +564,7 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
      * Default `default<O2>` for parity with the clang `-O2` the C/LLVM-
      * text paths get; `KAI_NATIVE_OPT=0` (bin/kai --debug) drops to O0.
      * A pass error aborts before EmitToFile (no half-optimised object). */
-    if (kai_llvm_run_passes((LLVMModuleRef) m, tm, link_runtime != 0)) {
+    if (kai_llvm_run_passes((LLVMModuleRef) m, tm)) {
         LLVMDisposeTargetMachine(tm);
         LLVMDisposeMessage(triple);
         return 1;
@@ -720,8 +716,6 @@ static void kai_emit_pool_drain(int code) {
 
 /* Workers block SIGCHLD so the reactor's wake signal stays on the scheduler. */
 static void kai_emit_pool_start(void) {
-    LLVMInitializeNativeTarget();
-    LLVMInitializeNativeAsmPrinter();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, (size_t) 64 << 20);

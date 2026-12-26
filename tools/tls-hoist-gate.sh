@@ -57,11 +57,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
-ALLOW="${TLS_HOIST_ALLOW:-$ROOT/tools/tls-hoist.allow}"
+ALLOW="$ROOT/tools/tls-hoist.allow"
 ANALYZER="$ROOT/tools/lib/tls-refs.awk"     # IR        -> reference triples
 VERDICT="$ROOT/tools/lib/tls-verdict.awk"   # triples   -> allow-list verdict
 FIXTURE="$ROOT/tools/lib/tls-refs-selftest.ll"
-OWNER_ALLOW="${TLS_OWNER_ALLOW:-$ROOT/tools/tls-owner.allow}"
+OWNER_ALLOW="$ROOT/tools/tls-owner.allow"
 REACH="$ROOT/tools/lib/switch-reach.awk"            # IR -> switching functions
 OWNER_VERDICT="$ROOT/tools/lib/tls-owner-verdict.awk"
 OWNER_FIXTURE="$ROOT/tools/lib/tls-owner-selftest.ll"

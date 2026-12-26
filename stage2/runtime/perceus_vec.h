@@ -55,27 +55,6 @@ static inline void kai_incref_if_shared(KaiValue *donor, KaiValue *child) {
     if (!kai_check_unique(donor)) kai_incref(child);
 }
 
-static KaiValue *kai_reuse_or_alloc_cons(KaiValue *_scr,
-                                         KaiValue *head, KaiValue *tail) {
-    if (_scr != NULL && _scr->tag == KAI_CONS && kai_check_unique(_scr)) {
-        /* Aliasing guard (see kai_reuse_or_alloc_variant): the incoming
-         * head/tail may alias the outgoing ones when `f` reused the
-         * child cell in place. Store first, decref the old only if it
-         * differs — decref-then-store would free a cell the new slot
-         * still points at. Latent under libc malloc, exposed by the
-         * cell free-list's immediate recycle. */
-        KaiValue *old_h = _scr->as.cons.head;
-        KaiValue *old_t = _scr->as.cons.tail;
-        _scr->as.cons.head = head;
-        _scr->as.cons.tail = tail;
-        if (old_h != head) kai_decref(old_h);
-        if (old_t != tail) kai_decref(old_t);
-        kai_rc_count_reuse();
-        return kai_incref(_scr);   /* survive enclosing match-exit decref */
-    }
-    return kai_cons(head, tail);
-}
-
 /* `names` is canonical; `slots` are read at the kinds `mask` names. */
 static KaiValue *kai_reuse_or_alloc_record_s(KaiValue *_scr, int n, uint32_t mask,
                                              const KaiVarSlot *slots, const char **names,
@@ -85,7 +64,9 @@ static KaiValue *kai_reuse_or_alloc_record_s(KaiValue *_scr, int n, uint32_t mas
         uint32_t old_mask = _scr->as.rec.slot_mask;
         KaiVarSlot *dst = kai_rec_slots(_scr);
         for (int i = 0; i < n; ++i) {
-            /* Aliasing guard (see kai_reuse_or_alloc_variant): skip
+            /* Aliasing guard: an incoming value may be the outgoing
+             * one, when computing it reused the child cell in place;
+             * releasing the old child would free it. Skip
              * the old-slot decref when old == new, EXCEPT where
              * kept_mask marks the incoming value as a plain binder
              * read (a kept child re-embedded in place). A binder read
@@ -118,119 +99,12 @@ static KAI_RC_NOINLINE KaiValue *kai_reuse_or_alloc_record_site(KaiValue *scr, i
     return kai_reuse_or_alloc_record_s(scr, n, mask, slots, kai_names_site(site, n, names), kept_mask);
 }
 
-static KaiValue *kai_reuse_or_alloc_record(KaiValue *_scr, int n, KaiValue **fields,
-                                           const char **names, uint64_t kept_mask) {
-    return kai_reuse_or_alloc_record_s(_scr, n, 0, (const KaiVarSlot *) fields,
-                                       kai_names_intern(n, names), kept_mask);
-}
-
-
-static KaiValue *kai_reuse_or_alloc_variant(KaiValue *_scr,
-                                            int32_t tag, const char *name,
-                                            int n, uint32_t mask,
-                                            KaiVarSlot *slots) {
-    if (_scr != NULL && _scr->tag == KAI_VARIANT &&
-        _scr->var_n_args == n && kai_slot_mask_of(_scr->variant_tag) == mask &&
-        kai_check_unique(_scr)) {
-        /* Phase 2: reuse fires when scrutinee and replacement agree on
-         * the slot-mask layout. For mask==0 the scrutinee's slots are
-         * all pointers and we must decref each one before overwriting.
-         * For mask!=0 the matching slots are primitive payloads with
-         * no RC discipline; the call sites that emit
-         * `kai_reuse_or_alloc_variant` for typed payloads are
-         * synthesised by stage 2's Perceus recogniser only when the
-         * mask matches, so this branch stays sound.
-         *
-         * ALIASING GUARD (issue #118 #3 latent UAF, surfaced by the cell
-         * free-list): the incoming `slots[i]` may ALIAS the outgoing
-         * `_scr->slots[i]` — the common desugar shape
-         * `Some(e) -> Some(f(e))` increfs `e`, computes `f(e)` (which
-         * may reuse e's own cell in place, so the result pointer ==
-         * the old slot pointer), then reuses `_scr`. Decref-then-store
-         * would free the very cell the new slot points at. We decref the
-         * OLD pointer only when it differs from the incoming one; an
-         * aliased slot keeps the cell live (the incref/decref pair from
-         * the bind + f's consumption already balanced it). With libc
-         * malloc this latent double-free was masked (the freed cell
-         * survived untouched until a far-off reuse); the immediate
-         * free-list recycle exposed it. */
-        for (int i = 0; i < n; ++i) {
-            uint32_t bit = (uint32_t) 1 << i;
-            KaiValue *old_ptr = kai_var_slots(_scr)[i].ptr;
-            kai_var_slots(_scr)[i] = slots[i];
-            if ((mask & bit) == 0 && old_ptr != slots[i].ptr) {
-                kai_decref(old_ptr);
-            }
-        }
-        _scr->variant_tag  = tag;
-        kai_rc_count_reuse();
-        return kai_incref(_scr);
-    }
-    return kai_variant_u(tag, name, n, mask, slots);
-}
-
-/* ---------- TRMC constructor-context (port of Koka types-cctx.h) ----------
- *
- * Tail-Recursion-Modulo-Cons. Direct port of Koka's
- * `lib/std/core/inline/types-cctx.h` (Leijen & Lorenzen, "Tail Recursion
- * Modulo Context", POPL'22). A recursive spine-rebuild whose tail
- * expression is `Ctor(.., recur(child), ..)` is rewritten into a
- * `goto`-loop carrying a *constructor context* (`KaiCctx`): the partially
- * built result `res` plus a pointer `holeptr` to the open field where the
- * next node attaches. Each loop iteration builds one node with a HOLE in
- * the recursive slot, extends the cctx to point at that hole, and rebinds
- * the loop variable to the child — O(1) stack, perfect spine reuse when
- * the consumed cell is unique.
- *
- * kaikai difference from Koka: kaikai's holeptr points into the SEPARATE
- * `slots[]` array (`&kai_var_slots(node)[i].ptr`), not an inline field of
- * the block. The array stays alive and stable for the node's lifetime
- * (kai_variant_at overwrites in place; the fresh-alloc branch allocates a
- * fresh stable array), so the hole address never dangles. Koka's
- * unique-check is rc==0; kaikai's is rc==1 (see kai_check_unique).
- *
- * The `_linear` variants are what the compiler emits for affine effect
- * rows (the rb-tree's effect is total/affine). They assume `acc.res` is
- * unique — which TRMC guarantees because every node on the spine was just
- * built (or reused) by this loop and is held only by the cctx. Non-affine
- * (multi-resume) fns are NOT recognised by the TRMC pass; they fall back
- * to ordinary recursion, so the non-linear cctx path is not needed yet.
- */
-typedef KaiValue **KaiFieldAddr;                  /* &kai_var_slots(node)[i].ptr */
-typedef struct { KaiValue *res; KaiFieldAddr holeptr; } KaiCctx;
-
-static inline KaiFieldAddr kai_field_addr_create(KaiValue **p) { return p; }
-
-static inline KaiCctx kai_cctx_empty(void) { KaiCctx c = { NULL, NULL }; return c; }
-
-/* apply_linear: plug `child` into the open hole, return the spine root.
- * Empty cctx (first level) → the child IS the root. Mirrors Koka
- * kk_cctx_apply_linear (types-cctx.h:66). */
-static inline KaiValue *kai_cctx_apply_linear(KaiCctx acc, KaiValue *child) {
-    if (acc.holeptr != NULL) { *acc.holeptr = child; return acc.res; }
-    return child;
-}
-
-/* extend_linear: plug `child` into the old hole, return a new cctx whose
- * open hole is `field` (a slot inside `child`). Mirrors Koka
- * kk_cctx_extend_linear (types-cctx.h:91). */
-static inline KaiCctx kai_cctx_extend_linear(KaiCctx acc, KaiValue *child,
-                                             KaiFieldAddr field) {
-    KaiCctx c;
-    c.res = kai_cctx_apply_linear(acc, child);
-    c.holeptr = field;
-    return c;
-}
-
 /* Reuse token (Koka kk_datatype_ptr_reuse). The caller has already proven
- * `v` unique with kai_check_unique. Unlike kai_reuse_or_alloc_variant,
- * this does NOT decref the donor's children: the emitter MOVES them into
- * the new node (the unique branch) or dups+decrefs explicitly (the shared
- * branch), exactly as rbtree__koka.c:268-285. Returning the raw cell lets
- * kai_variant_at overwrite it in place. */
+ * `v` unique with kai_check_unique, and MOVES the donor's children into
+ * the new node (the unique branch) or dups+decrefs them explicitly (the
+ * shared branch); the raw cell lets kai_variant_at overwrite it in place. */
 typedef KaiValue *KaiReuse;
 #define kai_reuse_null NULL
-static inline KaiReuse kai_ptr_reuse(KaiValue *v) { return v; }
 
 /* arm-top drop-reuse, BORROW model (Koka kk_block_drop_reuse, kklib.h:818).
  * Runs at the TOP of a match arm whose binds are BORROW (children read from
@@ -292,8 +166,8 @@ static inline KaiReuse kai_drop_reuse_token(KaiValue *v, int n) {
  * else fall back to a fresh alloc. Move semantics — does NOT decref the
  * donor's old slots (they were extracted into locals and either moved into
  * `slots[]` or dup'd by the emitter before donation). This is the correct
- * embryo; kai_reuse_or_alloc_variant's eager-1:1-decref is NOT (it
- * double-frees on non-bijective rebuilds — see lane memory). The donated
+ * embryo; releasing each old slot 1:1 is NOT (it double-frees on
+ * non-bijective rebuilds). The donated
  * cell already has the right slots[] array length (n_args >= n checked);
  * we overwrite the slot words, retag, and reset rc=1. */
 static inline void kai_reuse_free(KaiReuse at);
@@ -319,7 +193,6 @@ static inline KaiValue *kai_variant_at(KaiReuse at, int32_t tag,
 #ifdef KAI_TRACE_RC
         kai_rc_count_reuse();
 #endif
-        (void) mask; (void) name;
         return at;
     }
     kai_reuse_free(at);
@@ -412,8 +285,7 @@ static inline int kai_arm_take(KaiValue *v, uint32_t unbound) {
  * the donor's children into locals without incref, so we must NOT
  * decref them), retag, and `incref` the cell so it survives the
  * `kai_decref(_scr)` the match emits at arm exit (net rc after exit:
- * 1, a unique freshly-built node — exactly the kai_reuse_or_alloc_cons
- * discipline). When `_scr` is shared or wrong-arity, allocate a fresh
+ * 1, a unique freshly-built node). When `_scr` is shared or wrong-arity, allocate a fresh
  * node and leave `_scr` for the match exit to reclaim normally.
  *
  * This is what collapses the rb-tree's RBNode rebuild churn: each
@@ -429,7 +301,7 @@ __attribute__((always_inline)) static inline KaiValue *kai_variant_reuse_at(KaiV
          * the cell's claim on the old child; pay it here or it leaks
          * (the wildcard-slot rebuild `MErr(_, _) -> MVal(99, [1])`). An
          * aliased slot is a kept child moved in place — its bookkeeping
-         * already balanced, same guard as kai_reuse_or_alloc_variant.
+         * already balanced.
          * Slot-kind decode mirrors kai_free_one: mask 0 means
          * all-pointer, else 2 bits per slot. */
         uint32_t donor_mask = kai_slot_mask_of(_scr->variant_tag);

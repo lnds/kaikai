@@ -76,7 +76,7 @@ sequence() {
   if [ "$native" -eq 1 ] && [ "$(( $(objects "$name") - held ))" -ne "$emitted" ]; then
     echo "native-cache-edits FAIL ($name): the edit emitted $(( $(objects "$name") - held )) objects, not $emitted"; fail=1
   fi
-  cp -R "$WORK/$name" "$WORK/$name-fresh"; rm -rf "$WORK/$name-fresh/.kai-cache"
+  cp -R "$WORK/$name" "$WORK/$name-fresh"
   fresh="$(built "$name-fresh" "$name-fresh" "$verb")"
   oracle="$(built "$name-fresh" "$name-c" "$verb" --backend=c)"
   same_objects "$name"

@@ -25,7 +25,6 @@
 #       EDITION
 #       stdlib/...
 #       include/runtime.h, include/runtime/
-#       demos/baseline.txt
 #       info/...                   # `kai info` reference pages
 #       web/kai_host.mjs           # the browser host `kai build --target=wasm32-browser` copies
 #       REQUIRES                   # Linux: the glibc and libstdc++ it needs
@@ -71,7 +70,6 @@ mkdir -p "$STAGE/bin" \
          "$STAGE/libexec/kaikai/plugins" \
          "$STAGE/share/kaikai/stdlib" \
          "$STAGE/share/kaikai/include" \
-         "$STAGE/share/kaikai/demos" \
          "$STAGE/share/kaikai/info" \
          "$STAGE/share/kaikai/web" \
          "$STAGE/share/kaikai/wasi"
@@ -260,9 +258,6 @@ done
 # Metadata.
 cp VERSION             "$STAGE/share/kaikai/VERSION"
 cp EDITION             "$STAGE/share/kaikai/EDITION"
-if [ -f demos/baseline.txt ]; then
-  cp demos/baseline.txt "$STAGE/share/kaikai/demos/baseline.txt"
-fi
 
 # `kai info` reference pages. Source lives at docs/info/*.md; the
 # installed layout puts them under share/kaikai/info/ where `kai info`

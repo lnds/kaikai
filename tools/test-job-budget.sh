@@ -15,7 +15,7 @@ unset MAKEFLAGS MFLAGS MAKELEVEL
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 KAI="${KAI:-$ROOT/bin/kai}"
-SAMPLE_MS="${SAMPLE_MS:-0.02}"
+SAMPLE_SECONDS=0.02
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/kai-job-budget.XXXXXX")"
 trap 'rm -rf "$W"' EXIT
@@ -33,7 +33,7 @@ sampler() {
       $0 ~ w && $3 ~ /(^|\/)(cc|clang|gcc|cc1)$/ && ($0 ~ / -c / || $0 ~ / -o /) { c[$1] = $2 }
       END { for (p in c) if (!(c[p] in c)) n++; print n + 0 }')
     [ "$n" -gt "$peak" ] && peak=$n
-    sleep "$SAMPLE_MS"
+    sleep "$SAMPLE_SECONDS"
   done
   echo "$peak" > "$W/peak"
 }

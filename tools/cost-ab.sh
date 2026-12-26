@@ -190,9 +190,8 @@ INPUT_TREE="$BASE_TREE"; INPUT_WHY="the base tree"
 if ! accepts "$BASE_TREE"; then
   echo "cost-ab: the $REJECTED_BY compiler rejects the base tree; first errors:" >&2
   head -12 "$REJECT_ERR" >&2
-  BRANCH_HEAD_TREE="${BRANCH_TREE:-$HERE}"
-  accepts "$BRANCH_HEAD_TREE" || { echo "cost-ab: the $REJECTED_BY compiler rejects the head tree too; first errors:" >&2; head -12 "$REJECT_ERR" >&2; die "no tree both compilers accept"; }
-  INPUT_TREE="$BRANCH_HEAD_TREE"; INPUT_WHY="the head tree (the base tree is rejected)"
+  accepts "$BRANCH_TREE" || { echo "cost-ab: the $REJECTED_BY compiler rejects the head tree too; first errors:" >&2; head -12 "$REJECT_ERR" >&2; die "no tree both compilers accept"; }
+  INPUT_TREE="$BRANCH_TREE"; INPUT_WHY="the head tree (the base tree is rejected)"
 fi
 EDITION="$(cat "$INPUT_TREE/EDITION")"
 

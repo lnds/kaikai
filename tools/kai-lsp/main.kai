@@ -303,9 +303,9 @@ fn store_put_loop(
     [] -> cons_reverse(acc, [(uri, text)])
     [(u, t), ...rest] -> {
       if u == uri {
-        cons_reverse(acc, lcons((uri, text), rest))
+        cons_reverse(acc, [(uri, text), ...rest])
       } else {
-        store_put_loop(rest, uri, text, lcons((u, t), acc))
+        store_put_loop(rest, uri, text, [(u, t), ...acc])
       }
     }
   }
@@ -339,22 +339,17 @@ fn store_remove_loop(
       if u == uri {
         cons_reverse(acc, rest)
       } else {
-        store_remove_loop(rest, uri, lcons((u, t), acc))
+        store_remove_loop(rest, uri, [(u, t), ...acc])
       }
     }
   }
 }
 
 # Small list helpers — kept local to keep import surface minimal.
-fn lcons[a](x: a, xs: [a]) : [a] = [x, ...xs]
-
-fn cons_reverse[a](acc: [a], tail: [a]) : [a] =
-  cons_reverse_loop(acc, tail)
-
-fn cons_reverse_loop[a](acc: [a], tail: [a]) : [a] {
+fn cons_reverse[a](acc: [a], tail: [a]) : [a] {
   match acc {
     [] -> tail
-    [x, ...rest] -> cons_reverse_loop(rest, [x, ...tail])
+    [x, ...rest] -> cons_reverse(rest, [x, ...tail])
   }
 }
 
@@ -536,30 +531,8 @@ fn shell_escape_quotes(s: String, i: Int, n: Int, acc: String) : String {
 # Section 5 — Method dispatch
 # ============================================================
 
-# Server state during dispatch: docs + shutdown flag.
-type ServerState = SS(DocStore, Bool)
-
-fn ss_init() : ServerState = SS(store_empty(), false)
-
-fn ss_docs(s: ServerState) : DocStore =
-  match s {
-    SS(d, _) -> d
-  }
-
-fn ss_shutdown(s: ServerState) : Bool =
-  match s {
-    SS(_, sd) -> sd
-  }
-
-fn ss_with_docs(s: ServerState, d: DocStore) : ServerState =
-  match s {
-    SS(_, sd) -> SS(d, sd)
-  }
-
-fn ss_set_shutdown(s: ServerState) : ServerState =
-  match s {
-    SS(d, _) -> SS(d, true)
-  }
+# Server state during dispatch.
+type ServerState = { docs: DocStore }
 
 # Dispatch one incoming message. Returns the (possibly mutated)
 # server state plus an optional response body to write back.
@@ -583,7 +556,7 @@ fn dispatch(
       } else if method == "initialized" {
         (state, None)
       } else if method == "shutdown" {
-        (ss_set_shutdown(state), Some(reply_null(id_opt)))
+        (state, Some(reply_null(id_opt)))
       } else if method == "exit" {
         # Caller handles the actual exit on shutdown_seen.
         (state, None)
@@ -667,7 +640,7 @@ fn handle_did_open(
   match parse_uri_and_text(msg) {
     None -> (state, None)
     Some((uri, text)) -> {
-      let new_state = ss_with_docs(state, store_put(ss_docs(state), uri, text))
+      let new_state = ServerState { docs: store_put(state.docs, uri, text) }
       let notif = publish_diagnostics_notification(kaic2, uri, text)
       (new_state, Some(notif))
     }
@@ -682,10 +655,10 @@ fn handle_did_change(
   match extract_uri(msg) {
     None -> (state, None)
     Some(uri) -> {
-      match extract_change_text(msg) {
+      match extract_doc_text(msg) {
         None -> (state, None)
         Some(text) -> {
-          let new_state = ss_with_docs(state, store_put(ss_docs(state), uri, text))
+          let new_state = ServerState { docs: store_put(state.docs, uri, text) }
           let notif = publish_diagnostics_notification(kaic2, uri, text)
           (new_state, Some(notif))
         }
@@ -988,7 +961,7 @@ fn string_index_of_from(haystack: String, needle: String, start: Int) : Int {
 fn handle_did_close(state: ServerState, msg: String) : ServerState / File {
   match extract_uri(msg) {
     None -> state
-    Some(uri) -> ss_with_docs(state, store_remove(ss_docs(state), uri))
+    Some(uri) -> ServerState { docs: store_remove(state.docs, uri) }
   }
 }
 
@@ -1001,11 +974,11 @@ fn handle_hover(
   match extract_uri(msg) {
     None -> reply_null(id)
     Some(uri) -> {
-      match store_get(ss_docs(state), uri) {
+      match store_get(state.docs, uri) {
         None -> reply_null(id)
         Some(text) -> {
-          let line0 = extract_int_for_key(msg, "\"line\":")
-          let col0 = extract_int_for_key(msg, "\"character\":")
+          let line0 = extract_int_field(msg, "\"line\":")
+          let col0 = extract_int_field(msg, "\"character\":")
           match (line0, col0) {
             (Some(l), Some(c)) -> {
               # LSP uses 0-indexed line/col; kaikai uses 1-indexed.
@@ -1029,11 +1002,11 @@ fn handle_definition(
   match extract_uri(msg) {
     None -> reply_null(id)
     Some(uri) -> {
-      match store_get(ss_docs(state), uri) {
+      match store_get(state.docs, uri) {
         None -> reply_null(id)
         Some(text) -> {
-          let line0 = extract_int_for_key(msg, "\"line\":")
-          let col0 = extract_int_for_key(msg, "\"character\":")
+          let line0 = extract_int_field(msg, "\"line\":")
+          let col0 = extract_int_field(msg, "\"character\":")
           match (line0, col0) {
             (Some(l), Some(c)) -> {
               let res = probe_def(kaic2, text, l + 1, c + 1)
@@ -1108,7 +1081,7 @@ fn handle_document_symbol(
   match extract_uri(msg) {
     None -> reply_null(id)
     Some(uri) -> {
-      match store_get(ss_docs(state), uri) {
+      match store_get(state.docs, uri) {
         None -> reply_null(id)
         Some(text) -> {
           # Symbols probe ignores line/col — pin them to 1:1.
@@ -1283,11 +1256,11 @@ fn handle_completion(
   match extract_uri(msg) {
     None -> reply_null(id)
     Some(uri) -> {
-      match store_get(ss_docs(state), uri) {
+      match store_get(state.docs, uri) {
         None -> reply_null(id)
         Some(text) -> {
-          let line0 = extract_int_for_key(msg, "\"line\":")
-          let col0 = extract_int_for_key(msg, "\"character\":")
+          let line0 = extract_int_field(msg, "\"line\":")
+          let col0 = extract_int_field(msg, "\"character\":")
           match (line0, col0) {
             (Some(l), Some(c)) -> {
               match probe_run(kaic2, text, "complete", l + 1, c + 1) {
@@ -1458,11 +1431,11 @@ fn handle_signature_help(
   match extract_uri(msg) {
     None -> reply_null(id)
     Some(uri) -> {
-      match store_get(ss_docs(state), uri) {
+      match store_get(state.docs, uri) {
         None -> reply_null(id)
         Some(text) -> {
-          let line0 = extract_int_for_key(msg, "\"line\":")
-          let col0 = extract_int_for_key(msg, "\"character\":")
+          let line0 = extract_int_field(msg, "\"line\":")
+          let col0 = extract_int_field(msg, "\"character\":")
           match (line0, col0) {
             (Some(l), Some(c)) -> {
               match probe_run(kaic2, text, "sig", l + 1, c + 1) {
@@ -1622,19 +1595,13 @@ fn parse_uri_and_text(msg: String) : Option[(String, String)] / File {
   }
 }
 
-# For didOpen: params.textDocument.text
+# For didOpen: params.textDocument.text. For didChange, in Full sync mode:
+# params.contentChanges[0].text.
 fn extract_doc_text(msg: String) : Option[String] =
   match extract_first_string_field(msg, "\"text\":\"") {
     Some(t) -> Some(t)
     None -> extract_first_string_field(msg, "\"text\": \"")
   }
-
-# For didChange: params.contentChanges[0].text — same surface as
-# doc text in Full sync mode.
-fn extract_change_text(msg: String) : Option[String] = extract_doc_text(msg)
-
-fn extract_int_for_key(msg: String, marker: String) : Option[Int] =
-  extract_int_field(msg, marker)
 
 # ============================================================
 # Section 6 — Main loop
@@ -1644,7 +1611,7 @@ fn extract_int_for_key(msg: String, marker: String) : Option[Int] =
 fn serve() : Unit / Stdin + Stdout + Stderr + File + Process + Env {
   match private_dir() {
     Some(dir) -> {
-      serve_loop(ss_init(), Compiler { bin: resolve_kaic2(), dir: dir })
+      serve_loop(ServerState { docs: store_empty() }, Compiler { bin: resolve_kaic2(), dir: dir })
       dir_remove_all(dir) |> ignore
     }
     None -> {
@@ -1673,10 +1640,8 @@ fn serve_loop(
   kaic2: Compiler
 ) : Unit / Stdin + Stdout + Stderr + File + Process {
   match read_message() {
-    None -> {
-      # EOF on stdin — client closed the pipe.
-      if ss_shutdown(state) { () } else { () }
-    }
+    # EOF on stdin — client closed the pipe.
+    None -> ()
     Some(msg) -> {
       let (new_state, reply_opt) = dispatch(state, kaic2, msg)
       match reply_opt {

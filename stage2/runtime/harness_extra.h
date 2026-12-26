@@ -463,22 +463,17 @@ static int kai_check_shrink_iters_limit(void) {
    buffer here so the final report can show "<orig> shrunk to <min>".
    Bounded by the same KAI_CHECK_CX_BUF cap as the live buffer. */
 static KAI_TLS char kai_check_orig_cx_buf[KAI_CHECK_CX_BUF];
-static KAI_TLS int  kai_check_has_orig_cx = 0;
 
 static void kai_check_cx_save_orig(void) {
-    size_t n = kai_check_cx_len;
-    if (n >= KAI_CHECK_CX_BUF) n = KAI_CHECK_CX_BUF - 1;
-    memcpy(kai_check_orig_cx_buf, kai_check_cx_buf, n);
-    kai_check_orig_cx_buf[n] = '\0';
-    kai_check_has_orig_cx = 1;
+    memcpy(kai_check_orig_cx_buf, kai_check_cx_buf, kai_check_cx_len);
+    kai_check_orig_cx_buf[kai_check_cx_len] = '\0';
 }
 
 /* Reports a shrunk counterexample. If the shrink loop produced a
    strictly smaller value, prints both forms; otherwise (no progress)
    degrades to the v1 single-form output so noise stays low. */
 static void kai_check_fail_shrunk(int iter_at) {
-    if (kai_check_has_orig_cx
-        && strcmp(kai_check_orig_cx_buf, kai_check_cx_buf) != 0) {
+    if (strcmp(kai_check_orig_cx_buf, kai_check_cx_buf) != 0) {
         kai_eprintf(
                 "  %s: counterexample at iter %d: %s, shrunk to %s\n",
                 kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
@@ -488,5 +483,4 @@ static void kai_check_fail_shrunk(int iter_at) {
                 kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
                 iter_at, kai_check_cx_buf);
     }
-    kai_check_has_orig_cx = 0;
 }

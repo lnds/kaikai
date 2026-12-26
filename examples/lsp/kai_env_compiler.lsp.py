@@ -8,35 +8,17 @@ that `kai lsp` exports.
 
 Exit code: 0 on success, 1 on assertion failure.
 """
-import json, os, subprocess, sys
+import os
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-KAI = os.path.join(ROOT, "bin", "kai")
-SRC_FILE = os.path.join(ROOT, "examples", "lsp", "hover_basic.kai")
+from lsp_client import ROOT, Server, fixture
 
-with open(SRC_FILE) as f:
-    src = f.read()
+src = fixture("hover_basic.kai")
 
 env = {k: v for k, v in os.environ.items() if k not in ("KAILSP_KAIC2", "KAI_KAIC2")}
 env["PATH"] = "/usr/bin:/bin"
 
-proc = subprocess.Popen([KAI, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE, env=env)
-
-def send(msg):
-    body = json.dumps(msg).encode("utf-8")
-    proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-    proc.stdin.flush()
-
-def recv():
-    h = b""
-    while b"\r\n\r\n" not in h:
-        b = proc.stdout.read(1)
-        if not b:
-            return None
-        h += b
-    n = int(h.decode().split("\r\n")[0].split(":", 1)[1].strip())
-    return json.loads(proc.stdout.read(n))
+server = Server([os.path.join(ROOT, "bin", "kai"), "lsp"], env)
+proc, send, recv = server.proc, server.send, server.recv
 
 send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
 init = recv()

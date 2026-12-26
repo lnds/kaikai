@@ -171,7 +171,6 @@ echo "fmt_width: budget $narrow — soft=$nsoft, collapse=$ncollapse"
 probe="$CORPUS/call_args.input.kai"
 mkdir -p "$tmp/pkg/src"
 printf 'name = "w"\nversion = "0.1.0"\n\n[fmt]\nwidth = 60\n' > "$tmp/pkg/kai.toml"
-cp "$probe" "$tmp/pkg/src/a.kai"
 "$KAIC2" $EDITION_FLAG --fmt-width 60 --fmt "$probe" > "$tmp/want60.kai"
 "$KAIC2" $EDITION_FLAG --fmt-width 120 --fmt "$probe" > "$tmp/want120.kai"
 # --check on a canonical file prints nothing (check-clean), so the

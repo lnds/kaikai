@@ -43,9 +43,8 @@ KAI
   || { echo "block-reuse: FAIL — cc"; exit 1; }
 
 python3 - "$WORK/main" <<'PY'
-import os, resource, subprocess, sys
+import subprocess, sys
 prog = sys.argv[1]
-env = dict(os.environ, KAI_THREADS="1")
 def peak_mb(rounds):
     # ru_maxrss of the waited-for children is the max over all of them, so
     # each measurement runs in its own python child.

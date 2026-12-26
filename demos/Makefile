@@ -25,8 +25,6 @@ KAIC2     := ../stage2/kaic2
 # Hanga Roa: core (core/*, protocols, effects, array) is loaded
 # automatically by the compiler. Demos that need random must
 # declare `import random` themselves.
-CORE_PRELUDES :=
-PRELUDES  :=
 STDLIB    := ../stdlib
 # kaic2 defaults to the oldest edition (tongariki) for flagless
 # invocations; pass the repo's declared edition so demos see the same
@@ -67,7 +65,7 @@ VERIFY_RUNS := $(addprefix verify-run-,$(DEMOS))
 $(VERIFY_RUNS): verify-run-%:
 	@mkdir -p $(BUILD)
 	@rm -f $(BUILD)/$*.status $(BUILD)/$*.err $(BUILD)/$*.out $(BUILD)/$*.c $(BUILD)/$*-bin; \
-	  if ! $(KAIC2) $(EDITION) $(PRELUDES) --path $(STDLIB) $*/main.kai > $(BUILD)/$*.c 2> $(BUILD)/$*.err; then \
+	  if ! $(KAIC2) $(EDITION) --path $(STDLIB) $*/main.kai > $(BUILD)/$*.c 2> $(BUILD)/$*.err; then \
 	    err=$$(head -1 $(BUILD)/$*.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
 	    [ -z "$$err" ] && err="kaikai compile error"; \
 	    echo "FAIL kaikai: $$err" > $(BUILD)/$*.status; \

@@ -320,10 +320,6 @@ def letMoveNeedsRead (c : LetCfg) : Bool :=
 def letBlockedIsInert (c : LetCfg) : Bool :=
   !(c.lu == .blocked) || (!c.moves && !c.forced)
 
-/-- A self-call in the tail only matters when the binder is read there. -/
-def letSelfCallNeedsTail (c : LetCfg) : Bool :=
-  !c.tailSelfCall || c.inTail
-
 /-- `ptd_tail_exit_drops` deliberately skips a tail holding a self-call:
     the drop would hide it from `tcrec_rewrite_decls` and break TCO
     (perceus.kai:2760-2764). The payer is then the goto/TRMC ledger,
@@ -334,7 +330,7 @@ def letNotTcoHandoff (c : LetCfg) : Bool := !c.tailSelfCall
 
 def letReachable (c : LetCfg) : Bool :=
   letInBlockOnly c && letUnusedIsInert c && letAtHasARead c
-    && letMoveNeedsRead c && letBlockedIsInert c && letSelfCallNeedsTail c
+    && letMoveNeedsRead c && letBlockedIsInert c
     && letNotTcoHandoff c
 
 def luSpace (maxPos : Nat) : List LU :=

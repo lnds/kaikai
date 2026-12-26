@@ -8,4 +8,4 @@ String literals that name text is tested against (extract.py finds them), and wh
   L  an operation or field label inside a declaration known by its id
 
 A test that decides which declaration, type, effect or binder something is, after the resolver,
-is not listed here: it is a row of pending-written.txt until it is converted to an id.
+is not listed here: it is converted to an id.

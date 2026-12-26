@@ -42,7 +42,6 @@ static KaiValue *kai_native_ctx_begin_fn(void *c, void *fn) { (void) c; (void) f
 static KaiValue *kai_native_ctx_end_fn(void *c) { (void) c; kai_llvm_native_unavailable(); return kai_unit(); }
 static KaiValue *kai_native_ctx_add_frame_slot(void *c, KaiValue *s, KaiValue *e) { (void) c; (void) s; (void) e; kai_llvm_native_unavailable(); return kai_unit(); }
 static int64_t kai_native_ctx_frame_slot_count(void *c, KaiValue *s) { (void) c; (void) s; kai_llvm_native_unavailable(); return 0; }
-static KaiValue *kai_native_ctx_frame_slot_eff(void *c, KaiValue *s, int64_t j) { (void) c; (void) s; (void) j; kai_llvm_native_unavailable(); return kai_unit(); }
 static int64_t kai_native_ctx_frame_slot_index(void *c, KaiValue *s, KaiValue *e) { (void) c; (void) s; (void) e; kai_llvm_native_unavailable(); return -1; }
 static KaiValue *kai_native_ctx_add_reg(void *c, KaiValue *n, void *a, int64_t s) { (void) c; (void) n; (void) a; (void) s; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_native_ctx_find_reg(void *c, KaiValue *n) { (void) c; (void) n; return kai_llvm_native_unavailable(); }
@@ -52,10 +51,6 @@ static int64_t kai_native_ctx_reg_slot_at(void *c, int64_t i) { (void) c; (void)
 static KaiValue *kai_native_ctx_add_block(void *c, KaiValue *l, void *bb) { (void) c; (void) l; (void) bb; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_native_ctx_find_block(void *c, KaiValue *l) { (void) c; (void) l; return kai_llvm_native_unavailable(); }
 static void *kai_native_ctx_first_block(void *c) { (void) c; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_int64_type(void *m) { (void) m; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_int32_type(void *m) { (void) m; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_ptr_type(void *m) { (void) m; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_void_type(void *m) { (void) m; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_float_type(void *m) { (void) m; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_int_type(void *m, int64_t bits) { (void) m; (void) bits; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_struct_type(void *m, void *buf) { (void) m; (void) buf; return kai_llvm_native_unavailable(); }
@@ -76,28 +71,19 @@ static void *kai_llvm_build_trunc(void *b, void *v, void *ty) { (void) b; (void)
 static void *kai_llvm_build_sext(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_zext(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_ptrtoint(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_inttoptr(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_fpcast(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_get_undef(void *ty) { (void) ty; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_insertvalue(void *b, void *agg, void *elt, int64_t idx) { (void) b; (void) agg; (void) elt; (void) idx; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_extractvalue(void *b, void *agg, int64_t idx) { (void) b; (void) agg; (void) idx; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_fn_type_0(void *ret) { (void) ret; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_fn_type_1(void *ret, void *p0) { (void) ret; (void) p0; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_add_function(void *m, KaiValue *name, void *fnty) { (void) m; (void) name; (void) fnty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_append_block(void *m, void *fn, KaiValue *name) { (void) m; (void) fn; (void) name; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_builder_new(void *m) { (void) m; return kai_llvm_native_unavailable(); }
 static KaiValue *kai_llvm_position_at_end(void *b, void *bb) { (void) b; (void) bb; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_llvm_const_int(void *i64ty, int64_t v) { (void) i64ty; (void) v; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_const_i128_str(void *i128ty, KaiValue *s) { (void) i128ty; (void) s; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_call_0(void *b, void *fn, void *fnty) { (void) b; (void) fn; (void) fnty; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_call_1(void *b, void *fn, void *fnty, void *a0) { (void) b; (void) fn; (void) fnty; (void) a0; return kai_llvm_native_unavailable(); }
 static KaiValue *kai_llvm_build_ret(void *b, void *v) { (void) b; (void) v; kai_llvm_native_unavailable(); return kai_unit(); }
 static KaiValue *kai_llvm_build_ret_void(void *b) { (void) b; kai_llvm_native_unavailable(); return kai_unit(); }
 /* Parte B generic-walk stubs (same contract: link, then abort on use). */
 static void *kai_llvm_fn_type_boxed(void *p, int64_t n) { (void) p; (void) n; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_fn_type_n(void *r, void *buf) { (void) r; (void) buf; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_call_n(void *b, void *fn, void *t, void *buf) { (void) b; (void) fn; (void) t; (void) buf; return kai_llvm_native_unavailable(); }
-static void *kai_llvm_build_invoke_n(void *b, void *fn, void *t, void *buf, void *tb, void *ub) { (void) b; (void) fn; (void) t; (void) buf; (void) tb; (void) ub; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_landingpad_cleanup(void *b) { (void) b; return kai_llvm_native_unavailable(); }
 static KaiValue *kai_native_ctx_set_pad(void *c, void *bb) { (void) c; (void) bb; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_native_ctx_pad(void *c) { (void) c; return kai_llvm_native_unavailable(); }
@@ -106,7 +92,6 @@ static void *kai_native_build_call(void *c, void *fn, void *t, void *buf) { (voi
 static KaiValue *kai_llvm_build_resume(void *b, void *lp) { (void) b; (void) lp; kai_llvm_native_unavailable(); return kai_unit(); }
 static KaiValue *kai_llvm_set_personality(void *fn, void *pers) { (void) fn; (void) pers; kai_llvm_native_unavailable(); return kai_unit(); }
 static KaiValue *kai_llvm_add_uwtable(void *fn) { (void) fn; kai_llvm_native_unavailable(); return kai_unit(); }
-static KaiValue *kai_llvm_position_at_start(void *b, void *bb) { (void) b; (void) bb; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_llvm_get_or_declare_fn(void *m, KaiValue *nm, void *t) { (void) m; (void) nm; (void) t; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_get_param(void *fn, int64_t i) { (void) fn; (void) i; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_array_type(void *el, int64_t n) { (void) el; (void) n; return kai_llvm_native_unavailable(); }

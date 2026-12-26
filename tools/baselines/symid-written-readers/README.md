@@ -8,5 +8,4 @@ Functions that call `written_text`, the one way characters leave a `Written`, an
   E  an emitter or generator spelling a symbol, a label, a key
   L  an operation or field label looked up inside a declaration known by its id
 
-A call that decides something by the text after the resolver is not listed here: it is a `read`
-row of pending-written.txt until it is converted.
+A call that decides something by the text after the resolver is not listed here: it is converted.

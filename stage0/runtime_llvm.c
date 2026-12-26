@@ -205,85 +205,6 @@ KaiValue *kaix_or(KaiValue *a, KaiValue *b) {
 /* ---------- control helpers ---------- */
 int kaix_truthy(KaiValue *v)                   { return kai_op_truthy(v); }
 
-/* ---------- m13 bit ops ----------
- * The C backend (stage2/compiler.kai emit_call_expr ~line 12151)
- * lowers `bit_and(a, b)` etc. to an inline GNU statement-expression
- * that reads the operands' int payload, boxes via `kai_int`, and
- * decrefs the operands. The LLVM backend cannot use statement-
- * expressions, so these mirror wrappers do the same operation in a
- * stable external symbol callable from IR. Caller hands us owned refs
- * and must release them exactly once — we do that here, matching the C
- * path's refcount discipline.
- *
- * Reads go through `kai_intf` (not raw `->as.i`): under the unified
- * stage2 runtime an Int is a tagged immediate, so `->as.i` would
- * dereference the tag bits. `kai_intf` returns the payload for both
- * tagged and boxed Ints. `kai_decref` on a tagged immediate is a
- * no-op (it checks `kai_is_value` first), so the discipline holds. */
-KaiValue *kaix_bit_and(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) & kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_or(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) | kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_xor(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) ^ kai_intf(b));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_not(KaiValue *a) {
-    KaiValue *r = kai_int(~ kai_intf(a));
-    kai_decref(a);
-    return r;
-}
-KaiValue *kaix_bit_shl(KaiValue *a, KaiValue *b) {
-    /* Shifted-out bits wrap (uint64_t compute); count masked `& 63`. */
-    KaiValue *r = kai_int((int64_t)((uint64_t) kai_intf(a) << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_shr(KaiValue *a, KaiValue *b) {
-    /* Arithmetic shift: signed `>>` preserves the sign bit. */
-    KaiValue *r = kai_int(kai_intf(a) >> (kai_intf(b) & 63));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_ushr(KaiValue *a, KaiValue *b) {
-    /* Logical shift: cast through uint64_t to zero-fill. */
-    KaiValue *r = kai_int((int64_t)(((uint64_t) kai_intf(a)) >> (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_count(KaiValue *a) {
-    KaiValue *r = kai_int((int64_t) __builtin_popcountll((uint64_t) kai_intf(a)));
-    kai_decref(a);
-    return r;
-}
-KaiValue *kaix_bit_test(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_bool(((kai_intf(a) >> (kai_intf(b) & 63)) & 1) != 0);
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_set(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) | (int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_clear(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) & ~(int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-KaiValue *kaix_bit_toggle(KaiValue *a, KaiValue *b) {
-    KaiValue *r = kai_int(kai_intf(a) ^ (int64_t)((uint64_t)1 << (kai_intf(b) & 63)));
-    kai_decref(a); kai_decref(b);
-    return r;
-}
-
 /* ---------- issue #87 — Phase 2 unbox boundary readers ----------
  * Mirror of the C backend's `(boxed)->as.i` / `->as.b` / `->as.r` /
  * `->as.c` field reads used by `emit_expr_raw`'s MBoxed boundary
@@ -920,21 +841,12 @@ __attribute__((always_inline)) KaiValue *kaix_is_nil_b(KaiValue *v)             
 KaiValue *kaix_cons_head(KaiValue *v)                     { return kai_incref(kai_seq_norm(v)->as.cons.head); }
 KaiValue *kaix_cons_tail(KaiValue *v)                     { return kai_incref(kai_seq_norm(v)->as.cons.tail); }
 
-/* issue #118 — LLVM mirror of the C-side reuse-in-place runtime.
- * Stage 2's recogniser emits `__perceus_reuse_cons` calls inside
- * match arms; both backends lower to the same `kai_reuse_or_alloc_cons`
- * helper, so the shape mirrors the existing `kaix_cons` thin wrapper. */
-KaiValue *kaix_reuse_or_alloc_cons(KaiValue *scr, KaiValue *h, KaiValue *t) {
-  return kai_reuse_or_alloc_cons(scr, h, t);
-}
-
 /* Dual-branch cons reuse (mirrors emit_c's emit_match_arm_reuse_cons). The
  * lowering forks on `kaix_check_unique(scr)`; the UNIQUE arm binds head/tail
  * BORROW (no incref) and rebuilds, then hands the fresh slots here to write
  * RAW — no decref of the old slots, since a borrow gave up no ownership. The
  * reused cell survives the match-exit decref via the incref below. Pairs with
- * borrow binds; `kai_reuse_or_alloc_cons`'s decref-if-differs is the OTHER
- * model (owned binds) and must not be mixed with borrow binds. */
+ * borrow binds. */
 KaiValue *kaix_cons_reuse_move(KaiValue *scr, KaiValue *h, KaiValue *t) {
   scr->as.cons.head = h;
   scr->as.cons.tail = t;
@@ -970,46 +882,20 @@ KaiValue *kaix_check_unique(KaiValue *scr) {
   return kai_bool(kai_check_unique(scr));
 }
 
-/* issue #210 — record + variant reuse-in-place. Same shape as the
- * cons wrapper: the LLVM emit synthesises a call with the same
- * argument layout as `kai_record` / `kai_variant`, with the consumed
- * scrutinee as the leading parameter. */
-KaiValue *kaix_reuse_or_alloc_record(KaiValue *scr, int n,
-                                     KaiValue **fields, const char **names,
-                                     uint64_t kept_mask) {
-  return kai_reuse_or_alloc_record(scr, n, fields, names, kept_mask);
-}
+/* Record reuse-in-place: the argument layout of `kai_record`, with the
+ * consumed scrutinee as the leading parameter. */
 KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVarSlot *slots,
                                        const char **names, uint64_t kept_mask,
                                        const char ***site) {
   return kai_reuse_or_alloc_record_site(scr, n, (uint32_t) mask, slots, names, kept_mask, site);
 }
-KaiValue *kaix_reuse_or_alloc_variant(KaiValue *scr, int32_t tag,
-                                      const char *name, int n, KaiValue **args) {
-  /* Same bridge as kaix_variant: LLVM's emit path still hands us
-   * KaiValue ** for boxed args. Stamp into the slot-mask shape with
-   * mask==0 and forward to the unified entry point. */
-  if (n <= 0) return kai_reuse_or_alloc_variant(scr, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_reuse_or_alloc_variant(scr, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
-}
 
 /* native-reuse-token lane — the MOVE-semantics variant reuse, mirroring
  * the C backend's `kai_variant_reuse_at` (the helper emit_c emits for a
- * `__perceus_reuse_variant`). Unlike `kaix_reuse_or_alloc_variant` above
- * — which eager-decrefs each old slot 1:1 and so DOUBLE-FREES on a
- * non-bijective rb-tree rotation (a child migrating cross-slot is decref'd
- * here while it stays live in the rebuilt node) — this writes the new slot
- * words WITHOUT decref'ing the donor's old children. Perceus already
+ * `__perceus_reuse_variant`). Releasing each old
+ * slot 1:1 would DOUBLE-FREE on a non-bijective rb-tree rotation (a child
+ * migrating cross-slot stays live in the rebuilt node), so this writes the
+ * new slot words WITHOUT decref'ing the donor's old children. Perceus already
  * balanced the RC assuming move semantics (the deconstructing arm extracted
  * /owns the children; the reuse constructor consumes the donor shell), so
  * the eager decref is a double count. The uniqueness gate is INTACT: a
@@ -1048,9 +934,8 @@ KaiValue *kaix_incref_if_shared(KaiValue *donor, KaiValue *child) {
 
 /* ---------- token-model reuse-in-place (llvm-c-parity lane) ----------
  *
- * The simple `kaix_reuse_or_alloc_variant` above eager-decrefs each old
- * slot 1:1, which double-frees on a non-bijective rebuild (a recolor /
- * rotation that moves a subtree between slots). The C backend reaches the
+ * Releasing each old slot 1:1 double-frees on a non-bijective rebuild (a
+ * recolor / rotation that moves a subtree between slots). The C backend reaches the
  * rb-tree's reuse via a DIFFERENT, Koka-faithful protocol — the drop-
  * reuse-token model — which the LLVM bind-site now mirrors:
  *
@@ -1375,8 +1260,7 @@ __int128 kaix_int128_field(KaiValue *v) { return kai_i128_load(v); }
 
 /* FFI v1 (issue #260) box→raw borrows for the native `extern "C" fn`
    shim. A shim unboxes each boxed param to its raw C scalar, calls the
-   extern symbol, then decref's the boxed inputs — mirror of emit_c's
-   `ffi_emit_arg_setup` + `ffi_emit_arg_decrefs`. These are BORROWS (no
+   extern symbol, then decref's the boxed inputs. These are BORROWS (no
    decref here): the shim's trailing `kaix_decref` releases the input.
    `kaix_int_field` reads the (possibly tagged/bignum) Int payload via the
    canonical `kai_intf`; `kaix_str_bytes` borrows the NUL-terminated byte
@@ -1788,7 +1672,6 @@ void kaix_op_discard(KaiEvidence *node, KaiValue *op_r) {
 
 void kaix_evidence_pop(void) { kai_evidence_pop(); }
 
-
 /* The Ev's state slot (byte 16, as kaix_clause_state_get reads it). */
 
 void *kaix_evidence_lookup_node_l(const char *eff_label) {
@@ -1959,7 +1842,6 @@ void kaix_handle_discard_unwind(void *node_v, KaiValue *op_r) {
     _longjmp(*node->handle_jmp, 1);
 }
 
-
 /* ---------- clause-capture env (native walk, clause-capture ABI) ----------
  *
  * Enclosing-scope captures of a handler clause travel through the Ev `env`
@@ -1974,8 +1856,7 @@ void kaix_handle_discard_unwind(void *node_v, KaiValue *op_r) {
  * The whole channel is stack-local to the install stmt-expr and sound only
  * under one-shot resume: the clauses run inside the handle's frame, which
  * does not return until the body unwinds. A multi-shot or fiber-escaping
- * resume would dangle `env`; the compile-time `check_resume_one_shot`
- * (kir_lower_fns.kai) is the structural guard that keeps that impossible. */
+ * resume would dangle `env`; the runtime aborts the second resume. */
 
 /* Write the env array pointer into Ev field 1 (byte 8) during install. */
 void kaix_ev_set_env(void *ev, void *env) {
@@ -2504,7 +2385,7 @@ extern void kai_main_teardown_defaults(void);
  * status matches the C-direct `int main`'s `return kai_*_summary()`
  * without the shim's `int main` needing to know the build mode. */
 void kaix_test_register(const char *desc, KaiValue *(*body)(void), int line, const char *home) {
-    kai_test_register(NULL, desc, body, line, home);
+    kai_test_register(desc, body, line, home);
 }
 void kaix_test_drive(void) { kai_test_drive(); }
 void kaix_bench_run_one(const char *desc, KaiValue *(*body)(void)) { kai_bench_run_one(desc, body); }
@@ -2732,7 +2613,7 @@ void kaix_panic_no_impl(const char *proto, const char *op, int32_t head) {
  * the matching `kaix_proto_dispatch<N>`: the head tag derives from the
  * receiver `a0`, the impl resolves through the runtime table populated at
  * startup by `_kai_proto_init_llvm`, and a NULL lookup panics with the
- * SAME message the C-direct oracle emits (`emit_proto_dispatch_shim_c`).
+ * SAME message the C backend emits.
  * `pid` / `op` arrive raw and `pname` / `opname` as C string constants the
  * native lowering emits once per dispatcher: a dispatch allocates nothing,
  * and the names are read only by the panic. The impl table keys on (proto_id, op_id, head_tag):
@@ -2771,24 +2652,19 @@ KaiValue *kaix_proto_dispatch3(int64_t pid, int64_t op, const char *pname, const
 
 /* ---------- TRMC constructor-context (issue #668, LLVM backend) ----------
  *
- * The C backend lowers a modulo-cons tail leaf with the inline
- * `kai_cctx_*` helpers (runtime.h §TRMC), carrying the `KaiCctx`
- * { res, holeptr } struct by value across its goto-loop. The LLVM
- * backend keeps the accumulator as two SSA-stable allocas in the
- * function prologue (`%_kai_acc.res` : %KaiValue*, `%_kai_acc.hole` :
- * %KaiValue**) and calls these non-inline `kaix_*` shims so the
- * `KaiCctx` struct never has to round-trip through LLVM IR by value.
+ * A modulo-cons loop carries the spine built so far and the address of
+ * its open hole. The LLVM backend keeps them as two SSA-stable allocas in
+ * the function prologue (`%_kai_acc.res` : %KaiValue*, `%_kai_acc.hole` :
+ * %KaiValue**) and calls these non-inline `kaix_*` shims.
  *
  * `kaix_field_addr(node, holeslot)` returns the address of the boxed
  * recursive slot inside `node` — the open hole the next loop step
- * attaches to. Mirrors `kai_field_addr_create(&kai_var_slots(node)
- * [holeslot].ptr)`.
+ * attaches to.
  *
  * `kaix_cctx_apply(res, hole, child)` plugs `child` into the open hole
  * and returns the spine root. An empty cctx (hole == NULL, first
  * level) returns `child` itself. This is the terminal-leaf lowering
- * (`__kai_trmc_apply`) AND the apply half of extend; identical to
- * `kai_cctx_apply_linear`.
+ * (`__kai_trmc_apply`) AND the apply half of extend.
  *
  * `kaix_cctx_extend(res, hole, child)` plugs `child` into the old hole
  * and returns the NEW spine root. The caller then computes the new
@@ -2805,9 +2681,7 @@ KaiValue **kaix_field_addr(KaiValue *node, int32_t holeslot) {
  * cell's tail slot — the open hole the next loop step attaches to. The
  * cons cell is NOT a registered variant, so its tail lives at
  * `node->as.cons.tail`, NOT in `kai_var_slots[holeslot]` (which
- * `kaix_field_addr` indexes). Mirrors the C-direct oracle's
- * `kai_field_addr_create(&_trmc_node->as.cons.tail)` in
- * `emit_trmc_cons_step`. */
+ * `kaix_field_addr` indexes). */
 KaiValue **kaix_cons_tail_addr(KaiValue *node) {
     return &node->as.cons.tail;
 }
@@ -2817,8 +2691,7 @@ KaiValue **kaix_cons_tail_addr(KaiValue *node) {
  * the next spine step into a SLOT of the cell, not the cons cdr. The hole
  * lives at `kai_var_slots(node)[slot].ptr` (the separate slots[] array —
  * stable for the node's lifetime, so the address never dangles, same
- * invariant the TRMC cctx already relies on). Mirrors the C-direct oracle's
- * `kai_field_addr_create(&kai_var_slots(_trmc_node)[holeslot].ptr)`. The
+ * invariant the TRMC cctx already relies on). The
  * node is built mask==0 (the LLVM backend lays every variant slot boxed),
  * so the hole is always a `.ptr` word. */
 KaiValue **kaix_variant_slot_addr(KaiValue *node, int slot) {

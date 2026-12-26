@@ -58,4 +58,4 @@ Ratchets over these directories are strict per entry: a finding with no entry fa
 
 A `README.md` in a directory documents its format and is not an entry.
 
-Single files that remain, each with the commits touching it since 2026-10-01: `tools/symid-census/pending-written.txt` (2), `tools/symid-census/written-eq.txt` (2), `tools/tls-hoist.allow` (7), `tools/perceus-read-baseline.txt` (4), `tools/progen-diff-skips.txt` (4), `tests/namespace_matrix_thin_baseline.txt` (4), `tools/wasm-parity-baseline.txt` (4), and the other parity baselines and `*-skips.txt` lists (0 to 3 each). Their entries are low-churn; one that starts to collide converts the same way.
+Single files that remain, each with the commits touching it since 2026-10-01: `tools/symid-census/written-eq.txt` (2), `tools/tls-hoist.allow` (7), `tools/perceus-read-baseline.txt` (4), `tools/progen-diff-skips.txt` (4), `tests/namespace_matrix_thin_baseline.txt` (4), `tools/wasm-parity-baseline.txt` (4), and the other parity baselines and `*-skips.txt` lists (0 to 3 each). Their entries are low-churn; one that starts to collide converts the same way.

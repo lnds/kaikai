@@ -23,7 +23,6 @@ digest() {
 
 # mutate <expect: moves|stays> <name> <sed script> — on a fresh copy of the library.
 mutate() {
-  cp "$FX/shapes.kai" "$WORK/lib/shapes.kai"
   sed -e "$3" "$FX/shapes.kai" > "$WORK/lib/shapes.kai"
   if cmp -s "$FX/shapes.kai" "$WORK/lib/shapes.kai"; then
     echo "guard-interfaces FAIL ($2: the mutation did not apply)"; fail=1; return

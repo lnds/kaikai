@@ -4,9 +4,6 @@ import compiler.ast
 import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.ast_build
-import compiler.ast_decl
-import compiler.ast_ids
 import compiler.emit_shared_fv
 import compiler.emit_shared_syms
 import compiler.enc_unit
@@ -17,7 +14,6 @@ import compiler.loop_lower
 import compiler.perceus_payer
 import compiler.spec_names
 import compiler.symtab
-import compiler.unbox
 
 #[doc("The AST `ExprKind` constructor name as a string (e.g. `EInt(0)` → \"EInt\"). Used by the typed-hole / library-mode enclosing-node walk in the driver to label nodes by kind.")]
 pub fn expr_kind_name(k: ExprKind) : String {
@@ -64,73 +60,6 @@ pub fn expr_kind_name(k: ExprKind) : String {
     EModCall(_, _) -> "EModCall"
     EIntrinsic(_, _) -> "EIntrinsic"
     ESurface(_) -> "ESurface"
-  }
-}
-
-#
-# For user-facing builtins, we map to their runtime C symbol and arity.
-# Stage 1 mirrors stage 0's table 1:1.
-
-# M5 fast-path predicate. True iff every arm in `arms` is a
-# literal pattern (Int / Bool / Char) or a wildcard (PWild /
-# PBind), and no arm carries a guard. Strings are intentionally
-# excluded — the C `switch` only works on integral types.
-#[doc("M5 fast-path predicate. True iff every arm in `arms` is a literal pattern (Int / Bool / Char) or a wildcard (PWild / PBind), and no arm carries a guard. Strings are…")]
-pub fn arms_all_literal_or_wild(arms: [Arm]) : Bool {
-  match arms {
-    [] -> false  # need at least one arm to dispatch on
-    _ -> arms_all_literal_or_wild_loop(arms)
-  }
-}
-
-#[doc("Tail loop: true while every remaining match arm is a literal or wildcard pattern.")]
-pub fn arms_all_literal_or_wild_loop(arms: [Arm]) : Bool {
-  match arms {
-    [] -> true
-    [Arm(p, g, _), ...rest] -> match g {
-      Some(_) -> false
-      None -> if pat_is_unboxable_lit_or_wild(p) {
-        arms_all_literal_or_wild_loop(rest)
-      } else {
-        false
-      }
-    }
-  }
-}
-
-# The fast path binds a `PBind` catch-all raw. A read of the binder
-# from inside a lambda body expects the boxed binding, so such a match
-# routes through the boxed path. Mirrors the lambda-capture guard of the
-# unbox pass's `let`.
-#[doc("True when no `PBind` catch-all arm's body reads its binder from a lambda body, the read the fast match path's raw binding cannot serve.")]
-pub fn arms_pbind_safe_for_fast_path(arms: [Arm]) : Bool {
-  match arms {
-    [] -> true
-    [Arm(p, _, b), ...rest] -> {
-      let ok = match p.pkind {
-        PBind(bd) -> not uses_have_in_lam(scan_uses_expr(b, false), bd.id)
-        _ -> true
-      }
-      if ok { arms_pbind_safe_for_fast_path(rest) } else { false }
-    }
-  }
-}
-
-#[doc("True if a pattern is an unboxable literal or wildcard (drives the fast match path).")]
-pub fn pat_is_unboxable_lit_or_wild(p: Pattern) : Bool {
-  match p.pkind {
-    PWild -> true
-    # A PBind catch-all rides the fast path: the unbox pass marks the
-    # body's reads of the binder MUnboxed and the emitters bind it raw
-    # in the default block before the body.
-    PBind(_) -> true
-    PLit(lit) -> match lit.kind {
-      EInt(_, _) -> true
-      EBool(_) -> true
-      EChar(_) -> true
-      _ -> false
-    }
-    _ -> false
   }
 }
 
@@ -218,7 +147,7 @@ pub fn collect_expr(x: Expr, st: LamCollect) : LamCollect / Console {
       let info =
         LamInfo(st.locals, st.cur_enc_fn, x.line, x.col, params, caps, body, st.cur_mo, x.site)
       # The lambda body is its own enclosing scope for clause symbols
-      # (lifted to `lam_symbol` at emit); a sibling expression keeps
+      # (lifted to its own symbol at emit); a sibling expression keeps
       # stamping against the outer fn.
       let outer_enc_fn = st.cur_enc_fn
       let outer_scope = st.scope
@@ -567,15 +496,6 @@ pub fn collect_decls(ds: [Decl], st: LamCollect) : LamCollect / Console {
   match ds {
     [] -> st
     [d, ...rest] -> collect_decls(rest, collect_decl(d, st))
-  }
-}
-
-#[doc("Keep only the operand arguments of a call, dropping any threaded evidence args.")]
-pub fn op_args_only(params: [Param]) : [Param] {
-  match params {
-    [] -> []
-    [_] -> []  # the lone trailing `resume`
-    [p, ...rest] -> [p, ...op_args_only(rest)]
   }
 }
 
