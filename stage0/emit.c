@@ -51,6 +51,14 @@ typedef struct {
     int    cap_caps;
 } LamInfo;
 
+/* One `#{...}` expression of a string literal, parsed once up front. */
+typedef struct {
+    const Node *str;        /* the N_STRING node */
+    size_t      offset;     /* source offset where the expression text starts */
+    Node       *expr;       /* NULL when the expression does not parse */
+    Token      *toks;
+} InterpEntry;
+
 /* Local-binding scope used by both capture analysis and emission. A
    flat stack of names (borrowed from source) with a parallel stack
    of "marks" — each mark is the size of the name stack at the time
@@ -122,11 +130,13 @@ typedef struct {
     SymEntry *fns;      size_t n_fns, cap_fns;
     SymEntry *variants; size_t n_variants, cap_variants;
     LamInfo  *lams;     size_t n_lams, cap_lams;
+    InterpEntry *interps; size_t n_interps, cap_interps;
+    int       let_seq;  /* numbers the temporaries of let statements */
 
     LocalScope    locals;
     LocalUseTable uses;     /* current fn's local-binding use counts; cleared between fns */
 
-    /* Issue #42 — TCO state. `cur_fn` is the N_FN node currently
+    /* TCO state. `cur_fn` is the N_FN node currently
      * being emitted, so emit_call can reach the parameter list
      * when lowering a marked tail-self-call to a rebind+goto block.
      * NULL outside emit_fn_body. */
@@ -364,22 +374,51 @@ static void count_local_uses(E *e, Node *n, int in_lambda) {
  * index where the expression text starts. Shared by the three places that
  * walk interpolations: count_local_uses_in_string, collect_free_vars_in_string,
  * and emit_string_expr. */
+static size_t scan_interp_expr(const char *src, size_t *i, size_t end);
+
+/* Skips a string literal whose opening quote is at `*i`, including any
+   `#{...}` inside it. */
+static void skip_interp_string(const char *src, size_t *i, size_t end) {
+    ++(*i);
+    while (*i < end && src[*i] != '"') {
+        if (src[*i] == '\\' && *i + 1 < end) { *i += 2; continue; }
+        if (src[*i] == '#' && *i + 1 < end && src[*i + 1] == '{') {
+            *i += 2;
+            scan_interp_expr(src, i, end);
+            if (*i < end) ++(*i);
+            continue;
+        }
+        ++(*i);
+    }
+    if (*i < end) ++(*i);
+}
+
+/* Index just past a `#{...}` body starting at `*i`: stops at the closing
+   brace (depth 0) or at `end`. Returns where the expression text starts.
+   Braces inside string and char literals do not count. */
 static size_t scan_interp_expr(const char *src, size_t *i, size_t end) {
     size_t expr_start = *i;
     int depth = 1;
-    while (*i < end && depth > 0) {
-        if      (src[*i] == '{') depth++;
-        else if (src[*i] == '}') { depth--; if (depth == 0) break; }
+    while (*i < end) {
+        char c = src[*i];
+        if (c == '"') { skip_interp_string(src, i, end); continue; }
+        if (c == '\'' && *i + 2 < end) {
+            if (src[*i + 1] == '\\' && *i + 3 < end && src[*i + 3] == '\'') { *i += 4; continue; }
+            if (src[*i + 2] == '\'') { *i += 3; continue; }
+        }
+        if (c == '{') depth++;
+        else if (c == '}' && --depth == 0) break;
         ++(*i);
     }
     return expr_start;
 }
 
-/* Mirror of `collect_free_vars_in_string`: re-parse `#{...}` chunks
- * and walk them so identifiers referenced only from interpolations
- * are still counted against the binding they read. Keep in
- * lock-step with `emit_string_expr` and `collect_free_vars_in_string`. */
-static void count_local_uses_in_string(E *e, Node *s, int in_lambda) {
+static void prepare_interps(E *e, Node *n);
+
+/* Parses every `#{...}` of string `s` into the table, and the strings
+   nested inside those expressions. Every pass reads the table, so no
+   interpolation is parsed twice and no node is freed before it is used. */
+static void parse_interps(E *e, Node *s) {
     const char *src = s->name;
     if (!src || s->name_len < 2) return;
     int triple = (s->v.flags & 0x1) != 0;
@@ -393,11 +432,16 @@ static void count_local_uses_in_string(E *e, Node *s, int in_lambda) {
             size_t ntk = 0;
             Token *toks = kai_lex("<interp>", src + expr_start, i - expr_start, &ntk);
             Node *en = kai_parse_expr_standalone("<interp>", src + expr_start, toks, ntk);
-            if (en) {
-                count_local_uses(e, en, in_lambda);
-                kai_free_node(en);
+            if (e->n_interps == e->cap_interps) {
+                e->cap_interps = e->cap_interps ? e->cap_interps * 2 : 16;
+                e->interps = (InterpEntry *) realloc(e->interps, e->cap_interps * sizeof(InterpEntry));
             }
-            free(toks);
+            InterpEntry *ie = &e->interps[e->n_interps++];
+            ie->str = s;
+            ie->offset = expr_start;
+            ie->expr = en;
+            ie->toks = toks;
+            if (en) prepare_interps(e, en);
             if (i < end) i++;                 /* past } */
         } else {
             ++i;
@@ -405,9 +449,28 @@ static void count_local_uses_in_string(E *e, Node *s, int in_lambda) {
     }
 }
 
+static void prepare_interps(E *e, Node *n) {
+    if (!n) return;
+    if (n->kind == N_STRING) { parse_interps(e, n); return; }
+    for (size_t i = 0; i < n->n_children; ++i) prepare_interps(e, n->children[i]);
+}
+
+static InterpEntry *interp_at(E *e, const Node *s, size_t offset) {
+    for (size_t i = 0; i < e->n_interps; ++i) {
+        if (e->interps[i].str == s && e->interps[i].offset == offset) return &e->interps[i];
+    }
+    return NULL;
+}
+
+static void count_local_uses_in_string(E *e, Node *s, int in_lambda) {
+    for (size_t k = 0; k < e->n_interps; ++k)
+        if (e->interps[k].str == s && e->interps[k].expr)
+            count_local_uses(e, e->interps[k].expr, in_lambda);
+}
+
 /* ---------- forwards ---------- */
 
-/* Issue #42 — TCO bit on N_CALL: set by tco_mark when a call sits in
+/* TCO bit on N_CALL: set by tco_mark when a call sits in
  * tail position of the enclosing fn and targets the same fn with the
  * same arity. emit_call recognises the bit and emits a rebind+goto
  * block. The label `_kai_<name>_entry:;` is planted by emit_fn_body. */
@@ -420,7 +483,7 @@ static void emit_pat_test(E *e, Node *pat, const char *scr);
 /* `is_alias` = the scrutinee shares storage with its producer (variant args,
  * cons head/tail). PBind/PAs emit `kai_incref(scr)` so the binding has its
  * own owned reference, decoupled from the producer's slot. When false, the
- * scrutinee is already owned (top-level _scr / _letv from a transferred RHS,
+ * scrutinee is already owned (top-level _scr / let temporary from a transferred RHS,
  * or kai_op_field which already increfs its return) and the binding takes the
  * ref directly. */
 static void emit_pat_binds(E *e, Node *pat, const char *scr, int is_alias);
@@ -584,7 +647,7 @@ static int emit_ident_callee(E *e, const char *name, size_t len) {
     return 0;
 }
 
-static void emit_ident_value(E *e, const char *name, size_t len) {
+static void emit_ident_value(E *e, const char *name, size_t len, Node *at) {
     int arity = 0;
     const char *mapped = NULL;
     /* Locals shadow everything, same rationale as emit_ident_callee. */
@@ -616,6 +679,11 @@ static void emit_ident_value(E *e, const char *name, size_t len) {
     {
         int vtag = 0;
         if (find_variant(e, name, len, &arity, &vtag)) {
+            if (arity > 0) {
+                bug(e, at, "constructor used as a value; apply it to its fields");
+                fputs("kai_unit()", e->out);
+                return;
+            }
             fprintf(e->out, "kai_variant_u(%d, \"%.*s\", 0, 0, NULL)", vtag, (int) len, name);
             return;
         }
@@ -667,36 +735,11 @@ static void add_capture(LamInfo *info, const char *name, size_t len) {
 
 static void collect_free_vars(E *e, Node *n, Node *lam, LamInfo *info);
 
-/* Interpolations inside string literals are not part of the main AST:
-   they are re-parsed at emit time. Free-variable collection therefore
-   has to re-parse them too, or closures written as e.g.
-       (t) => eprint("#{outer}: ...")
-   will fail to capture `outer`. Keep this in lock-step with the logic
-   in emit_string_expr. */
+/* Free variables of the `#{...}` expressions of a string literal, in source order. */
 static void collect_free_vars_in_string(E *e, Node *s, Node *lam, LamInfo *info) {
-    const char *src = s->name;
-    if (!src || s->name_len < 2) return;
-    int triple = (s->v.flags & 0x1) != 0;
-    size_t start = triple ? 3 : 1;
-    size_t end   = triple ? s->name_len - 3 : s->name_len - 1;
-    size_t i = start;
-    while (i < end) {
-        if (src[i] == '#' && i + 1 < end && src[i + 1] == '{') {
-            i += 2;
-            size_t expr_start = scan_interp_expr(src, &i, end);
-            size_t ntk = 0;
-            Token *toks = kai_lex("<interp>", src + expr_start, i - expr_start, &ntk);
-            Node *en = kai_parse_expr_standalone("<interp>", src + expr_start, toks, ntk);
-            if (en) {
-                collect_free_vars(e, en, lam, info);
-                kai_free_node(en);
-            }
-            free(toks);
-            if (i < end) i++;                 /* past } */
-        } else {
-            ++i;
-        }
-    }
+    for (size_t k = 0; k < e->n_interps; ++k)
+        if (e->interps[k].str == s && e->interps[k].expr)
+            collect_free_vars(e, e->interps[k].expr, lam, info);
 }
 
 /* N_IDENT: capture it unless it's a lambda param, a global, or a local. */
@@ -724,7 +767,17 @@ static void collect_arm_free_vars(E *e, Node *n, Node *lam, LamInfo *info) {
 static void collect_free_vars(E *e, Node *n, Node *lam, LamInfo *info) {
     if (!n) return;
     switch (n->kind) {
-        case N_LAMBDA: return;                 /* inner lambdas have their own */
+        case N_LAMBDA:
+            /* The inner lambda's own captures are the enclosing lambda's too,
+               unless the enclosing lambda binds them. */
+            ls_push_mark(e);
+            for (size_t i = 1; i < n->n_children; ++i) {
+                Node *p = n->children[i];
+                if (p && p->kind == N_IDENT) ls_add(e, p->name, p->name_len, p);
+            }
+            if (n->n_children >= 1) collect_free_vars(e, n->children[0], lam, info);
+            ls_pop_mark(e);
+            return;
         case N_IDENT:  collect_ident_free_var(e, n, lam, info);        return;
         case N_STRING: collect_free_vars_in_string(e, n, lam, info);   return;
         case N_FIELD:
@@ -775,6 +828,11 @@ static LamInfo *register_lambda(E *e, Node *lam) {
 
 static void collect_lambdas(E *e, Node *n) {
     if (!n) return;
+    if (n->kind == N_STRING) {
+        for (size_t k = 0; k < e->n_interps; ++k)
+            if (e->interps[k].str == n && e->interps[k].expr) collect_lambdas(e, e->interps[k].expr);
+        return;
+    }
     if (n->kind == N_LAMBDA) {
         register_lambda(e, n);
         /* Recurse into the body for nested lambdas. */
@@ -922,7 +980,7 @@ static void emit_call(E *e, Node *n) {
          * emit_ident_value so multi-use bindings get the eager-dup
          * wrapper and single-use bindings transfer their original ref. */
         fputs("kai_apply(", e->out);
-        emit_ident_value(e, callee->name, callee->name_len);
+        emit_ident_value(e, callee->name, callee->name_len, callee);
         fprintf(e->out, ", %d, (KaiValue *[]){",
                 (int) (n->n_children - 1));
         for (size_t i = 1; i < n->n_children; ++i) {
@@ -1077,6 +1135,13 @@ static void emit_field_access(E *e, Node *n) {
 
 /* ---------- match ---------- */
 
+/* `Name { field: pat }` matches a record type unless Name is a declared constructor. */
+static int is_record_type_pat(E *e, Node *pat) {
+    int arity;
+    return pat->n_children == 1 && pat->children[0]->kind == N_PAT_RECORD &&
+           !find_variant(e, pat->name, pat->name_len, &arity, NULL);
+}
+
 static void emit_pat_test(E *e, Node *pat, const char *scr) {
     switch (pat->kind) {
         case N_PAT_WILD:
@@ -1124,6 +1189,7 @@ static void emit_pat_test(E *e, Node *pat, const char *scr) {
         }
 
         case N_PAT_VARIANT: {
+            if (is_record_type_pat(e, pat)) { emit_pat_test(e, pat->children[0], scr); return; }
             fprintf(e->out, "(%s && %s->tag == KAI_VARIANT && strcmp(kai_variant_name_of(%s->variant_tag), \"%.*s\") == 0",
                     scr, scr, scr, (int) pat->name_len, pat->name);
             for (size_t i = 0; i < pat->n_children; ++i) {
@@ -1203,6 +1269,7 @@ static void emit_pat_binds(E *e, Node *pat, const char *scr, int is_alias) {
         }
 
         case N_PAT_VARIANT: {
+            if (is_record_type_pat(e, pat)) { emit_pat_binds(e, pat->children[0], scr, is_alias); return; }
             for (size_t i = 0; i < pat->n_children; ++i) {
                 char sub[512];
                 /* Issue #440 — variant slot. Phase 1: pointer-only,
@@ -1283,11 +1350,18 @@ static void emit_match(E *e, Node *m) {
 
 /* ---------- string literal (with interpolation) ---------- */
 
+/* Copies a literal's source bytes into a C string. Escape pairs pass
+   through; a raw quote or newline, which triple-quoted strings allow, is
+   escaped. */
 static void write_c_string_slice(FILE *out, const char *src, size_t start, size_t end) {
     fputc('"', out);
     for (size_t i = start; i < end; ++i) {
         unsigned char c = (unsigned char) src[i];
-        fputc(c, out);
+        if (c == '\\' && i + 1 < end) { fputc(c, out); fputc(src[++i], out); continue; }
+        if      (c == '"')  fputs("\\\"", out);
+        else if (c == '\n') fputs("\\n", out);
+        else if (c == '\r') fputs("\\r", out);
+        else                fputc(c, out);
     }
     fputc('"', out);
 }
@@ -1306,12 +1380,17 @@ static void emit_string_expr(E *e, Node *s) {
         const char *expr_src;
         size_t     expr_src_len;
     } Part;
-    Part parts[64];
-    int  n_parts = 0;
+    size_t cap_parts = 8;
+    Part  *parts = (Part *) malloc(cap_parts * sizeof(Part));
+    int    n_parts = 0;
 
     size_t i = start;
     size_t lit_start = start;
     while (i < end) {
+        if (n_parts + 2 > (int) cap_parts) {
+            cap_parts *= 2;
+            parts = (Part *) realloc(parts, cap_parts * sizeof(Part));
+        }
         if (src[i] == '#' && i + 1 < end && src[i + 1] == '{') {
             if (i > lit_start) {
                 parts[n_parts].is_expr = 0;
@@ -1332,33 +1411,30 @@ static void emit_string_expr(E *e, Node *s) {
         }
     }
     if (lit_start < end) {
+        if (n_parts + 1 > (int) cap_parts) {
+            cap_parts *= 2;
+            parts = (Part *) realloc(parts, cap_parts * sizeof(Part));
+        }
         parts[n_parts].is_expr = 0;
         parts[n_parts].lit_start = lit_start;
         parts[n_parts].lit_end   = end;
         n_parts++;
     }
 
-    if (n_parts == 0) { fputs("kai_str(\"\")", e->out); return; }
+    if (n_parts == 0) { free(parts); fputs("kai_str(\"\")", e->out); return; }
 
     /* Emit as nested kai_string_concat. */
     for (int k = 0; k < n_parts - 1; ++k) fputs("kai_string_concat(", e->out);
     for (int k = 0; k < n_parts; ++k) {
         if (k > 0) fputs(", ", e->out);
         if (parts[k].is_expr) {
-            /* Parse and emit. Interpolations may introduce new lambdas;
-               collect and register them before emitting. */
-            size_t ntk = 0;
-            Token *toks = kai_lex("<interp>", parts[k].expr_src, parts[k].expr_src_len, &ntk);
-            Node *en = kai_parse_expr_standalone("<interp>", parts[k].expr_src, toks, ntk);
-            if (!en) { bug(e, s, "failed to parse interpolation"); fputs("kai_str(\"\")", e->out); }
+            InterpEntry *ie = interp_at(e, s, (size_t) (parts[k].expr_src - src));
+            if (!ie || !ie->expr) { bug(e, s, "failed to parse interpolation"); fputs("kai_str(\"\")", e->out); }
             else {
-                collect_lambdas(e, en);
                 fputs("kai_to_string(", e->out);
-                emit_expr(e, en);
+                emit_expr(e, ie->expr);
                 fputc(')', e->out);
-                kai_free_node(en);
             }
-            free(toks);
         } else {
             fputs("kai_str(", e->out);
             write_c_string_slice(e->out, src, parts[k].lit_start, parts[k].lit_end);
@@ -1428,7 +1504,7 @@ static void emit_expr(E *e, Node *n) {
         case N_REAL: fprintf(e->out, "kai_real(%.17g)", n->v.r); return;
         case N_CHAR: fprintf(e->out, "kai_char(0x%08X)", (unsigned) n->v.c); return;
         case N_STRING:     emit_string_expr(e, n); return;
-        case N_IDENT:      emit_ident_value(e, n->name, n->name_len); return;
+        case N_IDENT:      emit_ident_value(e, n->name, n->name_len, n); return;
         case N_CALL:       emit_call(e, n);     return;
         case N_PIPE:       emit_pipe(e, n);     return;
         case N_BINOP:      emit_binop(e, n);    return;
@@ -1477,21 +1553,22 @@ static void emit_expr(E *e, Node *n) {
 static void emit_let(E *e, Node *n) {
     Node *pat = n->children[0];
     Node *val = n->children[2];
+    /* The RHS is evaluated into a temporary, so it never reads the C
+       variable this let declares, and each let owns a distinct name. */
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "_letv%d", e->let_seq++);
+    fprintf(e->out, "KaiValue *%s = ", tmp);
+    emit_expr(e, val);
+    fputs("; ", e->out);
     if (pat->kind == N_PAT_BIND) {
-        fprintf(e->out, "KaiValue *kai_%.*s = ", (int) pat->name_len, pat->name);
-        emit_expr(e, val);
-        fputs(";", e->out);
-        /* Record the binding *after* emitting the RHS so the RHS does
-           not see the new name. The pat node itself is the binding
-           identity used by the use counter. */
+        fprintf(e->out, "KaiValue *kai_%.*s = %s;", (int) pat->name_len, pat->name, tmp);
+        /* Record the binding after the RHS so it does not see the new name. The
+           pat node itself is the binding identity used by the use counter. */
         ls_add(e, pat->name, pat->name_len, pat);
         return;
     }
-    fputs("KaiValue *_letv = ", e->out);
-    emit_expr(e, val);
-    fputs("; ", e->out);
-    /* _letv holds the RHS's owned ref; not aliased from any other producer. */
-    emit_pat_binds(e, pat, "_letv", 0);
+    /* The temporary holds the RHS's owned ref; not aliased from any other producer. */
+    emit_pat_binds(e, pat, tmp, 0);
     pat_add_locals(e, pat);
 }
 
@@ -1507,7 +1584,7 @@ static void emit_test_desc(E *e) {
 
 static void emit_assert(E *e, Node *n) {
     int has_msg = (n->v.flags & 0x1) != 0;
-    if (!e->test_mode) {
+    if (!e->test_mode || !e->cur_test_desc_start) {
         /* Outside tests, a failed assertion panics. */
         fputs("{ KaiValue *_c = ", e->out);
         emit_expr(e, n->children[0]);
@@ -1823,7 +1900,7 @@ static void emit_fn_signature(E *e, Node *fn) {
 static void emit_fn_body(E *e, Node *fn) {
     emit_fn_signature(e, fn);
 
-    /* Issue #42 — pre-emit pass: detect tail-self-calls in `body`
+    /* Pre-emit pass: detect tail-self-calls in `body`
      * and mark them with TCO_TAIL_CALL so emit_call lowers each
      * one to a rebind+goto block. The label `_kai_<name>_entry:;`
      * is planted only when at least one call was marked, so
@@ -1837,6 +1914,10 @@ static void emit_fn_body(E *e, Node *fn) {
     int has_tco = 0;
     {
         TcoShadows s = { NULL, NULL, 0, 0 };
+        for (size_t i = 2; i < fn->n_children; ++i) {
+            Node *p = fn->children[i];
+            if (p && p->kind == N_PARAM) tcs_push(&s, p->name, p->name_len);
+        }
         if (tco_walk_tail(&s, body, fn->name, fn->name_len, arity)) {
             tco_mark(&s, body, fn->name, fn->name_len, arity);
             has_tco = 1;
@@ -2003,6 +2084,7 @@ int kai_emit(Node *program, FILE *out, int test_mode) {
     e.out = out;
     e.test_mode = test_mode;
 
+    prepare_interps(&e, program);
     register_top_level_fns(&e, program);
     register_builtin_variants(&e);
     register_user_variants(&e, program);
@@ -2084,6 +2166,11 @@ int kai_emit(Node *program, FILE *out, int test_mode) {
     free(e.fns);
     free(e.variants);
     for (size_t i = 0; i < e.n_lams; ++i) free(e.lams[i].caps);
+    for (size_t i = 0; i < e.n_interps; ++i) {
+        if (e.interps[i].expr) kai_free_node(e.interps[i].expr);
+        free(e.interps[i].toks);
+    }
+    free(e.interps);
     free(e.lams);
     free(e.locals.names);
     free(e.locals.lens);
