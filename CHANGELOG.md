@@ -84,6 +84,34 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.5 (2026-12-26)
+
+### Fixed
+
+- **pkg**: compare the manifest entries without a tail call the compiler warns about
+- **lsp**: decode every JSON escape, echo string ids and say when the compiler fails
+- **mutate**: find the sites inside surface forms, and document whole signatures
+- **migrate**: rewrite the file as its author wrote it, and count every flip
+- **fmt**: keep the bytes of a regex, the grouping of a unit and the place of a comment
+- **cli**: never serve a stale build, drop an argument or call a failed write a success
+- **runtime**: report a write that fails when the file is closed
+- **pkg**: resolve each run on its own, see every ref change and keep the lock on failure
+- **install**: replace only what a release ships, and undo a swap that fails
+- **tools**: run prebuilt-kaic2.sh from a worktree of a bare repository
+- **runtime**: wrong results at the edges of fibers, I/O, sockets and limits
+- **runtime**: awaiting a fiber that ended without a value raises Cancel
+- **stdlib**: wrong results in decimal, HTTP, TOML, JSON, text, time and path
+- **runtime**: build the parallel map without fibers and keep thread-locals out of its frame
+- **typer**: name the result when a return-dispatched call has no impl, and the type in a row-kind slot
+- **demos**: name the input vectores cannot read without the platform's errno
+- **demos**: report unreadable input, score an ace as 1 or 11 and play toquefama
+- **demos**: break a poker flush tie by all five cards
+- **runtime**: refuse a name with a NUL or past its buffer instead of cutting it
+
+### Changed
+
+- **typer**: type function bodies on every thread
+
 ## v0.210.4 (2026-12-25)
 
 ### Fixed
