@@ -282,7 +282,10 @@ The parity corpus above only holds the combinations somebody wrote.
 seed it prints one well-typed, terminating, deterministic program, and
 `tools/progen-diff.sh` builds each on both backends and compares stdout
 and exit code. No expected output is involved — C is the reference, so
-any divergence is a bug whatever the right answer is.
+any divergence is a bug whatever the right answer is. The native build
+also runs the KIR linearity check: a value freed under a live owner can
+be recycled at once, which leaves the output plausible and the RC ledger
+balanced; the check reads the ownership itself.
 
 **What a generated program contains.** `Int`, `Bool` and `[Int]`
 expressions; one record type and one sum type with nested payloads;
@@ -313,8 +316,8 @@ stage2/build/progen-diff/progen <seed>        # print one program
 ```
 
 Each seed is classified `agree`, `output-differs`, `exit-differs`,
-`crash`, `timeout`, `c-rejects`, `native-rejects`, `both-reject`, or
-`bad-program`. Anything but `agree` keeps its program, build logs and
+`crash`, `timeout`, `c-rejects`, `native-rejects`, `both-reject`,
+`over-release`, or `bad-program`. Anything but `agree` keeps its program, build logs and
 outputs under `stage2/build/progen-diff/findings/<seed>/` and prints a
 one-line reproduction command.
 
