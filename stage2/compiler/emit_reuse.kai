@@ -1,52 +1,21 @@
 #[doc("""
-Variant reuse: token donation, nested-cell settling and slot bookkeeping.
+Interprocedural reuse-token donation: the pre-scan of which functions can take a token.
 
-C text for the slots of a reuse arm's donated cell.
+A match arm that captures an arm-top reuse token but tails into an
+out-of-line call cannot consume it. The callee instead takes a hidden donor
+parameter, the caller moves its unconsumed token into that slot, and the
+callee's rebuild cells consume it.
 
-A slot the rebuild takes moves with the in-place overwrite. Any other
-slot's old child has no owner once overwritten: the unique branch
-releases it, the shared branch does not incref it.
-
-C text for the cells a variant reuse arm deconstructs below its donor.
-
-Each inner cell's binders are borrowed off the cell; the cell is then
-settled once per its `ReuseCell` plan: unique, its children move to the
-binders and its shell is freed (or kept as the arm's second reuse token);
-shared, each taken boxed binder beneath it gains a reference and the cell
-is released.
-
-Interprocedural reuse-token donation for the C backend.
-
-A match arm that captures an arm-top reuse token (`_arm_ru`, a unique
-constructor shell whose children already moved out) but tails into an
-out-of-line call — `balance_left(insert_loop(l,k,v), kx, vx, r)` in the
-red-black rb-tree — cannot consume that token: the callee allocates its
-own rebuild cells in its own frame, so the arm epilogue frees the shell
-(`kai_reuse_free`). The rb-tree throws away one 48-byte shell per balance
-call (~4.24 per insert), driving ~5x Koka's allocator traffic.
-
-Koka avoids this by inlining `balance` into `ins` before Perceus, so the
-parent shell and the rotation's third cell share one scope and its
-size-keyed `Available` pool donates the shell to the fresh constructor.
-kaikai has no inliner; replicating the pool alone is a no-op because there
-is nothing to thread across the call boundary. Instead this module crosses
-the boundary directly: the callee takes a hidden `KaiReuse _donor`
-parameter, the caller MOVES its live unconsumed token into that slot, and
-the callee's fresh-alloc rebuild cells consume it via `kai_variant_at`
-(which falls back to a fresh alloc when the token is null or a size
-mismatch — so donation is always sound). This is the classic
-linear-owned-resource transfer (Cyclone/ATS `Owned<Cell>`), not Koka reuse.
-
-Soundness contract of the `_donor` param:
-  - MOVE at the call site: the caller nulls its own token copy so the arm
-    epilogue free becomes a no-op. The token is move, never copy.
-  - consume-OR-free on every callee return path: leftover `_donor` is freed
-    at each donation-capable body's exit.
-  - size match: `kai_variant_at` writes only when the token's arity equals
-    the ctor's; otherwise it fresh-allocs, leaving the token for the exit
-    free. Never writes an M-slot ctor into an N-slot cell.
-  - fiber-local: the token belongs to the capturing fiber; a
-    donation-capable fn must stay pure/local (no cross-`spawn` propagation).
+Soundness contract of the donor param:
+  - MOVE at the call site: the caller nulls its own token copy, so the arm
+    epilogue free is a no-op. The token is moved, never copied.
+  - consume-OR-free on every callee return path: a leftover donor is freed at
+    each donation-capable body's exit.
+  - size match: `kai_variant_at` writes into the token only when its arity
+    equals the ctor's; otherwise it fresh-allocs and the token is left for
+    the exit free.
+  - fiber-local: the token belongs to the capturing fiber; a donation-capable
+    fn must not propagate it across a `spawn`.
 """)]
 
 import compiler.ast
@@ -94,9 +63,8 @@ fn rd_stmt_capable(s: Stmt) : Bool = match s {
   _ -> false
 }
 
-# An arm rebuilds a variant when its body constructs a data constructor
-# (uppercase head) that embeds a nested constructor — the rotation shape
-# the reuse-variant path lowers with a fresh third cell.
+# An arm rebuilds a variant when it deconstructs a nested cell and its tail
+# is a Perceus reuse marker.
 fn rd_arms_have_variant_rebuild(arms: [Arm]) : Bool = match arms {
   [] -> false
   [a, ...rest] -> match a {

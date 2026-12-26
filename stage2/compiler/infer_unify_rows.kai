@@ -38,49 +38,19 @@ fn occurs_row(v: Int, r: Row, s: Subst) : Bool {
   }
 }
 
-# best-match label lookup for nested parametric effects.
+# Best-match label lookup for nested parametric effects: with
+# `Actor[Request]` and `Actor[Reply]` both in the body's row, matching on eff
+# name alone picks by row order, which varies with how the stdlib loads
+# (`--core` vs `--path`).
 #
-# When two `with_mailbox` blocks are nested and the body's row carries
-# both `Actor[Request]` and `Actor[Reply]`, the partition step has to
-# decide which one absorbs into the handler's `Actor[Msg]`. Naïve
-# eff-name-only matching picks by row position, which depends on
-# insertion order — that order varies with how the stdlib loads
-# (`--core` vs `--path`) and is not what the user wrote.
-#
-# Preference order (each tier falls through to the next when no match
-# survives):
-#
-#   1. Concrete-args match.  Both sides have concrete ty_args that
-#      `ty_eq_shape` agrees on. Picks the "right" Actor[T] when the
-#      handler's instantiation has already been concretised by an
-#      enclosing context. No effect on the nested-handler bug because
-#      the handler's `Msg` is still a fresh TyVar at this point.
-#
-#   2. Raw-TyVar-args match. The candidate's ty_args list contains an
-#      unsubstituted `TyVarT` after `apply_label_args`. A surviving
-#      TyVar at this stage means the candidate was added by an
-#      `Actor.self()` call inside the body whose `T` is the natural
-#      mate for the handler's `Msg`. Concrete-arg candidates (like the
-#      `Actor[Request]` propagated transitively from `dual_send`) get
-#      deprioritised, leaving them to flow up to the enclosing handler.
-#
-#   3. Eff-name match with unifiable args. The fallback for labels
-#      tiers 1–2 did not claim — bare effects (`Stdout`, `Console`, …)
-#      whose empty arg list trivially unifies, and parametric labels
-#      where one side is still a flex `?t` (`State[?t]` vs `State[Int]`
-#      → pair, then `unify_label_pairs` binds `?t := Int`). Matching on
-#      eff-name ALONE, ignoring ty_args, is wrong: two *distinct*
-#      instantiations of one parametric effect (`State[Bool]` from a
-#      condition thunk vs `State[Int]` from a body thunk) would be
-#      paired and then forced through `unify_label_pairs`, which fails
-#      on `Bool` ≢ `Int`. A row is a
-#      multiset keyed by (eff, ty_args): `State[Bool]` and `State[Int]`
-#      are different labels and must coexist (only_left / only_right),
-#      not collapse. Requiring `labels_args_unify` keeps the legitimate
-#      flex-vs-concrete pairing while rejecting the concrete-vs-concrete
-#      non-unifiable collision — the args check is pure (`ty_eq_shape`
-#      for concrete-concrete, flex for any TyVar side), so no spurious
-#      bindings escape the partition decision.
+# Tiers, each falling through to the next:
+#   1. Concrete args on both sides that `ty_eq_shape` agrees on.
+#   2. A candidate whose args still hold an unsubstituted `TyVarT` after
+#      `apply_label_args`: the mate of the handler's `Msg`. Concrete ones
+#      are left to flow up to the enclosing handler.
+#   3. Same eff name with unifiable args (bare effects, or `State[?t]` vs
+#      `State[Int]`). `State[Bool]` and `State[Int]` are distinct labels of
+#      the row multiset and must not be paired.
 #
 # The tiers run first over the candidates naming the target's own
 # declaration, then over any it is compatible with: an unstamped label
@@ -107,15 +77,8 @@ fn find_remove_label_tiers(
   }
 }
 
-# tier-3 of `find_remove_label_best`. Pair `target` with a
-# same-eff candidate ONLY when their ty_args are unifiable under `s`
-# (`labels_args_unify`: concrete-concrete via `ty_eq_shape`, flexible
-# whenever either side is a TyVar). Bare effects with empty arg lists
-# unify trivially, so `Stdout`/`Console` keep their single-candidate
-# semantics. Two concrete-but-disjoint instantiations of one parametric
-# effect (`State[Bool]` vs `State[Int]`) no longer pair, so the row
-# partition leaves them as distinct only_left / only_right labels
-# instead of forcing `Bool ≡ Int`.
+# Tier 3 of `find_remove_label_best`: pair `target` with a same-eff
+# candidate only when their ty_args are unifiable under `s`.
 fn find_remove_label_unifiable(
   target: Label,
   ls: [Label],
@@ -220,10 +183,8 @@ fn labels_args_unify_concrete(a: [Ty], b: [Ty], s: Subst) : Bool {
   }
 }
 
-# Stricter shape check than `ty_unifiable_shallow`: rejects matches
-# involving TyVar or TyAny on either side. Used only by the best-match
-# label lookup so it never collapses two `Actor[?T]` candidates into a
-# single match.
+# Stricter than `ty_unifiable_shallow`: a TyVar or TyAny on either side
+# never matches.
 pub(pkg) fn ty_eq_shape_concrete(a: Ty, b: Ty) : Bool {
   match a {
     TyVarT(_) -> false
@@ -269,14 +230,12 @@ fn unify_label_pairs(pairs: [LabelPair], s: Subst) : Option[Subst] / Mutable {
   }
 }
 
-# Bind the two row tails per Doc A §*Row unification* steps 2–3.
+# Bind the two row tails.
 # - Both rigid: the only-left and only-right lists must be empty.
-# - One rigid, one flex: bind the flex tail to a row containing the
-#   other side's "only" labels and a None tail (since the rigid side
-#   admitted nothing extra). The "only" list of the rigid side must
-#   be empty.
-# - Both flex: introduce a fresh tail variable τ and bind each side
-#   to a row carrying the *other* side's "only" labels plus τ.
+# - One rigid, one flex: the rigid side's "only" list must be empty; the
+#   flex tail binds to the other side's "only" labels plus the rigid tail.
+# - Both flex: introduce a fresh tail variable τ and bind each side to a row
+#   carrying the *other* side's "only" labels plus τ.
 fn bind_row_tails(
   at: Option[Int],
   bt: Option[Int],
@@ -567,11 +526,6 @@ pub fn widen_call_args(
 fn widen_fn_args(env: TyEnv, params: [Ty], args: [Ty], s: Subst) : WidenedArgs / Mutable =
   widen_each(params, args, settle_other_args(env, params, args, s))
 
-# variant of `apply_ty` whose only difference from the
-# plain one is that effect-row LABELS are NOT substituted (the row
-# tail still is). Used by `unify_core` so a downstream `unify_row`
-# partition can see raw TyVar payloads. Everywhere else continues to
-# use `apply_ty`.
 #[doc("`apply_ty` that leaves effect-row labels unsubstituted, so a row partition sees raw payload variables.")]
 pub(pkg) fn apply_ty_keep_row_labels(s: Subst, t: Ty) : Ty {
   match t {
@@ -605,8 +559,6 @@ fn apply_ty_keep_row_labels_list(s: Subst, ts: [Ty]) : [Ty] {
   }
 }
 
-# Does TyVarT(v) appear inside `ty` after applying the substitution?
-# Used as the occurs check in unify.
 pub(pkg) fn occurs_any(v: Int, ts: [Ty], s: Subst) : Bool {
   match ts {
     [] -> false
@@ -628,8 +580,9 @@ fn ty_head(s: Subst, t: Ty) : Ty = match t {
   _ -> t
 }
 
+# The occurs check of unify: does TyVarT(v) appear inside `t` under `s`?
 # Each level resolves only its own root: applying the substitution to the
-# whole subtree at every level made the check quadratic in the type's depth.
+# whole subtree at every level is quadratic in the type's depth.
 pub(pkg) fn occurs(v: Int, t: Ty, s: Subst) : Bool {
   let t1 = ty_head(s, t)
   match t1 {
@@ -709,8 +662,6 @@ fn ty_meet_list(xs: [Ty], ys: [Ty]) : [Ty] = match xs {
   }
 }
 
-# The join of two function types takes the join of the returns (covariant) and
-# the meet of the parameters; bottom is absorbed in both directions.
 fn unify_join_list(env: TyEnv, xs: [Ty], ys: [Ty], s: Subst) : Option[Subst] / Mutable =
   match xs {
     [] -> match ys {
@@ -953,12 +904,6 @@ fn unify_fn_flow(
       s2 => if callee_rows { unify_row(xrow, erow, s2) } else { unify_row(erow, xrow, s2) }
     )
 
-# Same-name types from different modules are distinct, so nominal types unify
-# only when they name one declaration. A union's home and its component's are
-# deliberately not compared: the component list already names one declaration
-# each, and membership in it authorises the upcast. Only the found side may be
-# a component of the expected side's union, and only for bare (argument-less)
-# types.
 # A pid is contravariant in its message type, so the expected `Pid[Nothing]`
 # is the pid of any mailbox.
 fn pid_takes_any(args: [Ty], s: Subst) : Bool = match args {
@@ -966,6 +911,12 @@ fn pid_takes_any(args: [Ty], s: Subst) : Bool = match args {
   _ -> false
 }
 
+# Same-name types from different modules are distinct, so nominal types unify
+# only when they name one declaration. A union's home and its component's are
+# deliberately not compared: the component list already names one declaration
+# each, and membership in it authorises the upcast. Only the found side may be
+# a component of the expected side's union, and only for bare (argument-less)
+# types.
 fn unify_con_head(env: TyEnv, ta_sym: SymId, aa: [Ty], b: Ty, s: Subst) : Option[Subst] / Mutable =
   match b {
     TyCon(tb_sym, ba) ->
@@ -1074,11 +1025,8 @@ fn unify_shape_witness(env: TyEnv, sv: Int, a1: Ty, b: Ty, s: Subst) : Option[Su
 fn shape_bind(sv: Int, wit: Ty, arg: Ty, s: Subst) : Option[Subst] / Mutable =
   if occurs(sv, arg, s) { None } else { Some(subst_extend(s, sv, wit)) }
 
-# Speculative arity + unification check on two ty_arg lists. Wrong
-# arity → no match. Used by st_add_label and the handler-filter pass.
-# Pure under apply_ty (does not extend the substitution) — the actual
-# unification later in synth_op_call_with_scheme is what mutates the
-# sub.
+# Speculative arity + unification check on two ty_arg lists. Wrong arity →
+# no match. Pure: it does not extend the substitution.
 pub(pkg) fn labels_args_unify(a: [Ty], b: [Ty], s: Subst) : Bool {
   match a {
     [] -> match b {

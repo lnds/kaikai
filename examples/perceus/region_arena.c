@@ -1,6 +1,6 @@
-/* issue #120 — opt-in Perceus regions: P0 runtime arena gate.
+/* Opt-in Perceus regions: runtime arena gate.
  *
- * A C-level fixture (there is no `region { }` surface yet at P0) that
+ * A C-level fixture that
  * exercises the bump-arena primitive directly against stage0/runtime.h
  * and asserts the load-bearing invariants from
  * docs/issue-120-regions-design.md:

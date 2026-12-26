@@ -4,10 +4,8 @@
 #
 # A pass that applies the substitution to a whole type at each level of a
 # walk over that type is quadratic in its depth, and cubic once the walk
-# runs at each level of the nest: the occurs check did, and twenty 250-deep
-# list literals cost 60M cells and 2.6 GB. Building each lambda's type
-# applied did the quadratic half for nested lambdas. The output stays
-# right, so only a ceiling catches the shape coming back.
+# runs at each level of the nest. The output stays right, so only a ceiling
+# catches it.
 
 set -eu
 cd "$(dirname "$0")/.."

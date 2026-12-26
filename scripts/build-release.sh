@@ -14,17 +14,19 @@
 # Outputs:
 #   dist/kaikai-v<VERSION>-<os>-<arch>.tar.gz
 #   dist/kaikai-v<VERSION>-<os>-<arch>.tar.gz.sha256
-#   dist/bootstrap-seed-v<VERSION>/bootstrap/{stage2.c,runtime.h,runtime/}
+#   dist/bootstrap-seed-v<VERSION>/bootstrap/{stage2.c,runtime.h,runtime/,llvm/,runtime_llvm.c}
 #
 # Layout inside the tarball:
 #   kaikai-v<VERSION>-<os>-<arch>/
 #     bin/kai
-#     libexec/kaikai/kaic2
+#     libexec/kaikai/{kaic2,kai-pkg,kai-lsp,plugins/kai-upgrade}
 #     share/kaikai/
 #       VERSION
 #       EDITION
 #       stdlib/...
-#       include/runtime.h, include/runtime/
+#       include/runtime.h, include/runtime/, include/runtime_llvm.c
+#       include/runtime_*.bc       # native runtime bitcode
+#       wasi/switch.wat            # stack-switching dispatcher for wasm32-wasi
 #       info/...                   # `kai info` reference pages
 #       web/kai_host.mjs           # the browser host `kai build --target=wasm32-browser` copies
 #       REQUIRES                   # Linux: the glibc and libstdc++ it needs
@@ -74,21 +76,15 @@ mkdir -p "$STAGE/bin" \
          "$STAGE/share/kaikai/web" \
          "$STAGE/share/kaikai/wasi"
 
-# Static libLLVM for the in-process native backend (Lane 1.5 flip: native
-# is the DEFAULT `kai build` destination, so the shipped kaic2 MUST carry
-# it). The release links libLLVM STATICALLY (Rust/Zig/Julia model) — the
-# distributed binary runs `kai build` out-of-the-box with no system LLVM
-# and the brew formula needs no `depends_on llvm`. `make llvm-prebuilt`
-# fetches the archives published for this host and configuration (the
-# narrow X86+AArch64 MinSizeRel set, gitignored under
-# stage0/third_party/llvm) and compiles them from source only where none
-# is published.
+# Static libLLVM for the in-process native backend, the default of
+# `kai build`: the shipped kaic2 runs with no system LLVM and the brew
+# formula needs no `depends_on llvm`. `make llvm-prebuilt` fetches the
+# archives published for this host and configuration (gitignored under
+# stage0/third_party/llvm), else compiles them from source.
 #
-# LLVM_CONFIG points at the vendored STATIC llvm-config so the stage2
-# link resolves --link-static --libs against those archives, not a
-# system/Homebrew dynamic libLLVM. The stage2 Makefile already picks
-# -lc++ (macOS) vs -lstdc++ (Linux) per UNAME_S and threads --link-static
-# through; this just aims it at the vendored prefix.
+# LLVM_CONFIG must point at the vendored STATIC llvm-config, so the stage2
+# link resolves --link-static --libs against those archives and not a
+# system/Homebrew dynamic libLLVM.
 echo "==> vendored static libLLVM (prebuilt asset, else source build)"
 make llvm-prebuilt >&2
 LLVM_CONFIG="$ROOT/stage0/third_party/llvm/build/bin/llvm-config"
@@ -172,21 +168,12 @@ make -C tools/kai kai >&2
 # Build kai-pkg (the package-manifest helper). A checkout builds it on first
 # use, but an installed prefix expects it pre-shipped at
 # libexec/kaikai/kai-pkg — without it, any project with a kai.toml fails
-# with "installation is corrupt" (issue #512). Use the freshly-built kaic2
-# via bin/kai to compile its sources. Force the C backend explicitly:
-# kai-pkg currently segfaults at runtime under the LLVM backend on
-# subcommands that read deps (`paths`, `install`, …) — root cause not
-# yet diagnosed, tracked as a follow-up to issue #513 (which only
-# closed the static "undefined `@kai_file_read_bytes`" link failure
-# in the LLVM IR emitter). The C path is the safe shipping backend
-# until the runtime gap is fixed.
+# with "installation is corrupt". Built with the C backend.
 echo "==> building kai-pkg"
 KAI_BACKEND=c ./bin/kai build tools/kai-pkg/main.kai -o tools/kai-pkg/kai-pkg >&2
 
-# Build kai-lsp (the Language Server, issue #447). Same rationale as
-# kai-pkg: installed mode looks for libexec/kaikai/kai-lsp, dev mode
-# auto-builds. Force the C backend for the same reason — LLVM path
-# is opt-in until the runtime gap closes.
+# Build kai-lsp (the Language Server): installed mode looks for
+# libexec/kaikai/kai-lsp, dev mode auto-builds. Built with the C backend.
 echo "==> building kai-lsp"
 KAI_BACKEND=c ./bin/kai build tools/kai-lsp/main.kai -o tools/kai-lsp/kai-lsp >&2
 
@@ -206,35 +193,17 @@ chmod +x               "$STAGE/libexec/kaikai/plugins/kai-upgrade"
 # Stdlib: copy the whole tree preserving structure.
 (cd stdlib && tar -cf - .) | (cd "$STAGE/share/kaikai/stdlib" && tar -xf -)
 
-# Runtime header + LLVM-path runtime shim (L1+ LLVM-direct).
-# The shipped compiler is stage2/kaic2, whose emitted C calls kai_intf,
-# kai_is_int and the reuse-token helpers that ONLY live in
-# stage2/runtime.h (the tagged-Int Koka runtime). The installed layout
-# carries a single runtime.h (the stage 2 one).
-# Shipping stage0/runtime.h here was a latent bug from the script's first
-# commit: the C smoke test passes whenever the smoke source never touches
-# the tagged-Int path, and fails (undeclared kai_intf) the moment a
-# kai.toml project pulls in stdlib that does — which is why releases have
-# failed intermittently since stage2 became the compiler.
-#
-# The llvm-c-parity lane unified the LLVM shim (runtime_llvm.c) onto the
-# same stage2 runtime.h, so this one header now serves BOTH backends when
-# installed: kai points both runtime include dirs at share/kaikai/include, and the shim's `#include <runtime.h>` binds here.
+# Runtime header + LLVM-path runtime shim. The one runtime.h shipped is
+# stage2/runtime.h: the C the compiler emits and the shim (runtime_llvm.c)
+# both bind to it, through kai's include dir share/kaikai/include.
 cp stage2/runtime.h        "$STAGE/share/kaikai/include/runtime.h"
 cp -R stage2/runtime       "$STAGE/share/kaikai/include/runtime"
 cp stage0/runtime_llvm.c   "$STAGE/share/kaikai/include/runtime_llvm.c"
 
-# P2 (docs/native-codegen-perf-plan.md §P2): ship the native-runtime bitcode
-# so the installed `kai build --backend=native` links it before O2 and
-# inlines the runtime ops. The `make -C stage2 KAI_LLVM=1 kaic2` above
-# already generated stage0/runtime_llvm.bc (via tools/gen-runtime-bc.sh).
-# The bitcode encodes THIS build host's data layout, so it is
-# correct only for a tarball of the SAME platform — which is exactly what a
-# release runner produces (the macOS-arm64 runner builds the macOS-arm64
-# tarball). kai resolves it next to runtime_llvm.c under
-# share/kaikai/include in the installed layout. ASSERT it is present and
-# active: a release that silently fell back to the legacy cc-link path would
-# ship the slow native default.
+# The native-runtime bitcode, which `kai build --backend=native` links before
+# O2 to inline the runtime ops. It encodes this build host's data layout, so it
+# is correct only for a tarball of the same platform. Asserted present: a
+# missing one would silently ship the slow native default.
 if ! "$ROOT/tools/assert-runtime-bc.sh" >&2; then
   need="$("$LLVM_CONFIG" --version | cut -d. -f1)"
   echo "build-release.sh: native P2 bitcode not generated — clang $need missing on the release host." >&2
@@ -307,15 +276,10 @@ if [ "$OS" = linux ]; then
   echo "    requires glibc >= $req_glibc, libstdc++ >= GLIBCXX_$req_glibcxx"
 fi
 
-# Assert the staged kaic2 actually carries the native backend (static
-# libLLVM linked IN). The whole point of the L3 static link is that the
-# shipped binary runs the native DEFAULT with no system LLVM; a kaic2
-# that silently fell back to C-only would pass the C smoke below and ship
-# a binary that degrades on every user's first `kai build`. Probe the
-# capability directly: `--emit=native` on a C-only kaic2 aborts with the
-# known sentinel, on a native-capable one it lowers (and fails only for a
-# missing input, which we don't hit since we pass none → usage error, not
-# the sentinel). We grep for the sentinel and FAIL if present.
+# Assert the staged kaic2 carries the native backend (static libLLVM linked
+# in): a C-only kaic2 would pass the C smoke below and ship a binary that
+# degrades on every user's first `kai build`. A C-only kaic2 rejects
+# `--emit=native` with a known sentinel; grep for it and fail if present.
 echo "==> verifying staged kaic2 carries the native backend (static libLLVM)"
 CAP_OUT="$(printf 'fn main():Unit=()\n' > "$DIST/.cap.kai"; \
   "$STAGE/libexec/kaikai/kaic2" --emit=native "$DIST/.cap.kai" 2>&1 || true)"
@@ -336,15 +300,9 @@ trap 'rm -rf "$SMOKE_DIR"' EXIT
 cat > "$SMOKE_DIR/hello.kai" <<'HEREDOC'
 fn main() : Unit / Console = print("hola installed mode")
 HEREDOC
-# Run the staged kai with KAI_NO_STDLIB unset and PATH pointing nowhere
-# else, to make sure the script's own auto-detection logic works.
-# We exercise BOTH backends explicitly: `native` (the DEFAULT since the
-# Lane 1.5 flip — what real users hit on their first `kai build`, served
-# by the static libLLVM linked into the staged kaic2) and `c` (the
-# portable oracle, always available). If the native default is broken in
-# the staged layout, the release must fail; we will not ship a binary
-# that breaks on its advertised default. The `|| true` lets us always log
-# the staged kai output before deciding pass/fail.
+# PATH is restricted so the staged kai must resolve itself. Both backends are
+# smoked: `native` (the default) and `c` (the portable oracle); a broken one
+# fails the release. `|| true` lets the output be logged before the verdict.
 run_smoke() {
   backend="$1"
   out="$SMOKE_DIR/out.$backend"
@@ -366,9 +324,8 @@ smoke_failed=0
 run_smoke native || smoke_failed=1
 run_smoke c      || smoke_failed=1
 
-# Smoke test #2 — kai.toml project (issue #512). A release that ships
-# without kai-pkg breaks every multi-file project; the previous smoke
-# test only exercises single-file `kai run` which doesn't touch kai-pkg.
+# Smoke test #2 — kai.toml project. A release that ships without kai-pkg
+# breaks every multi-file project, and single-file `kai run` never touches it.
 echo "==> smoke test: kai.toml project (manifest resolution)"
 PROJ_DIR="$SMOKE_DIR/proj"
 mkdir -p "$PROJ_DIR"

@@ -14,7 +14,7 @@ STDLIB  := ../../stdlib
 RT_INC  := -I ../../stage2 -I ../../stage0
 CC      := cc
 CFLAGS  := -std=c99 -O2 -Wno-unused-function -Wno-unused-variable
-# issue #343 — math/real libm bindings; Linux glibc needs explicit -lm.
+# math/real libm bindings; Linux glibc needs explicit -lm.
 LDLIBS_M := -lm
 
 BUILD   := build

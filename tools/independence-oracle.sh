@@ -1,18 +1,18 @@
 #!/bin/bash
 # Differential independence oracle — proves core's typecheck is
-# independent of the user file (#962's soundness gate).
+# independent of the user file, the soundness condition for batch-mode
+# stdlib typecheck.
 #
-# For batch-mode stdlib typecheck to be sound, the typed AST of core
-# must be byte-identical whether it is typechecked alone or alongside
-# an adversarial user file. Two user->core contamination paths were
-# cut (root_fns isolation in infer.kai; lower_protocols proto-op filter
-# in protos.kai). This oracle is the standing proof those cuts hold.
+# The typed AST of core must be byte-identical whether it is typechecked
+# alone or alongside an adversarial user file. Two user->core contamination
+# paths are closed (root_fns isolation in infer.kai; lower_protocols proto-op
+# filter in protos.kai); this oracle proves they stay closed.
 #
 # Method: for each lane, typecheck `core ++ benign_user` and
 # `core ++ adversary_user`, dumping ONLY core / imported decls
 # (`--dump-typed-core`). The two user files differ by exactly one atom
-# (the contaminating identifier). With the cuts in place the two core
-# dumps are byte-identical (GREEN). Revert a cut and the adversary's
+# (the contaminating identifier). With both paths closed the two core
+# dumps are byte-identical (GREEN). Open one and the adversary's
 # core dump diverges — silently (Lane 1: a shifted `ty_tag`) or loudly
 # (Lane 2: core is rejected, non-zero exit). Either is RED.
 #
@@ -82,7 +82,7 @@ run_lane() {
   fi
 
   if [ "$bx" != "0" ]; then
-    echo "oracle SKIP $lane — both sides failed to typecheck (exit $bx); not a contamination signal"
+    echo "oracle FAIL $lane — both sides failed to typecheck (exit $bx); contamination not measured"
     echo "  --- benign errors ---"
     sed 's/^/    /' "$be" | head -20
     fail=1

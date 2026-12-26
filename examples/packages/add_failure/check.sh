@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/add_failure — assert `kai add` is atomic on
-# git-clone failure (issue #418). A bad source must:
+# git-clone failure. A bad source must:
 #   1. exit non-zero
 #   2. leave kai.toml unchanged
 #   3. leave kai.lock either absent or in a state consistent with

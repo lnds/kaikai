@@ -3,19 +3,21 @@
 #
 # For each seed, tools/progen emits one well-typed, terminating program;
 # it is built with both backends, both binaries run under a timeout, and
-# stdout and exit code are compared. No expected output is needed: a
+# the combined output and exit code are compared. No expected output is needed: a
 # program that compiles on one backend only, or behaves differently on
 # the two, is a compiler bug whatever the right answer is.
 #
 # Every seed lands in one class:
 #   agree           same output, exit 0, checksum printed
-#   output-differs  both exit alike, stdout differs
+#   output-differs  both exit alike, output differs
 #   exit-differs    exit codes differ, neither a signal
 #   crash           a binary died on a signal
 #   timeout         a binary outlived the deadline
 #   c-rejects       only the C backend fails to build it
 #   native-rejects  only the native backend fails to build it
 #   both-reject     neither builds it: the front-end, or the generator
+#   over-release    the runs agree, but the KIR linearity check reports a
+#                   reference released by code that does not own it
 #   bad-program     both agree on a non-zero exit or a missing checksum,
 #                   or the generator itself failed: a generator bug
 #
@@ -75,6 +77,8 @@ compare_runs() {
   if [ "$c_rc" != "$n_rc" ]; then echo exit-differs; return; fi
   if ! cmp -s "$dir/c.out" "$dir/native.out"; then echo output-differs; return; fi
   if [ "$c_rc" != 0 ] || ! tail -1 "$dir/c.out" | grep -q '^checksum='; then echo bad-program; return; fi
+  # A freed cell that is recycled at once leaves both runs and the RC ledger looking right.
+  if [ ! -f "$dir/native.kv" ] || grep -Eq 'consume-unowned:|slot-taken-twice:' "$dir/native.kv"; then echo over-release; return; fi
   echo agree
 }
 
@@ -83,7 +87,7 @@ classify() {
   "$OUT/progen" "$seed" "$DEPTH" > "$dir/prog.kai" 2> "$dir/progen.log" || { echo bad-program; return; }
   "$KAI" build --backend=c "$dir/prog.kai" -o "$dir/c.bin" > "$dir/c.build.log" 2>&1 || c_ok=0
   # Whole-program native: one-shot programs gain nothing from the partitioned path.
-  KAI_NATIVE_MODULAR=0 "$KAI" build --backend=native "$dir/prog.kai" -o "$dir/native.bin" > "$dir/native.build.log" 2>&1 || n_ok=0
+  KAI_KIR_VERIFY="$dir/native.kv" KAI_NATIVE_MODULAR=0 "$KAI" build --backend=native "$dir/prog.kai" -o "$dir/native.bin" > "$dir/native.build.log" 2>&1 || n_ok=0
   case "$c_ok$n_ok" in
     00) echo both-reject; return ;;
     01) echo c-rejects; return ;;

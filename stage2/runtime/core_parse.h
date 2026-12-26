@@ -1,9 +1,8 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ---------- core: parsing and string helpers ---------- */
 
-/* m5.x flip Phase 3 closeout (Perceus Tier 2 audit, 2026-04-29):
- * the next 8 helpers consume their args linearly. Result computed
- * first, args decref'd before the constructor allocates. */
+/* The following helpers consume their args: compute the result, then decref
+ * before the constructor allocates. */
 static KaiValue *kai_core_string_to_int(KaiValue *s) {
     int ok = 0;
     int64_t value = 0;
@@ -290,16 +289,10 @@ static KaiValue *kai_core_char_to_int(KaiValue *c) {
     return kai_int(value);
 }
 
-/* Issue #744: `int_to_char` carries the `Char` scalar-value invariant.
- * An argument outside the Unicode scalar-value range — negative, above
- * U+10FFFF, or in the surrogate range U+D800..U+DFFF — is not a
- * codepoint; constructing a `Char` from it is a programming error, so
- * we panic (an audited runtime escape per Tier 1 #1, the same class as
- * array out-of-bounds) rather than silently producing garbage. This
- * keeps every `Char` in a running program a valid scalar value while
- * leaving `int_to_char` total in its type. Byte values 0..255 (the
- * common "build a byte" idiom) are all valid scalar values and pass
- * unchanged. */
+/* `int_to_char` carries the `Char` scalar-value invariant: an argument that is
+ * negative, above U+10FFFF or a surrogate (U+D800..U+DFFF) panics, an audited
+ * escape like array out-of-bounds, so every `Char` in a running program is a
+ * valid scalar value. Byte values 0..255 are all valid. */
 static KaiValue *kai_core_int_to_char(KaiValue *n) {
     int64_t cp = (kai_is_int(n)) ? kai_intf(n) : 0;
     if (n) kai_decref(n);
@@ -313,15 +306,9 @@ static KaiValue *kai_core_int_to_char(KaiValue *n) {
     return kai_char((uint32_t) cp);
 }
 
-/* Build a 1-byte String holding the low 8 bits of `n`. Unlike
- * `"#{int_to_char(n)}"` interpolation, which routes through
- * `kai_to_string(KAI_CHAR)` + `Show for Char` and escape-renders any
- * byte outside ASCII [32,126] (and truncates NUL via `strlen`), this
- * builtin constructs the string via `kai_str_from_bytes` so every
- * value 0..255 round-trips byte-exact. Cache layer (issue #592) uses
- * it for the KAB2 binary on-disk format. Documented limitation
- * sidebar in `stdlib/protocols.kai` (BinSerialize String/Real ASCII-
- * only) closes once Phase A/B serdes routes through this. */
+/* A 1-byte String holding the low 8 bits of `n`, byte-exact for 0..255, unlike
+ * `"#{int_to_char(n)}"`, which escape-renders bytes outside ASCII [32,126] and
+ * truncates NUL. */
 static KaiValue *kai_core_int_to_byte_string(KaiValue *n) {
     int64_t v = (kai_is_int(n)) ? kai_intf(n) : 0;
     if (n) kai_decref(n);
@@ -329,11 +316,7 @@ static KaiValue *kai_core_int_to_byte_string(KaiValue *n) {
     return kai_str_from_bytes((const char *) &b, 1);
 }
 
-/* Encode an Int as its 4- / 8-byte little-endian block in one alloc.
- * The kaikai spellings emitted the same bytes one at a time and joined
- * them through a cons list, paying 5 and 10 allocations for a block
- * that fits in a register. Mirrors what the decoder side already does
- * with `string_byte_at_int`. */
+/* Encode an Int as its 4- / 8-byte little-endian block in one allocation. */
 static KaiValue *kai_core_int_to_le4(KaiValue *n) {
     int64_t v = (kai_is_int(n)) ? kai_intf(n) : 0;
     unsigned char b[4];
@@ -352,14 +335,8 @@ static KaiValue *kai_core_int_to_le8(KaiValue *n) {
     return kai_str_from_bytes((const char *) b, 8);
 }
 
-/* Read one byte at index `i` of String `s`, returning it as an Int
- * 0..255. Returns -1 on out-of-bounds or wrong type. Faster than
- * `match char_at(s, i) { Some(c) -> char_to_int(c); None -> -1 }`
- * because it avoids the Option allocation + Char alloc + decref
- * chain (KAI_CHAR is cached for value < 128 but still hits a load
- * + tag check). The KAB2 cache decoder (#592) calls this ~1M times
- * per warm load; replacing Option-wrapped char_at cuts decoder wall
- * from ~0.26s to under 0.04s. */
+/* The byte at index `i` of `s` as 0..255, or -1 when out of bounds or `s` is
+ * not a String. Avoids the Option and Char of `char_at` on hot decode paths. */
 static inline int64_t kai_core_string_byte_at_int_raw(KaiValue *s, int64_t idx) {
     int64_t v = -1;
     if (s && s->tag == KAI_STR && idx >= 0 && (size_t) idx < s->as.s.len) {
@@ -465,17 +442,10 @@ static KaiValue *kai_core_bytes_get_string(KaiValue *src, KaiValue *off, KaiValu
     return r;
 }
 
-/* `string_hash(s)` — full-width 64-bit FNV-1a over the raw bytes, the
- * Hash protocol's String backend (issue #373). Distinct from the
- * interning hash `kai_str_intern_hash` above, which bucket-truncates
- * with `& (BUCKETS-1)`; here we return the *whole* 64-bit digest cast
- * to int64_t. That cast can wrap negative — that is correct and
- * intended. The future HashMap (#374) normalises to a bucket via
- * `((h % n) + n) % n` (or `h & (n-1)` for power-of-two n); negativity
- * is HashMap's contract to absorb, not Hash's to mask. Done in C, not
- * a kaikai byte loop, because the kaikai loop would box an Int per
- * byte (one alloc + decref per character) — catastrophic for the hot
- * path a HashMap exercises. */
+/* `string_hash(s)`, the Hash protocol's String backend: the whole 64-bit
+ * FNV-1a digest of the raw bytes, cast to int64_t. It may be negative by
+ * design; callers reducing it to a bucket normalise. In C because a kaikai
+ * byte loop would box an Int per byte. */
 static KaiValue *kai_core_string_hash(KaiValue *s) {
     uint64_t h = kai_fnv1a64("", 0);
     if (kai_is_ptr(s) && s->tag == KAI_STR) h = kai_fnv1a64(s->as.s.bytes, s->as.s.len);
@@ -483,13 +453,10 @@ static KaiValue *kai_core_string_hash(KaiValue *s) {
     return kai_int((int64_t) h);
 }
 
-/* `real_bits(r)` — reinterpret a double's IEEE-754 bit pattern as an
- * Int, the Hash protocol's Real backend (issue #373). A bit-cast
- * rather than `int_of_real` truncation because truncation collapses
- * the fraction (1.5 and 1.9 would hash identically); the bit pattern
- * separates every distinct double. Note +0.0 and -0.0 have different
- * bit patterns (and NaN payloads vary) — acceptable for a hash, since
- * Hash↔Eq consistency on Real is the caller's concern, not ours. */
+/* `real_bits(r)` — a double's IEEE-754 bit pattern as an Int, the Hash
+ * protocol's Real backend. A bit-cast, because `int_of_real` truncation would
+ * hash 1.5 and 1.9 alike. +0.0, -0.0 and NaN payloads differ, which is
+ * acceptable for a hash: Hash/Eq consistency on Real is the caller's concern. */
 static KaiValue *kai_core_real_bits(KaiValue *v) {
     uint64_t bits = 0;
     if (kai_is_ptr(v) && v->tag == KAI_REAL) {
@@ -772,7 +739,7 @@ static KaiValue *_kai_core_mailbox_recv_timeout_thunk(KaiValue *s, KaiValue **a,
 static KaiValue *_kai_core_mailbox_free_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_mailbox_free(a[0]); }
 
 /* The rest of the registry, by arity. Every `core_table()` entry
- * (compiler/core_prims.kai) needs a thunk here: a builtin named as a
+ * (compiler/core_builtins.kai) needs a thunk here: a builtin named as a
  * value becomes a closure over it, and a missing one is a compile error
  * in the generated C. */
 #define KAI_CORE_THUNK0(nm) \

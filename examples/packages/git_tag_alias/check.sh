@@ -1,9 +1,6 @@
 #!/bin/sh
-# examples/packages/git_tag_alias — the documented `{ git = ...,
-# tag = ... }` manifest form must resolve end-to-end. It once wrote
-# an empty lock and left the build to fail with `cannot open module`
-# two commands later; `git`/`tag` are now accepted aliases of
-# `source`/`ref`.
+# examples/packages/git_tag_alias — `{ git = ..., tag = ... }` is an alias of
+# `source`/`ref` and must resolve end-to-end.
 #
 # Asserts: install resolves 1 entry (not a silent 0-entry lock),
 # and the program builds + runs against the git-sourced dep.

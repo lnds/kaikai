@@ -33,10 +33,10 @@ SRC="$ROOT/stage2/compiler"
 #   *_test           — fixtures constructing decls by hand.
 ALLOW='parse|desugar|cache_ast|protos|json_derive|layout_derive|.*_test'
 
-# A declaration construction spans several lines, so the id sits on the
-# same line as the constructor only some of the time. Join each file into
-# one line before matching, and count constructions whose identity slot —
-# the last argument — is sym_none().
+# A declaration construction spans several lines, so join each file into one
+# line before matching, and count constructions passing a bare sym_none() /
+# fnid_none(). The identity is the second argument of DFn and DConst; a wrapped
+# `fnid_decl(sym_none())` is not matched.
 scan() {
   for f in "$SRC"/*.kai; do
     n=$(tr '\n' ' ' < "$f" \
@@ -53,8 +53,8 @@ if [ -n "$offenders" ]; then
   echo "$offenders" | sed 's/^/  /' >&2
   echo "" >&2
   echo "  Bind the SymId slot in the pattern and pass it through:" >&2
-  echo "    DFn(p, n, tp, ps, rt, row, body, ln, cl, mo, fsym)" >&2
-  echo "      -> DFn(p, n, tp, ps, rt, row, f(body), ln, cl, mo, fsym)" >&2
+  echo "    DFn(p, fsym, tp, ps, rt, row, body, ln, cl, eln, ecl, mo)" >&2
+  echo "      -> DFn(p, fsym, tp, ps, rt, row, f(body), ln, cl, eln, ecl, mo)" >&2
   echo "  A pass that legitimately mints an identity-free declaration" >&2
   echo "  belongs in this script's ALLOW list, with the reason written down." >&2
   exit 1

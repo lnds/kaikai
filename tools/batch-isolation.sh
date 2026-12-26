@@ -1,19 +1,13 @@
 #!/bin/bash
-# Batch-isolation gate (#962 Lane 4) — proves the `--batch-list` driver
-# keeps separate inputs isolated: compiling N files in one process must
-# produce, for each file, a `.c` byte-identical to compiling it alone.
+# Batch-isolation gate — the `--batch-list` driver keeps separate inputs
+# isolated: compiling N files in one process must produce, for each file, a
+# `.c` byte-identical to compiling it alone.
 #
 # The adversarial pair examples/oracle/lane4/{file_a,file_b}.kai both
-# declare a root `fn tag` with INCOMPATIBLE signatures. If the batch
-# leaked one file's decls into the other's typecheck, the shared name
-# would retype and the `.c` would diverge. The gate is byte-identity:
-# batch_a == alone_a AND batch_b == alone_b.
-#
-# This is the standing regression for cross-file contamination. It is
-# trivially green while the batch only shares the immutable core
-# `PreludesLoaded` (today); it becomes load-bearing the moment a future
-# lane shares the core TYPECHECK across files (the #962 ~20x lever),
-# where a mutable shared TyEnv could leak.
+# declare a root `fn tag` with INCOMPATIBLE signatures. If one file's decls
+# leaked into the other's typecheck, the shared name would retype and the
+# `.c` would diverge. The gate is byte-identity: batch_a == alone_a AND
+# batch_b == alone_b. It guards any core state the batch shares across files.
 
 set -u
 

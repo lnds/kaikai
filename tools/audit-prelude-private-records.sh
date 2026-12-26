@@ -1,25 +1,19 @@
 #!/usr/bin/env bash
-# Issue #648 — institutional regression gate for the record-side
-# private-type leak.
+# Regression gate for the record-side private-type leak.
 #
 # For every non-`pub type X = { ... }` record declaration in stdlib/,
 # synthesize a minimal user program that redeclares `X` as a record
 # with a non-overlapping field set, and verify it compiles cleanly.
 # A failure means the typer's record-table walker (rec_find /
 # rec_find_with_field) leaked the prelude's field set into the
-# user's scope (the symptom #648 closes).
+# user's scope.
 #
-# Companion to `audit-prelude-private-types.sh` (sum-type side,
-# issue #643). The two scripts iterate the same set of private
-# declarations and run them through analogous shapes; keeping them
-# as siblings keeps the diagnostic output discoverable per shape
-# (sum vs record) when one regresses without the other.
+# Sum-type twin: `audit-prelude-private-types.sh`.
 #
 # Wired into top-level `Makefile` as `test-private-record-shadow-audit`,
 # part of the tier-1 chain.
 #
-# Parallelism (lane tier1-perf): see audit-prelude-private-types.sh —
-# same discover-then-fan-out structure. KAI_TEST_JOBS=1 → serial.
+# Same discover-then-fan-out structure as the twin. KAI_TEST_JOBS=1 → serial.
 
 set -euo pipefail
 

@@ -27,7 +27,7 @@ static int jr = -2, jw = -2;
 static int implicit_taken;
 static int armed;
 
-/* Read and write ends of the jobserver, or -1 when there is none. */
+/* 1 when there is a jobserver, its read and write ends left in jr and jw; else 0. */
 static int jobserver(void) {
     if (jr != -2) return jr >= 0;
     jr = jw = -1;

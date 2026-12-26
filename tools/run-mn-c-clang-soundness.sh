@@ -51,7 +51,7 @@ resolve_clang() {
 
 CLANG="$(resolve_clang || true)"
 if [ -z "$CLANG" ]; then
-  echo "run-mn-c-clang-soundness: SKIP — no clang found (gcc-only host cannot reproduce #1238)."
+  echo "run-mn-c-clang-soundness: SKIP — no clang found (gcc-only host cannot reproduce the fault)."
   exit 0
 fi
 echo "run-mn-c-clang-soundness: using CC=$CLANG"
@@ -96,8 +96,8 @@ run_one() {
   [ "$ok" = "1" ] || fail=1
 }
 
-# Both `bin/kai` C link shapes — single-TU program object (#1238) and the
-# modular one (#748) — plus the ownerless single-TU build.
+# Both `bin/kai` C link shapes (single-TU program object and modular), plus
+# the ownerless single-TU build.
 run_one "kai-single-tu" build_kai_single_tu
 run_one "kai-modular" build_kai_modular
 run_one "raw-single-tu-O2" build_raw_single_tu

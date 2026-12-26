@@ -1,5 +1,5 @@
 #!/bin/sh
-# Incremental-rebuild typed codec + interface-hash gates (issue #1428).
+# Incremental-rebuild typed codec + interface-hash gates.
 #
 # The interface hash is what a per-module rebuild cut compares to decide
 # whether a module's importers must be re-inferred. Two properties make

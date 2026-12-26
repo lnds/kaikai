@@ -13,8 +13,6 @@ runtime call for the rest.
 
 KIR operations lowered to LLVM values: `nemit_op` maps each `KOp` to the
 handle of the value it computes.
-
---- KOp → an LLVM value handle ----------------------------------------
 """)]
 
 import compiler.ast_ids
@@ -205,7 +203,7 @@ fn ndiv_trapless(b: KVal) : Bool = match b {
 # external call here (the C backend gets it inlined by `cc`), so keeping it
 # in a hot loop costs a call per iteration. Both atoms load raw at `SInt64`.
 # No RC: a raw `i64` has no refcount, so a multi-use Int operand never
-# double-frees (the `let`-binder family's bug, here for arith).
+# double-frees.
 fn nemit_raw_ibinop(ctx: Handle, op: Int, cargs: [KVal]) : Handle / Console = match cargs {
   [a, b] ->
     if (op == 3 or op == 4) and (not ndiv_trapless(b)) {
@@ -593,7 +591,7 @@ fn nemit_vec_push_rec(ctx: Handle, cargs: [KVal]) : Handle / Console = match car
 }
 
 # The (value, KStrV name) pair walk. Handle-binder `let`s keep the LLVM
-# handles out of Perceus (the nemit_push_fields trap).
+# handles out of Perceus.
 fn nemit_vec_rec_pairs(ctx: Handle, vals: Handle, names: Handle, pairs: [KVal]) : Unit / Console =
   match pairs {
     [] -> ()
@@ -702,9 +700,6 @@ fn nemit_const_once(ctx: Handle, cargs: [KVal]) : Handle / Console = match cargs
 }
 
 #[doc("""
-`kaix_unw_push(ptr slots, i64 n) -> ptr fiber` over the boxed registers
-among the atoms; a raw register holds no reference and is left out. The
-slots live in an entry alloca, valid for the whole call it brackets.
 The frame's fiber cache: a stack slot read on the first push, so a path
 that never pushes never looks the fiber up.
 """)]
@@ -848,29 +843,17 @@ fn nemit_prim(ctx: Handle, p: PrimOp, cargs: [KVal]) : Handle / Console = match 
   KpVecSet(_) -> nemit_vec_raw_prim(ctx, p, cargs)
   KpVecPushRec -> nemit_vec_raw_prim(ctx, p, cargs)
   KpVecSetRec -> nemit_vec_raw_prim(ctx, p, cargs)
-  # `kai_assert_check(cond, msg)` is NOT a uniform boxed call: the runtime
-  # `kaix_assert_check(KaiValue* cond, const char* msg)` returns `void` and
-  # takes the message as a raw `i8*` (a de-escaped global string), not a
-  # boxed String — same mixed shape as the field reads. The KIR lowering
-  # plants the message as a `KStrV` quote-wrapped span; materialise it via
-  # `llvm_build_string_span` (strips quotes, decodes escapes). Mirror of
-  # the C-direct oracle's `kai_assert_check(cond, "...")`.
   KpAssertCheck -> nemit_assert_check(ctx, cargs)
   KpAssertCheckWithValue -> nemit_assert_check_with_value(ctx, cargs)
   KpCovHit -> nemit_cov_hit(ctx, cargs)
   KpConstOnce -> nemit_const_once(ctx, cargs)
-  # `kai_tag_eq(slot, tag)` is the variant-tag equality test the shared-tag
-  # match decision tree (kir_lower_variant.kai) emits to distinguish arms
-  # that share a top-level tag (`Branch(Red,..)` vs `Branch(Black,..)`).
-  # NOT a uniform boxed call: `kaix_tag_eq(KaiValue* v, i32 tag) -> ptr`
-  # takes a RAW i32 ctor tag (the `KIntV` operand the lowering planted),
-  # not a boxed Int — same mixed (ptr, i32) shape as `kaix_variant`.
+  # `kir_lower_variant` emits `KpTagEq` for arms sharing a top-level tag.
   KpTagEq -> nemit_tag_eq(ctx, cargs)
   KpTailApply -> nemit_tail_apply(ctx, cargs)
   # Raw (unboxed) ops (KIR mode-slave, kir_lower_raw). These are native LLVM
   # instructions, NOT boxed `kaix_*` calls, and the box/unbox borders are
   # the scalar constructor / payload borrow. No RC: a raw operand is never
-  # decref'd, so a multi-use Real never double-frees (the family's bug).
+  # decref'd, so a multi-use Real never double-frees.
   KpBox(s) -> nemit_raw_box_prim(ctx, s, cargs)
   KpUnbox(s) -> nemit_raw_unbox_at(ctx, raw_scalar_slot(s), cargs)
   KpRawUn(op) -> nemit_raw_unary(ctx, op, cargs)
@@ -898,8 +881,7 @@ fn nemit_prim(ctx: Handle, p: PrimOp, cargs: [KVal]) : Handle / Console = match 
 }
 
 # Lower one op to a value handle. All results are boxed `ptr` except
-# `KTagOf` (raw i32). Effects (KPerform/KSetjmp) are later subsets — they
-# abort loudly and yield a null placeholder.
+# `KTagOf` (raw i32).
 pub fn nemit_op(ctx: Handle, op: KOp, fx: NFnIndex) : Handle / Console = match op {
   KLitOp(v) -> nemit_atom(ctx, v)
   KPrim(p, cargs) -> nemit_prim(ctx, p, cargs)
@@ -960,9 +942,8 @@ pub fn nemit_op(ctx: Handle, op: KOp, fx: NFnIndex) : Handle / Console = match o
     nemit_null(ctx)
   }
   # Like `KPerform`, a resume op only appears as a `KLet`/`KDo` RHS, which the
-  # walk routes through the handler-aware `nemit_op_fx` (`emit_native_term`) —
-  # its emitter lives in `emit_native_fx2`, unreachable from this module
-  # without an import cycle. Reaching here is a compiler bug; keep it loud.
+  # walk routes through the handler-aware `nemit_op_fx` (`emit_native_term`).
+  # Reaching here is a compiler bug; keep it loud.
   KResumeOp(_, _) -> {
     nemit_unsupported(
       ctx,
@@ -1024,17 +1005,13 @@ fn nemit_projkind_enum(ctx: Handle, v: KVal, i: Int) : Handle / Console {
 }
 
 # `KSetjmp(eff, sym)` → `_setjmp(jmpbuf) : i32` (no signal mask: a mask-saving
-# setjmp is a syscall per handle entry on macOS), boxed as an Int so the boxed
-# `condbr` register reads it through `kaix_truthy`. The jmp_buf alloca was
-# reserved in the entry head by the install (pass 1), registered under
-# `__jmpbuf_<sym>` (per install-SITE — `nfx_jmpbuf_reg`'s name, inlined here
-# since fx imports ops, not the reverse, so ops cannot call `nfx_jmpbuf_reg`
-# without an import cycle; the `"__jmpbuf_"` prefix MUST stay in sync).
-# `setjmp` runs IN the handle frame directly (a longjmp into a returned frame
-# is UB); it's declared external (libc provides it at link). i32 0 (body) is
-# falsy → the KIR `condbr ? Ldiscard : Lbody` takes Lbody; i32 !=0 (longjmp
-# landing) is truthy → Ldiscard — matching the C-direct
-# `setjmp(_jmp) == 0 ? body : landing`.
+# setjmp is a syscall per handle entry on macOS), boxed as a Bool for the
+# `condbr`. The jmp_buf alloca was reserved in the entry head by the install,
+# under `__jmpbuf_<sym>`; that prefix MUST stay in sync with
+# `nfx_jmpbuf_reg`. `setjmp` runs IN the handle frame directly (a longjmp
+# into a returned frame is UB). i32 0 (body) is falsy → the KIR
+# `condbr ? Ldiscard : Lbody` takes Lbody; a longjmp landing is truthy →
+# Ldiscard.
 fn nemit_setjmp_op(ctx: Handle, sym: String) : Handle / Console {
   let jmpbuf = native_ctx_find_reg(ctx, cat2("__jmpbuf_", sym))
   let i32t = native_ctx_i32t(ctx)

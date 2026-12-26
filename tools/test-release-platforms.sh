@@ -6,9 +6,7 @@
 # <platform> comes from scripts/build-release.sh on the runner. The
 # installer and `kai upgrade` rebuild that same token from `uname` to
 # construct a download URL. If the two derivations disagree by one
-# character the release still succeeds and every download 404s — the
-# failure mode issue #1570 called out as "asserted by a test rather
-# than assumed".
+# character the release still succeeds and every download 404s.
 #
 # Three properties are checked, all against the live shipped code:
 #   1. every matrix entry in release.yml is a platform the installer
@@ -62,8 +60,7 @@ while [ "$i" -le "$n_os" ]; do
 done
 echo "test-release-platforms: matrix publishes:$platforms"
 
-# linux-x86_64 is the platform issue #1570 exists for; guard against a
-# silent revert of the matrix entry.
+# linux-x86_64 must stay in the matrix: guard against a silent revert.
 case "$platforms" in
   *linux-x86_64*) ;;
   *) fail "release matrix no longer publishes linux-x86_64" ;;

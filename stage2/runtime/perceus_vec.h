@@ -1,45 +1,25 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* ---------- Perceus reuse-in-place (issue #118 / Anga Roa wave) ----------
+/* ---------- Perceus reuse-in-place ----------
  *
- * Koka-style reuse-in-place: when a constructor consumes a value the
- * Perceus pass can prove uniquely owned (RC == 1), reuse the consumed
- * cell as the storage for the new value instead of paired free + alloc.
+ * A constructor that consumes a uniquely owned value (RC == 1) rewrites the
+ * consumed cell in place instead of a paired free + alloc.
  *
- * Calling convention — these helpers are invoked from inside a
- * `match` arm body. The match emitter (`emit_match_default`) wraps
- * the scrutinee as `_scr` and *always* `kai_decref(_scr)`s on exit.
- * To avoid a double-free / use-after-free on a reused cell, these
- * helpers `kai_incref` the cell on the unique branch — the extra
- * ref balances the post-arm `kai_decref(_scr)`, leaving the caller
- * with a unique (RC=1) cell. The fallback branch leaves `_scr`
- * untouched; the match exit reclaims it normally.
+ * Ownership: these helpers run inside a `match` arm body, and the match
+ * always decrefs its scrutinee `_scr` on exit. So:
+ *   - Unique: rewrite children in place, `kai_incref(_scr)`, return `_scr`;
+ *     the extra ref balances the exit decref (net RC 1).
+ *   - Not unique / wrong shape: leave `_scr` alone and allocate fresh; the
+ *     exit decref reclaims it normally.
  *
- * Discipline summary (per branch):
- *   - Unique: rewrite children in place, `kai_incref(_scr)`, return
- *     `_scr`. Net RC after match exit: 1.
- *   - Not unique / wrong shape: leave `_scr` alone, allocate fresh
- *     via the existing `kai_<shape>` constructor. Net RC after match
- *     exit: original_rc - 1.
+ * `head` / `tail` / `fields` / `args` are owning refs on entry: the fresh
+ * branch hands them to the constructor (which does not incref); the reuse
+ * branch decrefs the outgoing children before storing the incoming ones.
  *
- * `head` / `tail` / `fields` / `args` are owning refs on entry — the
- * allocator branch hands them straight to `kai_<shape>` (which does
- * not incref); the reuse branch decref's the outgoing children
- * before storing the incoming ones, exactly as `kai_free_value`
- * would have during a paired free + alloc.
- *
- * The reuse counter (`kai_rc_count_reuse`) increments on every
- * successful in-place rewrite (see top of file).
+ * Every in-place rewrite bumps `kai_rc_count_reuse`.
  */
 static inline int kai_check_unique(KaiValue *v) {
-    /* `rc == 1` already implies `rc != INT32_MAX` (a singleton's rc is
-     * saturated at INT32_MAX, never 1), so the explicit singleton guard
-     * the old code carried was a dead check executed on every call —
-     * and check_unique runs at every descent level + twice per nested
-     * balance arm. One `rc == 1` test suffices; an immediate (kai_is_
-     * value) has no header so it is excluded first. Koka's
-     * kk_datatype_ptr_is_unique is likewise a single refcount test.
-     * Also marked inline (was a plain `static int` — a real call on the
-     * hot path). */
+    /* `rc == 1` excludes immortal singletons (rc == INT32_MAX); an immediate
+     * has no header, so it is rejected first. */
     return v != NULL && !kai_is_value(v) && kai_rc_load(v) == 1;
 }
 
@@ -106,32 +86,19 @@ static KAI_RC_NOINLINE KaiValue *kai_reuse_or_alloc_record_site(KaiValue *scr, i
 typedef KaiValue *KaiReuse;
 #define kai_reuse_null NULL
 
-/* arm-top drop-reuse, BORROW model (Koka kk_block_drop_reuse, kklib.h:818).
- * Runs at the TOP of a match arm whose binds are BORROW (children read from
- * `v`'s slots WITHOUT an incref), exactly like Koka's insert_loop:
+/* Arm-top drop-reuse for BORROW binds (Koka kk_block_drop_reuse): the arm
+ * reads the children from `v`'s slots without an incref.
  *
- *     tree l = con->left; ... r = con->right;      // borrow binds, no dup
- *     reuse_t _ru = kk_reuse_null;
- *     if (is_unique(t)) { _ru = reuse(t); }         // UNIQUE: take shell, children MOVE
- *     else { dup(l); dup(r); ...; decref(t); }      // SHARED: dup kept children, drop t
+ *   - UNIQUE (rc == 1): return the bare cell as a token. The children are not
+ *     touched: they MOVE from this shell to the binds and into the rebuilt
+ *     node, so the emit does not dup them.
+ *   - SHARED (rc > 1): NON-recursive `rc--` and return null (fresh alloc). The
+ *     cell keeps its children; the emit dups the ones it keeps.
+ *   - Mismatch (`n` is the rebuild arity, n_args != n; a recogniser bug):
+ *     the same non-recursive decrement, no token.
  *
- *   - UNIQUE (kaikai rc==1): return the bare cell as a token. Do NOT touch
- *     the children — they MOVE from this shell into the rebuilt node (the
- *     borrow binds become the owners; net RC 0). The emit does NOT dup them
- *     in the unique branch; kai_variant_at overwrites the slots next.
- *   - SHARED (rc>1): NON-recursive `rc--` only. The cell stays live for its
- *     other owners; its children stay referenced by it. The emit has dup'd
- *     the children it keeps in the shared branch. Return null → fresh alloc.
- *
- * `n` is the rebuild arity; n_args != n cannot host the rebuild. With borrow
- * binds the children are not owned here, so on mismatch we must NOT cascade:
- * refcount-only decrement, no token. (A mismatch is a recogniser bug.)
- *
- * CRITICAL vs kai_decref: the shared branch is a NON-recursive `rc--`. A
- * recursive decref would cascade into the borrow-bound children the emit is
- * about to use — the 14x-tree leak/UAF from the misplaced first attempt.
- * Koka's kk_block_drop_reuse is likewise refcount-only; child drops happen
- * via explicit emit-side dup/decref, never inside the reuse primitive. */
+ * The decrement must never cascade: the children are borrow-bound and about to
+ * be used. */
 /* Only Fiber and Pid cells are atomic, never a variant, so the plain
  * decrements below cannot meet an atomic count. */
 static inline KaiReuse kai_drop_reuse_token(KaiValue *v, int n) {
@@ -162,14 +129,12 @@ static inline KaiReuse kai_drop_reuse_token(KaiValue *v, int n) {
     return kai_reuse_null;
 }
 
-/* alloc-at: write a variant Ctor into a donated cell IN PLACE (no malloc),
- * else fall back to a fresh alloc. Move semantics — does NOT decref the
- * donor's old slots (they were extracted into locals and either moved into
- * `slots[]` or dup'd by the emitter before donation). This is the correct
- * embryo; releasing each old slot 1:1 is NOT (it double-frees on
- * non-bijective rebuilds). The donated
- * cell already has the right slots[] array length (n_args >= n checked);
- * we overwrite the slot words, retag, and reset rc=1. */
+/* Write a variant ctor into a donated cell IN PLACE (no malloc), else alloc
+ * fresh. Move semantics: the donor's old slots are NOT decref'd (the emitter
+ * moved them into `slots[]` or dup'd them before donating), since releasing
+ * them 1:1 double-frees on non-bijective rebuilds. Reuse requires
+ * var_n_args == n; the slot words are overwritten, the cell retagged and rc
+ * reset to 1. */
 static inline void kai_reuse_free(KaiReuse at);
 
 /* A token whose arity cannot host the rebuild is still owned here: every
@@ -180,15 +145,8 @@ static inline KaiValue *kai_variant_at(KaiReuse at, int32_t tag,
     if (at != NULL && at->tag == KAI_VARIANT && at->var_n_args == n) {
         for (int i = 0; i < n; ++i) kai_var_slots(at)[i] = slots[i];
         at->variant_tag = tag;
-        /* The tag→mask register is NOT repeated here: a reuse target is,
-         * by construction, a cell the program already built fresh (via
-         * kai_variant_u / kai_variant_u_fast), so its mask is registered.
-         * The slotmask table read by the drop walker is keyed on tag, not
-         * on this cell, so the steady-state register was pure redundant
-         * work (kai_slotmask_register already no-op'd it).
-         * Dropping it removes a call from every in-place rebuild — the
-         * rb-tree reuse arm fires ~20M times. The reuse counter only
-         * exists under tracing; gate it so the steady path is store-only. */
+        /* A reuse target's slot mask is already registered for its tag. The
+         * reuse counter is gated to keep the untraced path store-only. */
         at->rc = 1;
 #ifdef KAI_TRACE_RC
         kai_rc_count_reuse();
@@ -199,45 +157,23 @@ static inline KaiValue *kai_variant_at(KaiReuse at, int32_t tag,
     return kai_variant_u(tag, name, n, mask, slots);
 }
 
-/* Free a reuse-TOKEN whose children have already MOVED out (Koka
- * kk_block_drop / ParcReuse's drop of an unconsumed `Available` cell).
- * A reuse-token is captured at the arm top (kai_drop_reuse_token UNIQUE
- * branch) WITHOUT touching its children — the borrow binds become the
- * owners. When the arm body reaches a tail that does NOT host a
- * kai_variant_at rebuild (e.g. `balance_left(insert_loop(l,...), ..., r)`
- * — the call allocates its own node inside its own frame), the token is
- * never consumed. ParcReuse treats the reuse-token as LINEAR: consumed by
- * a Con@reuse, else dropped on the non-consuming path. This is that drop.
+/* Drop an unconsumed reuse token: a UNIQUE shell taken at the arm top whose
+ * children already moved to the binds, on a path with no kai_variant_at to
+ * host it. A token is linear: consumed by a reuse, else dropped here.
  *
- * CRITICAL: it must free ONLY the cell, never cascade into the children —
- * those were stolen (no incref) into owned binders the body is still using
- * (the rb-tree balance arm passes them to balance_left). We zero n_args so
- * the KAI_VARIANT case of kai_free_value skips the slot decref loop, then
- * route through the normal free path (poison / cell-pool / counters stay
- * correct). A null token is a no-op (the shared branch returned null). */
+ * CRITICAL: free ONLY the cell, never cascade into the children, which the
+ * body still uses. A null token is a no-op. */
 static inline void kai_reuse_free(KaiReuse at) {
     if (at == NULL) return;
     if (kai_is_value(at) || at->tag != KAI_VARIANT) return;
-    /* Children already MOVED out — must NOT cascade-decref them. With the
-     * packed header, `slot_mask` is now a tag→mask TABLE, not a per-node
-     * field, so the old trick of stamping this node's mask "all-INT" would
-     * corrupt the shared mask of EVERY node of this tag (the double-free /
-     * non-exhaustive crash). Instead recycle the block DIRECTLY at its real
-     * arity, skipping kai_free_value's child-decref loop entirely — exactly
-     * the "no cascade" intent, done per-node. The trace/RC counters that
-     * kai_free_value would bump are handled here too. */
+    /* Recycle the block directly, skipping kai_free_value's child-decref loop.
+     * The slot mask is per tag, not per node, so it must not be altered to
+     * suppress the loop. The free counters are mirrored here. */
     kai_var_block_free(at, at->var_n_args);
     kai_rc_count_free();
 #ifdef KAI_TRACE_RC
     kai_rc_reuse_free_total++;
-    /* Per-tag free accounting (issue #296 table). `kai_var_block_free`
-     * recycles the block directly, bypassing `kai_free_value`, so the
-     * per-tag `frees` counter would otherwise stay flat while `allocs`
-     * climbed — inflating the reported `live=allocs-frees` by exactly the
-     * reuse_free count even though the cells are genuinely reclaimed (RSS
-     * flat). Mirror kai_free_value's bump so `live` reflects real liveness
-     * under arm-top reuse (this surfaced as a false LEAK in the #747 trace
-     * once the LLVM backend began freeing unconsumed reuse tokens). */
+    /* Keeps the per-tag `live = allocs - frees` true for reused shells. */
     kai_rc_free_by_tag[(int) KAI_VARIANT]++;
 #endif
 }

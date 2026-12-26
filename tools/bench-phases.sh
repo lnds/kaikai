@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase-by-phase wall breakdown of `kai build empty.kai`. Cited in
-# `docs/cache-design.md`. Re-run after any caching lane closes to
-# verify the breakdown still holds.
+# `docs/cache-design.md`. Re-run after a caching change to verify the
+# breakdown still holds.
 #
 # Usage: tools/bench-phases.sh [-r]
 #   -r   also report median maximum-RSS (MB) in a second column.

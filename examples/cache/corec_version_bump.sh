@@ -1,12 +1,10 @@
 #!/bin/sh
-# Issue #825 core-cache invalidation fixture — kaikai version bump.
+# Core-cache invalidation fixture — header version mismatch.
 #
-# The KAB2 header carries the kaikai version hash; cache_read_header
-# rejects any blob whose version does not match the running compiler,
-# so a `brew upgrade` that bumps the version invalidates every core
-# blob. We simulate the upgrade by rewriting the version field of an
-# on-disk core blob to a value the compiler will not accept, then
-# confirm the build falls back to a fresh parse of that core module
+# cache_read_header rejects any blob whose version field differs from the
+# constant the compiler expects (compiler upgrades are otherwise separated by
+# the toolchain-id cache directory). We rewrite that field of an on-disk core
+# blob, then confirm the build falls back to a fresh parse of that core module
 # and still produces the correct result (no stale decls, no fatal).
 #
 # Header layout (stage2/compiler/cache.kai): magic[4] format_version[4]

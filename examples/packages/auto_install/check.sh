@@ -1,8 +1,6 @@
 #!/bin/sh
-# examples/packages/auto_install — regression guard for #512 and
-# the auto-install path. Assert that a clean repo (no kai.lock,
-# empty cache) gets installed automatically on the first
-# `kai build`.
+# examples/packages/auto_install — assert that a clean repo (no kai.lock,
+# empty cache) is installed automatically on the first `kai build`.
 
 set -eu
 

@@ -108,8 +108,8 @@ static void kai_sched_wake_all(void) {
  * it runnable on its home thread, then wake a worker for it. Called from a
  * cross-thread mailbox send (the sender runs here, the receiver's home
  * is elsewhere). The state flip is serialized on the target's slot lock
- * so it composes with the target's own park path (which sets PARKED
- * under the same lock via kai_sched_park_remote_safe below). */
+ * so it composes with the park commit, which sets PARKED under the same
+ * lock (kai_sched_commit_park). */
 static void kai_sched_remote_unpark(KaiFiber *target) {
     if (!target) return;
     /* Lock the target's CURRENT home slot (retry loop — home_thread can
@@ -350,7 +350,7 @@ static void kai_worker_loop(KaiWorker *w) {
 #endif
         w->active = root;
         kai_drain_pending_free(w);
-        /* F2 — from the root context, after the exit
+        /* From the root context, after the exit
          * swap above saved the fiber's ctx: link any fiber that
          * reactor-parked into the wheel/waiter list, and requeue any
          * fiber that yielded onto the steal list. Both are unsafe to do
@@ -431,12 +431,9 @@ static void kai_drain_requeue_stack(KaiWorker *w) {
  * list (awaiter chain, mailbox waiter list, or a reactor structure)
  * before calling park — otherwise no fiber can ever unpark it.
  *
- * Issue #611 — Phase R1 reactor integration: when the ready queue
- * is empty but at least one fiber is parked on the reactor (timer
- * wheel, pid waiter, file-pool waiter), block in `kai_reactor_wait`
- * until an event promotes someone, then redequeue. Deadlock is now
- * `ready queue empty AND reactor empty` — only that combination
- * means no path to forward progress. */
+ * When the ready queue is empty but a fiber is parked on the reactor, block in
+ * `kai_reactor_wait` until an event promotes one, then redequeue. Deadlock is
+ * `ready queue empty AND reactor empty`. */
 static void kai_sched_park_linked(void) {
     KAI_NS_FORBID_SUSPEND();
     KaiWorker *w = kai_worker_here();
@@ -449,7 +446,7 @@ static void kai_sched_park_linked(void) {
 
     /* M:N path: a parking fiber returns to this thread's scheduler loop
      * — never runs poll() or a condvar wait on its own
-     * stack (asu invariant: nothing that blocks the OS thread runs on a
+     * stack (invariant: nothing that blocks the OS thread runs on a
      * user fiber's stack).
      *
      * Both reactor parks (pending_park already stamped by the site) and
@@ -563,10 +560,6 @@ static void kai_sched_unpark(KaiFiber *target) {
     kai_sched_enqueue(target);
 }
 
-/* At exit a queued fiber that never started holds only its spawn's
- * references, so the ledger releases them and counts it apart; one that did
- * start has live frames and is only counted. `cancel_pad_set` is clear
- * exactly until the trampoline starts the body. */
 static KaiFiber *kai_exit_queue_take(KaiFiber **head, KaiFiber **tail) {
     KaiFiber *f = *head;
     *head = NULL;
@@ -574,6 +567,10 @@ static KaiFiber *kai_exit_queue_take(KaiFiber **head, KaiFiber **tail) {
     return f;
 }
 
+/* At exit a queued fiber that never started holds only its spawn's
+ * references, so the ledger releases them and counts it apart; one that did
+ * start has live frames and is only counted. `cancel_pad_set` is clear
+ * exactly until the trampoline starts the body. */
 static KaiExitFibers kai_rc_settle_exit_fibers(void) {
     static KaiExitFibers settled;
     static int done;
@@ -607,21 +604,6 @@ static KaiExitFibers kai_rc_settle_exit_fibers(void) {
     return settled;
 }
 
-/* Trampoline: the entry point makecontext installs on every spawned
- * fiber's stack. Reads its worker's active fiber to find itself (set by
- * the dispatcher who swapped in), runs the thunk, walks awaiters, and
- * hands control to the next ready fiber via setcontext.
- *
- * Phase 3 — Cancel landing: setjmp(cancel_pad) before the body runs.
- * The yield-point hook in kai_evidence_lookup* longjmps here when
- * cancel_requested fires; the second-return path skips the body and
- * marks the fiber CANCELLED instead of DONE. cancel_pad_set is the
- * gate the hook reads before attempting the longjmp.
- *
- * RC contract: f->thunk is owned by f and the body only borrows it. The
- * trampoline releases it before the terminal state store, so an awaiter
- * never sees a finished fiber still holding its captures; a fiber that
- * never ran leaves it to kai_free_value's KAI_FIBER branch. */
 #if KAI_HOST_FIBERS
 static void kai_fiber_uc_link_landing(void) {
     KaiWorker *w = kai_worker_here();
@@ -657,6 +639,21 @@ static void kai_fiber_thunk_drop(KaiFiber *f) {
     kai_decref(t);
 }
 
+/* Trampoline: the entry point makecontext installs on every spawned
+ * fiber's stack. Reads its worker's active fiber to find itself (set by
+ * the dispatcher who swapped in), runs the thunk, walks awaiters, and
+ * hands control to the next ready fiber via setcontext.
+ *
+ * Cancel landing: setjmp(cancel_pad) before the body runs. The yield-point
+ * hook in kai_evidence_lookup* longjmps here when cancel_requested fires; the
+ * second-return path skips the body and marks the fiber CANCELLED instead of
+ * DONE. cancel_pad_set is the gate the hook reads before attempting the
+ * longjmp.
+ *
+ * RC contract: f->thunk is owned by f and the body only borrows it. The
+ * trampoline releases it before the terminal state store, so an awaiter
+ * never sees a finished fiber still holding its captures; a fiber that
+ * never ran leaves it to kai_free_value's KAI_FIBER branch. */
 static void kai_fiber_trampoline(void) {
     KaiWorker *w = kai_worker_here();
     KAI_ASAN_IN(w, NULL);
@@ -699,15 +696,10 @@ static void kai_fiber_trampoline(void) {
         self->state = KAI_FIBER_CANCELLED;
     }
 
-    /* Phase 5 — Link propagation. Walk the linked chain. For each
-     * peer, behaviour depends on the peer's trap_exit flag (Tier 2):
-     *   - trap_exit=0 (default): set cancel_requested (current
-     *     behaviour, delivered at the peer's next yield-point hook).
-     *   - trap_exit=1: push a "Normal"/"Crashed"/"Trapped" string
-     *     into the peer's mailbox so the peer can react in user code
-     *     instead of being cancelled.
-     * The exit reason: DONE → Normal, trapped → Trapped, otherwise
-     * CANCELLED → Crashed. */
+    /* Link propagation. A linked peer with trap_exit=0 gets cancel_requested
+     * (delivered at its next yield point); with trap_exit=1 it gets "Normal"
+     * (DONE), "Trapped" (runtime trap) or "Crashed" (CANCELLED) in its
+     * mailbox. */
     KaiExitReason   exit_reason = self->state == KAI_FIBER_DONE ? KAI_EXIT_NORMAL
                                 : self->trapped ? KAI_EXIT_TRAPPED : KAI_EXIT_CRASHED;
     KaiLinkNode    *links;
@@ -715,9 +707,8 @@ static void kai_fiber_trampoline(void) {
     kai_fiber_detach_watchers(self, exit_reason, &links, &monitors);
     kai_link_propagate_terminate(self, links, exit_reason);
 
-    /* Tier 2 Monitor — push our pid into each observer's mailbox.
-     * Observers do not get cancel_requested set; monitors are
-     * unidirectional and fault-isolated. */
+    /* Push our pid into each monitor's mailbox. Observers are not cancelled:
+     * monitors are unidirectional and fault-isolated. */
     kai_monitor_propagate_terminate(monitors);
 
     /* Wake awaiters. Each was parked in Spawn.await / Spawn.select /
@@ -785,9 +776,7 @@ static void kai_fiber_trampoline(void) {
     for (int i = 0; i < wake_n; i++) kai_sched_unpark(wake[i]);
     if (wake != wake_stack) free(wake);
 
-    /* R4 fix — drop the scheduler-side incref on our wrapper, taken
-     * by `kai_default_spawn_spawn` before enqueue. Pairs `enqueue`
-     * with this single decref.
+    /* Drop the scheduler's ref on our wrapper, taken before enqueue.
      *
      * At N>1 we must NOT drop it inline: the tail keeps running on this
      * fiber's private stack below (dequeue + setcontext), and a peer thread
@@ -797,8 +786,7 @@ static void kai_fiber_trampoline(void) {
      * setcontext has left this stack (folded into the pending-free drain).
      * At N=1 there is no peer thread, so decref inline — if RC hits 0,
      * kai_free_value defers the struct/stack free into kai_pending_free (we
-     * are still on this stack) and the next drain reaps it; byte-identical to
-     * the pre-M:N path. */
+     * are still on this stack) and the next drain reaps it. */
     w = self->worker;
     if (self->value) {
         if (kai_nthreads > 1) w->pending_sched_drop = self->value;
@@ -809,10 +797,9 @@ static void kai_fiber_trampoline(void) {
      * are now in the queue; the FIFO discipline picks the oldest
      * ready (which may be one of them, or main, or a sibling).
      *
-     * Issue #611 — if the queue is empty here but reactor waiters
-     * remain (timer wheel, pid map, file-pool list), block in
-     * kai_reactor_wait until a wake event promotes someone before
-     * declaring deadlock. */
+     * If the queue is empty here but reactor waiters remain, block in
+     * kai_reactor_wait until a wake event promotes someone before declaring
+     * deadlock. */
     /* M:N — a finished fiber with no local successor returns to its
      * worker's scheduler loop, which steals or idles. We setcontext
      * explicitly so the loop resumes at its swap point rather than falling

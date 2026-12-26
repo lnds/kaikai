@@ -12,9 +12,8 @@
 # Three things are pinned:
 #   1. the rendered path is the user's file, on both native paths, from a
 #      project directory whose name carries `.`, `*`, `[`, `&` and `\`;
-#   2. a compile error on the native-modular path is reported ONCE — the
-#      fallback to whole-program used to recompile the same source and
-#      print every diagnostic a second time;
+#   2. a compile error on the native-modular path is reported ONCE: the
+#      fallback to whole-program must not print the diagnostics again;
 #   3. a relative entry is named as written, as the C path names it.
 #
 # That a compile error does not kill `kai watch` is gated separately, by

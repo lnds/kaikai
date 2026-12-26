@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/install_completions — assert `kai install` places the
-# shell completions a package declares in `[completions]` (issue #1817).
+# shell completions a package declares in `[completions]`.
 #
 # Arms:
 #   1. declared completions land at the vendor path each shell searches
@@ -26,9 +26,9 @@ mkdir -p "$HOME_DIR/bin"
 fail=0
 note() { echo "install_completions: FAIL — $1" >&2; fail=1; }
 
-# A package carrying completions/ next to its manifest, the layout the
-# issue describes. $4 is the extra manifest text, so the arms below can
-# declare a bad path without a second builder.
+# A package carrying completions/ next to its manifest. $3 is the extra
+# manifest text, so the arms below can declare a bad path without a second
+# builder.
 mkpkg() {
   mkdir -p "$1/completions"
   cat > "$1/kai.toml" <<EOF

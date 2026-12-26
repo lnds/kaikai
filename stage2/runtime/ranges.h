@@ -259,28 +259,14 @@ static KaiImmortalVarBucket
     kai_immortal_vars[KAI_IMMORTAL_VAR_BUCKETS];
 #endif
 
-/* Reusable-tag registry (issue #118 layer 3) — the immortal-args
- * cache above immortalises any variant whose slots are all immortal,
- * on the #293 premise that such a cell "can never be mutated and has
- * no observable identity". That premise is FALSE for any tag the
- * program rewrites in place via a Perceus reuse-arm: `mirror`/`rotate`
- * over a `Tree` whose leaves are immortal `TLeaf` + interned strings
- * would immortalise every node (rc=INT32_MAX), and `kai_check_unique`
- * then rejects them — reuse-in-place never fires and the structure
- * leaks wholesale.
+/* Reusable-tag registry. The immortal-args cache immortalises a variant whose
+ * slots are all immortal, which is wrong for a tag the program rewrites in
+ * place through a reuse arm: kai_check_unique rejects immortal cells, so reuse
+ * would never fire and the structure would leak. The compiler stamps its reuse
+ * targets here at startup (kai_register_reusable_tags) and kai_variant_u skips
+ * immortalisation for them.
  *
- * The compiler's Perceus recogniser already knows exactly which tags
- * are reuse targets.
- * It stamps that set here at startup via `kai_register_reusable_tags`.
- * `kai_variant_u` consults the set and skips immortalisation for a
- * reusable tag, leaving its cells with a real refcount so reuse can
- * fire. Some/Ok/AST-`Expr` (no reuse-arm) keep the #293 win intact;
- * only the tags the program actually mutates leave the cache.
- *
- * Storage — a bitset indexed by tag. Tags are dense small ints
- * assigned by the emitter; 1<<16 covers every realistic program with
- * a single 8 KiB static array. Out-of-range tags (defensive) are
- * treated as non-reusable, i.e. cacheable as before. */
+ * A bitset indexed by tag; an out-of-range tag counts as non-reusable. */
 #define KAI_REUSABLE_TAG_MAX 65536
 #if defined(KAI_SEPARATE_COMPILATION)
 extern unsigned char kai_reusable_tag_bits[KAI_REUSABLE_TAG_MAX / 8];
@@ -305,23 +291,12 @@ static inline int kai_tag_is_reusable(int32_t tag) {
     return (kai_reusable_tag_bits[tag >> 3] >> (tag & 7)) & 1;
 }
 
-/* Issue #688 — single variant constructor.
+/* Variant constructor. The nullary and immortal caches apply only when
+ * `mask == 0` (every slot a boxed `.ptr`).
  *
- * `kai_variant_u` is the only entry point for KAI_VARIANT construction.
- * Replaces the older `kai_variant` / `kai_variant_u` pair that diverged
- * during Phase 2 #440: the typed path took the slot-mask shape but
- * skipped the nullary / immortal caches, while the legacy boxed path
- * kept the caches but assumed mask==0. Now a single function carries
- * both: the cache fast paths fire when `mask == 0` (all slots are
- * boxed `.ptr` values), and the typed path falls through when any
- * primitive slot is present.
- *
- * Slot semantics: `slots[i].ptr` transfers ownership for pointer slots
- * exactly like the legacy `KaiValue **args` shape; `slots[i].i64` /
- * `slots[i].r` carry the raw unboxed payload for typed slots and have
- * no ref-count discipline. The mask bit `1 << i` selects pointer (bit
- * clear) vs primitive (bit set); convention matches stage 2's
- * `variant_slot_mask` emitter. */
+ * Pointer slots (`slots[i].ptr`) transfer ownership to the cell; typed slots
+ * carry the raw payload and are not ref-counted. `mask` holds two bits of slot
+ * kind per slot (see kai_var_slot_kind). */
 
 /* Only atoms the program text bounds (nullary ctors, interned variants,
  * literals, unit/bool/nil) may key the intern table. Data scalars (tagged
@@ -425,16 +400,9 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *n
         return cached;
     }
 
-    /* Immortal-args fast path — only when every slot is a boxed pointer
-     * (mask == 0) and every pointer is itself immortal. Cells with
-     * primitive slots are not cached: their identity is the bit
-     * pattern, which the existing cache shape does not key on.
-     *
-     * Issue #118 layer 3 — a tag the program rewrites in place (reuse
-     * target) is excluded: immortalising it would saturate its rc and
-     * permanently block `kai_check_unique`, killing reuse-in-place on
-     * every cell of that type. The reusable-tag bitset is stamped at
-     * startup by the compiler's Perceus recogniser. */
+    /* Immortal-args fast path: every slot a boxed immortal pointer (mask == 0).
+     * Primitive-slot cells are not cached: the cache key does not cover raw
+     * bits. Reusable tags are excluded (see the registry above). */
     if (mask == 0 && name != NULL && !kai_tag_is_reusable(tag) &&
         kai_slots_all_immortal_ptr(n, slots)) {
         KaiValue *cached = kai_immortal_slot_lookup(tag, name, n, slots);
@@ -496,18 +464,12 @@ static void kai_register_payload_ctors(const KaiPayloadCtor *ctors, int n) {
     }
 }
 
-/* issue #120 — opt-in Perceus regions (Phase P1): arena-backed
- * constructors. Mirror kai_cons / kai_record / kai_variant_u but
- * bump-allocate the header (and interior arrays) into the current
- * region arena instead of the RC heap. The emitter routes every
- * constructor lexically inside a `region { }` block through these when
- * `cx.in_region` is set; the resulting nodes carry rc = INT32_MAX (the
- * arena sentinel) so RC skips them and the whole arena frees in one
- * shot at block exit. No active region (defensive — codegen bug) →
- * fall back to the RC constructor (correct, just unpooled). The arena
- * variant ctor does NOT intern nullaries (unlike kai_variant_u): an
- * arena nullary must die with its arena, not join the process-lifetime
- * singleton cache. */
+/* Arena-backed constructors for `region { }` blocks: like kai_cons /
+ * kai_record / kai_variant_u, but bump-allocated in the current region arena.
+ * The nodes carry rc = INT32_MAX (the arena sentinel), so RC skips them and the
+ * arena frees in one shot at block exit. With no active region (a codegen bug)
+ * they fall back to the RC constructor. The arena variant ctor does NOT intern
+ * nullaries: an arena nullary must die with its arena. */
 static KaiValue *kai_arena_cons(KaiValue *head, KaiValue *tail) {
     KaiArena *ar = kai_arena_current();
     if (!ar) return kai_cons(head, tail);
@@ -613,7 +575,7 @@ static KaiValue *kai_arena_variant(int32_t tag, const char *name, int n,
 /* Which border a deep copy is crossing. The structural walk is the same
  * for both; the leaves are not, so the mode rides the recursion.
  *
- * KAI_COPY_REGION — the region border (issue #120). A value built inside
+ * KAI_COPY_REGION — the region border. A value built inside
  * a `region { }` is cloned OUT of the arena onto the ordinary RC heap
  * with rc = 1 before the arena is bulk-freed. Gate on TAG (not on
  * rc == INT32_MAX, which singletons share with arena values): structural
@@ -634,8 +596,7 @@ static KaiValue *kai_arena_variant(int32_t tag, const char *name, int n,
  * at KaiTag.
  *
  * The switch is exhaustive over KaiTag on purpose and has NO `default:`.
- * A sharing `default:` is how Real, Char, Ref, Foreign and the
- * fixed-width Int boxes ended up crossing threads by pointer; without
+ * A sharing `default:` would let a new tag cross threads by pointer; without
  * one, adding a tag is a compile error until it is classified here. */
 typedef enum { KAI_COPY_REGION = 0, KAI_COPY_CROSS = 1 } KaiCopyMode;
 
@@ -859,7 +820,7 @@ static KaiValue *kai_deep_copy(KaiValue *v, KaiCopyMode mode) {
     return v;
 }
 
-/* The region border (issue #120): scalar and handle leaves are shared. */
+/* The region border: scalar and handle leaves are shared. */
 static inline KaiValue *kai_deep_copy_out(KaiValue *v) {
     return kai_deep_copy(v, KAI_COPY_REGION);
 }
@@ -869,14 +830,9 @@ static inline KaiValue *kai_deep_copy_cross(KaiValue *v) {
     return kai_deep_copy(v, KAI_COPY_CROSS);
 }
 
-/* Issue #440 Phase 2 — borrow a slot as a boxed `KaiValue *`. Used by
- * match-arm extraction, by the generic walkers (eq, to_string) and by
- * any other code path that needs the boxed view. For pointer slots
- * this returns the boxed child directly (still owned by the cell).
- * For primitive slots this allocates a fresh boxed temporary that the
- * caller owns and must release. Hot path: pointer slots are the
- * majority by far in legacy code; the branch predictor sees one
- * direction. */
+/* A slot as a boxed `KaiValue *`. A pointer slot returns the child, still
+ * owned by the cell; a primitive slot returns a fresh boxed temporary that the
+ * caller owns and must release. */
 static inline KaiValue *kai_variant_slot_box(KaiValue *v, int i) {
     uint32_t k = kai_var_slot_kind(kai_slot_mask_of(v->variant_tag), i);
     if (k == KAI_VAR_SLOT_PTR)  return kai_var_slots(v)[i].ptr;

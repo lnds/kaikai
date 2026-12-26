@@ -1,22 +1,14 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* ---------- core: chunked / streaming file io (issue #771) ----------
+/* ---------- core: chunked / streaming file io ----------
  *
- * Five primitives behind the new `File` ops `open_read` / `read_chunk` /
- * `open_write` / `write_chunk` / `close_file`. Unlike the bulk
- * `read_file` / `write_file` pair these keep an OS file descriptor open
- * across calls, so the carrier (line surface, #801) can pull a large
- * file chunk-by-chunk without materialising it. The handle is an opaque
- * `FileHandle` record `{ fd: Int }` — same shape as the net `Conn`.
+ * The `File` ops `open_read` / `read_chunk` / `open_write` / `write_chunk` /
+ * `close_file`. Unlike `read_file` / `write_file` they keep an OS file
+ * descriptor open across calls, so a large file is never materialised. The
+ * handle is an opaque `FileHandle` record `{ fd: Int }`.
  *
- * Error register is `Result[_, String]` (Ok first), mirroring
- * `read_file`. `read_chunk` returns `Ok("")` at EOF (the spec'd
- * sentinel), never an error. Each primitive consumes its KaiValue *
- * args linearly, decref'ing before building the result.
- *
- * Stage2 boxes small Ints tagged, so the `fd` slot inside a FileHandle
- * record is read with kai_is_int / kai_intf — NEVER `->tag` / `->as.i`,
- * which segfault on a tagged 0x1. String args stay `->tag == KAI_STR`:
- * a String is always a heap pointer, never a tagged Int. */
+ * Errors are `Result[_, String]` (Ok first); `read_chunk` returns `Ok("")` at
+ * EOF, never an error. Each primitive consumes its args linearly, decref'ing
+ * before building the result. */
 
 /* Build a FileHandle record `{ fd }`; the field order is in record_layout.h. */
 static KaiValue *_kai_file_make_handle(int fd) {
@@ -25,9 +17,8 @@ static KaiValue *_kai_file_make_handle(int fd) {
     return kai_record_w(1, KAI_MASK_FILEHANDLE, slots, names);
 }
 
-/* Pull the `fd` slot out of a FileHandle record. Returns -1 when the
- * value is the wrong shape (caller returns an Err). The slot is an Int,
- * which stage2 boxes tagged — read it with kai_is_int / kai_intf. */
+/* The `fd` of a FileHandle record, or -1 when the value is not a record (the
+ * caller returns an Err). The slot is a raw i64. */
 static int _kai_file_handle_fd(KaiValue *v) {
     if (!kai_is_ptr(v) || v->tag != KAI_RECORD) return -1;
     return (int) kai_rec_slots(v)[KAI_SLOT_FILEHANDLE_FD].i64;
@@ -161,9 +152,8 @@ static KaiValue *kai_core_file_close(KaiValue *h) {
     return kai_unit();
 }
 
-/* Issue #345: file_exists / file_delete / file_rename. Each consumes
- * its String args linearly (kai_decref before allocating the result),
- * matching the core convention used by read_file/write_file above. */
+/* file_exists / file_delete / file_rename: each consumes its String args
+ * (decref before allocating the result). */
 
 static KaiValue *kai_core_file_exists(KaiValue *path) {
     int present = 0;
@@ -224,12 +214,8 @@ static KaiValue *kai_core_file_rename(KaiValue *from, KaiValue *to) {
     return r;
 }
 
-/* Issue #482 (follow-up to #345) + Array[Byte] refactor (prereq for
- * #452): binary file IO. Operates on `Array[Byte]` so the buffer
- * lines up with BinSerialize post-#488 (O(1) reads, contiguous
- * storage). Both primitives consume their args linearly (kai_decref
- * before allocating the result), matching the convention used by the
- * text variants. */
+/* Binary file IO on `Array[Byte]`, the buffer shape BinSerialize uses. Both
+ * primitives consume their args (decref before allocating the result). */
 
 static KaiValue *kai_core_file_read_bytes(KaiValue *path) {
     KaiValue *r = NULL;
@@ -341,21 +327,18 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
     return r;
 }
 
-/* Issue #344: directory ops on top of the `File` effect. Each consumes
- * its String args linearly (kai_decref before allocating the result),
- * mirroring the file_exists/_delete/_rename convention. POSIX only
- * (macOS + Linux). Return shapes:
+/* Directory ops on the `File` effect, POSIX only. Each consumes its String
+ * args (decref before allocating the result). Return shapes:
  *
  *   dir_list_dir(path)    : [String]              — entries (no . / ..)
  *   dir_create_dir(path)  : Result[Unit, String]  — Ok first
  *   dir_remove_dir(path)  : Result[Unit, String]
  *   dir_walk(path)        : [String]              — files (not dirs),
  *                                                   depth-first; symlinks
- *                                                   are NOT followed in v1
+ *                                                   are NOT followed
  *
- * dir_list_dir returns the empty list on read errors (matching how
- * args() can be empty); use dir_create_dir / dir_remove_dir when an
- * explicit Result is wanted. */
+ * dir_list_dir returns the empty list on read errors; use dir_create_dir /
+ * dir_remove_dir when an explicit Result is wanted. */
 
 static KaiValue *kai_core_dir_list_dir(KaiValue *path) {
     KaiValue *acc = kai_nil();
@@ -664,7 +647,7 @@ static KaiValue *kai_core_dir_temp_dir(void) {
 
 /* Iterative depth-first walk. Push subdirectories onto an explicit stack
  * so a deep tree doesn't blow the C stack. Symlinks are NOT followed
- * (v1 contract): use lstat + S_ISLNK skip so a symlink loop can't
+ * (use lstat + S_ISLNK skip) so a symlink loop can't
  * trap the walker. Only regular files are emitted; directories are
  * traversed but not reported. */
 static KaiValue *kai_core_dir_walk(KaiValue *root) {

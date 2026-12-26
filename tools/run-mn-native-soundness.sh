@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# M:N native soundness gate (issue #1234). The work-stealing bug this closes
-# is a NATIVE-BACKEND miscompile: clang -O2 caches the thread pointer across
-# swapcontext, so a fiber work-stolen onto another OS thread reads the creator
-# thread's _Thread_local scheduler state and a live fiber's stack is freed
-# under it. It reproduces ONLY through `--backend=native` (the P2 runtime
-# bitcode); the C backend and TSAN gates are sound and never saw it — which is
-# how it shipped. So this gate is native-EXPLICIT and loops enough times to
-# catch an intermittent (~10%) crash reliably: a sound runtime is 0 crashes
-# EVERY time, a regressed one crashes within a few dozen runs.
+# M:N native soundness gate. It guards a NATIVE-BACKEND miscompile: clang -O2
+# caches the thread pointer across swapcontext, so a fiber work-stolen onto
+# another OS thread reads the creator thread's _Thread_local scheduler state
+# and a live fiber's stack is freed under it. It reproduces ONLY through
+# `--backend=native` (the runtime bitcode), not under the C backend or TSAN,
+# so this gate is native-explicit and loops enough times to catch an
+# intermittent (~10%) crash: a sound runtime is 0 crashes EVERY time.
 #
 # Needs a libLLVM kaic2 (KAI_LLVM=1). On a C-only build `kai build
 # --backend=native` errors, so the gate self-skips rather than false-fail.

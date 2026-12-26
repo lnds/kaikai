@@ -11,20 +11,11 @@
 # A demo whose golden records one legal interleaving pins the scheduler
 # in a `main.env` beside it (`KAI_THREADS=1`), one VAR=value per line.
 #
-# Uses kaic2 directly (stage 2: full effects, m7a/m7b, --path, --prelude).
-# bin/kai wraps kaic1 (stage 1, no effects-in-types) and is unsuitable here.
+# Uses kaic2 directly.
 
 KAIC2     := ../stage2/kaic2
-# Match `bin/kai`'s prelude chain: core (basic prelude) + protocols
-# (Show / Eq / Ord / Hash / Serialize for primitives) + effects
-# (Stdin / Stdout / Stderr / File / Env declarations + the
-# `Console` / `Io` aliases). The earlier note about `cmp` shadowing
-# is retired with the m12.8 scope-aware rename pass — local
-# parameters whose name matches a registered op are no longer
-# rewritten to the dispatcher.
-# Hanga Roa: core (core/*, protocols, effects, array) is loaded
-# automatically by the compiler. Demos that need random must
-# declare `import random` themselves.
+# Core (core/*, protocols, effects, array) is loaded automatically by the
+# compiler. Demos that need random declare `import random` themselves.
 STDLIB    := ../stdlib
 # kaic2 defaults to the oldest edition (tongariki) for flagless
 # invocations; pass the repo's declared edition so demos see the same
@@ -40,7 +31,7 @@ EDITION   := --edition $(shell cat ../EDITION)
 RT_INC    := -I ../stage2 -I ../stage0
 CC        := cc
 CFLAGS    := -std=c99 -O2 -Wno-unused-function -Wno-unused-variable -DKAI_STDLIB_PATH=\"$(abspath ../stdlib)\"
-# issue #343 — math/real libm bindings live in stage0/runtime.h.
+# math/real libm bindings live in runtime.h.
 # Linux glibc requires explicit `-lm` after the .c inputs; macOS
 # libSystem already exposes those symbols.
 LDLIBS_M  := -lm
@@ -117,16 +108,9 @@ verify: $(VERIFY_RUNS)
 $(DEMOS):
 	@$(MAKE) --no-print-directory verify DEMOS=$@ 2>/dev/null | tail -10
 
-# m12.8.x post-Core REOPEN — Eric level 3: no-regression gate.
-# `baseline.txt` stores the minimum OK + PASS count that the demo
-# probe set must produce. Drops below the baseline fail the build;
-# the file is updated by hand when a demo legitimately leaves the
-# OK/PASS column (e.g., the language gains a feature that requires
-# a previously-passing demo to be rewritten in target syntax that
-# is not yet implemented). The intent is to prevent silent
-# regressions where a compiler change knocks a demo out of the OK
-# column; the user must explicitly acknowledge the regression by
-# editing the baseline.
+# No-regression gate: `baseline.txt` holds the minimum OK + PASS count the
+# demos must produce; dropping below it fails the build. Edit the file by hand
+# only to acknowledge a demo that legitimately left the OK/PASS column.
 no-regression: verify
 	@expected=$${BASELINE:-$$(cat baseline.txt 2>/dev/null || echo 0)}; \
 	pass=0; nogolden=0; \

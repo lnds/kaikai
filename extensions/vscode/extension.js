@@ -1,9 +1,7 @@
 // Minimal VS Code extension wiring `kai lsp` as a language server.
 // Activates on `.kai` files and forwards LSP traffic over stdio.
 //
-// Issue #447, v1: hover only. Future: goto-def + diagnostics push
-// follow as the LSP server grows; no extension changes are required
-// — capabilities are negotiated through `initialize`.
+// Server capabilities are negotiated through `initialize`.
 
 const { workspace } = require("vscode");
 const { LanguageClient, TransportKind } = require("vscode-languageclient/node");

@@ -1,6 +1,6 @@
 #!/bin/sh
 # examples/packages/install_binary — assert `kai install <spec>` builds a
-# package and puts its binary in $KAIKAI_HOME/bin (issue #1724).
+# package and puts its binary in $KAIKAI_HOME/bin.
 #
 # Arms:
 #   1. install from a local path — binary named after the manifest, runs

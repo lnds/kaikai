@@ -90,9 +90,6 @@ pub(pkg) fn append_op_arities(a: [OpEffArity], b: [OpEffArity]) : [OpEffArity] {
   }
 }
 
-# register each effect op under its effect's id and its own label.
-# When synth_call sees an op call on that effect, it looks the pair up
-# and treats the call as an op invocation.
 #[doc("Typer-internal type `EnvWithArities` shared across the infer modules.")]
 pub(pkg) type EnvWithArities = { env: TyEnv, arities: [OpEffArity] }
 
@@ -175,7 +172,8 @@ pub(pkg) fn rigid_binds(rs: [RigidTv]) : [TPBind] = match rs {
   [_, ...rest] -> rigid_binds(rest)
 }
 
-# The declared type-kind parameters among `binds`.
+# The declared type-kind parameters among `binds`; a unit or shape parameter
+# ranges over its own kind and stays flexible.
 pub(pkg) fn rigid_tparams(binds: [TPBind], owner: String) : [RigidTv] = match binds {
   [] -> []
   [TPB(b, i), ...rest] ->
@@ -263,8 +261,7 @@ pub(pkg) fn shape_arg_of(t: Ty) : Ty = match t {
 # `shape_witness_of`. INVARIANT: the `List` witness always rebuilds to
 # the dedicated `TyListT` node, never a `TyCon` of the core `List` — those two
 # are distinct in the unifier and must not diverge. A witness that is
-# not a nullary constructor (a stray binding) passes the argument
-# through unchanged.
+# not a nullary constructor (a stray binding) is returned as is.
 #[doc("Reconstruct a concrete applied type from a resolved shape witness and its argument.")]
 pub(pkg) fn shape_reapply(wit: Ty, arg: Ty) : Ty = match wit {
   TyCon(sid, []) -> if core_ty_is(sid, CtList) { TyListT(arg) } else { TyCon(sid, [arg]) }
@@ -287,9 +284,6 @@ fn mk_fresh_subst_loop(vars: [Int], start: Int, s: Subst) : Subst / Mutable {
 pub(pkg) fn mk_fresh_subst(vars: [Int], start: Int) : Subst / Mutable =
   mk_fresh_subst_loop(vars, start, subst_empty())
 
-# Turn a TyScheme into a pair `(env-with-advanced-counter, ty)` where
-# every bound var in the scheme has been replaced by a fresh TyVarT
-# drawn from the counter.
 #[doc("Typer-internal type `Instantiated` shared across the infer modules.")]
 pub type Instantiated = { env: TyEnv, ty: Ty }
 
@@ -436,11 +430,6 @@ pub(pkg) fn advance_unit_fresh(st: InferState, n: Int) : InferState {
   }
 }
 
-# ---- record registry (typer-side helpers) ----
-#
-# `RecInfo`, `rec_find` and `collect_records` live in compiler.ast,
-# since the positional-record desugar also consumes them. These
-# remaining helpers are typer-only.
 # The records the typer reads fields from: the declared ones, and each
 # `extern "C" type`, whose literal, patterns and reads are a record's.
 pub(pkg) fn typer_records(ds: [Decl], tab: SymTab) : [RecInfo] =
@@ -489,12 +478,8 @@ pub(pkg) fn collect_sums(ds: [Decl]) : [SumInfo] = collect_sums_loop(ds, [])
 # `Show for Real<u>` cannot be specialised per concrete unit, since
 # the scheme has zero type-vars and the parametric body's
 # `unit_name(x)` reads the impl-level uvar baked into `Expr.ty`.
-# `mo` is the module_origin of the enclosing DFn (None = root file,
-# Some(mod) = imported or auto-loaded module). Hanga Roa: with core
-# auto-loaded into every program, downstream consumers of CallSite
-# (notably `--dump-mono` and the test runner) need to distinguish
-# call-sites authored in the user's root file from those that come
-# through core or other modules.
+# `mo` is the enclosing fn's module (None = root file), which tells the user's
+# call sites from core or imported ones.
 #[doc("Typer-internal type `CallSite` shared across the infer modules.")]
 pub(pkg) type CallSite
   = CS(SymId, Int, Int, [Int], [Int], [(Int, Int)], Option[String])  # declaration, line, col, fresh ty ids, fresh unit ids, (scheme row var, fresh row var), module_origin
@@ -598,12 +583,8 @@ pub type InferState = {
   # `impl Eq`/`impl Ord`. Records live in `recs`; sum
   # variants live here. Populated in `infer_program`.
   sums: [SumInfo],
-  # structured diagnostic collection. T1,
-  # T2, T4, T5 emit-sites push a `Diagnostic` here in
-  # parallel with their existing stderr `diag_*` calls.
-  # Stored in reverse order (most recent first); the
-  # entry point flips it back to source order when
-  # exposing via `TypedProgram.diags`.
+  # collected diagnostics in reverse order; the entry point flips them to
+  # source order in `TypedProgram.diags`
   diags: [Diagnostic],
   # field accesses on a not-yet-resolved
   # receiver, drained by `infer_decl` after the body's
@@ -618,34 +599,14 @@ pub type InferState = {
   # call-argument mismatch on a stage's parameter can say the
   # stage was written for the whole container.
   stage_params: [StageParam],
-  # for every parametric effect op call, the
-  # effect name plus the LIVE tyvar ids of its row
-  # ty_args (`eff_fresh`), captured at the op-call. NOT
-  # the resolved `Ty`s — a frozen `Ty` snapshot taken at
-  # op-call time predates the `match` binder that unifies
-  # the receiver with the op's return payload, so it
-  # would carry a dead representative. Keeping the ids
-  # lets the deferred-field drain resolve them under the
-  # FINAL substitution: a receiver still free after the
-  # body settled is pinned by finding the op whose
-  # payload id shares the receiver's final representative
-  # (the body genuinely connected them) and unifying that
-  # op's label against the enclosing DECLARED row — the
-  # authoritative source of `User`. Read-only after the
-  # body walk; never feeds row-subset checking, so it
-  # cannot perturb the row_mismatch row-mismatch diagnostic.
+  # per parametric effect op call, the effect and the LIVE tyvar ids of its
+  # row ty_args: a resolved `Ty` snapshot would be stale. The deferred-field
+  # drain resolves them under the final substitution to pin a free receiver
+  # against the declared row. Never feeds row-subset checking.
   op_payload_labels: [OpPayloadVars],
-  # per effect-op call, the resolution the typer made:
-  # the op name, the effects that declare that op (the
-  # ambiguity set), which effect won, and the call's
-  # alias tag. Recorded at the resolution site
-  # (`try_op_call`) where all three coexist; after that
-  # they fuse into one label or vanish (an interp-buried
-  # `@cap` read leaves no structural op-call). Read-only
-  # — it never changes a resolution decision, only
-  # observes it — so the evidence-obligation
-  # analysis sees the op-name collision where it is
-  # actually decided.
+  # per effect-op call, the resolution the typer made (`try_op_call`), for the
+  # evidence-obligation analysis. Observation only: it never changes a
+  # resolution decision.
   op_res: [OpResolution],
   # The continuation of the op clause under inference,
   # its last param: legal only in call position, and
@@ -695,19 +656,10 @@ pub type TailUse = TU(Int, Int, Int)
 pub(pkg) type OpEffArity
   = OEA(SymId, Written, Int)  # effect, op label, the effect's tparam arity
 
-# a deferred field-access constraint. When `synth_field`
-# meets a receiver whose type is still an unbound tyvar (e.g. the
-# payload of a generic effect op, `Some(b) -> b.id` where `b : ?a`
-# and `?a` is only pinned to `Box` later by `check_body_row` against
-# the declared row), it cannot read the field yet. Instead of
-# an eager guess, it records a `DFd(recv_id, field,
-# result_id, line, col)` and stamps `b.id` with a fresh result tyvar.
-# `infer_decl` drains the worklist AFTER `check_body_row` — by then
-# `?a` is resolved — looking the field up on the now-concrete receiver
-# type and unifying the result. A receiver still unbound at drain time
-# is an "annotation needed" error (OCaml warning-18 shape). This keeps
-# the field read out of the effect-row inference entirely;
-# the bug was a timing problem, not an effect-propagation one.
+# A field access on a receiver whose type is still a free tyvar. The typer
+# stamps it with a fresh result tyvar and drains the worklist AFTER
+# `check_body_row`; a receiver still unbound then is an "annotation needed"
+# error.
 #[doc("infer: `DeferredField` — a field access on a not-yet-resolved receiver.")]
 pub(pkg) type DeferredField
   = DFd(Int, String, Int, Int, Int, Bool)  # recv tyvar id, field name, result tyvar id, line, col, named by a pattern
@@ -772,7 +724,7 @@ pub type AliasBinding = AB(LocalId, Bool, SymId)
 # `StTy` is the narrow result returned by pure type operations that
 # don't consume or produce an expression (fresh var, instantiate a
 # scheme, compute a param type). `Inferred` adds the re-built Expr
-# tree with every sub-node carrying its inferred `Ty`, which M4+
+# tree with every sub-node carrying its inferred `Ty`, which later
 # passes consume without re-running inference.
 #[doc("Typer-internal type `StTy` shared across the infer modules.")]
 pub(pkg) type StTy = { st: InferState, ty: Ty }
@@ -795,9 +747,6 @@ pub(pkg) type InferredElems = { st: InferState, elems: [ListElem] }
 #[doc("Typer-internal type `InferredFInits` shared across the infer modules.")]
 pub(pkg) type InferredFInits = { st: InferState, fis: [FieldInit] }
 
-# variant carrying type aliases + op-to-eff catalog
-# so `try_op_call` can resolve `Aliasname.opname` against alias
-# components. Older callers (no alias context) use the empty form.
 #[doc("The recursion entry points of the expression walker, so the modules that sit below it in the import graph can recurse into it. `infer_synth` installs them.")]
 pub(pkg) type Walker = {
   synth: (InferState, Expr) -> Inferred / Stdout + Stderr + Stdin + File + Mutable,

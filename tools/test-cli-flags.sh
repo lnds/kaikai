@@ -4,12 +4,10 @@
 # Property: an argument that starts with '-' and is not a recognised
 # flag of the subcommand fails fast with an "unknown flag" diagnostic
 # and exit 2. It must never be consumed as a source path, package
-# name, module, or topic, and never be silently ignored (the failure
-# shape: `kai check --backend=c f.kai` made the flag the source path
-# and died later inside basename).
+# name, module, or topic, and never be silently ignored.
 #
 # `kai test` is exempt: it forwards unrecognised flags to the compiler
-# by design (issue #318), so they never become paths there. `kai run`
+# by design, so they never become paths there. `kai run`
 # forwards arguments AFTER the spec to the compiled program; flags
 # BEFORE it must be recognised. `kai lsp` execs the LSP server, which
 # owns its own arguments.
@@ -74,7 +72,7 @@ expect_reject "info rejects unknown flag"      "unknown flag" info "$BOGUS"
 expect_reject "upgrade rejects unknown flag"   "unknown flag" upgrade "$BOGUS"
 expect_reject "upgrade rejects stray args"     "takes no arguments" upgrade nonsense
 
-# kai check backend contract (issue #1750).
+# kai check backend contract.
 expect_reject "check refuses a bogus backend"  "must be 'c' or 'native'" check --backend=metal x.kai
 expect_reject "check --backend without value"  "needs an argument" check --backend
 
@@ -125,9 +123,8 @@ for order in "--emit=kir --test" "--test --emit=kir"; do
   fi
 done
 
-# Reversion proof for the original repro: an explicit --backend=c runs
-# the check runner exactly like the flagless form — no basename noise,
-# exit 0, the summary line present.
+# An explicit --backend=c runs the check runner exactly like the flagless
+# form: no basename noise, exit 0, the summary line present.
 label="check --backend=c runs the C check runner"
 status=0
 out="$("$KAI" check --backend=c "$ROOT/examples/stdlib/check_basic.kai" 2>&1)" || status=$?

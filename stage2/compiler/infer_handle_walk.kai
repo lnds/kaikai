@@ -183,13 +183,6 @@ pub(pkg) fn st_hint_section_tail(st: InferState, site: Expr) : InferState / Cons
   st_relate_all(st, [ri_help(st.file, site.line, site.col, msg)])
 }
 
-# type-check a `test` / `bench` / `check` body so the typed
-# AST it produces carries resolved callees for downstream
-# passes. Mirrors the paramless-`fn` slice of `infer_decl`'s DFn arm:
-# install the proto-impl + sum registries, add any `check` params to
-# scope, `synth` the body, then absorb the body's builtin effects the
-# way `main` does (the test runner installs those defaults). The decl
-# shape itself is returned unchanged with its now-typed body.
 pub(pkg) fn test_block_kind(d: Decl) : String = match d {
   DBench(_, _, _, _, _) -> "bench"
   DCheck(_, _, _, _, _, _) -> "check"
@@ -369,27 +362,15 @@ fn st_handle_breach_note(st: InferState, hname: String, breach: HandleBreach) : 
   }
 }
 
-# Allow-list of stdlib helpers permitted to mention Fiber[T] / Pid[Msg]
-# in their return type. Kept intentionally narrow — these are the only
-# legitimate constructors / passthroughs of Fiber / Pid values today
-# (stdlib/spawn.kai + stdlib/actor.kai). Any new helper that needs to
-# return either handle must be added here on purpose. The full
-# TyBranded(Ty, BrandId) machinery — proper brand propagation through
-# every binding form so an arbitrary helper can be admitted without an
-# allow-list — is not yet wired up; this allow-list stands in for it.
+# Only the `known_fn_of` helpers may return Fiber[T] / Pid[Msg]; a new
+# `KnownFn` is exempt automatically.
 fn is_fiber_producer_helper(f: SymId) : Bool = match known_fn_of(f) {
   Some(_) -> true
   None -> false
 }
 
-# (option (a)): a single deep walker
-# parameterised by the handle type (`Fiber` or `Pid`). Returns
-# `Some(HBDirect)` for a top-level/recursive-shallow occurrence
-# (Fiber[Int], Result[_, Fiber[Int]], Option[Pid[Msg]], …) and
-# `Some(HBSum(type, constructor))` when the handle is hidden inside a
-# user-defined sum's variant payload (`type Boxed =
-# Wrap(Fiber[Int])`). The `visited` set guards recursive sums
-# (`type Tree[T] = Leaf(T) | Node(Tree[T], Tree[T])`).
+# Where a type holds the handle: `HBDirect` in the written type, `HBSum` in a
+# user sum's variant payload, `HBRec` in a record field.
 type HandleBreach = HBDirect(TypeExpr) | HBSum(SymId, SymId, TypeExpr) | HBRec(SymId, TypeExpr)
 
 # A value of `t` holds one of the type `h`, directly or in a field of a type it names.
@@ -912,14 +893,8 @@ fn report_row_var_unhandled(
   st_bump_err(st_push_diag(st, d))
 }
 
-# Labels for which `emit_main_wrapper` does NOT
-# install a default handler. The runtime default-handler set is the
-# fixed list in `default_shims_for` (Stdout, Stderr, Stdin,
-# Env, File, Clock, Random, SecureRandom, NetTcp, Signal, Process,
-# Log, Mutable, Cancel, Link, Monitor, Spawn). Anything outside that
-# set — `Ffi` (capability tag, no default handler by design) plus any
-# user-defined effect (no runtime evidence wired up) — must NOT be
-# absorbed by main; reject explicitly so the program does not segfault.
+# Labels `main` does not absorb: no default handler serves them, so they must
+# be rejected or the program segfaults.
 pub(pkg) fn only_non_absorbed_labels(row: [Label], decls: [Decl]) : [Label] =
   filter(row, h => not label_absorbed(h, decls))
 
@@ -942,16 +917,13 @@ pub(pkg) fn label_absorbed(h: Label, decls: [Decl]) : Bool =
 # Parametric stdlib effects whose handlers are always user-installed
 # (`var x = init` desugar wraps `with State[T](init) { ... }`). They
 # carry no runtime default but main absorption stays true so the sugar
-# surface keeps compiling — see the long comment on the legacy
-# `is_absorbable_stdlib_eff` for the row-arithmetic rationale.
+# surface keeps compiling.
 fn is_parametric_handlerless_stdlib_eff(s: SymId) : Bool =
   effect_is_any(s, [CeState, CeReader, CeWriter])
 
-# walk `main`'s body row reporting any label whose
-# effect lacks an `emit_main_wrapper` default handler. Catches
-# `main : Int / Net` where `Net` is user-declared: nothing installs
-# a handler, the binary segfaults the first time the op runs.
-# `Ffi` is naturally caught here too.
+# Report each label of `main`'s body row that no default handler serves:
+# `main : Int / Net` with a user-declared `Net` would segfault the first time
+# an op runs.
 pub(pkg) fn check_main_row_handlable(
   st: InferState,
   body_row: [Label],
@@ -1056,10 +1028,6 @@ pub(pkg) fn blame_via_notes(blame: Option[MutBlame]) : [SpanNote] = match blame 
   _ -> []
 }
 
-# render a Label for diagnostics. Bare-name labels render
-# as the eff name; parameterised labels render as `Eff[T1, T2]` with
-# each ty_arg passed through `inf_ty_to_string` so unbound TyVars show as
-# `?tN`.
 #[doc("An effect label as the reader wrote it: the head shown as `mod.Eff` when its name is contested, its type arguments untouched.")]
 pub(pkg) fn label_display(sh: TyShow, l: Label) : String =
   label_with_args(

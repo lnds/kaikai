@@ -1,20 +1,9 @@
 #[doc("""
 The native backend driver: program emission and the test and bench runner driver.
 
-compiler/emit_native_test.kai — the synthetic `kai_main` driver the
-native backend emits in test / bench / check mode (`--emit=native --test` /
-`--bench` / `--prop-check`).
-
-The C-direct backend builds a fresh `int main` per build mode
-(emit_c's `emit_main_wrapper`): in test mode it calls each
-`_kai_test_<id>()` and returns `kai_test_summary()`. The native
-backend cannot emit `int main` — `stage0/runtime_llvm.c` owns it and
-always calls `kai_main()`. So in test/bench mode the runner body fns
-already live in `KProgram.fns` (one per block, returning the block's
-final boxed value — see `lower_runner_decls`), and THIS module emits
-the `kai_main` symbol as a driver that runs them through the runtime
-helpers and `exit()`s with the summary code. That driver is the entry
-point of such a build: no `KFn` is, so a user `fn main` is emitted under
+`stage0/runtime_llvm.c` owns `int main` and always calls `kai_main()`. So
+in test / bench / check mode this emits `kai_main` as the driver that runs
+the runner fns and exits with the summary code, and a user `fn main` keeps
 its own symbol like any function.
 
 compiler/emit_native.kai — KIR → in-process libLLVM backend, the
@@ -26,11 +15,6 @@ prims in `native_prims.kai` / `runtime.h`), runs verify + codegen, and
 emits a native object file — one process, no `.ll` text, no `clang`.
 The driver then links that object against the effects runtime to
 produce the executable.
-
-Native is opt-in this lane (`KAI_BACKEND=native` / `--emit=native`); the
-C-text backend stays the default + bootstrap + the differential oracle
-every construct is validated against. The flip to native-default is
-
 
 This file is the orchestration: cache the LLVM types, declare up front
 every user function the module defines or names (so a call can
@@ -192,8 +176,7 @@ pub fn nemit_entry_defaults(kp: KProgram, bmode: BuildMode) : [KDefault] =
 
 # Build the LLVM module for `kp` in memory and emit it as an object at
 # `out_path`. Returns 0 on success, non-zero on a verify / codegen
-# failure OR an uncovered node (`nemit_unsupported`). Opt-in entry for
-# `--emit=native`.
+# failure OR an uncovered node (`nemit_unsupported`).
 #
 # Whole-program is the root-role emission over the full fn list: it defines
 # every fn and owns every whole-program singleton. The modular backend
@@ -277,7 +260,7 @@ pub fn nemit_build_module(
   nemit_declare_default_globals_for(ctx, kp.tab, kp.synth_defaults, role)
   nemit_walk_fns(ctx, define_fns, env.handlers, env.fx)
   # The whole-program singletons live in exactly one TU (the owner, which also
-  # owns the runtime): the fn thunks, the proto impl-table init, the default
+  # owns the runtime): the proto impl-table init, the default
   # install/teardown, and the synthetic `kai_main` runner driver. A leaf emits
   # none of them.
   # A function's thunk lives beside the function, and only when the program
@@ -372,20 +355,11 @@ fn nemit_declare_fns(
       nemit_declare_fns(ctx, rest, const_fns, free_fns)
     }
     KFnNormal -> {
-      # Bind the declaration handle in a `let` (the handle-binder
-      # exclusion) — NOT a discarded statement. A bare
-      # `llvm_get_or_declare_fn(...)` leaves the returned `Function*` handle
-      # in statement position, where Perceus
-      # `kai_decref`s the unused value, dereferencing the raw LLVM pointer
-      # and clobbering the just-declared function's object (its type-id
-      # flipped Function->ConstantVector, crashing the AsmPrinter). The
-      # `let _d = <handle-fn>` form keeps it out of Perceus.
-      # P3: the forward declaration MUST use the same (possibly raw mixed)
-      # type as the definition (`nemit_declare_for_abi`) — `get_or_declare`
-      # is type-keyed, so a boxed forward-decl + a raw definition would
-      # bind two distinct functions. `nfn_llvm_type` returns the legacy
-      # boxed `ptr (ptr × n)` for a fully-boxed fn, so non-UFn decls are
-      # unchanged.
+      # The handle MUST be `let`-bound: a bare call leaves the `Function*`
+      # in statement position, where Perceus would `kai_decref` the raw
+      # LLVM pointer. The forward declaration MUST use the definition's
+      # exact type: `get_or_declare` is type-keyed, so a mismatch binds two
+      # distinct functions.
       let sym = nfn_emitted(r.f, r.sym)
       let _d = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, nfn_llvm_type(ctx, sym, r.f))
       # `memory(none)` only when the confirmation table proved the body
@@ -432,21 +406,10 @@ fn nemit_walk_fns(
 # `kai_main`: `kai_main_install_defaults`, `kai_main_teardown_defaults`,
 # `_kai_proto_init_llvm`.
 #
-# `install_defaults` / `teardown_defaults` carry REAL bodies now (effects
-# subset 2c): one push/pop per default in `kp.defaults` (main's row ∩ the
-# builtin install order ++ user effects with a `default { }` block, in
-# install order). With an empty `defaults` they emit just `ret void`, so a
-# pure (effect-free) program is byte-equivalent to the old no-op. The
-# C-direct oracle builds the same two functions from `default_setups_for` /
-# `default_pops_for`.
-#
-# `_kai_proto_init_llvm` now carries a REAL body: the protocol impl-table
-# registration (`nproto_build_init`, emit_native_proto), mirroring the
-# C-direct `_kai_register_proto_tables` and the LLVM-text `_kai_proto_init_
-# llvm`. Without it `kai_lookup_impl` stayed NULL and every `hash`/`==`/`<`
-# dispatch panicked "no impl" (hashmap/hashset/crypto). The `decls`/
-# `variants` are the post-perceus AST tables the driver already
-# builds for the KIR lowering; the pure collectors live in `emit_shared`.
+# `_kai_proto_init_llvm` fills the protocol impl table; without it
+# `kai_lookup_impl` returns NULL and every dispatch panics "no impl". The
+# `decls` / `variants` are the post-perceus AST tables the driver builds for
+# the KIR lowering.
 fn native_build_runtime_hooks(
   ctx: Handle,
   kp: KProgram,

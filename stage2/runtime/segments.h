@@ -534,14 +534,6 @@ KAI_SCHED_FN KaiValue *kai_seg_handle(KaiValue *body, KaiValue *ret, int n, KaiV
 
 #endif
 
-/* Walk the current fiber's stack and return the innermost handler
- * for `eff_label`. Returns NULL if no matching handler is in
- * scope — which would indicate a compiler bug, since the type
- * checker rejects unhandled effects. The fast path is pointer
- * equality (most labels are literal strings shared at the call
- * site); strcmp is the fallback for edge cases like dynamically-
- * generated label strings. */
-
 /* The evidence of the builtin `Cancel`. The runtime dispatches a user
  * `with Cancel { raise(_) -> ... }` clause itself when a cancellation
  * lands at a yield point or a scope exit, so the generated C names this
@@ -702,8 +694,8 @@ static inline KaiValue *kai_awaited_value(KaiValue *v) {
 
 static void *kai_evidence_lookup_l(const char *eff_label) {
     kai_check_cancel_yield_point();
-    /* Issue #103 — Cancel-on-linked-trap-exit'd-peer must bypass
-     * user handlers (see kai_check_trap_exit_cancel_bypass). */
+    /* Cancel on a fiber linked to a trap-exit'd peer must bypass user
+     * handlers (see kai_check_trap_exit_cancel_bypass). */
     if (eff_label == KAI_EFF("Cancel")) {
         kai_check_trap_exit_cancel_bypass();
     }
@@ -719,14 +711,13 @@ static void *kai_evidence_lookup_l(const char *eff_label) {
 }
 
 /* The node a perform of `eff_label` dispatches to, `def` when none handles it.
- * m8 bug #12: the walk skips the node whose clause is being dispatched on
- * this fiber, so a recursive op resolves to the outer handler. */
+ * The walk skips the node whose clause is being dispatched on this fiber, so a
+ * recursive op resolves to the outer handler. */
 static KaiEvidence *kai_evidence_find_node(const char *eff_label, KaiEvidence *def) {
     KaiFiber *f = kai_current_fiber();
     kai_cancel_poll(f);
-    /* Issue #103 — bypass user Cancel handlers when the current
-     * fiber is linked to a trap-exit'd peer (see
-     * kai_check_trap_exit_cancel_bypass for rationale). */
+    /* Bypass user Cancel handlers when the current fiber is linked to a
+     * trap-exit'd peer (see kai_check_trap_exit_cancel_bypass). */
     if (eff_label == KAI_EFF("Cancel")) {
         kai_check_trap_exit_cancel_bypass();
         f = kai_current_fiber();
@@ -752,25 +743,20 @@ static KaiValue *_kai_core_ref_take_ok_thunk(KaiValue *s, KaiValue **a, int n) {
     return kai_core_ref_take_ok();
 }
 
-/* m7a #6e: same lookup but returns the whole node so the op-call
- * site can reach the handle's jmp_buf if a discard happens. */
+/* Returns the whole node, so the op-call site can reach the handle's jmp_buf
+ * if a discard happens. */
 static KaiEvidence *kai_evidence_lookup_node_l(const char *eff_label) {
     return kai_evidence_find_node(eff_label, NULL);
 }
 
 /* Resolve a default-bearing effect performed with no caller frame slot: a
- * lexical handler on the stack wins (the walk finds it), else the frame-supplied
- * default node (no longer pushed). The bridge for a direct perform in a fn that
- * carries no frame (e.g. `main`), where the walk alone would miss the default. */
+ * lexical handler on the stack wins, else the frame-supplied default node. For
+ * a direct perform in a fn that carries no frame (e.g. `main`), where the walk
+ * alone would miss the default. */
 static KaiEvidence *kai_evidence_lookup_or_default_l(const char *eff_label, KaiEvidence *def) {
     return kai_evidence_find_node(eff_label, def);
 }
 
-/* A fiber-local effect resolved to no handler — the perform site walked an
- * empty evidence stack. A capability does not cross a spawn, so a fiber-local
- * op (Actor/Cancel/Link/Monitor/Spawn) performed in a fiber whose own body
- * installed no handler for it has no disposition to bind. Report it instead of
- * dereferencing the NULL node. */
 /* KAI_DEBUG_EVIDENCE=1 dumps the fiber and scheduler state behind an
  * unhandled fiber-local effect. Under M:N the one message covers causes that
  * need opposite fixes — the executing thread resolved the wrong fiber, the
@@ -804,10 +790,11 @@ static void kai_evidence_diag(KaiEvidence *node, const char *eff_label) {
 }
 
 static KaiEvidence *kai_evidence_require(KaiEvidence *node, const char *eff_label) {
-    /* A NULL node (empty evidence stack) or a node whose handler slot was never
-     * filled (a default global minted for a fiber-local effect that has no real
-     * default) both mean "no disposition to bind here". Report either, instead
-     * of letting a later `node->handler` deref segfault. */
+    /* A NULL node (empty evidence stack) or an unfilled handler slot (a default
+     * global minted for a fiber-local effect with no real default) both mean
+     * "no disposition to bind here": a capability does not cross a spawn, so a
+     * fiber-local op (Actor/Cancel/Link/Monitor/Spawn) in a fiber that installed
+     * no handler lands here. Report it instead of dereferencing NULL. */
     if (node == NULL || node->handler == NULL) {
         if (getenv("KAI_DEBUG_EVIDENCE")) kai_evidence_diag(node, eff_label);
         kai_eprintf("kai: effect not handled in fiber: %s\n", eff_label);
@@ -857,10 +844,9 @@ static KaiEvidence **kai_evidence_fill_frame_l(KaiEvidence **out, int n, const c
     return out;
 }
 
-/* m7b #15: per-instance dispatch — find the evidence node whose
- * handler_id matches `id`, no name match required. The codegen
- * uses this when the op call comes from a `with Eff as alias`
- * binding, so an outer alias's op stays reachable even after an
+/* Per-instance dispatch: find the evidence node whose handler_id matches `id`,
+ * no name match required. The codegen uses this when the op call comes from a
+ * `with Eff as alias` binding, so an outer alias's op stays reachable after an
  * inner `with Eff as other` shadows the effect name. */
 static KaiEvidence *kai_evidence_lookup_node_by_id(KaiHandlerId id) {
     kai_check_cancel_yield_point();
@@ -868,13 +854,13 @@ static KaiEvidence *kai_evidence_lookup_node_by_id(KaiHandlerId id) {
     KaiEvidence *skip = f->in_dispatch_node;
     KaiEvidence *node = f->seg != NULL ? kai_ev_view(f, &skip) : f->evidence_top;
     while (node != NULL) {
-        /* m8 bug #12: same per-fiber skip rule as the by-name lookup. */
+        /* Same per-fiber skip rule as the by-name lookup. */
         if (node == skip) { node = node->parent; continue; }
         KaiHandlerId nid = ((KaiHandlerId *) node->handler)[0];
         if (nid == id) {
-            /* Issue #103 — same Cancel bypass as the by-name path:
-             * an aliased `with Cancel as e` op call on a fiber linked
-             * to a trap-exit'd peer must unwind directly. */
+            /* Same Cancel bypass as the by-name path: an aliased
+             * `with Cancel as e` op call on a fiber linked to a trap-exit'd
+             * peer must unwind directly. */
             if (node->eff_label == KAI_EFF("Cancel")) {
                 kai_check_trap_exit_cancel_bypass();
             }

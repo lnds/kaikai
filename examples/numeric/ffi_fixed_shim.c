@@ -1,4 +1,4 @@
-/* C shim for the honest fixed-width FFI fixture (numeric lane A). Each
+/* C shim for the honest fixed-width FFI fixture. Each
  * function takes and returns the exact C width, so the kaikai output
  * reveals whether the boundary preserved the value AND the width — in
  * particular whether a uint32_t above i32 max and a uint64_t above i63

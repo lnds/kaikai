@@ -8,20 +8,15 @@
 #     (`Some(US(param_tys, ret_ty))` for a raw-C-scalar calling
 #     convention, `None` for the classical boxed `KaiValue *` one).
 #   - `register_fn_decls` — build the `[EFn]` registry from a `[Decl]`.
-#   - `fn_of_decl` / `classify_unbox_sig` + the `body_*_effectful`
-#     family — the unbox classifier: decide whether a top-level DFn
-#     takes + returns raw scalars with no effect row / FFI shim / var.
+#   - `fn_of_decl_sym` / `classify_unbox_sig` + `body_is_effectful` —
+#     the unbox classifier: decide whether a top-level DFn passes or
+#     returns raw scalars.
 #   - `resolve_ty` / `row_of_expr` (+ the row helpers) and `param_ty` /
 #     `ty_is_unboxable_t` — the AST->Ty resolution the classifier needs to
 #     read declared param/return types.
 #   - `scan_uses_expr` + the `scan_uses_*` family — the use scanner
 #     that unbox / perceus consult to keep let-bindings boxed when
 #     their only read site is inside a captured lambda.
-#
-# Bundle order: ... infer, fnreg, unbox, main. fnreg imports infer for
-# `Use` / `unit_canon`,
-# and ast for the shared AST nodes. It has
-# zero upward references.
 
 import compiler.ast
 import compiler.ast_build
@@ -43,57 +38,16 @@ import compiler.diag_type_text
 import compiler.scalar_ty
 import compiler.type_text
 
-# EFn carries the decl's module of origin. None for
-# decls authored in the root file; Some(m) for decls imported from
-# module `m` (or pulled in via --core, see expand_imports +
-# load_core). Codegen reads the field to mint `kai_<m>__<name>`
-# vs `kai_<name>`, and to disambiguate two-modules-export-same-name
-# at bare-name call sites.
-#
-# the fourth slot is the unboxed-
-# signature classification. `None` means the classical
-# `static <ret> kai_<name>(<per-param>...)` calling convention.
-# `Some(US(param_tys, ret_ty, raw_mask))` means the fn was classified
-# as having AT LEAST ONE raw C-scalar parameter. The third field is a
-# per-param boolean mask: `raw_mask[i] == true` means param `i` is a
-# raw scalar (`int64_t` / `double` / `int` / `uint32_t`), `false` means
-# it stays boxed (`KaiValue *`). `param_tys[i]` always carries the
-# param's real Ty (raw or boxed), indexed positionally by the signature
-# emitter, the call-site marshaller, and the TCO rebind.
-#
-# MIXED signatures: the mask lets per-param raw lowering, so in
-# `balance(Color, RBTree, Int, Int, RBTree) : RBTree` k/v travel as `int64_t`
-# alongside the boxed Color/RBTree pointers, and a boxed return type is
-# allowed (the return is raw iff `ret_ty` is unboxable; the signature
-# emitter / call-site branch on it).
-# Global gates still hold: no tparams, no FFI, no effect row.
+# Unboxed signature `US(param_tys, ret_ty, raw_mask)`. `param_tys[i]` is the
+# param's real Ty, raw or boxed; `raw_mask[i]` is true when param `i` passes
+# as a raw scalar. The return is raw iff `ret_ty` is unboxable, so a
+# signature may mix raw and boxed slots.
 pub type UFnSig = US([Ty], Ty, [Bool])
 
-# The trailing `SymId` is the declaration's identity, minted by the
-# symbol table from its `(home, class, name)` route. Two homonymous
-# declarations hold two ids, so a lookup that reaches this slot cannot
-# answer one home's question with the other's declaration — the failure
-# the name plus module_origin pair could only paper over with a
-# first-match fallback. The leading name is the one the fn is emitted
-# under: text for an emitter, never a key.
+# The `Option[String]` is the declaring module (None for the root file), read
+# to spell `kai_<m>__<name>`. The `FnId` is the declaration's identity; the
+# leading name is only text for an emitter, never a key.
 pub type EFn = EFn(Written, Int, Option[String], Option[UFnSig], FnId)
-
-# Payload type list per variant. Carries the
-# parsed `[TypeExpr]` of the constructor's args so the emitter can
-# decide which slots to inline-unbox (Int / Real). Empty list means
-# nullary or unknown — both paths emit the legacy boxed shape.
-#
-# Atom-style global variant tag (docs/variant-tags.md):
-# the last slot carries the variant_tag emitted into every
-# kai_variant / kai_variant_u call. Tags 0..10 are reserved for
-# builtins per the convention; user variants start at
-# `user_variant_tag_base() == 11` and increment in declaration order.
-# Today the matcher still routes through strcmp on the variant name,
-# so an out-of-convention tag degrades the runtime nullary/immortal
-# cache hit-rate but does not affect correctness.
-
-# Arity helper that wraps the resolver. Codegen call
-# sites that previously consumed `Option[Int]` keep working unchanged.
 
 #[doc("The name the fn instance `f` is emitted under: a specialisation's from `specs`, a declaration's from `tab`.")]
 pub fn fn_emit_name(tab: SymTab, specs: SpecNames, f: FnId) : Written =
@@ -121,25 +75,17 @@ pub fn efn_sym(e: EFn) : FnId = match e {
   EFn(_, _, _, _, s) -> s
 }
 
-# classify a top-level DFn as
-# unboxed-signature candidate. Returns `Some(US(param_tys, ret_ty))`
-# when every param + return is in {Int, Bool, Char, Real} concretely
-# (post-Dim / Refinement strip), with no parametric type variables
-# and no FFI-shim body. Otherwise returns None — the callee keeps the
-# classical `KaiValue *` calling convention.
+# The unboxed signature of a top-level DFn, or None for the boxed
+# `KaiValue *` convention. A scalar param or a scalar return is enough.
 #
 # An effect row does not exclude a fn: its evidence frame rides as the
 # first arg beside the raw params, and a perform boxes its args and
-# unboxes its result at the op boundary.
+# unboxes its result at the op boundary. Monomorphic specs arrive with
+# `tparams = []` and a concrete signature, so they classify.
 #
-# Excluded:
-#   - Still-generic functions (`tparams != []`): a parametric T is
-#     not a concrete C scalar. Monomorphic specs arrive here with
-#     `tparams = []` and a concreted signature, so they classify.
-#   - Extern shims (`body_is_extern`): the shim signature is fixed.
-#   - Bodies that install a handler (`body_is_effectful`).
-#   - Functions with closure-typed or non-primitive params /
-#     returns: not in the classify set; stays boxed.
+# Excluded: the entry point, generic fns, extern bodies without a raw
+# entry, protocol-dispatch shims, bodies that install a handler, and
+# bodies containing a lambda.
 
 pub fn classify_unbox_sig(
   entry: Bool,
@@ -169,52 +115,19 @@ pub fn classify_unbox_sig(
   } else if body_is_effectful(body) {
     None
   } else 
-  # Lambda eligibility bound: a fn whose body contains a lambda is
-  # disqualified from param unboxing. The unbox pass seeds raw params
-  # `MUnboxed` so the body reads `kair_<p>`, but it does NOT propagate that
-  # env into a lambda body — and a closure that CAPTURES a raw param emits
-  # the capture array `(KaiValue *[]){kai_<p>}`, reading the boxed prefix
-  # `kai_<p>` which does not exist for a raw param. This straddles the
-  # boxed↔raw frontier even when EVERY param is unboxable: the capture
-  # array is always `KaiValue *[]`, so a raw int capture needs boxing
-  # (`kai_int(kair_p)`) that the all-raw path never emits.
-  #
-  # Original repro: stdlib `bin_bytes_to_int`'s `(st,k) => buf[pos+k]`
-  # captures the raw `pos` (mixed sig). The all-raw case was wrongly
-  # believed safe ("no frontier to straddle") but `make_adder(n: Int) =
-  # (x) => x + n` — every param unboxable, body is a lambda capturing the
-  # raw `n` — emitted `(KaiValue *[]){kai_n}` (undeclared), breaking tier1
-  # (`capture.c`, `closure_lifecycle_298`). Disqualify ANY lambda-bearing
-  # body, not just mixed signatures. The rb-tree `insert_loop`/`balance_*`
-  # are lambda-free, so they still qualify.
+  # A body containing a lambda stays boxed. Raw params are not propagated
+  # into the lambda body, and a closure capturing one builds its
+  # `KaiValue *[]` capture array from `kai_<p>`, which does not exist for a
+  # raw param. All-raw signatures are affected too.
   if body_has_lambda(body) {
     None
   } else {
-    # A fn is an unboxed candidate when it touches a raw C scalar at
-    # the ABI boundary — either a scalar PARAM or, for an arity-0 fn,
-    # a scalar RETURN. The arity-0 / scalar-return branch is what an
-    # impl like `Default_Int_default() : Int` needs: its raw `i64 ()`
-    # signature must be wrapped in a `__boxed` shim before the impl
-    # table (which calls every entry as `%KaiValue*(...)`) can hold it,
-    # else the LLVM verifier rejects the `i64 ()*`→`%KaiValue*()*`
-    # bitcast (the mismatch that broke v0.85/0.86 releases). Both the
-    # thunk bridge (`emit_fn_thunk` UFn branch) and the boxed impl shim
-    # already handle a raw return, so a non-pimpl arity-0 fn like
-    # `fn answer() : Int = 42` rides the same machinery uniformly.
+    # A scalar param or a scalar return qualifies, at any arity. A raw-return
+    # impl needs a `__boxed` shim before the impl table can hold it, because
+    # the table calls every entry as `KaiValue *`.
     opt_ret
       || (rty => {
         let ret_t = resolve_ty(rty)
-        # A scalar RETURN qualifies regardless of arity. A fn like
-        # `rb_size(t: RBTree) : Int` has a boxed (pointer) param but a raw
-        # Int result; unboxing the return alone means `1 + rb_size(l) +
-        # rb_size(r)` lowers to raw int64 adds instead of boxed kai_op_add
-        # (measured: rb_size/rb_height + kai_op_add were ~5% of the rb-tree
-        # bench under callgrind, every one a box/unbox round-trip). The
-        # param_raw_mask is computed independently, so a boxed-param raw-
-        # return fn classifies with an all-false mask and a raw ret_t. The
-        # arity-0 case (impl Default_Int_default() : Int) is the same
-        # branch; both ride the thunk + boxed-shim machinery already in
-        # place for a raw return.
         let scalar_ret = ty_is_unboxable_t(ret_t)
         if any_param_unboxable(params) or scalar_ret {
           Some(US(map(params, param_ty), ret_t, param_raw_mask(params)))
@@ -359,11 +272,6 @@ pub fn register_fn_decls(decls: [Decl], tab: SymTab, specs: SpecNames, entry: Sy
     }
   }
 
-# A pair of an ambiguous bare-name and the surface names of
-# the modules that export it. Constructed by `find_ambig_efns` and
-# consumed by `report_ambig_efns` (compile-time warning) and
-# `is_ambig_name` (codegen-time short-circuit).
-
 pub fn mo_eq(a: Option[String], b: Option[String]) : Bool {
   match a {
     None -> match b {
@@ -443,17 +351,6 @@ pub fn body_is_proto_dispatch_local(e: Expr) : Bool {
   }
 }
 
-# Extract the C-side symbol from an FFI shim body's
-# tag. Returns the override (`__kai_ffi__:strlen` → `strlen`) if
-# present, otherwise `default_name` (the kaikai identifier acts as
-# the C symbol when no override was given). Caller must have
-# already established the body is an FFI shim via `body_is_ffi_extern`.
-
-# §29 const desugar: collect every zero-arg DAttribPure(DFn) name
-# (every const declaration produces this shape; user fns marked
-# `[<refinement_pure>]` with arguments are skipped). Returns the
-# list of names that should be rewritten from `EName(name)` to
-# `ECall(EName(name), [])` in subsequent passes.
 pub fn string_starts_with_q(s: String, prefix: String) : Bool =
   starts_with_loop(s, prefix, 0)
 
@@ -543,20 +440,12 @@ pub fn row_labels_of_rls(ls: [RowLabel]) : [Label] {
   }
 }
 
-# Resolve a row label list under a tparam binding. Used at
-# decl boundaries where the `Reader[T]` type arg refers to one of the
-# function's own tparams. Falls back to the unparameterised
-# `row_labels_of_rls` for callers that lack a binding context.
-
 pub fn param_ty(pm: Param) : Ty {
   match pm.ptype {
     Some(te) -> resolve_ty(te)
     None -> TyAny
   }
 }
-
-# Extract the declared signature of a top-level decl, or None if the
-# decl has no signature shape (DType, DImport).
 
 pub fn ty_is_unboxable_t(t: Ty) : Bool {
   match t {
@@ -629,5 +518,3 @@ fn su_clauses(cs: [HClause], acc: [Use]) : [Use] = match cs {
   [] -> acc
   [HC(_, _, b, _, _), ...rest] -> su_clauses(rest, su_expr(b, true, acc))
 }
-# Find the last-use record for `nm` among `uses`. A single in-lambda
-# reference forces `LUBlocked`; otherwise the max (line, col) wins.

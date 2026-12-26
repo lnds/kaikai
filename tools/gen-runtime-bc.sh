@@ -15,17 +15,9 @@
 # data layout — correct by construction. It is NOT committed (.gitignore'd);
 # `make` regenerates it whenever its inputs change.
 #
-# WHY THE WRITER MATCHES THE READER, GATED. The in-process parser is the
-# libLLVM kaic2 links, which the build resolves through `llvm-config` — not
-# a fixed version. LLVM's bitcode rule is writer <= reader: a .bc from a
-# NEWER clang fails to parse (`Unknown attribute kind` / `expected type`).
-# An OLDER writer parses but is not free either — the reader then warns once
-# per function about target features its version renamed or retired
-# (`'+zcm' is not a recognized feature`), and that lands on the user's
-# stderr on every native build. So this script generates only from a clang
-# whose major MATCHES the resolved llvm-config — better no .bc (P2 opts out,
-# the build falls back to linking runtime_llvm.c with cc: same behaviour,
-# just no inlining) than one that breaks or spams the native build.
+# The writer's LLVM major must match the reader's (the libLLVM kaic2 links),
+# see resolve_clang. Without a matching clang there is no .bc and the build
+# links runtime_llvm.c with cc: same behaviour, no inlining.
 #
 # USAGE
 #   tools/gen-runtime-bc.sh                 # (re)generate if stale; no-op if fresh
@@ -58,22 +50,19 @@ RUNTIME_C="$ROOT/stage0/runtime_llvm.c"
 RUNTIME_H="$ROOT/stage2/runtime.h"      # runtime_llvm.c resolves <runtime.h> here (stage2 -I leads)
 BC_OUT="$ROOT/stage0/runtime_llvm.bc"
 STAMP="$ROOT/stage0/runtime_llvm.bc.stamp"   # input hash the current .bc was built from
-# Separate-compilation twin of the bitcode: same source, compiled with
-# KAI_SEPARATE_COMPILATION so the runtime's state globals are `external`
-# (owned by the runtime TU at link). The native-modular backend merges THIS
-# into each partition so O2 inlines the `kaix_*` hot ops without duplicating
-# runtime state across the N partition objects. It is trimmed in place by
-# tools/runtime-bc-trim.c, once here, so no partition repeats that work.
+# Per-partition twin for the native-modular backend, with its own staleness:
+# O2 inlines the `kaix_*` hot ops into each partition, and the runtime state
+# stays `external` (owned by the runtime TU at link), never duplicated. It is
+# trimmed in place by tools/runtime-bc-trim.c, once here, not in each partition.
 BC_INLINE="$ROOT/stage0/runtime_inline.bc"
 TRIM_SRC="$ROOT/tools/runtime-bc-trim.c"
 TRIM_BIN="$ROOT/stage2/build/runtime-bc-trim"
 
 mode="${1:-}"
 
-# The bitcode is a pure function of these two inputs (runtime_llvm.c includes
-# only <runtime.h>; runtime.h includes the headers under stage2/runtime/). The hash is
-# the staleness key — and changes whenever the runtime changes, so a stale
-# .bc is regenerated rather than silently linking an old runtime.
+# The staleness key hashes the runtime sources, stage2/llvm/*.h, this script,
+# the trimmer source and the clang identity, so a stale .bc is regenerated
+# rather than silently linking an old runtime.
 #
 # macOS ships `shasum` (Perl); Debian/Ubuntu ship `sha256sum` (coreutils) and
 # not always `shasum`. Resolve whichever exists so the stamp works on both

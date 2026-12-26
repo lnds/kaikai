@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
 # M:N corpus-determinism gate — the whole fixture corpus at KAI_THREADS>1.
 #
-# The other M:N gates run ~9 hand-authored `mn_*` stress fixtures. None of
-# them asks whether an ORDINARY program prints the same thing at N=4 that it
-# prints at N=1, so nothing exercised the corpus above one thread while the
-# default was one thread. This gate closes that: for every entry-point
-# fixture, on every backend, the N=1 run is the reference and every N>1 run
-# must reproduce its stdout AND its exit code.
-#
-# It is the intersection of two harnesses that already existed — the corpus
-# walk of tools/test-backend-parity.sh and the N=1-vs-N>1 diff loop of
-# tools/run-mn-determinism.sh — and it keeps both of the latter's
-# load-bearing observation conditions: stdout to a FILE rather than a pipe,
-# and every run bounded so a wedge counts as a hang.
+# For every entry-point fixture, on every backend, the N=1 run is the
+# reference and every N>1 run must reproduce its stdout AND its exit code.
+# Two observation conditions are load-bearing: stdout goes to a FILE rather
+# than a pipe, and every run is bounded so a wedge counts as a hang.
 #
 # This file is the driver. The parts it orchestrates:
 #

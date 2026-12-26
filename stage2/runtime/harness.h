@@ -1,9 +1,8 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ---------- test harness hooks (used by --test runs) ----------
  *
- * Two report formats share one set of counters. The human format is the
- * default and is byte-for-byte what it has always been; NDJSON is opt-in
- * through KAI_TEST_JSON.
+ * Two report formats share one set of counters: human by default, NDJSON
+ * opt-in through KAI_TEST_JSON.
  *
  * Records go to fd 3 when the caller opens it, and only otherwise to
  * stdout: a test body's own `Stdout.print` shares stdout with the report,
@@ -306,8 +305,7 @@ static void kai_test_begin(const char *desc) {
     kai_test_started_ns = kai_test_now_ns();
 }
 
-/* The declaration line of the block about to run, stamped by both
-   emitters right before the block's begin/run_one. */
+/* The declaration line of the block about to run. */
 static void kai_test_line(int line) { kai_test_current_line = line; }
 
 /* A longjmp out of a test body that reported nothing came from a failure
@@ -366,16 +364,10 @@ static int kai_test_summary(void) {
     return failed == 0 ? 0 : 1;
 }
 
-/* Run one test body through the begin/setjmp/pass landing pad. The
-   C-direct backend weaves this same shape inline into each emitted
-   `_kai_test_<id>`; the native backend cannot emit a generated `int
-   main`, so it emits each test body as a plain fn and drives them
-   through this helper. The setjmp landing lives HERE, not in `body` —
-   so `kai_assert_check`'s longjmp on a failed assertion unwinds into a
-   frame still on the stack, and the body fn itself stays
-   mem2reg-promotable (no setjmp in its IR). `body` returns the block's
-   final value (a boxed `KaiValue *`), decref'd here exactly as the
-   C-direct runner's `kai_decref(_body)`. */
+/* Run one test body through the begin/setjmp/pass landing pad. The setjmp
+   lives HERE, not in `body`, so a failed assertion's longjmp unwinds into a
+   frame still on the stack and the body stays mem2reg-promotable. `body`
+   returns the block's final value, decref'd here. */
 static void kai_test_run_one(const char *desc, KaiValue *(*body)(void)) {
     if (!kai_test_selected(kai_test_file(), desc)) return;
     long long t0 = kai_test_now_ns();
@@ -492,22 +484,13 @@ static void kai_assert_check(KaiValue *cond, const char *msg) {
     }
 }
 
-/* Issue #86 (piece 2): contract-violation assert that appends the
-   runtime value of the offending binding to the panic message. Used
-   by the refinement-desugar path when the predicate has the simple
-   shape `<ident> <binop> <literal>` and the emitter could statically
-   resolve the single ident's local. `base_msg` is the predicate-aware
-   piece-1 context ("requires violated in `<fn>`\nrequired: ..."); the
-   appended line is "\nargument <ident_name> was: <value>".
+/* Contract-violation assert that appends the offending binding's runtime
+   value: `base_msg` followed by "\nargument <ident_name> was: <value>".
 
-   Ownership: `cond` and `val` are both CONSUMED (decref'd on every
-   path). The call site passes a fresh owned ref for `val` — a boxed
-   local is forwarded via `kai_incref`, a raw-unboxed scalar via a
-   fresh `kai_real`/`kai_int` box. `kai_to_string` is a borrow on its
-   argument, so we decref `val` ourselves once the string is built.
-   Every owned temp (`vs`, `full`, `val`) is released before the
-   longjmp so a failure inside an active test block does not leak
-   (KAI_TRACE_RC / ASAN gate the lane on this). */
+   Ownership: `cond` and `val` are both CONSUMED on every path (the call site
+   passes a fresh owned ref for `val`). `kai_to_string` borrows, so `val` is
+   decref'd here, and every owned temp is released before the longjmp so a
+   failing test block does not leak. */
 static void kai_assert_check_with_value(KaiValue *cond, const char *base_msg,
                                         const char *ident_name, KaiValue *val) {
     int ok = kai_op_truthy(cond);

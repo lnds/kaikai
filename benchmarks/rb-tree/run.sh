@@ -16,12 +16,12 @@
 # `make -C stage2 KAI_LLVM=1`.)
 #
 # Usage:
-#   ./run.sh            # wall-clock (median of 5) + peak RSS on this host
+#   ./run.sh            # wall-clock (median of 7) + peak RSS on this host
 #   ./run.sh 100000     # override N (default 1,000,000)
 #
 # Wall-clock on a laptop is noisy (cache + scheduler); for an EXACT,
 # host-independent instruction count use callgrind in Docker (see README
-# "Instruction count" section) — that is the number the perf lanes gate on.
+# "Instruction count" section).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

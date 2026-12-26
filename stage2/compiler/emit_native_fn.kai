@@ -10,27 +10,13 @@ The constructor / closure / apply runtime entries take a mix of `i32`,
 `i8*`, and `KaiValue**` — under opaque pointers `i8*` and `KaiValue**`
 are both `ptr`. The signature param-types and the call args both go
 through C buffers (NEVER a `[Handle]` list — handles in a kaikai list
-are RC-tagged + corrupted; asu "risk #1"). The fixed-arity helpers
+are RC-tagged + corrupted). The fixed-arity helpers
 (`ncall_sig1`/`2`/...) build both buffers inline.
 
-compiler/emit_native_slot.kai — inline pointer-slot reads for the native
-backend: `GEP+load` against the `KaiValue` header, mirroring the C backend's
-`kai_var_slots(v)[i].ptr`.
-
-A `KProjBorrow` (a known pointer slot — the child pointers a match arm
-borrows, e.g. an rb-tree node's `l`/`r`) used to route through the
-`kaix_variant_arg_borrow` shim: a runtime call that re-derives the slot base
-and loads `.ptr`. The kind is known at compile time (kind-0 pointer), so the
-read is a static `getelementptr` into the inline slot array plus one `load
-ptr` — exactly what the C emitter produces, no call.
-
-The slot base is `&v->as` (slots overlap the union at its first offset),
-reached by GEP-ing a header struct type that matches `struct KaiValue`'s
-vanilla 8-byte header and letting LLVM compute the offset — never a
-hardcoded `8`, which breaks under `-DKAI_TRACE_RC` header growth. The linked
-runtime bitcode is always compiled without those defines, so the header is
-`{ i32, i8, i8, i16 }` and `as` sits at field 4. The load carries the `ptr`
-type, inheriting the 8-byte ABI alignment the allocator guarantees.
+Pointer slots are read inline: a GEP over a struct mirroring
+`struct KaiValue`'s header, never a hardcoded offset, which breaks under
+`-DKAI_TRACE_RC` header growth. The linked runtime bitcode is always built
+without that define.
 
 compiler/emit_native_fn.kai — the per-KFn walk of the in-process
 libLLVM native backend.
@@ -48,7 +34,7 @@ the walk is imperative over `ctx` — the IRBuilder IS mutable state — and
 threads nothing but `ctx`, which is excluded from Perceus as a `:Handle`
 param. The register / block tables (`String -> handle`) live in C too.
 
-The model (asu review): every named KIR register is an entry-block
+The model: every named KIR register is an entry-block
 `alloca`; `KLet` stores into it, a `KVar` read loads from it, `KStore`
 stores again, and `mem2reg` promotes the lot to SSA+phi — so the
 deliberately non-SSA KIR translates without the backend reasoning about
@@ -83,7 +69,6 @@ pub fn ncall_sig0(ctx: Handle, sym: String, ret: Handle) : Handle {
   ncall_finish(ctx, sym, ret, ptb, ab)
 }
 
-# `sym : ret (p0)` over one arg.
 #[doc("Call the runtime entry `sym : ret (p0)` with `a0`.")]
 pub fn ncall_sig1(ctx: Handle, sym: String, ret: Handle, p0: Handle, a0: Handle) : Handle {
   let ptb = llvm_buf_new()
@@ -93,7 +78,6 @@ pub fn ncall_sig1(ctx: Handle, sym: String, ret: Handle, p0: Handle, a0: Handle)
   ncall_finish(ctx, sym, ret, ptb, ab)
 }
 
-# `sym : ret (p0, p1)` over two args.
 #[doc("Call the runtime entry `sym : ret (p0, p1)` with `a0, a1`.")]
 pub fn ncall_sig2(
   ctx: Handle,
@@ -161,7 +145,6 @@ pub fn ncall_sig3(
   ncall_finish(ctx, sym, ret, ptb, ab)
 }
 
-# `sym : ret (p0, p1, p2, p3)` over four args.
 #[doc("Call the runtime entry `sym : ret (p0, p1, p2, p3)` with `a0` to `a3`.")]
 pub fn ncall_sig4(
   ctx: Handle,
@@ -189,7 +172,6 @@ pub fn ncall_sig4(
   ncall_finish(ctx, sym, ret, ptb, ab)
 }
 
-# Build the fn type from `ptb`, declare `sym`, call over `ab`, free both.
 #[doc("Declare `sym` with the parameter types in `ptb`, call it over the arguments in `ab`, and free both buffers.")]
 pub fn ncall_finish(ctx: Handle, sym: String, ret: Handle, ptb: Handle, ab: Handle) : Handle {
   let fnty = llvm_fn_type_n(ret, ptb)
@@ -469,17 +451,13 @@ pub fn nslot_type(ctx: Handle, s: KSlot) : Handle = match s {
   _ -> native_ctx_i32t(ctx)
 }
 
-# --- P3: raw fn signature (LLVM type) ----------------------------------
+# --- raw fn signature (LLVM type) --------------------------------------
 #
-# A `KFnNormal` whose lowering populated raw param/return slots
-# (`lower_params_sig` / `ret_slot_of_sig` from the UFnSig) declares an
-# LLVM signature with RAW scalar params/return (`i64`/`f64`/`i1`) instead
-# of all-`ptr`. The body then reads each raw param directly (the alloca is
-# already raw via `collect_param_specs`'s `p.slot`) and the `KRet` returns
-# the raw scalar — no `kaix_int_field` per use, no `kaix_int` per return,
-# so O2 amplifies the loop exactly as the C-direct backend's `int64_t`
-# signature. A fully-boxed fn (every slot `SBoxed`) keeps the existing
-# `ptr (ptr × n)` shape, so non-UFn declarations are byte-identical.
+# A `KFnNormal` whose lowering populated raw param/return slots declares
+# an LLVM signature with RAW scalars (`i64`/`f64`, `i32` for Bool) instead
+# of all-`ptr`: the body reads each raw param without an unbox and `KRet`
+# returns the raw scalar. A fully-boxed fn (every slot `SBoxed`) keeps the
+# `ptr (ptr × n)` shape.
 
 #[doc("1 when the fn takes the hidden trailing donor param, else 0 — the signature-arity twin of `nfn_evf_extra`.")]
 fn nfn_donor_extra(f: KFn) : Int = if f.donor { 1 } else { 0 }
@@ -556,7 +534,7 @@ pub fn nemit_null(ctx: Handle) : Handle = llvm_const_null(native_ctx_ptrt(ctx))
 # Build a call to a known boxed fn `sym` (signature `ptr (ptr × arity)`)
 # over the already-materialised arg buffer `argbuf` (a C-side
 # `KaiLlvmBuf` — handles NEVER ride a kaikai `[Handle]` list or a
-# record, which would RC-corrupt them, asu "risk #1"). `fnty`/`fnv` are
+# record, which would RC-corrupt them). `fnty`/`fnv` are
 # direct handle-prim `let`s (each excluded from Perceus), never wrapped
 # in a kaikai tuple/record. Returns the result handle; the caller owns
 # `argbuf` (frees it after). Every `kaix_*` runtime entry has this boxed
@@ -678,7 +656,7 @@ fn nemit_real_lit(ctx: Handle, r: Real) : Handle / Console =
     llvm_const_real(native_ctx_f64t(ctx), r)
   )
 
-# `kaix_str(ptr)` — box a String literal via its i8* global.
+# `kaix_str_n(ptr, len)` — box a String literal via its i8* global.
 # The decoded bytes travel with their length: `kaix_str` would `strlen`
 # and truncate at an embedded NUL.
 fn nemit_str_lit(ctx: Handle, s: String) : Handle / Console {
@@ -807,7 +785,7 @@ fn nemit_load_reg_as_real(ctx: Handle, n: String) : Handle / Console =
   }
 
 # Load register `n` as a raw i32 boolean (0/1). A raw `SBool` register
-# (tag 3) loads directly; a boxed register unbox-borrows via `kaix_take_bool`
+# (tag 3) loads directly; a boxed register unbox-borrows via `kaix_bool_field`
 # (reads `as.b` widened to i32). Slot tag 3 is `SBool`.
 fn nemit_load_reg_as_bool(ctx: Handle, n: String) : Handle / Console =
   if nreg_is(ctx, n, SBool) {
@@ -877,8 +855,7 @@ pub fn nemit_widen_i32_i64(ctx: Handle, h: Handle, signed: Int) : Handle / Conso
 # boxed consumer (a call arg, a `kaix_and`, a `condbr`'s `kaix_truthy`) gets
 # the `ptr` it expects. The lowering plants `KVar(n)` uniformly; the
 # emitter — which alone knows the register's slot — adapts both directions,
-# keeping a raw-name set out of the lowering's `LowerSt`. Mirror of the
-# oracle's `box_wrap` at a boxed use of a raw binder.
+# keeping a raw-name set out of the lowering's `LowerSt`.
 fn nemit_load_reg_boxed(ctx: Handle, n: String) : Handle / Console = match nreg_slot(ctx, n) {
   Some(s) -> nemit_box_slot(ctx, s, nemit_load_reg(ctx, n))
   None -> nemit_load_reg(ctx, n)
@@ -923,7 +900,7 @@ pub fn nemit_call1(ctx: Handle, sym: String, a0: Handle) : Handle {
 }
 
 # Drop the OLD value of each back-edge param that is BOXED and marked dead by
-# `drops`, mirroring `tcrec_emit_drops_masked` (emit_c.kai). Per assign:
+# `drops`. Per assign:
 # load the param's current alloca value and `kaix_internal_drop` it iff the
 # slot is `SBoxed` (tag 0) AND the drops bit for that param index is set.
 # A raw scalar slot (tag != 0) is skipped — a scalar carries no refcount (the
@@ -948,10 +925,7 @@ pub fn nemit_drop_assigns_masked(ctx: Handle, asg: [KAssign], drops: DropSet) : 
     }
   }
 
-# Load a named register from its alloca at its declared slot type. `pub`
-# so the effect emitters (`emit_native_fx2`'s KResume2) can load the
-# clause `__self` Ev value across the module boundary (selfhost catches
-# the privacy; bundle-concat hides it).
+# Load a named register from its alloca at its declared slot type.
 pub fn nemit_load_reg(ctx: Handle, n: String) : Handle / Console {
   let alloca = native_ctx_find_reg(ctx, n)
   match nreg_slot(ctx, n) {
@@ -966,7 +940,7 @@ pub fn nemit_load_reg(ctx: Handle, n: String) : Handle / Console {
 fn nbool_to_int(b: Bool) : Int = if b { 1 } else { 0 }
 
 # Materialise a list of atoms left-to-right into a FRESH C arg buffer
-# (handles never enter a kaikai `[Handle]` list — asu "risk #1"). The
+# (handles never enter a kaikai `[Handle]` list). The
 # caller owns the returned buffer (frees it after the call). `vs` is a
 # `[KVal]` (KIR atoms, ordinary KaiValues — safe in a list); only the
 # materialised LLVM handles must stay off the RC regime, so they go
@@ -1147,18 +1121,14 @@ fn nemit_box_store_by_slot(ctx: Handle, name: String, planned: KSlot, h: Handle)
     _ -> nemit_store_reg(ctx, name, nemit_box_slot(ctx, planned, h))
   }
 
-# `KStore n <- v` honouring the destination slot. A raw register (tag 1/2/3 —
-# `SInt64`/`SReal`/`SBool`, e.g. the raw `if`-join) takes the value raw via
-# `nemit_atom_raw` (the `i64`/`f64` flowing into the raw alloca with no
-# `kaix_int` box); a boxed register (tag 0 / unbound -1) keeps the plain
-# `nemit_atom` — byte-identical to the prior inline KStore arm.
+# `KStore n <- v` honouring the destination slot: a raw register takes the
+# value raw via `nemit_atom_raw`, with no `kaix_int` box; a boxed or unbound
+# one takes `nemit_atom`.
 #
-# Materialise + store in ONE fn that returns Unit — it must NOT return the
-# LLVM `Handle`: Perceus RC-wraps a returned raw pointer (`risk
-# #1`), and that corruption rewrites neighbouring module state (it surfaced as
-# invalid `select`-shaped CallInsts on UNRELATED `kaix_ge`/`kaix_and` decls).
-# Keeping the handle inside this seam (passed straight to `nemit_store_reg`,
-# never crossing a return boundary) mirrors the original inline arm.
+# Materialise + store in ONE fn that returns Unit: the LLVM `Handle` must
+# not cross a return boundary, where Perceus RC-wraps the raw pointer and
+# corrupts neighbouring module state (invalid CallInsts on unrelated
+# declarations).
 pub fn nemit_store_slot_aware(ctx: Handle, name: String, v: KVal) : Unit / Console =
   match nreg_slot(ctx, name) {
     Some(SBoxed) -> nemit_store_reg(ctx, name, nemit_atom(ctx, v))

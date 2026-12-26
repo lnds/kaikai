@@ -139,8 +139,8 @@ check_contract() {
     out="$out.sorted"
     proj=" (sorted-lines projection)"
   fi
-  # cmp, not line-oriented diff: the byte that motivated this gate was
-  # a trailing newline, which diff-family tools are prone to forgiving.
+  # cmp, not a line-oriented diff: a trailing-newline difference must fail,
+  # and diff-family tools are prone to forgiving it.
   if ! cmp -s "$golden" "$out"; then
     diff "$golden" "$out" | head -10 > "$detail" || true
     echo "$f — stdout differs from golden$proj:"

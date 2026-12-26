@@ -3,7 +3,8 @@
 # C compiler processes together than KAI_JOBS (or the make jobserver) allows.
 #
 # Cases: (1) four concurrent builds under KAI_JOBS=2; (2) two builds starting at the same
-# instant under KAI_JOBS=2 both finish; (3) three concurrent builds under `make -j3`.
+# instant under KAI_JOBS=2 both finish; (3) three concurrent builds under `make -j3`; (4) three
+# builds on a fifo jobserver with two tokens: at most five compilers, every token returned.
 # The sampler counts compile and link processes whose command line mentions the scratch dir
 # (version and target probes are not compiles).
 

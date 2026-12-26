@@ -29,15 +29,9 @@ import compiler.kir_lower_calls
 import compiler.kir_lower_bind
 import compiler.kir_lower_sig
 
-# Lower an expression in BOXED position (the default — every value-bearing
-# slot a call/record/list/return wants is a boxed `ptr`). MODE-SLAVE to the
-# unbox pass (asu, Camino A): a `MUnboxed` Real node is a raw `f64` in a
-# boxed context, so lower it RAW (`lower_expr_raw`) and BOX at the border
-# (`real.box` → `kaix_real`). The boxed `KLet` carries `SBoxed`, identical
-# to the oracle's `box_wrap(x.ty, raw)`. `MUnboxed` nodes outside the raw
-# FORM set (see kir_lower_raw SCOPE) fall straight to the boxed dispatch.
-# Non-`MUnboxed` nodes (the boxed families other lanes own) never enter
-# the raw branch: purely additive.
+# Lower an expression in BOXED position (the default: every value slot of a
+# call/record/list/return wants a boxed `ptr`). A `MUnboxed` node of a raw
+# form (`kir_node_is_raw`) lowers RAW and is boxed at the border.
 pub fn lower_expr(x: Expr, st: LowerSt) : LRes / Console = match unw_pad_of(st.unw, x) {
   Some(ns) -> match lower_pad_begin(x, ns, st) {
     PadB(outer, st1) -> match lower_expr_unpadded(x, st1) {
@@ -99,25 +93,7 @@ fn lower_expr_boxed_unpadded(x: Expr, st: LowerSt) : LRes / Console = match x.ki
       None -> lower_call(x, f, cargs, st)
     }
   }
-  # `e.field` → a field read over the base atom. When `base.ty` resolves to
-  # a known record, the field's slot is a compile-time constant (layout is
-  # canonical, declaration order) → `kai_op_field_at` indexed load.
-  # The read increfs the field; the base arrives OWNED (perceus dups non-last
-  # reads, transfers single-use, ctors return rc=1) and is no longer reachable
-  # through the result, so drop it to balance — the C oracle's `kai_decref(_b)`
-  # after the field load.
   EField(base, fname) -> lower_field_boxed(x, base, fname, st)
-  # Binary / unary operators → a KPrim over their operand atoms. The
-  # specific runtime helper is the translator's concern.
-  #
-  # `and`/`or` are the exception: a KPrim evaluates BOTH operand atoms
-  # before the helper runs, which destroys the short-circuit the surface
-  # language guarantees — `f != 0 and n % f == 0` would divide by zero on
-  # the very path the guard exists to prevent. (The C backend hides this:
-  # it emits a `?:` around the RHS. The native backend calls `kaix_and`,
-  # whose arguments are already materialised.) Route them through the
-  # branch machinery instead: `a and b` is `if a { b } else { false }`,
-  # `a or b` is `if a { true } else { b }`.
   EBinop(op, a, b) -> lower_binop_boxed(x, op, a, b, st)
   EUnop(op, a) -> {
     let ra = lower_expr(a, st)
@@ -163,11 +139,11 @@ fn lower_expr_boxed_unpadded(x: Expr, st: LowerSt) : LRes / Console = match x.ki
   # carrying its captures as atoms. The lifted body
   # itself is a separate `KFnLambda` (generated in `lower_to_kir`); here
   # we only build the closure value. The `LamInfo` is found by
-  # (enclosing-fn, line, col) — the key the collector stamped.
+  # (enclosing fn, site) — the key the collector stamped.
   ELambda(_, _) -> lower_lambda_ref(x, st)
   # An effect handler. Materialises the handler frame as a double fork
   # (install + setjmp-split + inline body + return clause), the same
-  # block-building discipline as if/match (asu review). The clause bodies
+  # block-building discipline as if/match. The clause bodies
   # are separate `KFnClause`s generated in `lower_to_kir`.
   EHandle(body, eff, tas, init_opt, alias_opt, clauses, ret_opt) ->
     lower_handle(
@@ -180,10 +156,7 @@ fn lower_expr_boxed_unpadded(x: Expr, st: LowerSt) : LRes / Console = match x.ki
       ret_opt,
       st
     )
-  # Postfix `!` — Option/Result propagation. `expr!` unwraps the success
-  # payload, or EARLY-RETURNS the whole `None`/`Err` from the enclosing fn
-  # (mirror of emit_c's `emit_bang`). The discriminator (`Some` vs `Ok`) is
-  # read from `inner.ty` via the shared `bang_success_variant`.
+  # Postfix `!` — Option/Result propagation; see `lower_bang`.
   EBang(inner) -> lower_bang(x, inner, st)
   # A promoted var cell in boxed position: a read boxes the raw register
   # at its scalar type; a write stores the raw value and yields unit. A
@@ -235,7 +208,8 @@ fn lower_rec_field_raw(x: Expr, base: Expr, fname: String, st: LowerSt) : LRes /
 }
 
 # `and` / `or` short-circuit, so they lower as branches: a `KPrim` would
-# evaluate both operand atoms before the helper runs.
+# evaluate both operand atoms first, and `f != 0 and n % f == 0` would divide
+# by zero.
 fn lower_binop_boxed(x: Expr, op: BinOp, a: Expr, b: Expr, st: LowerSt) : LRes / Console =
   match op {
     BoAnd -> lower_if(x, a, b, Some(mk_typed_bool(false, x)), st)
@@ -593,23 +567,11 @@ fn lower_exprs_flying(xs: [Expr], st: LowerSt, acc: [KVal]) : LResMany / Console
   }
 }
 
-# P3: lower a self-tail-call's args at the DESTINATION param slots. When
-# the recursing fn has a raw signature, an arg whose param is raw lowers
-# RAW (`lower_expr_raw` → a raw register, NO trailing `int.box`); the
-# native back-edge then re-stores it raw with no `kaix_int`/`kaix_int_field`
-# round-trip (the per-iteration re-box that kept the boxed loop ~20× slower
-# than C even after the params themselves went raw). A boxed param keeps
-# the boxed `lower_expr`. With no raw signature (`None`) this is exactly
-# `lower_exprs`. The arg's type equals its param's type (a well-typed tail
-# call), so `lower_expr_raw` yields the param's scalar slot.
-# Lower each arg at its PARAM's KSlot (`param_slot_for` — `mask[i]` AND the
-# type mapping to a raw KIR slot). An arg lowers RAW only when the param's
-# slot is raw (`SInt64`/`SReal`/`SBool`); a `SBoxed` param keeps the boxed
-# `lower_expr`. This is stricter than the bare `mask[i]`: a `Char`/`Handle`
-# param is `mask=true` (unboxable) yet maps to `SBoxed` (no raw KIR register
-# form), so lowering it raw would `real.unbox` a boxed Char (a miscompile —
-# native returned 0 vs C's 5 on a `Char` param). Using the slot keeps the arg
-# repr in lockstep with the param the callee declares (`lower_params_sig`).
+# Lower a self-tail-call's args, each at its PARAM's KSlot: RAW only when that
+# slot is raw, boxed otherwise; a `None` signature is exactly `lower_exprs`.
+# The slot decides, not the bare `mask[i]`: a masked param whose type has no
+# raw slot (a `Handle`) maps to `SBoxed`, and the arg repr must match the one
+# the callee declares (`lower_params_sig`).
 pub(pkg) fn lower_tcrec_args(xs: [Expr], sig: Option[UFnSig], st: LowerSt) : LResMany / Console =
   match lower_tcrec_args_idx(xs, tcrec_ptys_of(sig), tcrec_mask_of(sig), st, []) {
     LResMany(vs, st1) -> LResMany(vs, lower_flight_end(st, st1))

@@ -1,15 +1,11 @@
 #!/bin/sh
-# examples/packages/stale_cache_detect — a lock that names a cache dir
-# which is no longer there must trigger a re-resolve, silently and
-# without awk diagnostics.
+# examples/packages/stale_cache_detect — a lock that names a cache dir which
+# is no longer there must trigger a re-resolve, silently and without awk
+# diagnostics. auto_install covers the no-lock arm.
 #
-# The sibling auto_install fixture covers the no-lock arm. This one
-# covers the arm the wrapper walks the lock for, which is where an awk
-# regex that BSD awk rejects made the check fail open: awk exited
-# non-zero with no output, the read loop saw no lines, and the wrapper
-# concluded "cache is fresh" unconditionally. The build still succeeded,
-# so asserting only on the exit status proves nothing — both assertions
-# below are load-bearing.
+# A lock walk that fails open reads as "cache is fresh" and the build can
+# still succeed, so exit status alone proves nothing: the assertions below
+# are load-bearing.
 
 set -eu
 

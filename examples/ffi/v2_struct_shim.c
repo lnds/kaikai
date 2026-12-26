@@ -1,10 +1,9 @@
 /* C shim for the FFI v2 struct-by-value fixture.
  *
  * Includes the generated `kai_ffi.h` and names the SAME `Color` /
- * `Vector2` types the boundary uses — the documented struct-FFI contract
- * (issue #924). One authoritative struct definition shared by `out.c` and
- * this shim, so a layout mismatch is a C compile error, not silent
- * boundary corruption. */
+ * `Vector2` types the boundary uses, the documented struct-FFI contract:
+ * one authoritative struct definition shared by `out.c` and this shim, so
+ * a layout mismatch is a C compile error, not silent boundary corruption. */
 
 #include "kai_ffi.h"
 

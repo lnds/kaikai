@@ -16,22 +16,19 @@ typedef enum {
     KAI_ARRAY,
     KAI_REF,        /* Ref[T]: single-cell mutable reference (Mutable effect).
                      * Distinct from KAI_ARRAY — a Ref is exactly one slot, with
-                     * no length / capacity / indexing. The earlier hack backed
-                     * Ref with a length-1 KAI_ARRAY (issue #257); this is the
-                     * "clean fix" the #257 retro flagged. ML/OCaml `ref`,
-                     * Haskell `IORef` lineage. */
+                     * no length / capacity / indexing. */
     /* Cross-thread-handle rule: KAI_FIBER and KAI_PID are runtime-owned
      * handles to a unit of execution or a channel reachable from more than
      * one scheduler thread, so their rc is atomic by construction.
      * Everything the user's program builds as data stays non-atomic and
      * crosses threads only by copy-on-send. */
-    KAI_FIBER,      /* m8 #3: Spawn / Fiber[T] handle (opaque) */
-    KAI_PID,        /* m8 #7: Actor[Msg] / Pid[Msg] handle (opaque) */
-    KAI_BYTE,         /* Lane 4 (#473): unsigned 8-bit integer, nominal */
-    KAI_INT32,        /* numeric lane A: signed 32-bit, nominal */
-    KAI_UINT32,       /* numeric lane A: unsigned 32-bit, nominal */
-    KAI_UINT64,       /* numeric lane A: unsigned 64-bit, nominal */
-    KAI_INT128,       /* numeric lane A: signed 128-bit, nominal */
+    KAI_FIBER,      /* Spawn / Fiber[T] handle (opaque) */
+    KAI_PID,        /* Actor[Msg] / Pid[Msg] handle (opaque) */
+    KAI_BYTE,         /* unsigned 8-bit integer, nominal */
+    KAI_INT32,        /* signed 32-bit, nominal */
+    KAI_UINT32,       /* unsigned 32-bit, nominal */
+    KAI_UINT64,       /* unsigned 64-bit, nominal */
+    KAI_INT128,       /* signed 128-bit, nominal */
     KAI_FOREIGN,      /* Opaque C handle (extern "C" opaque T): a raw `void *`
                        * the kaikai side threads through but never inspects.
                        * Identity-compared. A box with a `drop` owns the
@@ -69,7 +66,7 @@ enum { KAI_SEQ_THUNK = 0, KAI_SEQ_RUNNING = 1, KAI_SEQ_DONE = 2,
  * See docs/variant-tags.md "Head-type tags — protocol dispatch key".
  *
  * Tags 0..15 are reserved for primitives + structural; stdlib sums
- * pin 16..19; user-declared nominal types start at 20. */
+ * pin 16..22; user-declared nominal types start at 23. */
 #define KAI_HEAD_ANON         0
 #define KAI_HEAD_UNIT         1
 #define KAI_HEAD_BOOL         2
@@ -302,12 +299,10 @@ typedef struct KaiSegment KaiSegment;
 /* Dynamic-dispatch signature used for closures and higher-order calls. */
 typedef KaiValue *(*KaiFn)(KaiValue *self, KaiValue **args, int n_args);
 
-/* Issue #440 — variant payload slot. One machine word. Mask bits in
- * `slot_mask` discriminate per-slot kind; see the `var`
- * substructure below for the encoding. Binary-compatible with
- * `KaiValue *` so legacy pointer-only callers (stage 0/1 emit,
- * immortal-variant cache hash/match, reuse-in-place memcmp) keep
- * working unchanged when mask=0. */
+/* Variant payload slot, one machine word; `slot_mask` names each slot's kind
+ * (see kai_var_slot_kind). Binary-compatible with `KaiValue *`, so
+ * pointer-only callers (stage 0/1 emit, immortal-variant cache hash/match,
+ * reuse-in-place memcmp) work when mask=0. */
 typedef union {
     KaiValue *ptr;
     int64_t   i64;
@@ -316,9 +311,9 @@ typedef union {
     int8_t    b;
 } KaiVarSlot;
 
-/* Issue #440 Phase 2 — slot kind decoder. 2 bits per slot in
+/* Slot kind decoder. 2 bits per slot in
  * `slot_mask`; bit pair at position (2*i) encodes slot i's kind:
- *   0 = pointer (KaiValue *) — legacy
+ *   0 = pointer (KaiValue *)
  *   1 = Int (int64_t, .i64)
  *   2 = Real (double, .r)
  *   3 = Enum (int64_t variant_tag, .i64) — a nullary ctor of an
@@ -338,31 +333,21 @@ static inline uint32_t kai_var_slot_kind(uint32_t mask, int i) {
 }
 
 struct KaiValue {
-    /* Koka-packed header (kk_header_t shape): 8 bytes, not the old 24.
-     * Koka stores `{ uint8 scan_fsize; uint8 _idx; uint16 tag; refcount }`
-     * in one word — kaikai mirrors it:
+    /* 8-byte header:
      *   rc          (4) — reference count
-     *   tag         (1) — the KaiTag (KAI_VARIANT/INT/CONS/...); < 256 tags
-     *   var_n_args  (1) — slot count for a variant (Koka's scan_fsize); a
-     *                     node has ≤ 255 slots, so one byte suffices and
-     *                     the per-node int32 is gone
-     *   variant_tag (2) — constructor discriminant (Koka's uint16 tag)
-     * `slot_mask` (the per-slot kind bits) moved OUT of the per-node header
-     * into a tag→mask table (kai_slot_mask_of) — with Int now tagged, most
-     * slots are kind 0 and the mask is needed only by the generic drop /
-     * copy walkers, which can look it up per type instead of per node.
-     * This is the 80 B → 48 B shrink: 8 B header + 5×8 slots = 48, Koka's
-     * exact node size. `variant_name` likewise lives in a tag→name table. */
+     *   tag         (1) — the KaiTag; < 256 tags
+     *   var_n_args  (1) — slot count for a variant; ≤ 255 slots
+     *   variant_tag (2) — constructor discriminant
+     * The per-slot kind mask and the variant name are not per node: they live
+     * in tag-keyed tables (kai_slot_mask_of). */
     int32_t  rc;
     uint8_t  tag;
     uint8_t  var_n_args;
     uint16_t variant_tag;
 #ifdef KAI_TRACE_RC
-    /* issue #296 — call-site attribution. Captured at kai_alloc as
-     * __builtin_return_address(0); decremented from the per-site
-     * histogram at kai_free_value. Only present under -DKAI_TRACE_RC=1
-     * (vanilla builds keep the original two-word header — runtime
-     * layout is otherwise unchanged). */
+    /* Call-site attribution: captured at kai_alloc as
+     * __builtin_return_address(0), read at kai_free_value to count the free.
+     * Only present under -DKAI_TRACE_RC=1. */
     void   *alloc_site;
 #endif
     union {
@@ -370,7 +355,7 @@ struct KaiValue {
         int64_t  i;                                 /* KAI_INT */
         double   r;                                 /* KAI_REAL */
         uint32_t c;                                 /* KAI_CHAR */
-        uint8_t  byte_val;                                /* KAI_BYTE — Lane 4 (#473) */
+        uint8_t  byte_val;                                /* KAI_BYTE */
         int32_t  i32;                               /* KAI_INT32 */
         uint32_t u32;                               /* KAI_UINT32 */
         uint64_t u64;                               /* KAI_UINT64 */
@@ -392,18 +377,6 @@ struct KaiValue {
             int32_t      head_type_tag;             /* docs/variant-tags.md "Head-type tags" */
             uint32_t     slot_mask;                 /* kind pair per field; 0 = all pointers */
         } rec;
-        /* Monomorphic-node packing: a variant's slots live INLINE here,
-         * overlapping the union (a variant uses none of the other union
-         * members). `variant_tag` / `slot_mask` moved to the header above,
-         * so slot 0 no longer collides with the discriminant. This is the
-         * 80 B → 48 B shrink: slots start at the union offset (8) instead
-         * of after a 32 B `var` metadata substruct. Read via the
-         * `kai_var_slots(v)` macro (below) — `((KaiVarSlot *)&v->as)`. The
-         * slots are NOT a union member: a flexible array member in a union,
-         * or in an otherwise-empty wrapper struct, is rejected by C99
-         * (Linux clang errors; Apple clang silently accepts the GNU
-         * extension). `n_args` is recovered from the size class / the
-         * compiler-known ctor arity, not stored per node. */
         struct {
             KaiFn       fn;
             int32_t     arity;
@@ -455,12 +428,12 @@ struct KaiValue {
         struct {
             KaiValue   *cell;
         } ref;
-        /* m8 #3: opaque handle to a KaiFiber. The KaiFiber struct
+        /* Opaque handle to a KaiFiber. The KaiFiber struct
          * itself is heap-allocated by Spawn.spawn and owned by this
          * value: when the value's RC drops to zero, kai_free_value
          * frees the KaiFiber and decrefs its result + thunk. */
         struct KaiFiber *fib;
-        /* m8 #7: opaque handle to a KaiMailbox. Pid values share the
+        /* Opaque handle to a KaiMailbox. Pid values share the
          * mailbox's lifetime through borrowed pointers — the mailbox
          * is owned by the with_mailbox / spawn_actor helper that
          * allocated it, not by the Pid value. RC on the Pid value
@@ -486,12 +459,11 @@ struct KaiValue {
         /* KAI_SEQ: the thunk or the step, by the state in `variant_tag`. */
         struct { KaiValue *slot; KaiValue *pred; } seq;
     } as;
-    /* Variant slots overlap the union `as` (a variant uses none of the
-     * union's named members), so a node is `8 B header + n*8 slots` = 48 B
-     * for 5 slots, down from 80 B. `kai_alloc_var(n)` allocates
-     * `offsetof(KaiValue, as) + n*sizeof(KaiVarSlot)` and writes slots via
-     * the `kai_var_slots(v)` macro below. The slots are NOT a union member:
-     * a flexible array member in a union — or in an otherwise-empty wrapper
+    /* Variant slots overlap the union `as` (a variant uses none of its named
+     * members), so a node is `8 B header + n*8 slots`. `kai_alloc_var(n)`
+     * allocates `offsetof(KaiValue, as) + n*sizeof(KaiVarSlot)` and writes
+     * slots via `kai_var_slots(v)`. The slots are NOT a union member: a
+     * flexible array member in a union — or in an otherwise-empty wrapper
      * struct — is a GNU extension Linux clang rejects under -std=c99. */
 };
 
@@ -509,10 +481,8 @@ _Static_assert(offsetof(KaiValue, rc) == 0 && offsetof(KaiValue, tag) == 4
                                     .variant_tag = (vtag) }; \
        (KaiValue *) &c_; })
 
-/* Variant slots for a KAI_VARIANT node. `&v->as` cast to `KaiVarSlot *`
- * IS the slot array (the slots overlap the union at offset 0). Replaces
- * the old `v->as.var.var_slots[i]` FAM; address and layout are
- * byte-for-byte identical, only the spelling changes. */
+/* Variant slots for a KAI_VARIANT node: `&v->as` cast to `KaiVarSlot *` IS the
+ * slot array (the slots overlap the union at offset 0). */
 #define kai_var_slots(v) ((KaiVarSlot *) (&(v)->as))
 
 /* A KAI_RECORD cell is one block: the two-slot `as.rec` prefix, then the
@@ -565,28 +535,17 @@ static inline char *kai_vec_elems(KaiValue *v) {
                              : (char *) v->as.vec.data + sizeof(KaiVecMeta);
 }
 
-/* ---------- Koka-style tagged-value Int representation ----------
+/* ---------- Tagged-value Int representation ----------
  *
- * Ported from Koka's kklib (box.h / integer.h / kklib.h, Daan Leijen).
- * The structure kaikai never had: a value is ONE machine word. Koka,
- * box.h:26-29 — on 64-bit, using `z` for the least-significant byte:
+ * Ported from Koka's kklib (box.h / integer.h / kklib.h, Daan Leijen). A value
+ * is one machine word:
  *
- *   xxxx xxxz   z = bbbbbbb0  : a heap pointer p (always >= 2-byte aligned)
- *   xxxx xxxz   z = bbbbbbb1  : a 63-bit value n, encoded as n*2+1
+ *   low bit 0  : a heap pointer (always >= 2-byte aligned)
+ *   low bit 1  : a 63-bit value n, encoded as n*2+1
  *
- * Pointers from malloc/calloc are >= 8-byte aligned, so the bottom bit
- * is free. A small Int is therefore an immediate — no heap block, no RC
- * header. dup/drop on it are no-ops: Koka's kk_integer_dup/drop
- * (integer.h:271-278) are literally "if (is_bigint) block_dup/drop;
- * return i". This is what removes the rb-tree's 68.75M `kai_int` heap
- * allocations (75% of all allocs) and the ~800M RC ops riding on them —
- * the "kaikai-vs-Koka crux" of docs/benchmarks/rb_tree_2026-05-28.md.
- *
- * v1 uses extra_shift=0 (n*2+1, KK_TAG_BITS=1): the win is immediacy,
- * not the fused-overflow add. Out-of-range Ints (|n| > 2^62) fall back
- * to a heap KAI_INT — Koka's bigint path, identical shape. Every Int
- * accessor below understands both forms, so the boxed↔unboxed frontier
- * disappears: no re-box on a call boundary, comparison, or field read. */
+ * A small Int is therefore an immediate: no heap block, no RC header, and
+ * dup/drop on it are no-ops. Out-of-range Ints (|n| > 2^62) fall back to a heap
+ * KAI_INT; every Int accessor below understands both forms. */
 
 #define KAI_INT_TAG_BIT  ((intptr_t) 1)
 
@@ -660,7 +619,7 @@ KAI_RT_SHARED_INLINE int32_t kai_head_tag(KaiValue *v) {
         case KAI_REF:     return KAI_HEAD_ANON;  /* Ref is not protocol-dispatchable */
         case KAI_FIBER:   return KAI_HEAD_FIBER;
         case KAI_PID:     return KAI_HEAD_PID;
-        case KAI_FOREIGN: return KAI_HEAD_ANON;  /* opaque handle is not protocol-dispatchable (#417) */
+        case KAI_FOREIGN: return KAI_HEAD_ANON;  /* opaque handle is not protocol-dispatchable */
         case KAI_CONT:    return KAI_HEAD_ANON;
         case KAI_SEQ:     return KAI_HEAD_ANON;
         case KAI_BYTE:    return KAI_HEAD_BYTE;
@@ -682,18 +641,16 @@ KAI_RT_SHARED_INLINE int32_t kai_head_tag(KaiValue *v) {
 /* Forward declarations used across sections. */
 static int       kai_op_truthy(KaiValue *v);
 
-/* Runtime tracing counters are written unconditionally (only the exit report
- * is env-gated), and are READ across functions (the report, live-peak
+/* Runtime tracing counters are READ across functions (the report, live-peak
  * tracking). Under separate compilation the native-modular merge would inline
- * counter-touching helpers into partitions, giving each its own copy —
+ * counter-touching helpers into partitions, giving each its own copy and
  * fragmenting the telemetry KAI_TRACE_RC prints. So they are ONE shared
- * instance (external, owner-defined) under sep-comp, exactly like the runtime's
- * other cross-function state. `KAI_RT_COUNTER(decl, init)` expands to the right
- * linkage: extern everywhere + defined by the owner TU under sep-comp, else the
- * self-contained `static ... = init`. */
-/* The counters are Class A (per-thread ledgers, summed at exit), so every
- * form carries KAI_TLS — a _Thread_local extern resolves per thread to the
- * owner's per-thread instance. Under one thread this is byte-identical. */
+ * instance (external, owner-defined) under sep-comp, like the runtime's other
+ * cross-function state. `KAI_RT_COUNTER(decl, init)` expands to the right
+ * linkage: extern everywhere + defined by the owner TU under sep-comp, else a
+ * self-contained `static ... = init`. The counters are per-thread ledgers
+ * summed at exit, so every form carries KAI_TLS: a _Thread_local extern
+ * resolves per thread to the owner's per-thread instance. */
 #if defined(KAI_SEPARATE_COMPILATION)
 #  if defined(KAI_RUNTIME_OWNER)
 #    define KAI_RT_COUNTER(decl, init) extern KAI_TLS decl; KAI_TLS decl = init
@@ -719,12 +676,8 @@ static int       kai_op_truthy(KaiValue *v);
  * 0 while the run has not chosen one, so a runtime abort reads as such. */
 KAI_RT_ATOMIC_COUNTER(kai_chosen_exit_plus1);
 
-/* Refcount tracing (m5 #0): always-compiled counters; the per-process
-   report at exit is gated on the env var KAI_TRACE_RC. The counters
-   add 4 increments per kai_alloc and 2 per kai_free_value — cheap
-   enough that the always-on path costs ~ns per allocation, but small
-   enough that we keep them on rather than ifdef'ing them in/out
-   (otherwise a measurement run would need a runtime rebuild). */
+/* Refcount tracing: the per-process report at exit is gated on the env var
+ * KAI_TRACE_RC (see KAI_RC_LEDGER_ON for the counters). */
 /* The per-cell counters. While the process has one thread they live in a
  * plain global, which the hot path updates inline; a thread-local costs a TLV
  * lookup per access on Mach-O. Before the runtime starts a second thread the
@@ -747,18 +700,11 @@ int kai_rc_mt;
 static KaiRcHot kai_rc_hot_st;
 static int kai_rc_mt;
 #endif
-/* issue #120 — opt-in Perceus regions. Dedicated arena counters,
- * distinct from kai_rc_alloc_total / kai_rc_free_total so a region's
- * bulk lifecycle is visible without polluting the per-value RC ledger.
- * kai_arena_alloc_total counts KaiValue headers stamped by
- * kai_arena_alloc; kai_arena_free_total counts the same headers
- * reclaimed in bulk by kai_arena_free. The two must converge at exit
- * exactly as alloc/free does — divergence flags a wrong-codegen silent
- * leak (a non-region value mistakenly arena-allocated, invisible to
- * ASAN because nothing is freed). Defined here, beside the RC ledger,
- * so kai_rc_report() / kai_rc_strict_report() (below) can read them
- * without a forward declaration; the arena machinery itself lives
- * after the singletons. */
+/* Arena counters, apart from the per-value RC ledger: KaiValue headers stamped
+ * by kai_arena_alloc, and those reclaimed in bulk by kai_arena_free. The two
+ * must converge at exit; divergence flags a non-region value arena-allocated by
+ * wrong codegen, a leak ASAN cannot see because nothing is freed. Declared here
+ * so the reports can read them. */
 KAI_RT_COUNTER(int64_t kai_arena_alloc_total, 0);
 KAI_RT_COUNTER(int64_t kai_arena_free_total, 0);
 /* Mailboxes are malloc'd outside the RC ledger; a scope that ends without
@@ -849,21 +795,11 @@ __attribute__((noinline))
 static void kai_vec_count_inplace(void) { kai_vec_inplace_total++; }
 __attribute__((noinline))
 static void kai_vec_count_cow(void) { kai_vec_cow_total++; }
-/* #2 parity probe — reuse-token DISPOSAL counter. Bumped by every
- * kai_reuse_free, i.e. every arm-top token captured (UNIQUE scrutinee
- * shell stolen) that the arm body could NOT donate to an in-frame
- * kai_variant_at and therefore had to free. In the rb-tree this is the
- * Black balance arm: `balance_left(insert_loop(l,...), ..., r)` allocates
- * its rebuilt node inside balance_left's own frame, so the stolen Black
- * cell crosses a function boundary the token cannot. This counter is the
- * exact upper bound on what an interprocedural token-pass would recover —
- * if it is small relative to alloc_total, #2 is not worth the ABI cost. */
+/* Reuse tokens captured but freed by kai_reuse_free instead of donated to a
+ * kai_variant_at. */
 KAI_RT_COUNTER(int64_t kai_rc_reuse_free_total, 0);
-/* #2 parity probe — kai_drop_reuse_token outcome split. unique = shell
- * handed back (donatable); null_shared = rc>1 so cannot steal; null_mismatch
- * = wrong tag/arity (e.g. RBLeaf scrutinee). Tells whether the wasted fresh
- * allocs are a sharing problem (would need a different fix) or genuinely the
- * inter-frame balance case (token-pass). */
+/* kai_drop_reuse_token outcomes: unique = shell handed back; null_shared =
+ * rc > 1; null_mismatch = wrong tag or arity. */
 KAI_RT_COUNTER(int64_t kai_rc_tok_unique, 0);
 KAI_RT_COUNTER(int64_t kai_rc_tok_null_shared, 0);
 KAI_RT_COUNTER(int64_t kai_rc_tok_null_mismatch, 0);

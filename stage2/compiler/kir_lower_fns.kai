@@ -96,23 +96,18 @@ pub fn lower_to_kir(
   # the native shim. Threaded explicitly to the FFI-fn lowering
   # (narrower than a LowerSt field).
   let freg = collect_extern_types(raw_decls, tab)
-  # Donation-capable fns — the SAME structural scan the C backend runs
-  # (`emit_reuse_donate`), so both backends pick one capable set and the
-  # reuse ABI cannot diverge between them.
+  # Donation-capable fns, from a structural scan: signatures and call sites
+  # must agree on the reuse ABI.
   let capable = rd_scan_capable(raw_decls)
   let exports = lower_exports(raw_decls, freg, tab, specs, [])
   let kfns = ffi_fill_callbacks(lower_fns(raw_decls, st0, freg, capable, entry, []), exports)
   # Each lifted lambda becomes a top-level `KFnLambda`, and each handler
-  # clause a `KFnClause` (mirror of emit_c's `emit_lam_helpers` /
-  # `emit_clause_bodies`), appended after the ordinary fns.
+  # clause a `KFnClause`, appended after the ordinary fns.
   let lamfns = lower_lam_fns(lc.lams, st0, [])
   let clsfns = lower_clause_fns(lc.clauses, lc.clauses, st0, [])
-  # Each test / bench body becomes a runner `KFn` returning the block's
-  # final boxed value (mirror of emit_c's `emit_test_fn` / `emit_bench_fn`,
-  # minus the inline setjmp — the native runtime helper holds the landing
-  # pad). The native `kai_main` driver calls them via the runner list; the
-  # C-direct backend never reads either. `target_origin` rotates the EFn
-  # table file-local exactly as the C emitters do.
+  # Each test / bench body becomes a runner `KFn` returning the block's final
+  # boxed value; the runtime helper holds the landing pad. The `kai_main`
+  # driver calls them via the runner list.
   let rs = lower_runner_decls(raw_decls, target_origin, st0, freg)
   KProgram {
     types: types,
@@ -301,7 +296,7 @@ fn lower_fns(
 # binders.
 type FnHead = { name: String, enc: EncFn, usig: Option[UFnSig], locals: LocalNames }
 
-# Lower one function to a KFn. Counters reset (Risk 2b); the enclosing-fn
+# Lower one function to a KFn. Counters reset per fn; the enclosing-fn
 # key is the fn's own symbol so nested lambdas resolve to their LamInfo.
 # The body lowers into the entry block and whatever blocks the control
 # flow forks off; the final value seals the last block with `KRet`.
@@ -319,8 +314,6 @@ fn lower_fn(
   ent: Bool
 ) : KFn / Console {
   let name = head.name
-  # Enter WITH the EFn table already rotated to prefer `mo` (this fn's
-  # module) by the cached `lower_fns` loop.
   let st1 = ls_enter_fn_with(
     st0,
     head.enc,
@@ -328,14 +321,10 @@ fn lower_fn(
     head.locals,
     body_fns
   )
-  # P3 raw scalar params: resolve this fn's UFnSig (the classifier already
-  # applied the no-tparams / no-FFI / no-effect-row gates and computed the
-  # per-param `raw_mask`). A `Some(US(...))` lowers each raw param to its
-  # scalar KSlot + a raw return slot, so the native backend declares an
-  # `i64`/`f64`/`i1` signature instead of all-`ptr`. `None` (FFI shims,
-  # proto dispatchers, effectful / generic fns) keeps the all-boxed shape.
-  # The unbox pass reads the SAME mask (`ufn_param_env`), so the body's raw
-  # param reads and these slots can never disagree.
+  # The classifier already applied its gates and computed the per-param
+  # `raw_mask`: a `Some(US(...))` lowers each raw param and the return to a
+  # scalar KSlot, `None` keeps the all-boxed shape. The unbox pass reads the
+  # SAME mask (`ufn_param_env`), so body reads and these slots cannot disagree.
   let usig = head.usig
   let st = kir_unw_enter(
     ls_with_unw(
@@ -351,24 +340,14 @@ fn lower_fn(
     )
   )
   let kparams = lower_params_sig(params, head.locals, usig)
-  # An `extern "C" fn` lowers to a DFn whose body is the magic
-  # `ETodo("__kai_ffi__"[:override])` tag. C / LLVM-text intercept it in
-  # `emit_fn_body` and synthesise an unbox→extern-call→re-box shim from the
-  # params + ret type — NOT from the body expr. The native path consumes
-  # KIR, so the body would reach `lower_expr` and become a panic stub
-  # (`panic: todo: __kai_ffi__`). Classify it HERE into a body-less
-  # `KFnFfi`: the C-side symbol is resolved now (the override
-  # carved out of the tag via `ffi_extern_symbol_of`) and the marshalling
-  # kinds are read from the AST types, so the native backend synthesises the
-  # shim without re-parsing the tag (one resolver, not three — asu review).
+  # An `extern "C" fn` is a DFn whose body is the
+  # `ETodo("__kai_ffi__"[:override])` tag; lowered as an expression it would
+  # be a panic stub. It becomes a body-less `KFnFfi` instead: the C symbol and
+  # the marshalling kinds are resolved here, so no backend re-parses the tag.
   if body_is_ffi_extern(body) {
-    # The kaikai-visible wrapper symbol is `kai_<c_sym>` (NOT the bare
-    # `c_sym`): it must differ from the bare C symbol the shim calls, which
-    # IS the kaikai identifier verbatim (`puts`, `abs`). The native backend
-    # emits both into one module; sharing `@abs` made the wrapper recurse
-    # into itself. The C / LLVM-text oracles `kai_`-prefix every symbol, so
-    # they never clashed — this mangling brings the FFI wrapper into line
-    # WITHOUT prefixing the whole native backend (a separate concern).
+    # The wrapper symbol is `kai_<c_sym>`, never the bare `c_sym`: the shim
+    # calls the C symbol (`puts`, `abs`) from the same module, so sharing the
+    # name would make the wrapper recurse into itself.
     let c_symbol = match body_js_path(body) {
       Some(path) -> cat2("kai_js:", path)
       None -> ffi_extern_symbol_of(body, name)
@@ -386,14 +365,10 @@ fn lower_fn(
       entry: false
     }
   } else {
-    # A `__proto_<op>` dispatcher's body is an `ETodo` marker that the shared
-    # lowering would otherwise reduce to a panic stub (the native path then
-    # aborts every protocol call). C / LLVM-text re-emit the dispatcher's body
-    # from the AST (`proto_dispatch_marker_in`); the native path consumes KIR, so
-    # we lower the marker to a real dispatch HERE — a boxed call to the runtime
-    # `kaix_proto_dispatch<N>` shim, which derives the head tag, resolves the
-    # impl table, and indirect-calls (one ABI source of truth, shared with the
-    # oracle). C / LLVM never reach this branch (they intercept upstream).
+    # A `__proto_<op>` dispatcher's body is an `ETodo` marker that would lower
+    # to a panic stub. Lower it to a real dispatch: a boxed call to the
+    # runtime's `kaix_proto_dispatch<N>` shim, which derives the head tag,
+    # resolves the impl table and indirect-calls.
     # The body lowers AT the return slot: a raw-return UFn must not pay a
     # box the `KRet` immediately unboxes back off (`lower_fn_body_at`).
     # A region-branded signature routes EVERY ctor in the body to the ambient
@@ -514,7 +489,7 @@ fn proto_dispatch_arg_vals(params: [Param], st: LowerSt) : [KVal] = match params
 # params (`PDirect`) plus its captures (`PCapture`, read from `self`);
 # the body lowers with the lambda's id as the enclosing-fn key so a
 # nested lambda resolves to ITS LamInfo. Same body shape as a normal fn — only the
-# `kind` + param origins differ (asu review).
+# `kind` + param origins differ.
 fn lower_lam_fns(lams: [LamInfo], st0: LowerSt, acc: [KFn]) : [KFn] / Console = match lams {
   [] -> acc
   [l, ...rest] -> {

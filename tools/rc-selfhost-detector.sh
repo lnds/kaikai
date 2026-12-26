@@ -1,7 +1,7 @@
 #!/bin/bash
 # RC self-host detector — exhaustive UAF/double-free hunt over both backends.
 #
-# The RC bugs that block native self-host are SILENT under the normal build
+# The RC bugs this hunts are SILENT under the normal build
 # for two reasons this detector neutralises:
 #
 #   1. The C runtime's cell pool recycles a freed cell into the next
@@ -29,7 +29,7 @@
 #
 # The native ASAN build must instrument the runtime, so it forces the
 # legacy link path (cc compiles runtime_llvm.c) by hiding the runtime
-# bitcode for the duration; the P2 self-contained object links only obj +
+# bitcode for the duration; the self-contained object links only obj +
 # libm and leaves the runtime uninstrumented.
 #
 # Native-only for the native half: SKIPs it where libLLVM is absent. The

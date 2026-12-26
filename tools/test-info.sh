@@ -86,8 +86,8 @@ done
 # 5. The `syntax` topic exists (CLAUDE.md cites it as load-bearing).
 "$KAI" info syntax >/dev/null 2>&1 || fail "'kai info syntax' must exist; CLAUDE.md cites it"
 
-# 6. `-k` searches page bodies. `tuple` lives only in syntax's body
-#    (§N-tuples), so a body-search must surface `syntax`.
+# 6. `-k` searches page bodies. `tuple` is in syntax's body and not in its
+#    name or tagline, so a body search must surface `syntax`.
 kw_out="$("$KAI" info -k tuple 2>&1)" || fail "'kai info -k tuple' exited non-zero (body search regressed)"
 echo "$kw_out" | grep -q "syntax" || fail "'kai info -k tuple' did not surface 'syntax'"
 "$KAI" info -k nursery >/dev/null 2>&1 || fail "'kai info -k nursery' exited non-zero (name/tagline search regressed)"

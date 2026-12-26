@@ -26,13 +26,6 @@ fn expand_aliases_in_row(re: RowExpr, tab: SymTab, aliases: [AliasResult]) : Row
 # parameterised effects (`type DbReader = Reader[DbConfig]`) are
 # out of scope. Bare names that match an alias expand
 # into a list of bare-name labels.
-
-# Alias expansion. Aliases (`type Io = Console + Stdin + ...`)
-# only resolve plain non-parametric names; if the user wrote
-# `Reader[Int]` we leave the label alone since aliases over
-# parameterised effects (`type DbReader = Reader[DbConfig]`) are
-# out of scope. Bare names that match an alias expand
-# into a list of bare-name labels.
 fn expand_row_labels(ls: [RowLabel], aliases: [AliasResult]) : [RowLabel] =
   ls
     || (l => match l {
@@ -108,7 +101,7 @@ fn expand_aliases_in_decl(d: Decl, tab: SymTab, aliases: [AliasResult]) : Decl {
   }
 }
 
-#[doc("Emit-layer entry point expand_aliases_in_decls")]
+#[doc("Expand the effect aliases named in the effect row of each fn declaration.")]
 pub fn expand_aliases_in_decls(decls: [Decl], tab: SymTab, aliases: [AliasResult]) : [Decl] {
   match decls {
     [] -> []
@@ -120,34 +113,13 @@ pub fn expand_aliases_in_decls(decls: [Decl], tab: SymTab, aliases: [AliasResult
 }
 
 #
-# Restores the alias contract from `docs/kaikai-minimal.md`: when the
-# RHS of a `type Foo = T` declaration is a single TypeExpr (no `|`),
-# `Foo` is interchangeable with `T` in every type position. The
-# regression from sum/union unification treated
-# these as nominal one-component unions, breaking
-# `type Age = Int`, `type Env = [(String, Real)]`, etc.
-#
-# Rule: single-component (`TBAlias`) bodies that are NOT effect aliases
-# are expanded structurally.
-#   - Effect aliases: `type Console = Stdout + Stderr` (`TBEffectAlias`)
-#     plus the single-name form `type Foo = SomeEffect` already
-#     resolved as effect by `resolve_alias_cands`. Filtered by name.
-#   - Refinement aliases (`type Pos = Int where p`) expand to the
-#     inline `TyRefine(Int, p, _)` form at every use site. The `__ref_pred_X` synth fn and the pattern-narrow
-#     lowering run on the raw decl stream before the expansion
-#     fires, so they still bind against the alias name; expansion
-#     only rewrites the `TyName("X", [])` uses that survive in
-#     signatures and bindings.
-# Multi-component `type X = A | B` (`TBSum`) keeps sum semantics.
-#
-# The expansion is iterative: each pass walks every TypeExpr in the
-# decl stream and rewrites a `TyName(name, args)` whose `name` is a
-# transparent alias into the alias body, substituting the alias's
-# tparams. Aliases that mention other aliases on their RHS resolve
-# transitively via repeated passes until a fixpoint or a cycle bound
-# is hit. A simple iteration cap (length of the alias table) bounds
-# work under cycles; cycle errors are reported by the caller via the
-# `infer_program` cascade if any TyCon survives.
+# Transparent aliases (`docs/kaikai-minimal.md`): when the RHS of
+# `type Foo = T` is a single TypeExpr (no `|`), `Foo` is interchangeable
+# with `T` in every type position. Effect aliases are excluded, both
+# `type Console = Stdout + Stderr` and the single-name
+# `type Foo = SomeEffect`. `type X = A | B` keeps sum semantics.
+# Aliases naming other aliases resolve recursively, bounded by fuel so a
+# cycle terminates.
 
 # The type scope pass settles a reference to an alias of any module
 # but the root and the cores to the alias's id. A reference it leaves
@@ -265,10 +237,6 @@ fn ta_lookup_in(es: [TAEntry], ids: [SymId], nargs: Int, spelled: Bool) : Option
       }
     }
   }
-
-# Substitute tparams in a body TypeExpr with the supplied args. The
-# tparam map associates each declared tparam name with the
-# instantiation TypeExpr at the use site.
 
 # Substitute tparams in a body TypeExpr with the supplied args. The
 # tparam map associates each declared tparam name with the
@@ -429,27 +397,6 @@ fn apply_tp_subst_te_list(tes: [TypeExpr], subst: [TPSubst]) : [TypeExpr] {
 # complex replacement (e.g. `TyName("Foo", [Int])`) leaves the row
 # unchanged — that case is rejected by `resolve_ty_with_binds` later
 # with a normal "unknown row variable" diagnostic instead of a panic.
-#
-# An alias with a row variable and a concrete row annotation: the
-# alias body `() -> Option[t] / e` instantiated at `Foo[Int, Console]`
-# now rewrites the row to `RClosed([Console])`, where before the
-# substitution skipped the row entirely and downstream resolve produced
-# a row tail of `Some(-1)` that paniced in `subst_row_lookup`.
-
-# Apply a tparam substitution to a RowExpr. When a tparam name appears
-# as the row variable (`ROpen("e", labels)`), replace the tail with the
-# substituted TypeExpr, treating an uppercase `TyName(NN, [])` argument
-# as a single effect label (`labels + [RL(NN, [])]`, closed). Lowercase
-# `TyName(nm, [])` is treated as another row variable name. Any more
-# complex replacement (e.g. `TyName("Foo", [Int])`) leaves the row
-# unchanged — that case is rejected by `resolve_ty_with_binds` later
-# with a normal "unknown row variable" diagnostic instead of a panic.
-#
-# An alias with a row variable and a concrete row annotation: the
-# alias body `() -> Option[t] / e` instantiated at `Foo[Int, Console]`
-# now rewrites the row to `RClosed([Console])`, where before the
-# substitution skipped the row entirely and downstream resolve produced
-# a row tail of `Some(-1)` that paniced in `subst_row_lookup`.
 fn apply_tp_subst_row(r: RowExpr, subst: [TPSubst]) : RowExpr {
   match r {
     REmpty -> REmpty
@@ -509,9 +456,6 @@ fn name_first_is_upper(s: String) : Bool {
     None -> false
   }
 }
-
-# Single-step expansion of a TypeExpr against the alias table. Returns
-# the rewritten TypeExpr. Recursion bound by `fuel` caps cycles.
 
 # Single-step expansion of a TypeExpr against the alias table. Returns
 # the rewritten TypeExpr. Recursion bound by `fuel` caps cycles.
@@ -626,11 +570,6 @@ fn expand_ta_te_list(
 # The row tail is a name — not a TypeExpr — so no alias substitution
 # happens there. Label ty_args (`Reader[Int]`) carry TypeExprs that
 # may mention aliases.
-
-# Walk a RowExpr looking for TypeExprs (inside label ty_args) to expand.
-# The row tail is a name — not a TypeExpr — so no alias substitution
-# happens there. Label ty_args (`Reader[Int]`) carry TypeExprs that
-# may mention aliases.
 fn expand_ta_row(r: RowExpr, table: TAScope, aliases: [AliasResult], fuel: Int) : RowExpr {
   match r {
     REmpty -> REmpty
@@ -651,14 +590,7 @@ fn expand_ta_rls(ls: [RowLabel], table: TAScope, aliases: [AliasResult], fuel: I
   }
 }
 
-# Walk every Decl, expanding transparent aliases in every TypeExpr.
-# Mirrors qualtype_decl shape but rewrites TypeExprs only — no Console
-# diagnostics (all errors deferred to downstream typer cascade).
-
-# Walk every Decl, expanding transparent aliases in every TypeExpr.
-# Mirrors qualtype_decl shape but rewrites TypeExprs only — no Console
-# diagnostics (all errors deferred to downstream typer cascade).
-#[doc("Walk every Decl, expanding transparent aliases in every TypeExpr. Mirrors qualtype_decl shape but rewrites TypeExprs only — no Console diagnostics (all errors deferred to…")]
+#[doc("Walk every Decl, expanding transparent aliases in every TypeExpr. Rewrites TypeExprs only; errors surface downstream in the typer.")]
 pub fn expand_ta_decls(
   decls: [Decl],
   tab: SymTab,

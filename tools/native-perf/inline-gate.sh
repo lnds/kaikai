@@ -9,19 +9,11 @@
 # rb-tree hot loop pays a call per field read / re-box — the ~6x instruction /
 # ~2.7x wall native-vs-C blow-up.
 #
-# WHAT WE COUNT, AND WHY NOT THE TOTAL. This counts only the residual HOT-PATH
-# `kaix_*` calls (RC dup/drop + slot/field/variant reads) — the ops the rb-tree
-# navigation loop runs per node. The raw TOTAL of `kaix_*` calls is NOT a
-# backend-portable metric: under separate compilation (native-modular, the
-# default) the runtime's singletons and lookup tables are `external` (they carry
-# pointer identity across partitions), so the predicates that compare against
-# them (`is_nil`/`is_cons`) cannot be constant-folded cross-TU and stay as
-# calls — a legitimate structural floor that is NOT hot-path and does not move
-# wall time. The whole-program total collapses those, the modular total does
-# not; counting the total would flag a non-regression on the default backend.
-# The hot-path count is ~0 on both backends when inlining works, so it measures
-# the objective directly. A wall-time backstop below catches any inline success
-# that nonetheless regresses (e.g. code-bloat from the merge).
+# Only the HOT-PATH `kaix_*` calls count (RC dup/drop and slot/field/variant
+# reads), not the total: under separate compilation (native-modular, the
+# default) the runtime's singletons are `external`, so `is_nil`/`is_cons`
+# stay as calls there, a structural floor that does not move wall time. A
+# wall-time backstop catches an inlining success that still regresses.
 #
 # Native-only. SKIP where libLLVM is absent (no native backend to gate).
 set -eu

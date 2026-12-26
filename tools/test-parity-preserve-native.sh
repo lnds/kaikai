@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Contract gate for `tools/parity-preserve-native.sh`.
 #
-# The regression it locks: `tier1-backend-parity` used to declare `kaic2` a
-# prerequisite, which relinks C-only whenever llvm-config is off PATH (a
-# keg-only Homebrew LLVM, i.e. the mac default). The parity harness then
-# probed native, found it gone, and exited 0 with SKIP — a green that
-# verified nothing, over a capability the same make invocation had just
-# destroyed. The C-only SKIP is correct policy; silently reaching it from a
-# native tree is not.
+# The invariant it locks: a native tree is never silently downgraded. A plain
+# `make kaic2` relinks C-only whenever llvm-config is off PATH (a keg-only
+# Homebrew LLVM, the mac default), and the parity harness then exits 0 with
+# SKIP: a green that verifies nothing. The C-only SKIP is correct policy;
+# reaching it from a native tree is not.
 #
 # Hermetic: a sandbox root with a stub bin/kai whose native support is a
 # flag file, and a stub `make` recording its argv. No real compiler build,

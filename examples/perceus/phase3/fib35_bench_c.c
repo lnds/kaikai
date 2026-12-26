@@ -1,4 +1,4 @@
-/* Phase 3 unboxing benchmark reference — fib(35) in C.
+/* Unboxing benchmark reference — fib(35) in C.
  *
  * Companion to `fib35_bench.kai`. Use this as the C / -O2
  * reference in `docs/benchmarks/compute_2026-05-09.md`.

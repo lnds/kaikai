@@ -1,13 +1,11 @@
 #!/bin/sh
-# Issue #825 core-cache invalidation fixture — corrupt core blob.
+# Core-cache invalidation fixture — corrupt core blob.
 #
 # A core blob truncated or scribbled on mid-write (disk error, SIGKILL,
-# parallel writer) must never deserialise into wrong core decls — that
-# would typecheck every program against a mangled stdlib. The KAB2
-# header validates magic/format/version, and the AST decoder rejects a
-# payload that does not round-trip, so any corruption is a cache miss
-# that triggers a clean re-parse of that core module. A torn write is
-# self-correcting, not silently-wrong.
+# parallel writer) must never deserialise into wrong core decls — that would
+# typecheck every program against a mangled stdlib. The KAB2 header carries a
+# payload checksum, so any corruption is a cache miss that triggers a clean
+# re-parse of that core module.
 
 set -eu
 
@@ -30,10 +28,8 @@ if [ "$out1" != "15" ]; then
   exit 1
 fi
 
-# Truncate the largest core blob to just past the 92-byte header. The
-# header still validates but the AST payload is gone, so the decoder
-# returns None and the loader re-parses that module. The worst case: a
-# corruption the header alone cannot catch.
+# Truncate the largest core blob to just past the 92-byte header. The payload
+# checksum no longer matches, so the loader re-parses that module.
 blob="$(ls -S "$PROJ/core/$CACHE_TID/core-"*.kab 2>/dev/null | head -1)"
 if [ -z "$blob" ] || [ ! -f "$blob" ]; then
   echo "corec_corrupt_blob FAIL — no core blob was written"

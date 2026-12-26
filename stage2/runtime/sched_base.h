@@ -1,33 +1,15 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* =================================================================
- * Log effect — issue #141. Tier S2 #7 of `docs/stdlib-roadmap.md`.
+ * Log effect.
  *
- * Four leveled ops (debug / info / warn / error) routed through the
- * Log effect. The default handler installed by `kai_main_install_
- * defaults` writes to stderr in
+ * The default handler writes each debug / info / warn / error call to stderr as
  *
  *     [YYYY-MM-DDTHH:MM:SSZ] LEVEL message\n
  *
- * form. The level field is left-padded to 5 chars so the column
- * after it is aligned across all four ops:
- *     "DEBUG", "INFO ", "WARN ", "ERROR".
- *
- * Timestamp source: `clock_gettime(CLOCK_REALTIME)` + `gmtime_r`
- * + `strftime`. Calling `clock_gettime` directly here (rather than
- * routing through the kaikai-side `Clock` effect) keeps the `Log`
- * row free of `Clock` — a program can declare `: Unit / Log` and
- * have its main install the Log default without also pulling
- * `Clock`'s default handler into the row.
- *
- * The runtime flushes stderr after each write so test harnesses
- * see the output deterministically (no buffer hold-back if a
- * later abort kills the process before exit-time flushing fires).
- *
- * v1 limitations (mirrored in stdlib/log.kai):
- *   - No level filtering. All four levels write unconditionally.
- *   - No structured fields, redaction, rotation, color, async
- *     batching, or trace-context propagation. All of those are
- *     ahu.log territory (a higher layer that wraps Log). */
+ * LEVEL is padded on the right to 5 chars ("DEBUG", "INFO ", "WARN ",
+ * "ERROR"). stderr is flushed after each write, so a later abort cannot lose
+ * the line. The timestamp calls clock_gettime directly rather than the `Clock`
+ * effect, which keeps `Clock` out of the `Log` row. */
 
 static void _kai_log_emit(const char *level_padded, KaiValue *msg) {
     /* Format the timestamp into a stack buffer. clock_gettime /
@@ -91,30 +73,13 @@ static KaiValue *kai_default_log_error(void *self, KaiValue *msg, KaiCont *k) {
 }
 
 /* =================================================================
- * SecureRandom effect — issue #140. Cryptographically-secure RNG
- * deliberately separated from Random so test handlers stubbing the
+ * SecureRandom effect: separate from Random, so a test handler stubbing the
  * latter cannot weaken security-sensitive paths.
  *
- * Default handler uses the platform CSPRNG, never a userspace PRNG:
- *   - Linux: getrandom(2) syscall (works pre-prng-init; we loop on
- *     EINTR but otherwise treat any failure as fatal — the kernel
- *     pool being unavailable is catastrophic and there is no
- *     meaningful Result for callers who already opted into crypto-
- *     grade randomness).
- *   - macOS / *BSD: arc4random_buf(3) — returns void; the libc
- *     implementation reseeds itself from /dev/urandom and panics
- *     internally on failure, matching the same "infallible from
- *     callers' perspective" contract.
- *
- * v1 limitations (mirrored in docs/effects-stdlib.md §SecureRandom):
- *   - POSIX only. Windows BCryptGenRandom is post-MVP.
- *   - No /dev/urandom fallback. getrandom is the entire Linux story.
- *   - No userspace ChaCha20 CSPRNG layer. Each draw hits the kernel.
- *   - Uniform `int(min, max)` uses `% delta` reduction. The modulo
- *     bias is acceptable for v1 (security-grade rejection sampling
- *     is a follow-up); cryptographic-protocol callers that need a
- *     strictly-uniform integer should draw `bytes` and reduce
- *     themselves.
+ * The default handler draws from the platform CSPRNG (getrandom,
+ * arc4random_buf or WASI random_get), never a userspace PRNG. A failed draw is
+ * fatal. `int_range` reduces with `%`, so it carries modulo bias; a caller that
+ * needs a strictly uniform integer draws `bytes` and reduces them itself.
  */
 
 #if defined(__linux__)
@@ -154,10 +119,7 @@ static void _kai_securerandom_fill(unsigned char *buf, size_t n) {
 /* int_range(min, max) -> Int in [min, max] (inclusive). Pulls 8
  * bytes from the platform CSPRNG, interprets them as a uint64,
  * reduces modulo (max - min + 1), and adds min. min > max is a
- * panic: there is no meaningful uniform draw over an empty range.
- * Op named `int_range` (not the doc's `int()`) because `int` is a
- * C keyword and the C backend emits each effect op as a struct
- * field by name. */
+ * panic: there is no meaningful uniform draw over an empty range. */
 static KaiValue *kai_default_securerandom_int_range(void *self, KaiValue *min_v, KaiValue *max_v, KaiCont *k) {
     (void) self;
     int64_t lo = (kai_is_int(min_v)) ? kai_intf(min_v) : 0;
@@ -176,12 +138,9 @@ static KaiValue *kai_default_securerandom_int_range(void *self, KaiValue *min_v,
     return kai_cont_resume(k, kai_int(lo + (int64_t) pick));
 }
 
-/* bytes(n) -> [Int] (each in [0, 256), surface-typed [Byte] but
- * stage 2 has no first-class Byte yet — same divergence the NetTcp
- * decl documents). n <= 0 returns the empty list; n > 1 MiB is
- * capped (matches NetTcp.recv's v1 ceiling — multi-megabyte single
- * draws are out of scope and almost always wrong for crypto use,
- * which is happier with smaller, repeated draws). */
+/* bytes(n) -> [Int], each in [0, 256). n <= 0 returns the empty list; n is
+ * capped at 1 MiB, since a multi-megabyte single draw is almost always a
+ * mistake for crypto use. */
 static KaiValue *kai_default_securerandom_bytes(void *self, KaiValue *n_v, KaiCont *k) {
     (void) self;
     int64_t n = (kai_is_int(n_v)) ? kai_intf(n_v) : 0;
@@ -202,21 +161,14 @@ static KaiValue *kai_default_securerandom_bytes(void *self, KaiValue *n_v, KaiCo
 }
 
 /* =================================================================
- * m8.x cooperative scheduler primitives
+ * Cooperative scheduler primitives
  * =================================================================
  *
  * Spec: docs/fibers-impl.md §*Scheduler* and §*Yield primitives*.
  *
- * Single-threaded cooperative scheduler. The OS thread starts in
- * its worker's root fiber (state=RUNNING); spawned fibers each get a private
- * heap-allocated stack and a ucontext_t. Yield/park use swapcontext
- * to hand control between fibers. The dispatcher is implicit — there
- * is no separate scheduler context, just whoever was running before
- * the current fiber gets resumed when the queue empties.
- *
- * v1 ships Phase 2 (scheduler core); Phase 3 adds Cancel delivery at
- * yield points; Phase 4 adds blocking primitives (BlockSender mailbox
- * + Actor.receive parking); Phase 5 adds Link/Monitor runtime.
+ * Each thread starts in its worker's root fiber (state=RUNNING); spawned fibers
+ * each get a private stack and a ucontext_t, and yield/park use swapcontext to
+ * hand control between fibers.
  */
 
 /* Page size, queried once via sysconf and cached. macOS arm64 pages
@@ -329,7 +281,7 @@ static int kai_stack_map_flags(void) {
  * The way back is an indirect jump, not a return: a return to the other
  * stack always misses the return-address predictor. On aarch64 the restores
  * also read through the incoming pointer rather than through a freshly moved
- * sp. Together they cut a round trip on an M4 from 21.8 ns to 4.9 ns.
+ * sp.
  *
  * GCC gets `noipa`: its IPA register allocation would otherwise read the asm
  * body as clobbering nothing and keep caller-saved values across the call.
@@ -648,51 +600,26 @@ static void kai_install_fiber_sigsegv_handler(void) {}
 #endif
 
 /* =================================================================
- * Phase R1 reactor — issue #611
+ * Reactor
  * =================================================================
  *
- * Single-threaded readiness reactor wired into the cooperative
- * scheduler. Three surfaces park the calling fiber instead of the
- * OS thread:
+ * These park the calling fiber instead of the OS thread:
  *   - Spawn.sleep(ns)        — timer wheel keyed on CLOCK_MONOTONIC.
  *   - File defaults          — thread-pool offload (4 workers).
  *   - Process.wait(child)    — SIGCHLD self-pipe + pid waiter map.
+ *   - NetTcp, stdin          — readiness on non-blocking descriptors.
+ *   - Signal.await()         — signal self-pipe.
  *
- * OWNERSHIP INVARIANT (M:N §4, F2-ready boundary): all reactor state
- * below — timer wheel, waiter lists, self-pipes, parked count, the file
- * pool — is single-owner: it is read and mutated ONLY from inside
- * `kai_reactor_wait` and its drain helpers (kai_reactor_*_drain), which
- * are in turn called ONLY from `kai_reactor_wait`. No other code path
- * touches it, and every ready-fiber handback goes through `kai_sched_unpark`
- * from a drain. That single-owner discipline is what makes the F2 lift of
- * `poll()` onto its own thread mechanical: only the handback (unpark →
- * route to home_thread) changes; the state does not move.
- *
- * Wait primitive is `poll()` on two self-pipes (one for SIGCHLD,
- * one for file-pool completions) plus a deadline-derived timeout.
- * The kqueue/epoll path the parent issue (#474) sketched is queued
- * for R2 when TCP sockets need readiness notifications; R1's three
- * surfaces never wait directly on regular FDs, so the simpler
- * `poll()` shape covers them portably without per-platform
- * branching.
- *
- * Sockets (`NetTcp`) intentionally stay on the blocking syscall
- * path until R2 ships in Orongo together with the Cancel redesign.
- * The `NetTcp` runtime note in this file is left untouched and the
- * `docs/effects-stdlib.md` sidebar for the surface continues to
- * advertise the blocking shape.
+ * The wait primitive is `poll()` on the self-pipes and waiter fds, with a
+ * deadline-derived timeout. At N>1 a dedicated thread runs it and the waiter
+ * structures are guarded by kai_reactor_mu (see reactor.h).
  */
-
-/* `kai_sched_unpark` is forward-declared earlier (right after the
- * KaiFiber typedef) so the reactor drain helpers below can wake
- * promoted fibers without needing a second prototype. */
-
 /* Self-pipe halves. The SIGCHLD handler writes one byte to
  * kai_reactor_sigchld_pipe[1] from signal context (write(2) is
  * async-signal-safe per POSIX). The reactor poll watches the read
  * half. The file-pool worker threads write one byte to
- * kai_reactor_filepool_pipe[1] on completion to wake the main
- * thread from poll(). Both pipes are O_NONBLOCK so neither writer
+ * kai_reactor_filepool_pipe[1] on completion to wake poll().
+ * Both pipes are O_NONBLOCK so neither writer
  * ever blocks; the reactor drains them with read() in a loop. */
 /* The reactor is one process-global structure: a fiber parks on a waiter
  * list in one TU and kai_reactor_wait (compiled in a single TU) polls the
@@ -713,14 +640,10 @@ static int kai_reactor_sigchld_pipe[2]  = { -1, -1 };
 static int kai_reactor_filepool_pipe[2] = { -1, -1 };
 #endif
 
-/* Issue #671 — Phase R4 reactor: Signal effect self-pipe. The
- * sa_handler installed by `signal_on` writes the signo to
- * kai_reactor_signal_pipe[1] from signal context (one byte per
- * delivery; write(2) is async-signal-safe per POSIX). The reactor
- * poll watches the read half and drains it on wake, mapping signo
- * → variant and waking the parked waiter. Replaces the v1
- * sigwait body of `kai_default_signal_await` which blocked the
- * entire OS thread. */
+/* Signal self-pipe. The sa_handler installed by `Signal.on` writes the signo to
+ * kai_reactor_signal_pipe[1] from signal context, one byte per delivery
+ * (write(2) is async-signal-safe); the reactor drains the read half on wake and
+ * wakes the parked waiter. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern int kai_reactor_signal_pipe[2];
 #  if defined(KAI_RUNTIME_OWNER)
@@ -755,11 +678,9 @@ static inline KaiFiber *kai_reactor_timer_first(void) {
     return kai_reactor_timers_n ? kai_reactor_timers[0] : NULL;
 }
 
-/* Process-wait map and file-pool waiter list. Both are intrusive
- * single-linked through f->reactor_next, so a fiber can sit on at
- * most one reactor structure at a time (asserted by the parking
- * call sites — a fiber awaiting a pid cannot simultaneously sleep
- * or sit on a file-pool completion). */
+/* Process-wait map and file-pool waiter list. Both are intrusive single-linked
+ * through f->reactor_next, so a fiber can sit on at most one reactor list at a
+ * time. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiFiber *kai_reactor_pid_waiters;
 extern KaiFiber *kai_reactor_filepool_waiters;
@@ -798,12 +719,9 @@ static KaiPendingExit *kai_reactor_pending_exits = NULL;
 static _Atomic uint64_t kai_reactor_exits_buffered = 0;
 #endif
 
-/* Issue #620 — Phase R3 reactor: stdin slot. Singleton because
- * STDIN_FILENO is process-shared; multiple fibers reading the same
- * pipe concurrently is a logic bug (the bytes would shred). The
- * parking op rejects with a clear panic if a second fiber tries.
- * Wake source is POLLIN on fd 0, drained alongside the SIGCHLD /
- * file-pool self-pipes by `kai_reactor_wait`. */
+/* Stdin slot. Singleton because STDIN_FILENO is process-shared: concurrent
+ * readers would shred the bytes, so a second parking fiber panics. Woken by
+ * POLLIN on fd 0 in `kai_reactor_wait`. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiFiber *kai_reactor_stdin_waiter;
 extern int       kai_reactor_stdin_orig_flags;
@@ -816,14 +734,10 @@ static KaiFiber *kai_reactor_stdin_waiter = NULL;
 static int       kai_reactor_stdin_orig_flags = -1;
 #endif
 
-/* Issue #630 — Phase R2 reactor: per-direction socket waiter lists.
- * One fiber-per-(fd, direction); the same fd may simultaneously have
- * a reader and a writer parked (rare in v1 — typical HTTP server
- * fibers serialise send/recv on a Conn — but it is the correct
- * semantics for full-duplex sockets and costs nothing to support).
- * Each list is intrusive through `f->reactor_next`; the fd lives in
- * `f->reactor_wait_pid` (the slot doubles as "what are we waiting
- * for"; pid waiters and socket waiters are mutually exclusive). */
+/* Per-direction socket waiter lists. One fiber per (fd, direction); an fd may
+ * have a reader and a writer parked at once (full duplex). Each list is
+ * intrusive through `f->reactor_next`; the fd lives in `f->reactor_wait_pid`
+ * (pid waiters and socket waiters are mutually exclusive). */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiFiber *kai_reactor_socket_read_waiters;
 extern KaiFiber *kai_reactor_socket_write_waiters;
@@ -836,16 +750,10 @@ static KaiFiber *kai_reactor_socket_read_waiters  = NULL;
 static KaiFiber *kai_reactor_socket_write_waiters = NULL;
 #endif
 
-/* Issue #671 — Phase R4 reactor: Signal waiter slot. Singleton
- * because only one fiber can sit on `Signal.await()` at a time —
- * the signo arrives in the self-pipe regardless of which fiber
- * is waiting, so multiple waiters would race over the byte. A
- * second concurrent `signal_await` panics with a clear message
- * (mirrors the stdin-multiplex panic from R3). Wake source is
- * POLLIN on `kai_reactor_signal_pipe[0]`, drained alongside the
- * SIGCHLD / file-pool / stdin pipes by `kai_reactor_wait`. The
- * delivered signo is parked in `f->reactor_data` (a void * slot)
- * so the await handler can rebuild the variant on resume. */
+/* Signal waiter slot. Singleton: the self-pipe byte carries no waiter identity,
+ * so concurrent `Signal.await()`s would race over it, and a second one panics.
+ * Woken by POLLIN on `kai_reactor_signal_pipe[0]`; the delivered signo is
+ * stored in `f->reactor_wait_status`. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiFiber *kai_reactor_signal_waiter;
 #  if defined(KAI_RUNTIME_OWNER)
@@ -855,13 +763,10 @@ KaiFiber *kai_reactor_signal_waiter = NULL;
 static KaiFiber *kai_reactor_signal_waiter = NULL;
 #endif
 
-/* Signo delivered while no fiber was parked on the Signal waiter
- * slot. Sticky: the drain stashes it here instead of discarding, and
- * the next `Signal.await()` consumes it without parking. Without this
- * slot a signal landing between a subscriber announcing readiness and
- * its park commit is lost and the waiter sleeps forever — the old
- * sigwait body never had that window because the kernel queued
- * blocked signals. Guarded by kai_reactor_mu at N>1. */
+/* A signo delivered while no fiber was parked on the slot. Sticky: the next
+ * `Signal.await()` consumes it without parking. Without it, a signal landing
+ * between a subscriber announcing readiness and its park commit is lost and the
+ * waiter sleeps forever. Guarded by kai_reactor_mu at N>1. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern int kai_reactor_signal_pending;
 #  if defined(KAI_RUNTIME_OWNER)

@@ -1,9 +1,8 @@
 #!/bin/sh
-# Phase B user-cache invalidation fixture #1 — edit the file's own source.
+# User-cache invalidation fixture — edit the file's own source.
 #
-# A user module's content hash is half of its composite cache key. When
-# the source bytes change, the content hash changes, so the blob's
-# content-addressed filename changes and the old entry is never read.
+# A user module's parse blob is named by a hash that covers its source bytes,
+# so editing the source changes the filename and the old entry is never read.
 # The build must reflect the new source, not serve stale decls.
 
 set -eu
