@@ -120,12 +120,6 @@ case "$TARGET_BACKEND" in
     export WASI_ENGINE_FLAGS=""
     wasmtime run -W stack-switching=y /dev/null 2>&1 | grep -q "not supported" || WASI_ENGINE_FLAGS="-W stack-switching=y"
     ;;
-  *)
-    if ! command -v "${CLANG:-clang}" >/dev/null 2>&1; then
-      echo "test-backend-parity: SKIP (clang not in PATH)"
-      exit 0
-    fi
-    ;;
 esac
 
 # The target side. Under wasm it is the C backend for wasm32 on one thread,

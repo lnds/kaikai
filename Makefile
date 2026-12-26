@@ -1,4 +1,4 @@
-.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget test-issue-779-asan demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean warm-core tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-asan-c tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming test-ci-toolchain
+.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean warm-core tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-asan-c tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming test-ci-toolchain
 
 # A bare kaic2 with no `--edition` runs the OLDEST edition (tongariki),
 # so a recipe driving the binary directly would test the previous
@@ -118,7 +118,7 @@ test-import-stdlib: kaic2
 	echo "import_loop_basic OK"
 
 # Issue #425 regression: importing a prelude-loaded module
-# (`encoding.toml`, `encoding.json`, `core.list`) must be a no-op
+# (`encoding.json`, `core.list`) must be a no-op
 # instead of producing duplicate `kai_<mod>__*` symbols in the C
 # output. Drives the fix end-to-end through `bin/kai run` so the
 # prelude wiring + the resolver dedup both participate.
@@ -126,7 +126,7 @@ test-import-prelude-dedup: kaic2
 	@set -e; \
 	root=$$(pwd); \
 	kai="$$root/bin/kai"; \
-	for case in double_import_prelude_toml double_import_prelude_json double_import_prelude_list; do \
+	for case in double_import_prelude_json double_import_prelude_list; do \
 	  src="$$root/examples/imports/$$case.kai"; \
 	  exp="$$root/examples/imports/$$case.out.expected"; \
 	  out=$$(mktemp); \
@@ -407,17 +407,16 @@ test-field-types: kaic2
 # After the resolver a declaration, a type, an effect or a local is its
 # id: no type holds a name beside it, a written name's characters leave
 # only in listed functions, a reference by text is built only before the
-# resolver, and no `==` compares a value holding a written name. `--final`
-# also fails on any row of tools/symid-census/pending-written.txt.
+# resolver, and no `==` compares a value holding a written name.
 test-symid-names-static:
-	@./tools/symid-names-gate.sh --final --static
+	@./tools/symid-names-gate.sh --static
 
 # The compiler's own sources compile without a warning (an unused import fails here, not at release).
 test-selfhost-warnings: kaic2
 	@$(MAKE) -C stage2 test-selfhost-warnings
 
 test-symid-names-compiled: kaic2
-	@./tools/symid-names-gate.sh --final --compiled
+	@./tools/symid-names-gate.sh --compiled
 
 # A contested declaration's emitted name is spelled by one function, from
 # its id: a second file minting a home spelling is a second rule, and the

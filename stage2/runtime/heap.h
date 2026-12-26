@@ -383,12 +383,10 @@ KAI_RT_SHARED int kai_cell_pool_trimmable(void) {
 /* Ask the allocator to hand freed pages back to the OS. */
 __attribute__((noinline))
 KAI_RT_SHARED void kai_cell_pool_relief(void) {
-#ifndef KAI_CELL_POOL_NO_RELIEF
 #if defined(__APPLE__)
     malloc_zone_pressure_relief(NULL, 0);
 #elif defined(__GLIBC__)
     malloc_trim(0);
-#endif
 #endif
 }
 /* Return the whole pool, cells and table, to libc; the next push re-creates
@@ -435,14 +433,6 @@ KAI_RT_SHARED void kai_cell_pool_tick(void) {
         kai_cell_pool_trim();
         kai_cell_pool_since = 0;
     }
-}
-__attribute__((noinline))
-KAI_RT_SHARED KaiValue *kai_var_block_pool_pop(int n) {
-    if (n < 0 || n > KAI_VAR_BLOCK_POOL_MAXN) return NULL;
-    KaiBlockHeap *h = &kai_bheap;
-    KaiValue *v = h->free_head[n];
-    if (v) h->free_head[n] = *(KaiValue **) v;
-    return v;
 }
 __attribute__((noinline))
 KAI_RT_SHARED void kai_var_block_pool_push(KaiValue *v, int n) {

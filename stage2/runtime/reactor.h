@@ -521,7 +521,7 @@ static int kai_reactor_signal_drain(void) {
     for (;;) {
         ssize_t n = read(kai_reactor_signal_pipe[0], buf, sizeof(buf));
         if (n <= 0) break;
-        if (n > 0) signo = (int) buf[n - 1];
+        signo = (int) buf[n - 1];
     }
     if (signo != 0) kai_reactor_signal_pending = signo;
     return kai_reactor_signal_try_wake();

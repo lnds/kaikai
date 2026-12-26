@@ -11,10 +11,8 @@
 #
 # Public surface
 #
-# 26 top-level `pub` decls:
 # Interval / IntervalEnv / IntervalBinding types,
-# lattice constructors (ival_top / ival_bot / ival_const /
-# ival_range), lattice algebra (ival_join / ival_intersect /
+# the smart constructor ival_range, lattice algebra (ival_join /
 # ival_{add,sub,mul} / ival_{lt,le,gt,ge,eq,ne}), env helpers
 # (ie_empty / ie_lookup / ie_extend), the user-facing walker
 # entry points (ival_of_expr, ival_of_decl), and the Int
@@ -29,10 +27,8 @@
 #
 # Private to this file: ie_lookup_loop (internal recursion of
 # ie_lookup), the per-shape walker helpers (ival_of_binop /
-# ival_of_unop / ival_of_if / ival_of_match / ival_of_match_loop /
-# ival_of_block / ival_thread_stmts / ival_bind_pat /
-# ival_seed_params), and match_is_total (stub used only inside
-# ival_of_match).
+# ival_of_unop / ival_of_if / ival_of_match / ival_of_block /
+# ival_thread_stmts / ival_bind_pat).
 #
 # The audit rule: no external caller AND no pub-leak
 # constraint → no pub.
@@ -53,8 +49,6 @@ import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.int_checked
-import compiler.ast_decl
-import compiler.ast_ids
 
 # ====================================================================
 # Integer interval lattice
@@ -88,14 +82,7 @@ pub fn ival_int_min(a: Int, b: Int) : Int = if a < b { a } else { b }
 
 pub fn ival_int_max(a: Int, b: Int) : Int = if a > b { a } else { b }
 
-pub fn ival_top() : Interval = ITop
-
-pub fn ival_bot() : Interval = IBot
-
-pub fn ival_const(n: Int) : Interval = Ival(n, n)
-
 # Smart constructor: if `lo > hi` the range is empty — return IBot.
-# Used by intersect and by the comparison-narrow paths.
 pub fn ival_range(lo: Int, hi: Int) : Interval =
   if lo > hi { IBot } else { Ival(lo, hi) }
 
@@ -120,20 +107,6 @@ pub fn ival_join(a: Interval, b: Interval) : Interval = match a {
     IBot -> a
     ITop -> ITop
     Ival(blo, bhi) -> Ival(ival_int_min(alo, blo), ival_int_max(ahi, bhi))
-  }
-}
-
-# Lattice meet (greatest lower bound). Used by control-flow
-# narrowing (e.g. inside an `if x > 0 { ... }` branch the body sees
-# `x.interval ⊓ [1, +∞]`). The next sub-step adds the narrowing
-# walker; this helper is the primitive it consumes.
-pub fn ival_intersect(a: Interval, b: Interval) : Interval = match a {
-  IBot -> IBot
-  ITop -> b
-  Ival(alo, ahi) -> match b {
-    IBot -> IBot
-    ITop -> a
-    Ival(blo, bhi) -> ival_range(ival_int_max(alo, blo), ival_int_min(ahi, bhi))
   }
 }
 
@@ -366,8 +339,8 @@ pub fn ival_of_expr(e: Expr, env: IntervalEnv) : Interval = match e.kind {
   EIndex(_, _) -> ITop
   EBinop(op, a, b) -> ival_of_binop(op, a, b, env)
   EUnop(op, x) -> ival_of_unop(op, x, env)
-  EIf(c, t, eo) -> ival_of_if(c, t, eo, env)
-  EMatch(scr, arms) -> ival_of_match(scr, arms, env)
+  EIf(_, t, eo) -> ival_of_if(t, eo, env)
+  EMatch(_, arms) -> ival_of_match(arms, env, IBot)
   ELambda(_, _) -> ITop
   ERecordLit(_, _) -> ITop
   EList(_) -> ITop
@@ -405,7 +378,7 @@ fn ival_of_unop(op: UnOp, x: Expr, env: IntervalEnv) : Interval = match op {
 # Conditional: when `eo == None` the if-without-else returns Unit on
 # the false branch, so the result is the join of the then-branch
 # interval and ITop (= ITop). When eo is present, join both arms.
-fn ival_of_if(c: Expr, t: Expr, eo: Option[Expr], env: IntervalEnv) : Interval {
+fn ival_of_if(t: Expr, eo: Option[Expr], env: IntervalEnv) : Interval {
   let it = ival_of_expr(t, env)
   match eo {
     None -> ITop
@@ -416,24 +389,11 @@ fn ival_of_if(c: Expr, t: Expr, eo: Option[Expr], env: IntervalEnv) : Interval {
 # match: join over all arm bodies. Pattern bindings are not
 # narrowed — every arm body sees the same env. Adding pattern-
 # narrowing (e.g. `Some(x) -> ...` reveals `x` is non-None) is not done.
-pub fn ival_of_match(scr: Expr, arms: [Arm], env: IntervalEnv) : Interval {
-  let _ = scr  # walked for side-effects when the pass becomes intervalize
-  ival_of_match_loop(arms, env, IBot)
+fn ival_of_match(arms: [Arm], env: IntervalEnv, acc: Interval) : Interval = match arms {
+  [] -> acc
+  [Arm(_, _, body), ...rest] ->
+    ival_of_match(rest, env, ival_join(acc, ival_of_expr(body, env)))
 }
-
-fn ival_of_match_loop(arms: [Arm], env: IntervalEnv, acc: Interval) : Interval = match arms {
-  [] -> if match_is_total(acc) { acc } else { acc }
-  [a, ...rest] -> match a {
-    Arm(_, _, body) -> ival_of_match_loop(rest, env, ival_join(acc, ival_of_expr(body, env)))
-  }
-}
-
-# Placeholder for "every variant of the scrutinee is covered" so we
-# can drop the IBot fallback. Without this we would over-approximate
-# to ITop on any match (the IBot starts polluting the join). Total
-# match analysis lives in the typer for exhaustiveness; for v1 we
-# trust the typer's exhaustiveness check has already run.
-fn match_is_total(_acc: Interval) : Bool = true
 
 fn ival_of_block(stmts: [Stmt], tail: Option[Expr], env: IntervalEnv) : Interval {
   let env1 = ival_thread_stmts(stmts, env)
@@ -473,14 +433,6 @@ fn ival_bind_pat(pat: Pattern, iv: Interval, env: IntervalEnv) : IntervalEnv = m
 # flag and by the (future) unifier reshape that needs to consult
 # intervals at the body's tail expression.
 pub fn ival_of_decl(d: Decl) : Interval = match d {
-  DFn(_, _, _, params, _, _, body, _, _, _, _, _) ->
-    ival_of_expr(body, ival_seed_params(params, ie_empty()))
+  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> ival_of_expr(body, ie_empty())
   _ -> ITop
-}
-
-# Seed the env with each parameter mapped to ITop (no narrowing
-# from refinement types).
-fn ival_seed_params(params: [Param], env: IntervalEnv) : IntervalEnv = match params {
-  [] -> env
-  [p, ...rest] -> ival_seed_params(rest, ie_extend(env, p.binder.id, ITop))
 }

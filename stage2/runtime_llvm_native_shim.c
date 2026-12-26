@@ -44,7 +44,6 @@ void * kaix_core_llvm_build_array_alloca(void *b, void *elemty, void *count, Kai
 void * kaix_core_llvm_build_array_gep(void *b, void *arrty, void *arr, void *idx) { return kai_llvm_build_array_gep(b, arrty, arr, idx); }
 KaiValue * kaix_core_llvm_build_br(void *b, void *bb) { return kai_llvm_build_br(b, bb); }
 void * kaix_core_llvm_build_call_n(void *b, void *fn, void *fnty, void *buf) { return kai_llvm_build_call_n(b, fn, fnty, buf); }
-void * kaix_core_llvm_build_invoke_n(void *b, void *fn, void *fnty, void *buf, void *tb, void *ub) { return kai_llvm_build_invoke_n(b, fn, fnty, buf, tb, ub); }
 void * kaix_core_llvm_build_landingpad_cleanup(void *b) { return kai_llvm_build_landingpad_cleanup(b); }
 KaiValue * kaix_core_native_ctx_set_pad(void *cv, void *bb) { return kai_native_ctx_set_pad(cv, bb); }
 void * kaix_core_native_ctx_pad(void *cv) { return kai_native_ctx_pad(cv); }
@@ -71,7 +70,6 @@ KaiValue * kaix_core_llvm_build_ret(void *b, void *v) { return kai_llvm_build_re
 KaiValue * kaix_core_llvm_build_ret_void(void *b) { return kai_llvm_build_ret_void(b); }
 void * kaix_core_llvm_build_sext(void *b, void *v, void *ty) { return kai_llvm_build_sext(b, v, ty); }
 void * kaix_core_llvm_build_ptrtoint(void *b, void *v, void *ty) { return kai_llvm_build_ptrtoint(b, v, ty); }
-void * kaix_core_llvm_build_inttoptr(void *b, void *v, void *ty) { return kai_llvm_build_inttoptr(b, v, ty); }
 KaiValue * kaix_core_llvm_build_store(void *b, void *val, void *ptr) { return kai_llvm_build_store(b, val, ptr); }
 void * kaix_core_llvm_build_string_span(void *b, KaiValue *s) { return kai_llvm_build_string_span(b, s); }
 void * kaix_core_llvm_build_struct_gep(void *b, void *sty, void *ptr, int64_t i) { return kai_llvm_build_struct_gep(b, sty, ptr, i); }
@@ -112,7 +110,6 @@ void * kaix_core_native_ctx_find_reg(void *cv, KaiValue *name) { return kai_nati
 void * kaix_core_native_ctx_first_block(void *cv) { return kai_native_ctx_first_block(cv); }
 void * kaix_core_native_ctx_fnval(void *c) { return kai_native_ctx_fnval(c); }
 int64_t kaix_core_native_ctx_frame_slot_count(void *cv, KaiValue *symv) { return kai_native_ctx_frame_slot_count(cv, symv); }
-KaiValue * kaix_core_native_ctx_frame_slot_eff(void *cv, KaiValue *symv, int64_t j) { return kai_native_ctx_frame_slot_eff(cv, symv, j); }
 int64_t kaix_core_native_ctx_frame_slot_index(void *cv, KaiValue *symv, KaiValue *effv) { return kai_native_ctx_frame_slot_index(cv, symv, effv); }
 void * kaix_core_native_ctx_i32t(void *c) { return kai_native_ctx_i32t(c); }
 void * kaix_core_native_ctx_i64t(void *c) { return kai_native_ctx_i64t(c); }

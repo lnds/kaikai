@@ -1092,15 +1092,6 @@ gaps remain between the lowered code and what Doc B implies should
    four trigger conditions hold — the trigger check + slot
    replacement is the missing pass.
 
-3. **Shadowing in the pre-emit alias rewrite.** The walker rewrites
-   every `alias.op(args)` it finds inside an `EHandle` body
-   without tracking inner `let alias = ...` shadowing. Today the
-   resolver / inferencer would catch the resulting type error
-   (the inner `alias` resolves to the let-bound value, not a
-   capability), but the rewrite is technically incorrect. Adding
-   shadow tracking is a small change to `rewrite_alias_kind`'s
-   `EBlock` / `ELambda` / `EMatch` cases.
-
 ## Per-op type generics
 
 An effect op may take its own type parameters (`docs/effects.md`
@@ -1191,7 +1182,7 @@ Fiber-shaped Spawn ops now carry per-op `[t, e]` directly:
 point. Implementation: `add_effect_op_sigs_loop` collects op-level
 row-variable names from `ROpen` tails inside parameter and return
 types (mirroring `collect_decl_rvars` for fns) and quantifies the
-op's scheme over them via `mk_rvbinds_from` — the row-bind analog
+op's scheme over them via `mk_rvbinds` — the row-bind analog
 of `mk_tpbinds_from`. `builtin_spawn_decl`'s thunk parameter
 became the proper `() -> t / e` shape; the wrappers in
 `stdlib/spawn.kai` reduce to one-line aliases retained for
@@ -1765,10 +1756,9 @@ page the way they are written.
    intrinsic. The annotated form `var x: t := init` passes `[t]` as the
    handler's syntactic type args; the unannotated form leaves the
    list empty and synth_handle fills `[type_of_init]` from the
-   `init`'s inferred type. A pre-resolve alias rewrite (sibling
-   `rewrite_alias_decls`) turns `name.op(args)` inside the body
-   into `State.op(args)` so the existing op-call codegen
-   dispatches uniformly. The variable-specialisation pass that
+   `init`'s inferred type. The typer settles `name.op(args)` inside
+   the body into a perform on `State`, so the existing op-call
+   codegen dispatches uniformly. The variable-specialisation pass that
    collapses the canonical handler back to a stack slot
    (§*Variable specialisation*) remains separate and is still
    pending. A first attempt at the desugar lowered `var` to a
@@ -1779,8 +1769,7 @@ page the way they are written.
    **Landed.**
 7. **`Reader[t]` / `Writer[w]`** — new stdlib effects (Doc B
    §*Open questions* #2 resolved in their favour). The effect
-   declarations are builtin-injected by `inject_builtin_effects`
-   (since #11); `stdlib/reader.kai` and `stdlib/writer.kai` ship
+   declarations load with the core set; `stdlib/reader.kai` and `stdlib/writer.kai` ship
    the `with_reader[t, s]` / `with_writer[w]` helpers Doc B
    mandates so users do not have to inline
    `handle ... with Reader[t] { ... }` at every call site.

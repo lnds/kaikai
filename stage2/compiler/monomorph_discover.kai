@@ -1,20 +1,17 @@
 #[doc("Instance discovery: tuple and recorded instances, the walk that finds instances in bodies and the call sites that name them.")]
 
 import compiler.ast
-import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.expr_positions
 import compiler.type_text
 import compiler.infer_glue
-import compiler.infer_env
 import compiler.infer_unit_tables
-import compiler.infer_state
 import compiler.infer_clause_holes
 import compiler.infer_env_exhaust
 import compiler.infer_index
 import compiler.monomorph_polys
 import compiler.monomorph
-import compiler.diag_type_text
 import compiler.monomorph_subst
 import compiler.symtab
 
@@ -409,7 +406,7 @@ fn discover_new_tuples_expr(
   sm: SubstMap,
   acc: [MonoTuple]
 ) : [MonoTuple] {
-  let acc1 = discover_new_tuples_kind(e.kind, insts, polys, existing, sm, acc)
+  let acc1 = discover_new_tuples_args(discovery_children(e), insts, polys, existing, sm, acc)
   match e.kind {
     ECall(callee, args_) -> match lookup_poly_fn_at(polys, callee) {
       Some(d) -> add_new_tuple(
@@ -441,145 +438,22 @@ fn add_new_tuple(
       let any_slot = list_length(tys) > 0 or list_length(units) > 0
       let concrete = any_slot and tuple_concrete(tys) and units_concrete(units)
       let mt = MT(poly_decl_sym(d), tys, units)
-      let is_new = concrete and (not ts_mem(existing, mt)) and (not mt_in_acc(acc1, mt))
+      let is_new = concrete and (not ts_mem(existing, mt)) and (not tuple_in(acc1, mt))
       if is_new { [mt, ...acc1] } else { acc1 }
     }
     None -> acc1
   }
 
-fn mt_in_acc(acc: [MonoTuple], t: MonoTuple) : Bool {
-  match acc {
-    [] -> false
-    [h, ...rest] -> if tuple_eq(h, t) { true } else { mt_in_acc(rest, t) }
+# The children of `e` in the order their tuples are numbered.
+fn discovery_children(e: Expr) : [Expr] = match e.kind {
+  # A named callee is resolved with its arguments, by the caller.
+  ECall(callee, args_) -> match callee.kind {
+    ESym(_, _) -> args_
+    _ -> [callee, ...args_]
   }
-}
-
-# Recurse through every direct sub-Expr inside an ExprKind so the
-# discovery walker can find calls in nested positions. Uses
-# mono_map_expr_kind shape but with a fold accumulator.
-fn discover_new_tuples_kind(
-  k: ExprKind,
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match k {
-    EInt(_, _) -> acc
-    EReal(_, _) -> acc
-    EIntLit(_) -> acc
-    EDecimalLit(_) -> acc
-    EFixed(_, _) -> acc
-    EBool(_) -> acc
-    EChar(_) -> acc
-    EStr(_, _) -> acc
-    EUnit -> acc
-    EName(_) -> acc
-    EMark(_) -> acc
-    ESym(_, _) -> acc
-    ELocal(_) -> acc
-    EOp(_) -> acc
-    EUnder -> acc
-    EPlaceholder -> acc
-    EHole(_) -> acc
-    ETodo(_) -> acc
-    EExternBody(_, _) -> acc
-    EProtoDispatch(_, _) -> acc
-    EVariantsOf(_, _) -> acc
-    EModCall(_, _) -> acc
-    EIntrinsic(_, args_) -> discover_new_tuples_args(args_, insts, polys, existing, sm, acc)
-    ESurface(sf) -> discover_new_tuples_args(surface_children(sf), insts, polys, existing, sm, acc)
-    ECall(callee, args_) -> {
-      # A named callee is resolved with its arguments, by the caller.
-      let acc1 = match callee.kind {
-        ESym(_, _) -> acc
-        _ -> discover_new_tuples_expr(callee, insts, polys, existing, sm, acc)
-      }
-      discover_new_tuples_args(args_, insts, polys, existing, sm, acc1)
-    }
-    EField(base, _) -> discover_new_tuples_expr(base, insts, polys, existing, sm, acc)
-    EIndex(a, b) -> discover_new_tuples_expr(
-      b,
-      insts,
-      polys,
-      existing,
-      sm,
-      discover_new_tuples_expr(a, insts, polys, existing, sm, acc)
-    )
-    EBinop(_, a, b) -> discover_new_tuples_expr(
-      b,
-      insts,
-      polys,
-      existing,
-      sm,
-      discover_new_tuples_expr(a, insts, polys, existing, sm, acc)
-    )
-    EUnop(_, x) -> discover_new_tuples_expr(x, insts, polys, existing, sm, acc)
-    EIf(c, t_, eo) -> {
-      let a1 = discover_new_tuples_expr(c, insts, polys, existing, sm, acc)
-      let a2 = discover_new_tuples_expr(t_, insts, polys, existing, sm, a1)
-      match eo {
-        Some(eb) -> discover_new_tuples_expr(eb, insts, polys, existing, sm, a2)
-        None -> a2
-      }
-    }
-    EMatch(scr, arms) -> {
-      let a1 = discover_new_tuples_expr(scr, insts, polys, existing, sm, acc)
-      discover_new_tuples_arms(arms, insts, polys, existing, sm, a1)
-    }
-    ELambda(_, b) -> discover_new_tuples_expr(b, insts, polys, existing, sm, acc)
-    ERecordLit(_, fs) -> discover_new_tuples_fields(fs, insts, polys, existing, sm, acc)
-    EList(els) -> discover_new_tuples_elems(els, insts, polys, existing, sm, acc)
-    ERange(a, b, opt_step) -> {
-      let a1 = discover_new_tuples_expr(a, insts, polys, existing, sm, acc)
-      let a2 = discover_new_tuples_expr(b, insts, polys, existing, sm, a1)
-      match opt_step {
-        Some(e3) -> discover_new_tuples_expr(e3, insts, polys, existing, sm, a2)
-        None -> a2
-      }
-    }
-    EBlock(stmts, tail) -> {
-      let a1 = discover_new_tuples_stmts(stmts, insts, polys, existing, sm, acc)
-      match tail {
-        Some(e3) -> discover_new_tuples_expr(e3, insts, polys, existing, sm, a1)
-        None -> a1
-      }
-    }
-    EPipe(a, b) -> discover_new_tuples_expr(
-      b,
-      insts,
-      polys,
-      existing,
-      sm,
-      discover_new_tuples_expr(a, insts, polys, existing, sm, acc)
-    )
-    EDispatchPipe(_, a, b) -> discover_new_tuples_expr(
-      b,
-      insts,
-      polys,
-      existing,
-      sm,
-      discover_new_tuples_expr(a, insts, polys, existing, sm, acc)
-    )
-    EHandle(body, _, _, init_opt, _, clauses, ret_opt) -> {
-      let a1 = discover_new_tuples_expr(body, insts, polys, existing, sm, acc)
-      let a2 = match init_opt {
-        Some(e3) -> discover_new_tuples_expr(e3, insts, polys, existing, sm, a1)
-        None -> a1
-      }
-      let a3 = discover_new_tuples_clauses(clauses, insts, polys, existing, sm, a2)
-      match ret_opt {
-        Some(r) -> match r {
-          HR(_, b, _, _) -> discover_new_tuples_expr(b, insts, polys, existing, sm, a3)
-        }
-        None -> a3
-      }
-    }
-    ELitUnit(inner, _) -> discover_new_tuples_expr(inner, insts, polys, existing, sm, acc)
-    EBang(inner) -> discover_new_tuples_expr(inner, insts, polys, existing, sm, acc)
-    ERegionBlk(inner) -> discover_new_tuples_expr(inner, insts, polys, existing, sm, acc)
-  }
+  # The body is numbered before the initial state, which `xp_children` puts first.
+  EHandle(body, _, _, Some(init), _, _, _) -> [body, init, ...drop(xp_children(e), 2)]
+  _ -> xp_children(e)
 }
 
 fn discover_new_tuples_args(
@@ -603,164 +477,12 @@ fn discover_new_tuples_args(
   }
 }
 
-fn discover_new_tuples_arms(
-  arms: [Arm],
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match arms {
-    [] -> acc
-    [arm, ...rest] -> match arm {
-      Arm(_, g, b) -> {
-        let a1 = match g {
-          Some(ge) -> discover_new_tuples_expr(ge, insts, polys, existing, sm, acc)
-          None -> acc
-        }
-        let a2 = discover_new_tuples_expr(b, insts, polys, existing, sm, a1)
-        discover_new_tuples_arms(rest, insts, polys, existing, sm, a2)
-      }
-    }
-  }
-}
-
-fn discover_new_tuples_fields(
-  fs: [FieldInit],
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match fs {
-    [] -> acc
-    [f, ...rest] -> match f {
-      FI(_, v) -> discover_new_tuples_fields(
-        rest,
-        insts,
-        polys,
-        existing,
-        sm,
-        discover_new_tuples_expr(v, insts, polys, existing, sm, acc)
-      )
-    }
-  }
-}
-
-fn discover_new_tuples_elems(
-  els: [ListElem],
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match els {
-    [] -> acc
-    [el, ...rest] -> {
-      let acc1 = match el {
-        ElPlain(x) -> discover_new_tuples_expr(x, insts, polys, existing, sm, acc)
-        ElSpread(x) -> discover_new_tuples_expr(x, insts, polys, existing, sm, acc)
-      }
-      discover_new_tuples_elems(rest, insts, polys, existing, sm, acc1)
-    }
-  }
-}
-
-fn discover_new_tuples_stmts(
-  stmts: [Stmt],
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match stmts {
-    [] -> acc
-    [s, ...rest] -> {
-      let acc1 = match s {
-        SLet(_, _, rhs) -> discover_new_tuples_expr(rhs, insts, polys, existing, sm, acc)
-        SAssert(c, m) -> match m {
-          Some(me) -> discover_new_tuples_expr(
-            me,
-            insts,
-            polys,
-            existing,
-            sm,
-            discover_new_tuples_expr(c, insts, polys, existing, sm, acc)
-          )
-          None -> discover_new_tuples_expr(c, insts, polys, existing, sm, acc)
-        }
-        SExprStmt(x) -> discover_new_tuples_expr(x, insts, polys, existing, sm, acc)
-        SIndexAssign(b, i, v, _, _) -> discover_new_tuples_expr(
-          v,
-          insts,
-          polys,
-          existing,
-          sm,
-          discover_new_tuples_expr(
-            i,
-            insts,
-            polys,
-            existing,
-            sm,
-            discover_new_tuples_expr(b, insts, polys, existing, sm, acc)
-          )
-        )
-        SAssign(b, v, _, _) -> discover_new_tuples_expr(
-          v,
-          insts,
-          polys,
-          existing,
-          sm,
-          discover_new_tuples_expr(b, insts, polys, existing, sm, acc)
-        )
-        SVar(_, _, rhs, _, _) -> discover_new_tuples_expr(rhs, insts, polys, existing, sm, acc)
-        SUse(_, _, _) -> acc
-      }
-      discover_new_tuples_stmts(rest, insts, polys, existing, sm, acc1)
-    }
-  }
-}
-
-fn discover_new_tuples_clauses(
-  cs: [HClause],
-  insts: InstIndex,
-  polys: PolyIx,
-  existing: TupleSet,
-  sm: SubstMap,
-  acc: [MonoTuple]
-) : [MonoTuple] {
-  match cs {
-    [] -> acc
-    [c, ...rest] -> match c {
-      HC(_, _, b, _, _) -> discover_new_tuples_clauses(
-        rest,
-        insts,
-        polys,
-        existing,
-        sm,
-        discover_new_tuples_expr(b, insts, polys, existing, sm, acc)
-      )
-    }
-  }
-}
-
 #[doc("""
 The retargeted callee of a call: the spec by its identity, at the
 callee's own position.
 """)]
 pub(pkg) fn spec_callee(callee: Expr, fid: FnId) : Expr =
-  Expr {
-    kind: ESym(fnid_sym(fid), fnid_inst(fid)),
-    line: callee.line,
-    col: callee.col,
-    ty: callee.ty,
-    mode: callee.mode,
-    site: callee.site
-  }
+  Expr { ...callee, kind: ESym(fnid_sym(fid), fnid_inst(fid)) }
 
 #[doc("""
 Retarget a spec body's calls to its own generic onto the spec. A
@@ -775,14 +497,7 @@ pub(pkg) fn retarget_self_calls_decl(d: Decl) : Decl = match d {
 }
 
 fn retarget_self_calls_expr(e: Expr, me: FnId) : Expr =
-  Expr {
-    kind: retarget_self_calls_kind(e.kind, me),
-    line: e.line,
-    col: e.col,
-    ty: e.ty,
-    mode: e.mode,
-    site: e.site
-  }
+  Expr { ...e, kind: retarget_self_calls_kind(e.kind, me) }
 
 fn retarget_self_calls_kind(k: ExprKind, me: FnId) : ExprKind {
   match k {
@@ -830,14 +545,8 @@ fn rewrite_callsites_expr_sm(
 ) : Expr =
   match lookup_instance_poly_at(polys, e) {
     Some(d) -> rewrite_instance_ref(d, e, insts, tuples, polys, sm)
-    None -> Expr {
-      kind: rewrite_callsites_kind_sm(e.kind, e.ty, insts, tuples, polys, sm),
-      line: e.line,
-      col: e.col,
-      ty: e.ty,
-      mode: e.mode,
-      site: e.site
-    }
+    None ->
+      Expr { ...e, kind: rewrite_callsites_kind_sm(e.kind, e.ty, insts, tuples, polys, sm) }
   }
 
 # A generic handed over as a value runs outside any call site, so the

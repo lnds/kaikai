@@ -33,7 +33,7 @@ import compiler.unique_binders
 import compiler.perceus_decl
 import compiler.unwind_operands
 import compiler.record_fields_hoist
-import compiler.sym_erase
+import compiler.site_ids
 import compiler.monomorph_pass
 import compiler.core_cut
 import compiler.driver_policy
@@ -64,7 +64,6 @@ pub(pkg) type Monoed = {
 }
 
 pub(pkg) type UnboxRunOut = {
-  erase_ctx: SymErase,
   cell_decls: [Decl],
   unboxed_decls: [Decl],
   raw_arm_binders: [RawArmBinder],
@@ -229,7 +228,6 @@ pub(pkg) fn stage_unbox(req: Req, cx: Monoed) : UnboxRun / Console + File + Muta
   let mode = req.mode
   let mono_decls = cx.monoed.mono_decls
   let specs = cx.monoed.specs
-  let target_mod_name = root_module_name(req.path)
   # Scalar var cells: rewrite non-escaping scalar
   # slots (`array_make(1, lit)`) to raw local cells
   # so the unbox pass below marks arithmetic over
@@ -237,12 +235,11 @@ pub(pkg) fn stage_unbox(req: Req, cx: Monoed) : UnboxRun / Console + File + Muta
   # Every reference to a declaration keeps its id through
   # unbox and perceus. One spelling per local binder from
   # here on: every ownership table below keys on the name.
-  let erase_ctx = SymErase(emit_tab, target_mod_name)
   # Operands a sibling can unwind past are named, so
   # the ownership passes see binders, not temporaries.
   let cell_decls = rfh_hoist_decls(
     unw_name_operands(
-      unique_binders_decls(promote_scalar_cells(sym_qualify_decls_in(erase_ctx, mono_decls))),
+      unique_binders_decls(promote_scalar_cells(map(mono_decls, site_renumber_decl))),
       emit_tab,
       unw_seed_none()
     )
@@ -324,7 +321,6 @@ pub(pkg) fn stage_unbox(req: Req, cx: Monoed) : UnboxRun / Console + File + Muta
     checked: cx.checked,
     monoed: cx.monoed,
     unboxrun: UnboxRunOut {
-      erase_ctx: erase_ctx,
       cell_decls: cell_decls,
       unboxed_decls: unboxed_decls,
       raw_arm_binders: raw_arm_binders,
@@ -351,15 +347,16 @@ pub(pkg) fn write_ffi_files(req: Req, cx: PerceusRun) : Result[Unit, String] / F
 pub(pkg) fn stage_perceus(req: Req, cx: UnboxRun) : PerceusRun / Console + File + Mutable {
   let emit_tab = cx.monoed.emit_tab
   let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
-  let erase_ctx = cx.unboxrun.erase_ctx
   let mode = req.mode
   let specs = cx.monoed.specs
   let sym_views = cx.tablesrun.sym_views
   let target_mod_name = root_module_name(req.path)
   let unboxed_decls = cx.unboxrun.unboxed_decls
-  let post_perceus_decls = sym_erase_decls_in(
-    erase_ctx,
-    perceus_pass_in(unboxed_decls, emit_tab, specs, sym_views, target_mod_name, entry)
+  # The ownership passes rebuild the bodies they are handed, so every node
+  # is numbered again after them.
+  let post_perceus_decls = map(
+    perceus_pass_in(unboxed_decls, emit_tab, specs, sym_views, target_mod_name, entry),
+    site_renumber_decl
   )
   # TCO is mandatory on BOTH backends.
   # `tcrec_rewrite_decls` is a pure AST→AST pre-pass
@@ -377,20 +374,11 @@ pub(pkg) fn stage_perceus(req: Req, cx: UnboxRun) : PerceusRun / Console + File 
   # `llvm_emit_trmc_apply`), carrying the constructor
   # context in two prologue allocas (`%_kai_acc.res` /
   # `%_kai_acc.hole`) via the `kaix_cctx_*` runtime
-  # shims. Passing `allow_trmc = true` unconditionally
-  # keeps the rewrite single-sourced so both backends
-  # get mandatory TCO on modulo-cons recursion.
-  # `cons_ok` enables TRMC for the BUILTIN cons idiom
-  # (`[h, ...self(t)]` / perceus reuse-cons). The
-  # C-text emitter lowers the cons step sentinel
-  # (`emit_trmc_cons_step`) and the KIR/native path
-  # carries a well-formed `KTrmcStep` (head value +
-  # back-edge rebinds; see `lower_trmc_step`) — both
-  # get the rewrite so modulo-cons recursion stays
-  # O(1)-stack.
-  let cons_ok = true
+  # shims, so both backends get mandatory TCO on
+  # modulo-cons recursion, the builtin cons idiom
+  # (`[h, ...self(t)]` / perceus reuse-cons) included.
   let perceus_decls =
-    tcrec_rewrite_decls(post_perceus_decls, true, cons_ok, target_mod_name, emit_tab, specs)
+    tcrec_rewrite_decls(post_perceus_decls, target_mod_name, emit_tab, specs)
   let use_purity = match mode {
     MDumpPurity -> true
     _ -> false

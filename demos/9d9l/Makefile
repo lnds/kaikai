@@ -4,9 +4,6 @@
 # reporting; same kaic2-direct invocation.
 
 KAIC2   := ../../stage2/kaic2
-# Hanga Roa: --prelude is retired; the core module set (core/*, protocols,
-# effects, array) is loaded automatically by the compiler.
-PRELUDES :=
 STDLIB  := ../../stdlib
 # These demos are built by kaic2 (stage 2), whose emitted C uses the
 # stage-2 runtime (Koka tagged-Int, kai_intf, reuse-token, borrow).
@@ -35,7 +32,7 @@ verify:
 	@mkdir -p $(BUILD)
 	@for d in $(DEMOS); do \
 	  rm -f $(BUILD)/$$d.status $(BUILD)/$$d.err $(BUILD)/$$d.out $(BUILD)/$$d.c $(BUILD)/$$d-bin; \
-	  if ! $(KAIC2) $(PRELUDES) --path $(STDLIB) $$d/main.kai > $(BUILD)/$$d.c 2> $(BUILD)/$$d.err; then \
+	  if ! $(KAIC2) --path $(STDLIB) $$d/main.kai > $(BUILD)/$$d.c 2> $(BUILD)/$$d.err; then \
 	    err=$$(head -1 $(BUILD)/$$d.err 2>/dev/null | sed 's/^[[:space:]]*//'); \
 	    [ -z "$$err" ] && err="kaikai compile error"; \
 	    echo "FAIL kaikai: $$err" > $(BUILD)/$$d.status; \

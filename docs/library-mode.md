@@ -7,7 +7,7 @@ surface that the LSP (#447), the stdlib cache (#452), and any
 external tool (`kai check --json`, code-aware fmt, IDE plugins) need
 to reason about kaikai source.
 
-The default `compile_source` pipeline keeps working unchanged —
+The default `compile_req` pipeline keeps working unchanged —
 library mode is purely additive.
 
 ## Probes

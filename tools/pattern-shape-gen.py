@@ -613,7 +613,7 @@ def random_arms(rng, t, nested_ranges, n, keep):
     return arms, seen
 
 
-def gen_complete(rng, fid, t, nested_ranges):
+def gen_complete(rng, t, nested_ranges):
     """A match with no catch-all whose unguarded arms still cover `t`."""
     arms, seen = random_arms(rng, t, nested_ranges, rng.randint(0, 2), lambda a: True)
     if "*" not in seen:
@@ -623,10 +623,10 @@ def gen_complete(rng, fid, t, nested_ranges):
                 arms.append(Arm(t, pat, None, 1000 * (len(arms) + 1)))
                 if head is not None:
                     seen.add(head)
-    return Match(fid, t, arms, test_values(rng, t, arms))
+    return Match(0, t, arms, test_values(rng, t, arms))
 
 
-def gen_incomplete(rng, fid, t, nested_ranges):
+def gen_incomplete(rng, t, nested_ranges):
     """A match whose unguarded arms all miss one value: the typechecker
     must reject it."""
     v = rand_val(rng, t)
@@ -636,7 +636,7 @@ def gen_incomplete(rng, fid, t, nested_ranges):
         a = Arm(t, ("bind", "b0"), None, 1000)
         a.guard = ("b0", t, 0)
         arms = [a]
-    return Match(fid, t, arms, [v])
+    return Match(0, t, arms, [v])
 
 
 def coverage_cases():
@@ -644,8 +644,8 @@ def coverage_cases():
     rng = random.Random(COVERAGE_SEED)
     cases = {}
     for name, types, nr in CLASSES:
-        complete = [gen_complete(rng, 0, t, nr) for t in types if t[0] not in ("Int", "Real")]
-        incomplete = [gen_incomplete(rng, 0, t, nr) for t in types for _ in range(2)]
+        complete = [gen_complete(rng, t, nr) for t in types if t[0] not in ("Int", "Real")]
+        incomplete = [gen_incomplete(rng, t, nr) for t in types for _ in range(2)]
         cases[name] = (complete, incomplete)
     return cases
 

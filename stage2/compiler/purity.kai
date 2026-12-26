@@ -58,8 +58,8 @@ pub type PurityMark = PM(FnId, Option[String], Purity)
 
 #[doc("Confirm the purity of every top-level function in `decls`, returning the side table both backends read to stamp attributes. Runs the intraprocedural body scan once per fn, then iterates the interprocedural call-graph constraint to a least fixed point. `entry` is the program's entry point.")]
 pub fn purity_analyze(decls: [Decl], entry: SymId) : [PurityMark] {
-  let cands = pty_collect_candidates(decls, entry, [])
-  pty_purity_fixpoint(cands, pty_seed_verdicts(cands, []))
+  let cands = list_reverse(pty_collect_candidates_rev(decls, entry, []))
+  pty_purity_fixpoint(cands, list_reverse(pty_seed_verdicts_rev(cands, [])))
 }
 
 #[doc("Print one grep-friendly line per ROOT-FILE purity mark (`<name> -> const|impure`), the golden format the `--dump-purity` fixtures pin. Marks of other modules are omitted so a fixture pins only the functions it declares. The name is the one the function is emitted under.")]
@@ -94,20 +94,14 @@ pub fn purity_of(marks: [PurityMark], f: FnId) : Purity {
   match marks {
     [] -> PImpure
     [PM(g, _, v), ...rest] -> if fnid_eq(f, g) { v } else { purity_of(rest, f) }
-    _ -> PImpure
   }
 }
 
-# Binds the verdict and tests it instead of discriminating the nullary
-# variant inside the cons pattern: the native backend miscompiles that
-# nested-tag shape (both arms match), which here would stamp every fn
-# const — a silent miscompile of every downstream program.
 #[doc("Every `PConst` function, by identity.")]
 pub fn purity_const_fns(marks: [PurityMark]) : [FnId] = match marks {
   [] -> []
   [PM(f, _, v), ...rest] ->
     if pty_is_const(v) { [f, ...purity_const_fns(rest)] } else { purity_const_fns(rest) }
-  _ -> []
 }
 
 # ---- candidate collection ------------------------------------------
@@ -120,9 +114,6 @@ type Candidate = Cand(FnId, Option[String], Bool, Local)
 
 type Local = LImpure | LConst([FnId])
 
-fn pty_collect_candidates(decls: [Decl], entry: SymId, acc: [Candidate]) : [Candidate] =
-  list_reverse(pty_collect_candidates_rev(decls, entry, acc))
-
 fn pty_collect_candidates_rev(decls: [Decl], entry: SymId, acc: [Candidate]) : [Candidate] {
   match decls {
     [] -> acc
@@ -130,7 +121,6 @@ fn pty_collect_candidates_rev(decls: [Decl], entry: SymId, acc: [Candidate]) : [
       Some(c) -> pty_collect_candidates_rev(rest, entry, [c, ...acc])
       None -> pty_collect_candidates_rev(rest, entry, acc)
     }
-    _ -> acc
   }
 }
 
@@ -167,7 +157,6 @@ fn pty_sig_is_all_raw(
 fn pty_all_true(bs: [Bool]) : Bool = match bs {
   [] -> true
   [b, ...rest] -> if b { pty_all_true(rest) } else { false }
-  _ -> true
 }
 
 # ---- intraprocedural body scan -------------------------------------
@@ -189,11 +178,8 @@ fn pty_scan_kind(k: ExprKind) : Local {
     EUnit -> LConst([])
     ELocal(_) -> LConst([])
     ESym(s, _) -> if pty_is_mutable_builtin(s) { LImpure } else { LConst([]) }
-    EBinop(op, a, b) -> if pty_binop_reads_memory(op) {
-      LImpure
-    } else {
-      pty_merge2(pty_scan_body(a), pty_scan_body(b))
-    }
+    # Checked division can trap but touches no memory.
+    EBinop(_, a, b) -> pty_merge2(pty_scan_body(a), pty_scan_body(b))
     EUnop(_, x) -> pty_scan_body(x)
     ECall(callee, cargs) -> pty_scan_call(callee, cargs)
     EIf(c, t, eo) -> pty_merge3(pty_scan_body(c), pty_scan_body(t), pty_scan_opt(eo))
@@ -221,14 +207,6 @@ fn pty_is_mutable_builtin(s: SymId) : Bool = match builtin_of(s) {
   Some(b) -> builtin_is_mutable_intrinsic(b)
   None -> false
 }
-
-# `/` and `%` lower to the checked `kai_idiv_chk` / `kai_imod_chk`
-# runtime helper. The helper is memory-clean (it only traps on a zero /
-# INT64_MIN divisor, a control effect `memory(none)` may keep), so a
-# divide does NOT force `LImpure`. Every other binop is inline scalar
-# arithmetic or comparison. Left as a named predicate (returning false)
-# so the trap-vs-memory distinction stays documented at the call site.
-fn pty_binop_reads_memory(op: BinOp) : Bool = false
 
 # A call is pure iff its callee is a declaration the fixpoint confirms
 # (added to the `LConst` callee set): a constructor allocates and a
@@ -313,9 +291,7 @@ fn pty_scan_stmt(s: Stmt) : Local = match s {
 # update only ever demotes (`PConst` → `PImpure`, never the reverse),
 # the iteration is a monotone descent to a least fixed point — one full
 # no-change pass proves convergence.
-fn pty_seed_verdicts(cands: [Candidate], acc: [PurityMark]) : [PurityMark] =
-  list_reverse(pty_seed_verdicts_rev(cands, acc))
-
+#
 # Accumulates newest-first; the caller reverses once. A per-step
 # `list_append` would rebuild the whole table on every candidate.
 fn pty_seed_verdicts_rev(cands: [Candidate], acc: [PurityMark]) : [PurityMark] {
@@ -325,7 +301,6 @@ fn pty_seed_verdicts_rev(cands: [Candidate], acc: [PurityMark]) : [PurityMark] {
       let v = if raw and pty_local_is_const(loc) { PConst } else { PImpure }
       pty_seed_verdicts_rev(rest, [PM(n, mo, v), ...acc])
     }
-    _ -> acc
   }
 }
 
@@ -335,18 +310,14 @@ fn pty_local_is_const(loc: Local) : Bool = match loc {
 }
 
 fn pty_purity_fixpoint(cands: [Candidate], marks: [PurityMark]) : [PurityMark] {
-  let next = pty_refine_pass(cands, marks, [])
+  let next = list_reverse(pty_refine_pass_rev(cands, marks, []))
   if pty_marks_eq(marks, next) { next } else { pty_purity_fixpoint(cands, next) }
 }
-
-fn pty_refine_pass(cands: [Candidate], marks: [PurityMark], acc: [PurityMark]) : [PurityMark] =
-  list_reverse(pty_refine_pass_rev(cands, marks, acc))
 
 fn pty_refine_pass_rev(cands: [Candidate], marks: [PurityMark], acc: [PurityMark]) : [PurityMark] {
   match cands {
     [] -> acc
     [c, ...rest] -> pty_refine_pass_rev(rest, marks, [pty_refine_one(c, marks), ...acc])
-    _ -> acc
   }
 }
 
@@ -368,7 +339,6 @@ fn pty_all_callees_const(callees: [FnId], marks: [PurityMark]) : Bool {
     [] -> true
     [f, ...rest] ->
       if pty_is_const(purity_of(marks, f)) { pty_all_callees_const(rest, marks) } else { false }
-    _ -> true
   }
 }
 

@@ -14,7 +14,6 @@ is read only where a name is resolved, shown, or spelled into output.
 | `../baselines/symid-allow/` | literal tests on name text, with a reason per literal |
 | `../baselines/symid-written-mints/` | where a reference by text may be built |
 | `written-eq.txt` | functions that may compare a value holding a written name |
-| `pending-written.txt` | sites that still decide by text after the resolver |
 | `probe/main.kai` | what `--check-written-eq` must report, and must not |
 
 Reasons: `R` resolution, `D` diagnostic or dump, `E` emitted text,
@@ -23,4 +22,4 @@ Reasons: `R` resolution, `D` diagnostic or dump, `E` emitted text,
 When the gate fails on new code, convert the site to an id. If the text
 is legitimate (a diagnostic, a spelled symbol, a pass before the
 resolver), add or delete its entry file with the reason (`tools/lib/entries.py put`, see `tools/baselines/README.md`). A site that decides by
-text after the resolver goes in no ledger but `pending-written.txt`.
+text after the resolver goes in no ledger: it is converted.

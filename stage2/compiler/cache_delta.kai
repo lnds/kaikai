@@ -3,8 +3,6 @@
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.ast_decl
-import compiler.ast_ids
 import compiler.cache
 import compiler.infer_state
 import compiler.diag_type_text
@@ -155,12 +153,6 @@ type CanonTy = CT(Ty, VarRemap)
 
 type CanonTyL = CTL([Ty], VarRemap)
 
-# Every arm reading a `[Ty]` list slot out of the matched variant copies
-# that slot with `map` before the `match`-driven walk: a list slot read
-# from a restored value and handed straight to `canon_ty_list` is
-# corrupted by the stage1 bootstrap compiler, so a restored `TyCon` /
-# `TyUnion` / `TyFnT` / effect `Label` mis-reads its own arg list. Same
-# idiom `canon_scheme` / `canon_unioninfo` already use for their slots.
 fn canon_ty(t: Ty, vr: VarRemap) : CanonTy = match t {
   TyVarT(id) -> match vr_index(vr, id) {
     CV(ci, vr2) -> CT(TyVarT(ci), vr2)
@@ -169,7 +161,7 @@ fn canon_ty(t: Ty, vr: VarRemap) : CanonTy = match t {
     CT(ci, vr2) -> CT(TyListT(ci), vr2)
   }
   TyFnT(as_, ret, row) -> canon_ty_fn(as_, ret, row, vr)
-  TyCon(s, targs) -> match canon_ty_list(map(targs, a => a), vr, []) {
+  TyCon(s, targs) -> match canon_ty_list(targs, vr, []) {
     CTL(cargs, vr2) -> CT(TyCon(s, cargs), vr2)
   }
   TyDimT(inner, u) -> match canon_ty(inner, vr) {
@@ -180,7 +172,7 @@ fn canon_ty(t: Ty, vr: VarRemap) : CanonTy = match t {
   TyRefineT(base, pred, al) -> match canon_ty(base, vr) {
     CT(cb, vr2) -> CT(TyRefineT(cb, pred, al), vr2)
   }
-  TyUnion(cs) -> match canon_ty_list(map(cs, a => a), vr, []) {
+  TyUnion(cs) -> match canon_ty_list(cs, vr, []) {
     CTL(ccs, vr2) -> CT(TyUnion(ccs), vr2)
   }
   TyShapeApp(id, arg) -> canon_ty_shape(id, arg, vr)
@@ -223,18 +215,11 @@ fn canon_dims(us: [UnitExprT], vr: VarRemap, acc: [UnitExprT]) : CanonUnit = mat
 }
 
 # Args, then return, then row — each step threads the grown remap so a
-# var shared between them keeps one canonical id. `as_` and the `row`'s
-# label list are copied up front for the same slot-corruption reason.
-fn canon_ty_fn(as_: [Ty], ret: Ty, row: Row, vr: VarRemap) : CanonTy {
-  let row2 = Row {
-    labels: map(row.labels, l => l),
-    tail: row.tail,
-    display_alias: row.display_alias
+# var shared between them keeps one canonical id.
+fn canon_ty_fn(as_: [Ty], ret: Ty, row: Row, vr: VarRemap) : CanonTy =
+  match canon_ty_list(as_, vr, []) {
+    CTL(cas, vr2) -> canon_ty_fn_ret(cas, ret, row, vr2)
   }
-  match canon_ty_list(map(as_, a => a), vr, []) {
-    CTL(cas, vr2) -> canon_ty_fn_ret(cas, ret, row2, vr2)
-  }
-}
 
 fn canon_ty_fn_ret(cas: [Ty], ret: Ty, row: Row, vr: VarRemap) : CanonTy =
   match canon_ty(ret, vr) {
@@ -279,25 +264,18 @@ type CanonLabelL = CLL([Label], VarRemap)
 
 fn canon_label_list(ls: [Label], vr: VarRemap, acc: [Label]) : CanonLabelL = match ls {
   [] -> CLL(list_reverse(acc), vr)
-  [l, ...rest] -> match canon_ty_list(map(l.ty_args, a => a), vr, []) {
+  [l, ...rest] -> match canon_ty_list(l.ty_args, vr, []) {
     CTL(cargs, vr2) -> canon_label_list(rest, vr2, [Label { ...l, ty_args: cargs }, ...acc])
   }
 }
 
 #[doc("Canonicalize a `TyScheme` for interface hashing: renumber the quantified var lists and the body's var ids to appearance rank under a fresh remap. Two schemes equal up to var renaming produce byte-identical output.")]
 pub(pkg) fn canon_scheme(s: TyScheme) : TyScheme = match s {
-  Scheme(tvs, rvs, dvs, sps, body) -> {
-    # Copy the list slots before threading them through `match`-driven
-    # walks (stage1 bootstrap slot-corruption idiom). The bound-var
-    # lists are renumbered first — they lead the appearance order — then
-    # the body under the same remap, so a bound var and its body
-    # occurrences share a canonical id.
-    let tvs2 = map(tvs, i => i)
-    let rvs2 = map(rvs, i => i)
-    let dvs2 = map(dvs, i => i)
-    match canon_int_list(tvs2, vr_empty()) {
-      CIL(ctvs, vr1) -> canon_scheme_rvs(ctvs, rvs2, dvs2, sps, body, vr1)
-    }
+  # The bound-var lists are renumbered first — they lead the appearance
+  # order — then the body under the same remap, so a bound var and its
+  # body occurrences share a canonical id.
+  Scheme(tvs, rvs, dvs, sps, body) -> match canon_int_list(tvs, vr_empty()) {
+    CIL(ctvs, vr1) -> canon_scheme_rvs(ctvs, rvs, dvs, sps, body, vr1)
   }
 }
 
@@ -418,13 +396,8 @@ pub(pkg) fn unioninfo_pairs(xs: [UnionInfo], acc: [KV]) : [KV] = match xs {
 }
 
 fn canon_unioninfo(u: UnionInfo) : UnionInfo = match u {
-  UI(nm, tys, l, c) -> {
-    # Copy the variant's list slot before threading it through a
-    # `match`-driven walk (stage1 bootstrap slot-corruption idiom).
-    let tys2 = map(tys, ty => ty)
-    match canon_ty_list(tys2, vr_empty(), []) {
-      CTL(ctys, _) -> UI(nm, ctys, l, c)
-    }
+  UI(nm, tys, l, c) -> match canon_ty_list(tys, vr_empty(), []) {
+    CTL(ctys, _) -> UI(nm, ctys, l, c)
   }
 }
 

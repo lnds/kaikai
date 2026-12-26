@@ -3,7 +3,7 @@
  * is an entry-block alloca; mem2reg promotes it to SSA+phi). --- */
 static void *kai_llvm_build_alloca(void *b, void *ty, KaiValue *name) {
     LLVMValueRef a = LLVMBuildAlloca((LLVMBuilderRef) b, (LLVMTypeRef) ty, name->as.s.bytes);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) a;
 }
 /* Build a fixed-size alloca in the CURRENT function's entry block, then
@@ -33,7 +33,7 @@ static void *kai_llvm_build_alloca_entry(void *cv, void *ty, KaiValue *name) {
     LLVMValueRef a = LLVMBuildAlloca(b, (LLVMTypeRef) ty, name->as.s.bytes);
     LLVMPositionBuilderAtEnd(b, cur);
     LLVMSetCurrentDebugLocation2(b, loc);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) a;
 }
 /* `alloca elem, count` — a runtime-sized stack buffer (the handle frame's
@@ -44,7 +44,7 @@ static void *kai_llvm_build_array_alloca(void *b, void *elemty, void *count, Kai
                                           (LLVMValueRef) count, name->as.s.bytes);
     /* The largest alignment a target gives its `jmp_buf`. */
     LLVMSetAlignment(a, 16);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) a;
 }
 static KaiValue *kai_llvm_build_store(void *b, void *val, void *ptr) {
@@ -87,20 +87,12 @@ static void *kai_llvm_build_load(void *b, void *ty, void *ptr) {
  * `kai_main_install_defaults` by this name. */
 static void *kai_llvm_get_named_global(void *m, KaiValue *name) {
     LLVMValueRef g = LLVMGetNamedGlobal((LLVMModuleRef) m, name->as.s.bytes);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) g;
 }
 /* True when a handle (an LLVM Value pointer) is the null pointer: the
  * discriminant for `get_named_global` returning "no such global". */
 static int32_t kai_llvm_handle_is_null(void *h) { return h == NULL ? 1 : 0; }
-/* Position the builder at the START of a block (allocas must precede the
- * block's other instructions to stay promotable + static). */
-static KaiValue *kai_llvm_position_at_start(void *b, void *bb) {
-    LLVMValueRef first = LLVMGetFirstInstruction((LLVMBasicBlockRef) bb);
-    if (first) LLVMPositionBuilderBefore((LLVMBuilderRef) b, first);
-    else LLVMPositionBuilderAtEnd((LLVMBuilderRef) b, (LLVMBasicBlockRef) bb);
-    return kai_unit();
-}
 
 /* --- control terminators --- */
 static KaiValue *kai_llvm_build_br(void *b, void *bb) {
@@ -211,35 +203,15 @@ static void *kai_llvm_build_sext(void *b, void *v, void *ty) {
 static void *kai_llvm_build_zext(void *b, void *v, void *ty) {
     return (void *) LLVMBuildZExt((LLVMBuilderRef) b, (LLVMValueRef) v, (LLVMTypeRef) ty, "");
 }
-/* Pointer↔integer round-trip for the i64-inline variant slot buffer: a boxed
- * `KaiValue *` slot enters an `[n x i64]` payload word via `ptrtoint`, and
- * a raw word is read back as a pointer via `inttoptr`. `KaiVarSlot` is a
- * one-word union, so the bits survive the round-trip unchanged. */
+/* A boxed `KaiValue *` slot enters the `[n x i64]` payload word of an
+ * i64-inline variant slot buffer via `ptrtoint`. */
 static void *kai_llvm_build_ptrtoint(void *b, void *v, void *ty) {
     return (void *) LLVMBuildPtrToInt((LLVMBuilderRef) b, (LLVMValueRef) v, (LLVMTypeRef) ty, "");
-}
-static void *kai_llvm_build_inttoptr(void *b, void *v, void *ty) {
-    return (void *) LLVMBuildIntToPtr((LLVMBuilderRef) b, (LLVMValueRef) v, (LLVMTypeRef) ty, "");
 }
 /* Float narrow/widen: `double`→`float` at an F32 call, `float`→`double`
  * on return. One `fpcast` covers both directions. */
 static void *kai_llvm_build_fpcast(void *b, void *v, void *ty) {
     return (void *) LLVMBuildFPCast((LLVMBuilderRef) b, (LLVMValueRef) v, (LLVMTypeRef) ty, "");
-}
-/* Struct-value construction in SSA (no memory): start from `undef` of the
- * struct type, `insertvalue` each field at its index, pass the aggregate
- * by value (the call-site ABI classifies it from the struct type). On
- * return, `extractvalue` each field out. */
-static void *kai_llvm_get_undef(void *ty) {
-    return (void *) LLVMGetUndef((LLVMTypeRef) ty);
-}
-static void *kai_llvm_build_insertvalue(void *b, void *agg, void *elt, int64_t idx) {
-    return (void *) LLVMBuildInsertValue((LLVMBuilderRef) b, (LLVMValueRef) agg,
-                                         (LLVMValueRef) elt, (unsigned) idx, "");
-}
-static void *kai_llvm_build_extractvalue(void *b, void *agg, int64_t idx) {
-    return (void *) LLVMBuildExtractValue((LLVMBuilderRef) b, (LLVMValueRef) agg,
-                                          (unsigned) idx, "");
 }
 /* Raw `i64` bit operations, the `ibinop` opcodes 5..16. Shift counts are
  * masked to their low 6 bits so every shift is defined, like the C path.
@@ -365,7 +337,7 @@ static void *kai_llvm_build_global_string(void *b, KaiValue *s) {
     LLVMSetGlobalConstant(g, 1);
     LLVMSetLinkage(g, LLVMPrivateLinkage);
     LLVMSetUnnamedAddr(g, 1);
-    if (s) kai_decref(s);
+    kai_decref(s);
     return (void *) g;
 }
 static void *kai_llvm_build_string_span(void *b, KaiValue *s) {
@@ -390,7 +362,7 @@ static void *kai_llvm_build_string_span(void *b, KaiValue *s) {
     LLVMSetGlobalConstant(g, 1);
     LLVMSetLinkage(g, LLVMPrivateLinkage);
     LLVMSetUnnamedAddr(g, 1);
-    if (s) kai_decref(s);
+    kai_decref(s);
     return (void *) g;
 }
 
@@ -406,7 +378,7 @@ static void *kai_llvm_add_global_zeroed(void *m, void *ty, KaiValue *name) {
     LLVMValueRef g = LLVMAddGlobal((LLVMModuleRef) m, (LLVMTypeRef) ty, name->as.s.bytes);
     LLVMSetInitializer(g, LLVMConstNull((LLVMTypeRef) ty));
     LLVMSetLinkage(g, LLVMInternalLinkage);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) g;
 }
 
@@ -419,7 +391,7 @@ static void *kai_llvm_add_global_extern_def(void *m, void *ty, KaiValue *name) {
     LLVMValueRef g = LLVMAddGlobal((LLVMModuleRef) m, (LLVMTypeRef) ty, name->as.s.bytes);
     LLVMSetInitializer(g, LLVMConstNull((LLVMTypeRef) ty));
     LLVMSetLinkage(g, LLVMExternalLinkage);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) g;
 }
 
@@ -429,7 +401,7 @@ static void *kai_llvm_add_global_extern_def(void *m, void *ty, KaiValue *name) {
 static void *kai_llvm_add_global_extern_decl(void *m, void *ty, KaiValue *name) {
     LLVMValueRef g = LLVMAddGlobal((LLVMModuleRef) m, (LLVMTypeRef) ty, name->as.s.bytes);
     LLVMSetLinkage(g, LLVMExternalLinkage);
-    if (name) kai_decref(name);
+    kai_decref(name);
     return (void *) g;
 }
 
@@ -621,11 +593,11 @@ static const char *kai_llvm_pass_pipeline(void) {
     return "default<O2>";                         /* "2" and unknowns */
 }
 
-/* `prune` leads with globaldce: the merged runtime bodies are internal, so the
+/* Leads with globaldce: the merged runtime bodies are internal, so the
  * ones the module never reaches go before the pipeline spends work on them. */
-static int64_t kai_llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm, int prune) {
+static int64_t kai_llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm) {
     char pipeline[64];
-    snprintf(pipeline, sizeof pipeline, "%s%s", prune ? "globaldce," : "", kai_llvm_pass_pipeline());
+    snprintf(pipeline, sizeof pipeline, "globaldce,%s", kai_llvm_pass_pipeline());
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
     LLVMErrorRef e = LLVMRunPasses(m, pipeline, tm, opts);
     LLVMDisposePassBuilderOptions(opts);

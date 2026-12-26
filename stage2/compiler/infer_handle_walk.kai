@@ -12,7 +12,6 @@ import compiler.symtab
 import compiler.core_refs
 import compiler.handler_alias
 import compiler.enc_unit
-import compiler.unit_walk
 import compiler.type_home
 import compiler.core_types
 import compiler.type_text
@@ -64,13 +63,10 @@ fn inf_row_suffix(sh: TyShow, r: Row) : String {
     if labels_empty(r.labels) {
       ""
     } else {
-      let lbs = inf_join_with(map(r.labels, l => label_display(sh, l)), " + ")
+      let lbs = string_join(map(r.labels, l => label_display(sh, l)), " + ")
       let tail_s = match r.tail {
         None -> ""
-        Some(v) -> {
-          let pre = if string_length(lbs) > 0 { " + " } else { "" }
-          concat_all([pre, "?e", int_to_string(v)])
-        }
+        Some(v) -> " + ?e#{v}"
       }
       concat_all([" / ", lbs, tail_s])
     }
@@ -84,17 +80,14 @@ fn inf_tycon_arg_to_string(sh: TyShow, t: Ty) : String =
     Some(row) -> if labels_empty(row.labels) {
       "_"
     } else {
-      inf_join_with(map(row.labels, l => label_display(sh, l)), " + ")
+      string_join(map(row.labels, l => label_display(sh, l)), " + ")
     }
     None -> ty_show_text(sh, t)
   }
 
 #[doc("Render a resolved Ty as its surface display string (with a non-empty effect row suffix). Shared by the typed-AST dumps and consumers like kai lint.")]
-pub fn inf_ty_to_string(tab: SymTab, t: Ty) : String = inf_ty_to_string_ow(tab, [], t)
-
-#[doc("Render a Ty outside any rigid scope, qualifying contested heads.")]
-pub fn inf_ty_to_string_ow(tab: SymTab, owners: [HeadOwnerEntry], t: Ty) : String =
-  ty_show_text(TyShow { tab: tab, owners: owners, rigid: [] }, t)
+pub fn inf_ty_to_string(tab: SymTab, t: Ty) : String =
+  ty_show_text(TyShow { tab: tab, owners: [], rigid: [] }, t)
 
 #[doc("The one Ty display printer: a contested nominal head renders as the qualified form the user can write (`db.Item`), the owner coming from the head-owner table, and a rigid parameter renders as its declared name.")]
 pub(pkg) fn ty_show_text(sh: TyShow, t: Ty) : String {
@@ -114,7 +107,7 @@ pub(pkg) fn ty_show_text(sh: TyShow, t: Ty) : String {
     TyListT(inner) -> cat3("[", ty_show_text(sh, inner), "]")
     TyFnT(ps, ret, row) -> concat_all([
       "(",
-      inf_join_with(inf_ty_string_list(sh, ps), ", "),
+      string_join(inf_ty_string_list(sh, ps), ", "),
       ") -> ",
       ty_show_text(sh, ret),
       inf_row_suffix(sh, row)
@@ -126,7 +119,7 @@ pub(pkg) fn ty_show_text(sh: TyShow, t: Ty) : String {
         _ -> concat_all([
           shown,
           "[",
-          inf_join_with(
+          string_join(
             map(cont_shown_args(csym, tas), a => inf_tycon_arg_to_string(sh, a)),
             ", "
           ),
@@ -142,7 +135,7 @@ pub(pkg) fn ty_show_text(sh: TyShow, t: Ty) : String {
     TyDimT(base, u) ->
       concat_all([ty_show_text(sh, base), "<", inf_unit_canon_display(u), ">"])
     TyRefineT(base, _, _) -> concat_all([ty_show_text(sh, base), " where <pred>"])
-    TyUnion(parts) -> inf_join_with(inf_ty_string_list(sh, parts), " | ")
+    TyUnion(parts) -> string_join(inf_ty_string_list(sh, parts), " | ")
   }
 }
 
@@ -301,9 +294,9 @@ fn find_handle_escape(
 ) : InferState / Console + File =
   match kinds {
     [] -> st
-    [k, ...rest] -> match ty_expr_find_handle(hv, handle_kind_sym(k), site.rty, sums, st.recs, []) {
-      Some(breach) -> report_handle_escape(st, site, k, breach)
-      None -> find_handle_escape(st, hv, site, sums, rest)
+    [k, ...rest] -> match handle_walk(hv, handle_kind_sym(k), site.rty, sums, st.recs, []) {
+      HW(Some(breach), _) -> report_handle_escape(st, site, k, breach)
+      HW(None, _) -> find_handle_escape(st, hv, site, sums, rest)
     }
   }
 
@@ -619,18 +612,6 @@ fn ty_mentions(hs: [SymId], t: Ty) : Bool = match t {
 # type graph however many paths reach it.
 type HandleWalk = HW(Option[HandleBreach], [SymId])
 
-fn ty_expr_find_handle(
-  hv: TyHomeView,
-  hsym: SymId,
-  t: TypeExpr,
-  sums: [SumInfo],
-  recs: [RecInfo],
-  visited: [SymId]
-) : Option[HandleBreach] =
-  match handle_walk(hv, hsym, t, sums, recs, visited) {
-    HW(b, _) -> b
-  }
-
 # `hv` reads the type names `t` writes: the module that wrote `t`.
 fn handle_walk(
   hv: TyHomeView,
@@ -939,25 +920,16 @@ fn report_row_var_unhandled(
 # set — `Ffi` (capability tag, no default handler by design) plus any
 # user-defined effect (no runtime evidence wired up) — must NOT be
 # absorbed by main; reject explicitly so the program does not segfault.
-pub(pkg) fn only_non_absorbed_labels(st: InferState, row: [Label], decls: [Decl]) : [Label] {
-  match row {
-    [] -> []
-    [h, ...rest] ->
-      if label_absorbed(h, decls) {
-        only_non_absorbed_labels(st, rest, decls)
-      } else {
-        [h, ...only_non_absorbed_labels(st, rest, decls)]
-      }
-  }
-}
+pub(pkg) fn only_non_absorbed_labels(row: [Label], decls: [Decl]) : [Label] =
+  filter(row, h => not label_absorbed(h, decls))
 
 # The labels a test/bench/check body may NOT absorb: everything the
 # program entry could neither absorb nor declare. `Ffi` is exempt on
 # top of the default-handled set because `check_main_row_handlable`
 # accepts it in `main`'s declared row (capability tag, no handler to
 # install) and a test block has no row surface to opt in through.
-pub(pkg) fn test_non_absorbed_labels(st: InferState, row: [Label], decls: [Decl]) : [Label] =
-  only_non_absorbed_labels(st, filter(row, h => not effect_is_foreign(h.sym)), decls)
+pub(pkg) fn test_non_absorbed_labels(row: [Label], decls: [Decl]) : [Label] =
+  only_non_absorbed_labels(filter(row, h => not effect_is_foreign(h.sym)), decls)
 
 # A label `main` absorbs: the declaration it names carries an all-extern
 # default, or it is a parametric stdlib effect whose handler the `var`
@@ -1097,7 +1069,7 @@ pub(pkg) fn label_display(sh: TyShow, l: Label) : String =
 
 pub(pkg) fn label_with_args(head: String, args: [String]) : String = match args {
   [] -> head
-  _ -> concat_all([head, "[", inf_join_with(args, ", "), "]"])
+  _ -> concat_all([head, "[", string_join(args, ", "), "]"])
 }
 
 #[doc("infer: an effect label as a diagnostic names it: the effect's declared name and its type arguments.")]

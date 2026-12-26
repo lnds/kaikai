@@ -180,7 +180,7 @@ gate_fixtures() {
   done
 }
 
-printf '%s\n' "$rows" | while IFS= read -r row; do echo "$row"; done > "build/gate-$label.rows"
+printf '%s\n' "$rows" > "build/gate-$label.rows"
 count=$(wc -l < "build/gate-$label.rows")
 total=0
 i=1
