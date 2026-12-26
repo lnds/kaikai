@@ -84,6 +84,18 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.6 (2026-12-26)
+
+### Fixed
+
+- **native**: build the wasm exception shim with LLVM 23
+
+### Changed
+
+- **monomorph**: walk instance discovery through the shared child enumeration
+- remove unused runtime, tool and fixture code
+- remove unreachable compiler code and empty wrappers
+
 ## v0.210.5 (2026-12-26)
 
 ### Fixed
