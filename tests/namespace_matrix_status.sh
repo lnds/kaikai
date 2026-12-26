@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # Reports how much of the namespace collision matrix currently passes.
 #
-# This is a REPORT, not a gate: the corpus is written against the model
-# in docs/namespaces-design.md, so most cells are expected to fail until
-# the implementation reaches them. It exits 0 whatever the count, and
-# exists to make progress measurable — a step that closes a class should
-# move this number, and a step that breaks a passing cell should show up
-# here as a regression.
+# This is a REPORT, not a gate: it exits 0 whatever the count. The corpus is
+# written against docs/namespaces-design.md, and a step that breaks a passing
+# cell shows up here as a regression.
 #
 # A cell counts as passing only when EVERY fixture it names passes, so a
 # deep cell is not carried by its easiest variant.

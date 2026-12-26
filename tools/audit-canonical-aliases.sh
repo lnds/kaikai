@@ -1,20 +1,15 @@
 #!/bin/bash
-# Audit Option E canonical-name coverage of the m14-followup modules.
+# Audit canonical-name coverage of the modules in scope below.
 #
 # For each module in scope, distinguish three classes of pub fns:
-#   BOTH      — both `pub fn <prefix>_<base>` and `pub fn <base>` exist.
-#               This is the Option E shape — alias + canonical.
-#   LEGACY    — `pub fn <prefix>_<base>` exists, `pub fn <base>` does NOT.
-#               The canonical is missing; callers only resolve via the
-#               typer's qualified-call legacy fallback (a transition
-#               mechanism we want to retire).
-#   CANONICAL — `pub fn <base>` exists without a corresponding
-#               `pub fn <prefix>_<base>` alias. Either the module
-#               never had a legacy form (newer fns) or a previous
-#               migration moved it.
+#   BOTH      — both `pub fn <prefix>_<base>` and `pub fn <base>` exist
+#               (alias + canonical).
+#   LEGACY    — `pub fn <prefix>_<base>` exists, `pub fn <base>` does NOT:
+#               the canonical is missing.
+#   CANONICAL — `pub fn <base>` exists without a `pub fn <prefix>_<base>`
+#               alias.
 #
-# Output: a per-module report plus a totals line. Pure source
-# inspection — does NOT depend on the typer's fallback behavior.
+# Output: a per-module report plus a totals line. Pure source inspection.
 
 set -e
 

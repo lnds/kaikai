@@ -6,9 +6,7 @@
 # Every run lands in exactly one bucket — ok / bad / crash / hang. Collapsing
 # them loses the difference between a wedged scheduler and a fiber that
 # dropped its output, which is usually the difference between two unrelated
-# bugs. The classification is the point of this script; a bare loop counting
-# "output != expected" produced the untrustworthy numbers documented in
-# docs/lane-experience-issue-1258.md.
+# bugs.
 #
 # Run ONE arm at a time. Two concurrent stress loops change the contention
 # they are measuring, so their numbers are not comparable to serial ones.

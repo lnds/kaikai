@@ -3,10 +3,9 @@
 " Maintainer:   kaikai project (https://kaikai-lang.org)
 " Filenames:    *.kai
 "
-" Heuristic-based highlighting tracking the stage 2 lexer in
-" stage2/compiler.kai. There is no semantic information: type vs.
-" constructor vs. effect-label is approximated by capitalisation.
-" A real LSP-driven highlighter is scheduled for milestone m17.
+" Heuristic highlighting that tracks the lexer in stage2/compiler/lex.kai.
+" There is no semantic information: type vs. constructor vs. effect-label
+" is approximated by capitalisation.
 
 if exists("b:current_syntax")
   finish

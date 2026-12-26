@@ -27,7 +27,7 @@ ROOT="$(pwd)"
 IMAGE="kaikai-mn-debug"
 DOCKERFILE="docker/mn-debug.Dockerfile"
 
-# The repro: the F2 I/O+CPU fixture. Its golden output is the single line in
+# The repro: the reactor I/O+CPU fixture. Its golden output is the single line in
 # the companion .out.expected; the loop reads it inside the container and
 # compares, to tell a clean run from a hang (ec≠0), a crash (SIGABRT/SIGSEGV),
 # or a corrupted run (wrong output).

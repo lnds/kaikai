@@ -23,8 +23,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 SRC="$ROOT/tools/rc-budget"
 BACKEND="${RC_BUDGET_BACKEND:-c}"
-# One baseline per backend. Both numbers are honest: native folds a drop the
-# C path pays, so the same shape costs differently on each.
 if [ "$BACKEND" = "c" ]; then
   BASELINE="$ROOT/tools/rc-budget-baseline.txt"
 else
@@ -68,7 +66,7 @@ fi
   exit 0
 }
 
-# A shape may get cheaper without ceremony; only growth is a regression.
+# Any drift from the baseline fails: growth is a regression, and an improvement must lower it.
 status=0
 while read -r name inc dec; do
   want="$(grep "^$name " "$BASELINE" || true)"

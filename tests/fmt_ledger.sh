@@ -8,7 +8,7 @@
 #   OUTPUT   what `kai fmt` does to real code — over-budget lines it
 #            could have broken (`soft`), and how far the worst one
 #            runs. Measured over the width corpus (the fixtures written
-#            for it) and over stdlib/ + examples/ (code nobody wrote to
+#            for it) and over stdlib/ + stage2/compiler/ (code nobody wrote to
 #            make the formatter look good).
 #
 #   CODE     what the writer costs to read — `km score` and LOC per
@@ -70,11 +70,9 @@ measure() {
   printf '%-22s %8d %8d %10d %8d\n' "$label" "$((n - refused))" "$soft" "$smax" "$hard"
 }
 
-# stdlib and the compiler are the selfhost corpus: code written by
-# hand, read every day, and formatted in place by `kai fmt`. They are
-# where a width regression is actually felt, and they are small enough
-# (~220 files) to keep the ledger a few seconds rather than the full
-# ~2,000-file examples tree.
+# stdlib and the compiler are the selfhost corpus: written by hand, read every
+# day and formatted in place by `kai fmt`, so a width regression is felt there.
+# The examples tree is much larger and would slow the ledger down.
 measure width-corpus examples/fmt/width/*.input.kai
 measure stdlib $(find stdlib -name '*.kai' | sort)
 measure compiler $(find stage2/compiler -name '*.kai' | sort)

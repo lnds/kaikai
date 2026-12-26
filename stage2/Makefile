@@ -37,31 +37,30 @@ KAI_BUILD_RUN_BUDGET ?= 60
 # whether the apt `llvm-dev` package or a stock build — is compiled against
 # libstdc++ (`-lstdc++`); linking `-lc++` there either fails to find the lib
 # or drags in a second, ABI-incompatible C++ runtime (`libstdc++.so: DSO
-# missing` / `__once_callable` undefined). Pick per platform; #834 caught
-# the hardcoded `-lc++` breaking tier1-native on Linux.
+# missing` / `__once_callable` undefined). Pick per platform.
 ifeq ($(UNAME_S),Darwin)
 LLVM_CXXLIB := -lc++
 else
 LLVM_CXXLIB := -lstdc++
 endif
 
-# issue #343 — math/real libm bindings (sqrt, sin, log, …) live in
-# stage0/runtime.h. Linux glibc requires explicit `-lm` AFTER the
-# .c/.o inputs (strict-order ld); macOS libSystem already exposes
-# those symbols so the flag is a no-op on Darwin. Trailed at the end
-# of every $(CC) compile-and-link line that consumes runtime.h.
+# math/real libm bindings (sqrt, sin, log, …) live in stage0/runtime.h.
+# Linux glibc requires explicit `-lm` AFTER the .c/.o inputs (strict-order
+# ld); macOS libSystem already exposes those symbols so the flag is a no-op
+# on Darwin. Trailed at the end of every $(CC) compile-and-link line that
+# consumes runtime.h.
 LDLIBS_M := -lm
 
-# KIR Lane 1 (docs/kir-design.md §7.2) — in-process libLLVM backend.
+# In-process libLLVM backend (docs/kir-design.md §7.2).
 # The native backend builds the LLVM module via the C API in one
 # process (no `.ll` text, no clang subprocess); it is the default
-# `kai build` destination since Lane 1.5 (the flip). Whether a given
+# `kai build` destination. Whether a given
 # kaic2 carries the native backend is a BUILD-CAPABILITY decision made
 # here; whether `kai build` *invokes* it is a runtime decision made in
 # kai (`cli_compile.resolve_backend`). The two are deliberately separate:
 # the Makefile decides what is compiled in, kai decides what runs.
 #
-# Capability auto-detection (Lane 1.5):
+# Capability auto-detection:
 #   - `make kaic2` with NO KAI_LLVM override probes `llvm-config`. Found
 #     → link libLLVM (native-capable). Absent → C-only build. This keeps
 #     the bootstrap chain (stages 0–1 + C) and the selfhost byte-id /
@@ -99,22 +98,12 @@ endif
 LLVM_CPPFLAGS := $(shell $(LLVM_CONFIG) --cflags) -DKAI_LLVM
 # Component set is `nativecodegen` (NOT `native`): the backend EMITS code,
 # never disassembles, so it must not drag in the AArch64/X86 Disassembler
-# libs that a narrow static vendored build (Makefile §LLVM_CMAKE_TARGETS)
-# deliberately omits. `passes` (L4, issue #498) pulls in LLVMPasses — the
-# New-PM PassBuilder behind `LLVMRunPasses` / `LLVMCreatePassBuilderOptions`
-# the in-process opt pipeline calls; llvm-config expands its transitive
-# closure (ipo / vectorize / scalaropts / instcombine …), so the explicit
-# `core analysis target codegen` deps below stay covered. The component
-# list is repeated on `--system-libs`: without it, against the narrow
-# static vendored build, llvm-config scans every known lib and spews a
-# `missing libLLVM*.a` line per absent component to stderr (a dynamic
-# Homebrew llvm-config has every lib, so it stays quiet there).
-# LLVM is C++, so a static link needs the C++ runtime
-# explicitly (`cc` does not add it; a dynamic `-lLLVM.dylib` carried it
-# implicitly) — `$(LLVM_CXXLIB)` resolves to `-lc++` on macOS and `-lstdc++`
-# on Linux (the apt libLLVM is libstdc++-built). The release-static path
-# (Rust/Zig/Julia model) thus links with no libLLVM runtime dep; the
-# dev-dynamic path links the right C++ lib for the host.
+# libs that a narrow static vendored build (mk/llvm.mk §LLVM_CMAKE_TARGETS)
+# deliberately omits. `passes` pulls in LLVMPasses (the New-PM PassBuilder
+# behind `LLVMRunPasses`); llvm-config expands its transitive closure. The
+# component list is repeated on `--system-libs`: without it, against the
+# narrow static build, llvm-config scans every known lib and prints a
+# `missing libLLVM*.a` line per absent component.
 # WebAssembly links only where llvm-config reports it built; `webassembly`
 # would add the disassembler, which the narrow vendored build omits.
 LLVM_COMPONENTS := passes core analysis target nativecodegen bitwriter
@@ -159,7 +148,7 @@ KAIC2        := ./$(TARGET) $(EDITION_FLAG)
 # and resolve `import compiler.<mod>` against compiler/<mod>.kai.
 SRC     := main.kai
 
-# Issue #677 — modularisation. The stage 2 compiler is a kaikai package
+# The stage 2 compiler is a kaikai package
 # rooted at this directory. `kai.toml` names it `compiler`; `main.kai`
 # is the entry point; per-module source lives in `compiler/<mod>.kai`.
 # Both kaic1 and kaic2 read the package modularly, resolving
@@ -169,7 +158,7 @@ SRC     := main.kai
 # PKG_SRCS exists only so make knows when to regenerate: a wildcard is
 # right here because the graph, not this variable, decides order.
 PKG_SRCS := main.kai $(wildcard compiler/*.kai)
-# Hanga Roa: compile-time absolute path to `stdlib/` so the core
+# Compile-time absolute path to `stdlib/` so the core
 # loader inside kaic2 can find core/*.kai, protocols.kai,
 # effects.kai, array.kai without any --prelude flag at runtime.
 STDLIB_ABS := $(abspath ../stdlib)
@@ -241,7 +230,7 @@ boot-hop:
 
 # Announce which backend capability got compiled in, so a dev never has
 # to guess why `kai build` behaves differently across two checkouts (the
-# answer is always: llvm-config in PATH or not). Lane 1.5 capability line.
+# answer is always: llvm-config in PATH or not).
 $(TARGET): build/stage2.c $(RUNTIME_H)
 ifeq ($(KAI_LLVM),1)
 	@echo "building stage2: native backend ENABLED ($(LLVM_CONFIG_RESOLVED))"
@@ -466,7 +455,7 @@ test-dump-typed: $(TARGET) build
 	  fi; \
 	done
 
-# Issue #1139 — confirmed-purity analysis (--dump-purity). The golden
+# Confirmed-purity analysis (--dump-purity). The golden
 # pins the root file's per-fn verdict (`<name> -> const|impure`); stdlib
 # marks are filtered by the dumper, so a stdlib edit cannot perturb it.
 # Verifies the load-bearing shapes: raw-scalar arithmetic (incl. divide
@@ -560,12 +549,12 @@ test-blocks: $(TARGET) build
 	    || { echo "tests DIFF $$name"; exit 1; }; \
 	done
 
-# M6.1 modules smoke test: the `examples/modules/` tree has a
+# Modules smoke test: the `examples/modules/` tree has a
 # diamond `main → {arith, shapes}` where `shapes` also imports
-# `arith`. A clean compile through each backend must produce the
-# expected output `42 / 42 / 12` byte-for-byte. Verifies that
-# import resolution produces a single flat decl list that
-# downstream passes (check + HM + emit) accept without change.
+# `arith`. A clean C-backend compile must produce the expected
+# output `42 / 42 / 12` byte-for-byte. Verifies that import
+# resolution produces a single flat decl list that downstream
+# passes (check + HM + emit) accept without change.
 test-modules: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/modules/main.kai > build/modules.c; \
@@ -576,7 +565,7 @@ test-modules: $(TARGET) build
 	  && echo "modules OK" \
 	  || { echo "modules DIFF"; diff build/modules.expected build/modules-c.out; exit 1; }
 
-# m6.2 — qualified module calls. Each subdirectory under
+# Qualified module calls. Each subdirectory under
 # examples/modules-qualified/ is one self-contained scenario
 # (basic / alias / selective / local_shadow / two_modules /
 # record_projection): a `main.kai` plus zero or more helper
@@ -585,9 +574,8 @@ test-modules: $(TARGET) build
 # diffed against `<subdir>/main.out.expected`.
 #
 # `record_projection` is the no-op smoke test — no imports, so
-# rqc has an empty module table and every EField stays as a
-# record-field projection (M6.1 + record-projection legacy
-# behaviour preserved).
+# rqc has an empty module table and every EField stays a
+# record-field projection.
 QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns
 QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg
 
@@ -607,7 +595,7 @@ test-modules-qualified: $(TARGET) build
 	  echo "modules-qualified OK $$d"; \
 	done
 
-# m6.2 negative fixtures — qualified-call diagnostics.
+# Qualified-call negative fixtures.
 # Each subdir under examples/modules-qualified/ named in
 # QUALIFIED_NEG_DIRS must FAIL to compile (kaic2 exit != 0) and
 # its stderr must contain the substring listed in
@@ -657,12 +645,10 @@ test-modules-qualified-const-native:
 	@echo "modules-qualified-const-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# Issue #502: constructor-name collision with built-in Result/Option
-# variants. Two positive multi-file fixtures verify a `pub type` whose
-# variant name does NOT collide still exports correctly when declared
-# alongside another `pub type` (Nota) — the original bug-report shape.
-# A negative single-file fixture verifies the diagnostic when a user
-# variant DOES collide with `Result.Ok`.
+# Constructor-name collision with built-in Result/Option
+# variants. Positive multi-file fixtures verify that a `pub type`
+# whose variant names do not collide still exports correctly when
+# declared alongside another `pub type`.
 COLLISION_DIRS := export_constructor_collision export_constructor_collision_reverse
 test-modules-collision: $(TARGET) build
 	@set -e; \
@@ -679,21 +665,11 @@ test-modules-collision: $(TARGET) build
 	    || { echo "modules-collision DIFF $$d (C vs golden)"; diff $$exp build/mc-$$d-c.out; exit 1; }; \
 	  echo "modules-collision OK $$d"; \
 	done
-	@# Issue #644: the m12.8.x upfront rejection (PR #507) for
-	@# `pub type Respuesta = Ok(String) | ...` colliding with the
-	@# builtin `Result.Ok` was relaxed by Plan B. The
-	@# `export_ambiguous_constructor.kai` fixture moved from a
-	@# negative gate (was rejected) to a positive runner under
-	@# `test-shadowing` — the new fixture set covers the use-site
-	@# disambiguation that replaced the upfront rejection.
 
-# Issue #503: `#derive(...)` annotation on a `pub type` previously
-# hid the type from the module export table because the export
-# collector only matched bare `DType` nodes, not the `DDerive`
-# wrapper that the parser produces for annotated decls. Three
-# positive multi-file fixtures cover the three relevant shapes:
-# derived record, derived sum (constructors must also export),
-# and multiple derives on the same record.
+# A `#[derive(...)]`-annotated `pub type` reaches the module export
+# table through its `DDerive` wrapper. Three positive multi-file
+# fixtures cover: derived record, derived sum (constructors must
+# also export), and multiple derives on the same record.
 DERIVE_EXPORT_DIRS := export_derived_record export_derived_sum export_multiple_derives
 test-modules-derive-export: $(TARGET) build
 	@set -e; \
@@ -747,13 +723,11 @@ test-modules-const-export: $(TARGET) build
 	done < $$exp; \
 	echo "modules-const-export OK $$d (rejected as expected)"
 
-# Issue #565 — transitive-import privacy regression. `main`
-# imports `mid`, `mid` imports `leaf`. `leaf` has a non-`pub`
-# helper called only from `leaf`'s own `pub` function. Before
-# the fix the privacy validator mis-attributed `leaf`'s decls
-# to `mid` (the importer reached first) and rejected the intra-
-# `leaf` call as a cross-module access. Positive fixture must
-# compile + run + match the golden on both backends.
+# Transitive-import privacy: `main` imports `mid`, `mid` imports
+# `leaf`, and a non-`pub` helper of `leaf` is called only from
+# `leaf`'s own `pub` function. The privacy validator must
+# attribute `leaf`'s decls to `leaf`, not to the importer that
+# reached it first. C backend.
 test-modules-transitive-privacy: $(TARGET) build
 	@set -e; \
 	d=transitive_import_privacy; \
@@ -769,9 +743,9 @@ test-modules-transitive-privacy: $(TARGET) build
 	  || { echo "modules-transitive-privacy DIFF $$d (C vs golden)"; diff $$exp build/mtp-$$d-c.out; exit 1; }; \
 	echo "modules-transitive-privacy OK $$d"
 
-# Hanga Roa import-filter lane — cross-module privacy validation
-# of decl signatures. Each sub-fixture lives in its own directory
-# under `examples/modules/` with `lib.kai` + `main.kai`. Positive
+# Cross-module privacy validation of decl signatures. Each
+# sub-fixture lives in its own directory under `examples/modules/`
+# with `lib.kai` + `main.kai`. Positive
 # fixtures supply a `main.out.expected` golden; negative fixtures
 # supply a `main.err.expected` whose every non-empty line must
 # appear (grep) in the compiler's stderr.
@@ -910,13 +884,6 @@ test-issue-1969-typer-diag-file: $(TARGET) build
 	done; \
 	echo "issue-1969-typer-diag-file OK"
 
-# Issue #1875 — a SUCCESSFUL compile's diagnostics reach the user on every
-# backend. The native paths capture kaic2's stderr to classify a failure; a
-# build that succeeds still writes warnings there, and replaying only a
-# prefix-matched subset dropped everything else. Driven through bin/kai (the
-# capture lives in the wrapper, not in kaic2) across C, native and
-# native-modular: each must print the warning AND still produce a binary that
-# runs. Skips the native legs on a cc-only kaic2.
 # An import its file never mentions is reported as unused only when the
 # unit can lose it; one the unit needs names the file that uses it, and an
 # import its file does use is never reported, a `lazy [...]` counting as
@@ -944,6 +911,12 @@ test-import-verdicts: $(TARGET) bin-kai build
 	done; \
 	echo "import-verdicts OK (an unused import is reported as droppable only when the unit can lose it)"
 
+# A SUCCESSFUL compile's diagnostics reach the user on every backend.
+# The native paths capture kaic2's stderr to classify a failure, so a
+# build that succeeds must replay all of it. Driven through bin/kai (the
+# capture lives in the wrapper) across C, native and native-modular: each
+# must print the warning AND still produce a binary that runs. Skips the
+# native legs on a cc-only kaic2.
 test-issue-1875-success-diag-forwarded: $(TARGET) bin-kai build
 	@set -e; \
 	fx=../examples/modules/issue-1875-success-diag-forwarded; \
@@ -1004,11 +977,11 @@ test-kir-reach-indirect-roots: $(TARGET) bin-kai build
 	done; \
 	echo "kir-reach-indirect-roots OK (indirectly reached fns survive the native prune; unreachable ones do not)"
 
-# M6.2 search-path smoke test: `examples/modules-path/main.kai`
+# Search-path smoke test: `examples/modules-path/main.kai`
 # imports `shared.helpers`, which lives under
 # `examples/modules-path-lib/`. Without `--path`, the compile must
-# fail with "cannot open module"; with `--path`, both backends must
-# produce identical output matching the golden "42\nKAI!\n".
+# fail with "cannot open module"; with `--path`, the C build's
+# output must match the golden "42\nKAI!\n".
 test-modules-path: $(TARGET) build
 	@set -e; \
 	MAIN=../examples/modules-path/main.kai; \
@@ -1028,8 +1001,7 @@ test-modules-path: $(TARGET) build
 	  || { echo "modules-path UNEXPECTED"; cat build/modules-path-c.out; exit 1; }
 
 # stdlib/loop.kai smoke test — exercises the row-polymorphic
-# helpers (`while`, `until`, `repeat`, `forever`) declared in
-# stdlib/loop.kai (m7b #12 unblocked them). Compiled with
+# helpers (`while`, `until`, `repeat`, `forever`). Compiled with
 # `--path ../stdlib` so the resolver finds the module.
 test-loop: $(TARGET) build
 	@set -e; \
@@ -1040,9 +1012,9 @@ test-loop: $(TARGET) build
 	  && echo "loop OK" \
 	  || { echo "loop DIFF"; diff ../examples/loop/main.out.expected build/loop.out; exit 1; }
 
-# m7b #7 — stdlib `Reader[T]` / `Writer[W]` helpers. Same pattern
+# stdlib `Reader[T]` / `Writer[W]` helpers. Same pattern
 # as test-loop: compile the example with `--path ../stdlib` so
-# the resolver finds the new module, run, diff against golden.
+# the resolver finds the module, run, diff against golden.
 test-reader: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib ../examples/reader/main.kai > build/reader.c; \
@@ -1061,13 +1033,12 @@ test-writer: $(TARGET) build
 	  && echo "writer OK" \
 	  || { echo "writer DIFF"; diff ../examples/writer/main.out.expected build/writer.out; exit 1; }
 
-# Issue #80 regression — polymorphic calls across an imported module.
+# Polymorphic calls across an imported module.
 # `examples/effects/foreign_prelude.kai` imports `foreign_prelude_lib`;
-# this target compiles + runs it against the
-# golden. The fixture exercises every scheme shape that historically
-# tripped cross-file instantiation (implicit lowercase tparams, row
-# polymorphism on a callback, parametric Reader[T]). A regression of
-# the same shape produces a deterministic stdout diff under tier1.
+# this target compiles + runs it against the golden. The fixture
+# exercises the scheme shapes that stress cross-file instantiation
+# (implicit lowercase tparams, row polymorphism on a callback,
+# parametric Reader[T]).
 test-foreign-prelude: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/effects/foreign_prelude.kai > build/foreign_prelude.c; \
@@ -1077,12 +1048,10 @@ test-foreign-prelude: $(TARGET) build
 	  && echo "foreign-prelude OK" \
 	  || { echo "foreign-prelude DIFF"; diff ../examples/effects/foreign_prelude.out.expected build/foreign_prelude.out; exit 1; }
 
-# Issue #672 — a `@cap` read inside a `#{...}` interpolation must
-# resolve in the enclosing `var` scope. The var-specialisation escape
-# check skipped raw interp spans, so the cheaper array-slot lowering
-# fired and dropped the binder; the interp-lifted `tally.get()` then
-# resolved to nothing (`cannot find tally`, span on the fn signature).
-# Compile + run + diff so a regression of the same shape fails tier1.
+# A `@cap` read inside a `#{...}` interpolation must resolve in the
+# enclosing `var` scope: the var-specialisation escape check has to
+# see raw interp spans, or the array-slot lowering drops the binder
+# the interpolation reads.
 test-issue-672: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/effects/cap_read_in_interp.kai > build/cap_read_in_interp.c; \
@@ -1135,10 +1104,10 @@ test-issue-1263-abandon-across-resumed-frame: $(TARGET) build
 	  && echo "issue-1263 OK (C: abandon unwinds evidence past the resumed frame)" \
 	  || { echo "issue-1263 DIFF (C)"; diff ../examples/effects/$$f.out.expected build/s2-$$f-c.out; exit 1; }
 
-# Issue #1564 — a scalar cell written inside a handle body whose clause
-# abandons `resume`. Promoting such a cell to a raw local lost the write
-# on the longjmp's second return. Run at -O0 AND -O2: the C hazard is
-# optimisation-sensitive, so a single level can false-green it.
+# A scalar cell written inside a handle body whose clause
+# abandons `resume`. Promoting such a cell to a raw local loses the
+# write on the longjmp's second return. Run at -O0 AND -O2: the C
+# hazard is optimisation-sensitive, so a single level can false-green it.
 test-issue-1564-promoted-cell-across-handle: $(TARGET) build
 	@set -e; \
 	f=issue_1564_promoted_cell_across_discarding_handle; \
@@ -1155,11 +1124,9 @@ test-issue-1564-promoted-cell-across-handle: $(TARGET) build
 	done; \
 	echo "issue-1564 OK (C -O0 + -O2: cell write survives the abandoning handle)"
 
-# m12.7.x FFI v1 regression — `[<extern_c>]` axiom lowers to a
-# direct `extern "C"` call. Compiles + runs the fixture on the C
-# backend so a regression on the FFI path (parser, lower_axiom_one,
-# perceus skip, emit_fn_body detection) shows up under tier1. The
-# fixture stays libc-only so it links without extra `cc` flags.
+# `extern "C" fn` lowers to a direct C call. Compiles + runs the
+# fixture on the C backend to cover the FFI path. The fixture stays
+# libc-only so it links without extra `cc` flags.
 test-ffi-extern-c: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/effects/ffi_extern_c_basic.kai > build/ffi_extern_c_basic.c; \
@@ -1169,13 +1136,12 @@ test-ffi-extern-c: $(TARGET) build
 	  && echo "ffi-extern-c OK (C backend)" \
 	  || { echo "ffi-extern-c DIFF (C backend)"; diff ../examples/effects/ffi_extern_c_basic.out.expected build/ffi_extern_c_basic.out; exit 1; }
 
-# Numeric lane A (#514) — fixed-width Int32/UInt32/UInt64/Int128. The
-# two pure fixtures (Int128 arithmetic past 2^63, every width + Show/Eq/
-# Ord) run libc-only; the honest FFI fixture links the standalone
+# Fixed-width Int32/UInt32/UInt64/Int128. The two pure fixtures
+# (Int128 arithmetic past 2^63, every width + Show/Eq/Ord) run
+# libc-only; the honest FFI fixture links the standalone
 # ffi_fixed_shim.c (int32_t/uint32_t/uint64_t at the boundary). The
 # negative fixture proves the widths are kind-distinct from Int (an
-# Int32 value rejected against an Int annotation). C backend; the native
-# parity is covered by the backend-parity harness.
+# Int32 value rejected against an Int annotation). C backend only.
 test-numeric-fixed-width: $(TARGET) build
 	@set -e; \
 	for f in int128_overflow fixed_width_protocols; do \
@@ -1199,7 +1165,7 @@ test-numeric-fixed-width: $(TARGET) build
 	  && echo "numeric kind_mismatch OK (kind-distinct rejection)" \
 	  || { echo "numeric kind_mismatch DIFF — expected type-mismatch diagnostic"; cat build/kind_mismatch.out; exit 1; }
 
-# Pure-kaikai BigInt (numeric lane B) — C backend. Each fixture compiles
+# Pure-kaikai BigInt — C backend. Each fixture compiles
 # to C, runs, and diffs against its golden. Verifies arbitrary-precision
 # arithmetic beyond 2^64, factorials, the i64<->heap border, the `99n`
 # literal suffix, and error paths (bad parse / divide-by-zero -> None).
@@ -1239,7 +1205,7 @@ test-numeric-bigint: $(TARGET) build
 	  && echo "hex_overflow OK (over-width hex rejection)" \
 	  || { echo "hex_overflow DIFF — expected over-width diagnostic"; cat build/hex_overflow.out; exit 1; }
 
-# DecimalBig + Rational (numeric lane D) — C backend. Each fixture
+# DecimalBig + Rational — C backend. Each fixture
 # compiles to C, runs, and diffs against its golden. Verifies a
 # BigInt-carrier decimal past the ~38-digit Int128 ceiling and exact
 # rationals with gcd normalisation. Native parity is in
@@ -1346,7 +1312,7 @@ test-numeric-real-nan: $(TARGET) build
 	  && echo "real-nan OK (C backend)" \
 	  || { echo "real-nan DIFF (C backend)"; exit 1; }
 
-# Issue #1637 — `Int.MIN / -1` and `Int.MIN % -1` have no representable
+# `Int.MIN / -1` and `Int.MIN % -1` have no representable
 # result; both must trap "divide overflow" (same discipline as the raw
 # checked helper) instead of running hardware `sdiv`/`srem` UB.
 test-issue-1637-div-overflow-trap: $(TARGET) build
@@ -1393,13 +1359,11 @@ test-numeric-literal-mint: $(TARGET) build
 	  echo "literal-mint FAIL (a minted literal's call is untyped)"; grep -n -B1 ' call : ?$$' build/literal_mint.typed; exit 1; \
 	else echo "literal-mint OK (every minted call typed)"; fi
 
-# FFI v2 (#417) — struct-by-value across the C boundary. `--ffi-header-out`
+# FFI struct-by-value across the C boundary. `--ffi-header-out`
 # writes the `extern "C" type` structs to `kai_ffi.h`; the shim
 # (v2_struct_shim.c) `#include`s it and names `Color` / `Vector2`, and the
 # program's output pins the layout.
 # ASAN-clean (boundary unwrap + re-box is fresh malloc territory).
-# Struct-by-value is a C-backend feature; the native backend rejects it
-# with an actionable `--backend=c` diagnostic (issue #923).
 test-ffi-v2-struct: $(TARGET) build
 	@set -e; \
 	rm -rf build/v2_struct.d; mkdir -p build/v2_struct.d; \
@@ -1422,11 +1386,10 @@ test-ffi-v2-struct: $(TARGET) build
 	  && echo "ffi-v2-struct OK (a shim that disagrees with kai_ffi.h fails to compile)" \
 	  || { echo "ffi-v2-struct FAIL (mismatch rejected for the wrong reason)"; cat build/v2_struct_mismatch.err; exit 1; }
 
-# FFI v2 (#417) — opaque handles. A handle is used in three consuming
+# FFI opaque handles. A handle is used in three consuming
 # calls (two bumps + the destructor), pinning the no-Drop ownership rule
-# (a wrong rule double-frees the box on the second use). The C-backend
-# variant runs + ASAN. Opaque also works on the native backend, gated by
-# the native-vs-C parity ratchet.
+# (a wrong rule double-frees the box on the second use). C backend,
+# run plain and under ASAN.
 test-ffi-v2-opaque: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/ffi/v2_opaque_handle.kai > build/v2_opaque.c; \
@@ -1466,7 +1429,7 @@ test-ffi-in-test-blocks: $(TARGET) bin-kai build
 	  echo "ffi-in-test-blocks OK (C + native)"; \
 	fi
 
-# FFI v2 (#1030) — native backend marshals struct-by-value with the
+# FFI native backend marshals struct-by-value with the
 # platform C-ABI classification done in the emitter (AAPCS64 / x86-64
 # SysV). Both struct fixtures compile via `--emit=native` and link against
 # a CLANG-compiled callee that names the real C struct types — the parity
@@ -1618,14 +1581,12 @@ test-ffi-cflags-include-native:
 	@echo "ffi-cflags-include-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# #1556 — `main` must run on the OS thread the process entered on, at EVERY
-# KAI_THREADS. AppKit (and through it GLFW/SDL/GTK) traps if initialised off
-# that thread, so before the entry fiber was pinned every raylib program died
-# at window creation the moment the parallel scheduler became the default. The
-# sweep over thread counts is the assertion: N=1 always passed, so a fixture
-# that only ran at the default would have gone green on the broken runtime for
-# the wrong reason. Spawned children must still migrate — the pin covers the
-# entry fiber alone — which the nursery half of the fixture exercises.
+# `main` must run on the OS thread the process entered on, at EVERY
+# KAI_THREADS: AppKit (and through it GLFW/SDL/GTK) traps if initialised
+# off that thread. The sweep over thread counts is the assertion: N=1
+# passes even when the entry fiber is not pinned. Spawned children must
+# still migrate — the pin covers the entry fiber alone — which the nursery
+# half of the fixture exercises.
 test-issue-1556-main-thread-affinity: $(TARGET) bin-kai build
 	@set -e; \
 	CFLAGS="$$(../tools/fixture-meta.sh CFLAGS ../examples/ffi/main_thread_affinity.kai)" ../bin/kai build --backend=c ../examples/ffi/main_thread_affinity.kai -o build/main-thread-c 2> build/main-thread-c.err \
@@ -1653,16 +1614,6 @@ test-ffi-segv-chain: $(TARGET) bin-kai build
 	done; \
 	echo "segv-chain OK"
 
-# Native separate compilation (#989/#963): the whole-program KIR is partitioned
-# into one object per module + the root, each content-addressed, then linked
-# with the runtime owner. Three assertions from one fixture (mono cross-module,
-# effects, cross-module fiber): (1) the modular binary is byte-identical to the
-# whole-program native build — the partition is a projection, not a re-compile;
-# (2) a body-only edit re-emits exactly ONE object, the rest are cache hits —
-# the content-addressed incremental; (3) a producer's signature change re-emits
-# its consumer — the anti-ABI-skew guarantee (a changed callee shape rewrites
-# the caller's key). Gated on KAI_LLVM (the native backend must be built).
-
 # Repeats for the cross-thread memory-invariant fixtures (scalar leaves,
 # await result, string interning). TSAN is the decisive detector for all
 # three — it reports the race whether or not the lost update manifests — so
@@ -1681,19 +1632,19 @@ MN_INVARIANT_ITERS ?= 20
 MN_TAIL_STEAL_ITERS ?= 40
 
 ifeq ($(KAI_LLVM),1)
-# Issue #1234 — M:N native soundness. The work-stealing TLS-hoist miscompile is
-# NATIVE-only (the C backend + TSAN gates are sound and never saw it, which is
-# how it shipped): clang -O2 caches the thread pointer across swapcontext, so a
-# work-stolen fiber reads the creator thread's scheduler state. This gate builds
-# the cross-thread stress fixture with --backend=native and loops it under
-# KAI_THREADS=4 and 8 — a sound runtime crashes 0 times every run. Self-skips on
-# a C-only kaic2. Rides tier1-native (needs the libLLVM native backend).
+# M:N native soundness. The work-stealing TLS-hoist miscompile is
+# NATIVE-only (the C backend + TSAN gates cannot see it): clang -O2 caches
+# the thread pointer across swapcontext, so a work-stolen fiber reads the
+# creator thread's scheduler state. This gate builds the cross-thread
+# stress fixture with --backend=native and loops it under KAI_THREADS=4
+# and 8 — a sound runtime crashes 0 times every run. Self-skips on a
+# C-only kaic2. Rides tier1-native (needs the libLLVM native backend).
 MN_SOUNDNESS_ITERS ?= 40
 
 test-mn-native-soundness: $(TARGET) bin-kai
 	@../tools/run-mn-native-soundness.sh $(MN_SOUNDNESS_ITERS)
 
-# C-backend soundness under clang (issue #1238). The native gate above runs
+# C-backend soundness under clang. The native gate above runs
 # --backend=native only; this one builds the same stress fixture on the C
 # backend with CC=clang — both `bin/kai` link shapes (single-TU + KAI_MODULAR)
 # plus a raw single-TU -O2 build with no scheduler owner object, the shape
@@ -1702,6 +1653,15 @@ test-mn-native-soundness: $(TARGET) bin-kai
 test-mn-c-clang-soundness: $(TARGET) bin-kai
 	@../tools/run-mn-c-clang-soundness.sh $(MN_SOUNDNESS_ITERS)
 
+# Native separate compilation: the whole-program KIR is partitioned
+# into one object per module + the root, each content-addressed, then linked
+# with the runtime owner. Three assertions from one fixture (mono cross-module,
+# effects, cross-module fiber): (1) the modular binary is byte-identical to the
+# whole-program native build — the partition is a projection, not a re-compile;
+# (2) a body-only edit re-emits exactly ONE object, the rest are cache hits —
+# the content-addressed incremental; (3) a producer's signature change re-emits
+# its consumer — the anti-ABI-skew guarantee (a changed callee shape rewrites
+# the caller's key). Gated on KAI_LLVM (the native backend must be built).
 test-native-modular: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-989-native-modular; \
@@ -1902,7 +1862,7 @@ test-deep-chains-native:
 	@echo "deep-chains-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# Native core-object cache (#1323): a whole-program native build with the core
+# Native core-object cache: a whole-program native build with the core
 # cache available splits into a user object + a content-addressed core object
 # under the cache dir. Assertions: (1) the cold build reports a miss, prints
 # two object paths, and populates exactly one ncore-*.o; (2) the split binary's
@@ -1911,7 +1871,7 @@ endif
 # no second cache entry — the core was linked, not re-emitted; (4) a backend-tag
 # change (codegen level here, same mechanism as the runtime-bitcode ids) misses
 # and mints a SECOND core object — objects emitted under different backend
-# state must never collide on one key (#1641). (5) a compile that stores the
+# state must never collide on one key. (5) a compile that stores the
 # core object lowers the program twice, and reports what a compile that hits
 # the object reports.
 ifeq ($(KAI_LLVM),1)
@@ -1968,7 +1928,7 @@ test-native-core-obj:
 	@echo "native-core-obj SKIP (C-only build; native backend not compiled)"
 endif
 
-# The core-object key must fold the runtime-bitcode state (#1641): a core
+# The core-object key must fold the runtime-bitcode state: a core
 # object emitted WITH the separate-compilation bitcode merge expects the
 # runtime owner TU to define its extern state globals, while the bitcode-less
 # legacy link compiles runtime_llvm.c self-contained. If the key ignores that
@@ -2042,10 +2002,9 @@ test-ffi-v2-negatives: $(TARGET) build
 	    || { echo "ffi-v2-negative $$f DIFF — expected diagnostic not in output"; cat build/$$f.out; exit 1; }; \
 	done
 
-# Issue #315 fixture — the `//` integer-division operator was
-# retired in favour of plain `/` (which already truncates on `Int`
-# operands via the `Div[Int]` primitive impl, post-#246). Source
-# still using `//` must be rejected at lex time with a migration
+# `//` is not an operator: `/` already truncates on `Int`
+# operands via the `Div[Int]` primitive impl. Source
+# using `//` must be rejected at lex time with a migration
 # message pointing at `/`.
 test-issue-315-no-double-slash: $(TARGET) build
 	@set -e; \
@@ -2059,8 +2018,8 @@ test-issue-315-no-double-slash: $(TARGET) build
 	  || { echo "issue_315 DIFF — expected migration message not in output"; \
 	       cat build/issue_315_no_double_slash.out; exit 1; }
 
-# Issue #260 / #261 fixtures — the spec-aligned `extern "C" fn`
-# syntax and the optional `("real_symbol")` name override. The basic
+# The `extern "C" fn` syntax and the optional
+# `("real_symbol")` name override. The basic
 # fixture exercises the new parse path + libc puts; the override
 # fixture binds `c_strlen` to the C symbol `strlen`; the negative
 # fixture confirms the legacy `[<extern_c>] axiom` form is rejected
@@ -2084,15 +2043,11 @@ test-issue-260-261-extern-c-fn: $(TARGET) build
 	  && echo "extern_c_old_syntax OK (rejection diagnostic matches)" \
 	  || { echo "extern_c_old_syntax DIFF — expected migration message not in output"; cat build/extern_c_old_syntax.out; exit 1; }
 
-# Issue #244 fixture — `pub axiom` wrapper symbol export across
-# modules. The defining module's `[<extern_c>] pub axiom abs(...)`
-# is imported by `main.kai` via `import myffi`; the call site emits
-# `kai_myffi__abs(...)` and the linker only finds it because the
-# lowered FFI shim's `module_origin` was stamped pre-lower (issue
-# #244 fix). Without the fix the link step fails with an undefined
-# `kai_myffi__abs` reference. Two-file fixture compiled with `--path`
-# pointed at the fixture directory so the resolver finds `myffi.kai`
-# next to `main.kai`.
+# `pub extern "C" fn` export across modules: `main.kai` imports
+# `myffi` and calls `abs`, so the importing module must see the FFI
+# declaration. Two-file fixture compiled with `--path` pointed at the
+# fixture directory so the resolver finds `myffi.kai` next to
+# `main.kai`.
 test-ffi-pub-axiom-cross-module: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../examples/effects/ffi_pub_axiom_cross_module \
@@ -2121,15 +2076,13 @@ test-tail-loop-framed-call: $(TARGET) build
 	    || { echo "tail-loop-framed-call DIFF ($$n)"; diff $$d/main.out.expected build/$$n.out; exit 1; }; \
 	done; echo "tail-loop-framed-call OK (C backend)"
 
-# Issue #248 fixtures — stdlib `loop` helpers under the m7b §5
-# double-trailing-lambda sugar. Three positive fixtures exercise
-# `until { cond } { body }`, `while { cond } { body }`, and the
-# `repeat(n) { body }` single-trailing form. Each compiles with
-# `--path ../stdlib` so `import loop` resolves; the compile + run
-# is the regression — the bug closed here was a typer fault that
-# made `import loop` itself fail to typecheck whenever any `repeat`
-# from the auto-loaded cores (list / string) was a
-# candidate. Output diffed against the golden.
+# stdlib `loop` helpers under the double-trailing-lambda sugar.
+# Positive fixtures exercise `until { cond } { body }`,
+# `while { cond } { body }`, and the `repeat(n) { body }`
+# single-trailing form. Each compiles with `--path ../stdlib` so
+# `import loop` resolves, and it must type-check although the
+# auto-loaded cores (list / string) also declare a `repeat`.
+# Output diffed against the golden.
 test-issue-248-loop-sugars: $(TARGET) build
 	@set -e; \
 	for f in m7b_5_until_basic m7b_5_while_var m7b_5_repeat_basic \
@@ -2149,7 +2102,7 @@ test-issue-248-loop-sugars: $(TARGET) build
 	    || { echo "$$f DIFF"; diff $$exp build/$$f.out; exit 1; }; \
 	done
 
-# Issue #1179 gap 1 — the C backend erases the State handler for a
+# The C backend erases the State handler for a
 # local `var` whose only capture is a while/until/repeat body: the
 # combinator call lowers to a loop intrinsic, the var to a stack slot.
 # Positive fixture must emit ZERO desugar-minted State clauses and run
@@ -2200,12 +2153,11 @@ test-issue-1179-var-slot-loop: $(TARGET) build
 	  || { echo "var_interp_slot FAIL (total not a raw i64 register in KIR)"; exit 1; }; \
 	echo "issue-1179-var-slot-loop OK (loops slot + inline, scalar cells raw, a captured var is a Ref cell, an interpolated var stays a slot)"
 
-# Issue #1214 — a non-literal PURE scalar var init (`var m := n`,
-# `var m := n*2+1`) promotes to a raw register just like a literal init,
-# closing the ~16x while+var gap. An impure init (a call) or a non-scalar
-# init (String) keeps the array slot. Structural: KIR shows the promoted
-# cells as raw `i64`; the emitted C shows the non-promoted ones still
-# `array_make`. Runs C (default) with a native+C parity diff.
+# A non-literal PURE scalar var init (`var m := n`,
+# `var m := n*2+1`) promotes to a raw register just like a literal init.
+# An impure init (a call) or a non-scalar init (String) keeps the array
+# slot. Structural: KIR shows the promoted cells as raw `i64`; the
+# emitted C shows the non-promoted ones still `array_make`. C backend only.
 test-issue-1214-nonliteral-init: $(TARGET) build
 	@set -e; \
 	f=issue_1214_nonliteral_init; \
@@ -2252,13 +2204,12 @@ test-ffi-extern-c-asan: $(TARGET) build
 	  && echo "ffi-extern-c-asan OK (C backend, ASAN+UBSan clean)" \
 	  || { echo "ffi-extern-c-asan DIFF (C backend, ASAN+UBSan)"; cat build/ffi_extern_c_basic-asan.raw; exit 1; }
 
-# Issue #933 / #934 regression — a non-libc user-symbol scalar extern
-# (#933) and the `Char` boundary type (#934), linked against
-# ../examples/ffi/scalar_shim.c. `-Werror=implicit-function-declaration`
-# makes the missing forward declaration #933 fixed a HARD failure (so a
-# regression cannot hide behind the undocumented `-Wno-implicit-...`
-# flag). Both fixtures run on the C backend + ASAN; the native backend
-# is exercised by the parity ratchet.
+# A non-libc user-symbol scalar extern and the `Char` boundary type,
+# linked against ../examples/ffi/scalar_shim.c.
+# `-Werror=implicit-function-declaration` makes a missing forward
+# declaration a HARD failure (it cannot hide behind the undocumented
+# `-Wno-implicit-...` flag). Both fixtures run on the C backend + ASAN;
+# the native backend is exercised by the parity ratchet.
 #
 # ASAN prints a makecontext/swapcontext support warning on its own
 # stderr for every fibered program, which these recipes fold into the
@@ -2289,12 +2240,11 @@ test-ffi-scalar-char: $(TARGET) build
 	    || { echo "$$f ASAN DIFF"; cat build/$$f-asan.raw; exit 1; }; \
 	done
 
-# Issue #216 regression — qualified-call resolver inside a stdlib file.
-# The helper `qualified_call_in_prelude_lib` defines bodies like
-# `list.nth(xs, 1)`; before the fix the parse tree skipped the
-# EField->EModCall rewrite and the typer rejected the call as
-# "undefined name `list`". Compiled against the auto-loaded core plus
-# the helper file (resolved via `--path ../stdlib`).
+# Qualified-call resolver inside a stdlib-path file. The helper
+# `qualified_call_in_prelude_lib` defines bodies like
+# `list.nth(xs, 1)`, which need the EField->EModCall rewrite.
+# Compiled against the auto-loaded core plus the helper file
+# (resolved via `--path ../stdlib`).
 test-prelude-qualified-call: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -2306,14 +2256,10 @@ test-prelude-qualified-call: $(TARGET) build
 	  && echo "prelude-qualified-call OK (issue #216)" \
 	  || { echo "prelude-qualified-call DIFF"; diff ../examples/stdlib/qualified_call_in_prelude.out.expected build/qualified_call_in_prelude.out; exit 1; }
 
-# Issue #219 — typer EModCall lookup must filter by qualifier so two
-# modules exporting the same bare name resolve unambiguously to
-# their declaring module. The fixture pairs `list.repeat(0, 3)`
-# (core stdlib) with a helper module that also exports
-# `repeat(String, Int) -> String`. Pre-fix the typer's flat
-# `ty_env_lookup` returned the helper's scheme for `list.repeat(0,
-# 3)` and rejected it as `expected: (String, Int) -> String, found:
-# (Int, Int) -> ?t`.
+# The typer's EModCall lookup must filter by qualifier so two
+# modules exporting the same bare name resolve to their declaring
+# module. The fixture pairs `list.repeat(0, 3)` (core stdlib) with a
+# helper module that also exports `repeat(String, Int) -> String`.
 test-issue-219-modcall: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -2325,13 +2271,11 @@ test-issue-219-modcall: $(TARGET) build
 	  && echo "issue-219-modcall OK" \
 	  || { echo "issue-219-modcall DIFF"; diff ../examples/stdlib/issue_219_typer_modcall.out.expected build/issue_219_typer_modcall.out; exit 1; }
 
-# Issue #318 — `kai test <file>` reports only the file's own test
+# `kai test <file>` reports only the file's own test
 # blocks. The fixture is a tiny user-style program with two test
 # blocks; compiled with --test against the full core module set,
 # the runner output must list exactly those two and no stdlib tests.
-# (Core modules' own test blocks are always dropped at load time — a
-# file's tests never pull in another module's; see `load_prelude` in
-# driver.kai.)
+# (Core modules' own test blocks are always dropped at load time.)
 test-issue-318: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -2343,13 +2287,10 @@ test-issue-318: $(TARGET) build
 	  && echo "issue-318 OK (user-only tests)" \
 	  || { echo "issue-318 DIFF"; diff ../examples/stdlib/issue_318_kai_test_prelude_scope.out.expected build/issue_318_kai_test_prelude_scope.out; exit 1; }
 
-# Issue #746 — a [(A, B)]-returning fn with an `[]` base case and a
-# sugared tuple/record in the recursive cons must type-check. Before
-# the partition fix (`decide_partition_home` -> anchor) a test block
-# could create the target bucket too early, so `Pair` resolved without
-# type args and the spread failed to compile. The regression is at
-# COMPILE time (symptom: `error: type mismatch in list spread`), so the
-# gate is that kaic2 emits C cleanly and the C compiles.
+# A [(A, B)]-returning fn with an `[]` base case and a sugared
+# tuple/record in the recursive cons must type-check alongside a test
+# block. The failure is at COMPILE time (`error: type mismatch in list
+# spread`), so the gate is that kaic2 emits C cleanly and the C compiles.
 test-issue-746: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -2365,13 +2306,10 @@ test-issue-746: $(TARGET) build
 	  || { echo "issue-746 FAIL (C compile failed)"; exit 1; }; \
 	echo "issue-746 OK (tuple-in-list-spread types)"
 
-# Issue #668 — list.map/filter/flat_map over a large list inside a
-# fiber must not overflow the 64 KiB fiber stack. The natural
-# `[f(h), ...map(t, f)]` recursion is not in tail position and grew one
-# C frame per element; rewritten tail-recursive + reverse it is O(1)
-# stack. Run at a 64 KiB fiber stack (KAI_FIBER_STACK_SIZE) so a
-# regression to the non-tail form crashes here with `fiber stack
-# overflow` over 40K elements.
+# list.map/filter/flat_map over 40K elements inside a fiber must not
+# overflow the 64 KiB fiber stack (KAI_FIBER_STACK_SIZE): a non-tail
+# `[f(h), ...map(t, f)]` recursion crashes here with `fiber stack
+# overflow`.
 test-issue-668: $(TARGET) build
 	@set -e; \
 	f=../examples/effects/issue_668_map_large_in_fiber.kai; \
@@ -2429,12 +2367,12 @@ test-trmc-dead-drop-deep: $(TARGET) build
 	done; \
 	echo "trmc-dead-drop-deep OK"
 
-# issue #1123 — kind Region: a Tree<r> built in an arena across fn
+# kind Region: a Tree<r> built in an arena across fn
 # boundaries (region-polymorphic helpers), folded to a scalar with the
 # arena freed wholesale (no escape); plus the escaping-tree case whose
 # value is deep-copied out. The first guards that Node routes to
-# kai_arena_variant (the cross-fn by-type routing); the second guards the
-# deep-copy-out slot-mask fix (a raw Int slot must not be chased as a
+# kaix_arena_variant (the cross-fn by-type routing); the second guards the
+# deep-copy-out slot mask (a raw Int slot must not be chased as a
 # pointer). Both run on the C backend and diff their output.
 test-region-1123: $(TARGET) build
 	@set -e; \
@@ -2466,13 +2404,10 @@ test-region-1123: $(TARGET) build
 	done; \
 	echo "region-1123 OK (Tree<r> arena routing + wholesale-free + escape deep-copy-out + region in closure)"
 
-# Native-backend arena routing. The C gate above greps the emitted C for
-# `kai_arena_variant(`; nothing checked the NATIVE binary, so a feature that
-# routed on C but heap-allocated on native (the default) passed silently. This
-# gate emits the native object and asserts it references the arena runtime
-# symbols (`kaix_arena_variant*` for the ctors, `kaix_arena_push` for the
-# region bracket) — the exact check whose absence let that gap ship. Both
-# region fixtures also run to a byte-identical result on the native backend.
+# Native-backend arena routing: the native object must reference the
+# arena runtime symbols (`kaix_arena_variant*` for the ctors,
+# `kaix_arena_push` for the region bracket), and both region fixtures
+# run to a byte-identical result on the native backend.
 test-region-1193-native: $(TARGET) bin-kai build
 	@set -e; \
 	for name in region_tree_1123 region_tree_escape_1123; do \
@@ -2494,12 +2429,9 @@ test-region-1193-native: $(TARGET) bin-kai build
 	done; \
 	echo "region-1193-native OK (native arena routing + region bracket + byte-identical result)"
 
-# Backend RC-trace parity for region code. The gap that let the reuse/arena
-# divergence ship: no gate compared the PER-REGION RC trace between backends.
-# `region_tree_1123` (guard insert) and `region_spine_reuse_1197` (right-spine
-# insert) are two nearly-identical inserts whose reuse-vs-arena decision used to
-# split by control-flow shape AND by backend, landing on opposite incref/arena
-# counts. This gate builds each on BOTH backends and asserts:
+# Backend RC-trace parity for region code. `region_tree_1123` (guard
+# insert) and `region_spine_reuse_1197` (right-spine insert) are built
+# on BOTH backends, asserting:
 #   1. incref_total == 0     — the region's zero-per-node-RC promise holds;
 #   2. arena_alloc(C) == arena_alloc(native) AND incref(C) == incref(native)
 #      — the two backends agree on the RC/arena model, not just the result.
@@ -2525,32 +2457,20 @@ test-region-1197-parity: $(TARGET) bin-kai build
 	done; \
 	echo "region-1197-parity OK (zero-per-node-RC + C/native RC-trace parity on guard + spine inserts)"
 
-# stdlib/trace.kai smoke tests — exercises the user-defined `Trace`
-# effect end-to-end. `trace_basic` covers the default handler
-# (`with_trace_default`); `trace_prefix` covers handler composition
-# (`with_log_prefix` delegating to the outer default). Compiled with
-# `--path ../stdlib` so the resolver finds the module.
-# `r9_clause_capture` covers issue #60 / R9 — clause bodies capturing
-# parameters from the enclosing fn through the EvE.env channel.
-# Pre-fix, kaic2 produced an undeclared-identifier C error; the test
-# both compiles cleanly and produces a known-correct golden so a
-# capture-RC regression (the same UAF that fooled the early draft of
-# the fix) shows up as a stdout diff.
-# `r10_repro` and `r11_repro` cover issue #61 / R10 + R11 — single
-# read of a parameterised handler clause's `state` was raw-transferred
-# to a decref-aware sink, freeing the EvE state slot's storage before
-# the next op call could read it. Fix carved out `state` / `log` in
-# `pcs_is_non_last` so every read pays a `__perceus_dup`. Both
-# fixtures are listed so a regression caught only via one effect-name
-# arm still fails this gate. See `docs/lane-diagnostic-r10-r11.md`.
-# `clause_capture_subset_order` is the clause-capture ABI's env-INDEX-ORDER
-# guard (lane native-clause-capture-abi): two clauses of one handle capture
-# DIFFERENT subsets of the enclosing scope, so a per-clause capture index
-# diverges from the handle-union index the Ev `env` array is keyed on. r9
-# above is false-green for that ordering bug (both its clauses capture the
-# same name at union slot 0); this fixture forces them apart, and the C
-# golden is the oracle native parity diffs against. RC + ASAN gated for free
-# by sharing the trace suite.
+# stdlib/trace.kai smoke tests — the user-defined `Trace` effect.
+# `trace_basic` covers the default handler (`with_trace_default`),
+# `trace_prefix` handler composition (`with_log_prefix` delegating to
+# the outer default). Compiled with `--path ../stdlib`.
+# `r9_clause_capture`: clause bodies capture parameters of the enclosing
+# fn through the EvE.env channel; a capture-RC error is a stdout diff.
+# `r10_repro` / `r11_repro`: every read of a parameterised handler's
+# `state` / `log` must dup, or the first decref-aware sink frees the slot.
+# Both are listed so each effect-name arm is gated.
+# `clause_capture_subset_order`: two clauses of one handle capture
+# DIFFERENT subsets of the scope, so the env index must be the
+# handle-union index, not the per-clause one (r9 cannot see this). The C
+# golden is the oracle native parity diffs against. RC + ASAN gated by
+# sharing the trace suite.
 TRACE_FIXTURES := trace_basic trace_prefix r9_clause_capture \
                   clause_capture_subset_order r10_repro r11_repro \
                   m8x_9_nested_mailbox_under_trap_exit \
@@ -2567,17 +2487,13 @@ test-trace: $(TARGET) build
 	    || { echo "trace DIFF $$name"; diff ../examples/effects/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #78 regression — kaikai user fns named after runtime
-# helpers (`add` / `sub` / `mul` / `div` / `idiv` / `mod` / `neg`,
+# kaikai user fns named like runtime helpers
+# (`add` / `sub` / `mul` / `div` / `idiv` / `mod` / `neg`,
 # plus the `lt` / `gt` / `le` / `ge` / `boolnot` / `truthy`
-# comparison + boolean cluster) used to mangle to `kai_<name>` and
-# collide with the runtime's `kai_add` / ... definitions in
-# stage0/runtime.h, breaking the C link. Fix renamed the runtime
-# helpers to `kai_op_<name>` so the `kai_<user_fn>` namespace is
-# collision-free; the fixture exercises every previously-colliding
-# name in a single program. Negative-side coverage (the link
-# would have failed at `cc` time) needs no separate fixture: any
-# regression collapses the build before reaching the diff stage.
+# comparison + boolean cluster) mangle to `kai_<name>`; the runtime
+# helpers are `kai_op_<name>` so that namespace is collision-free. The
+# fixture exercises every such name in a single program; a collision
+# fails at `cc` time, before the diff stage.
 RUNTIME_SHADOW_FIXTURES := issue_78_runtime_name_shadow
 
 test-runtime-shadow: $(TARGET) build
@@ -2670,8 +2586,7 @@ test-host-minimal: $(TARGET) bin-kai
 	@../tools/test-host-minimal.sh
 
 # Freeing a structure nested a million levels deep (variant, list and
-# record cells in turn) must not grow the C stack per level. Run at the
-# default 8 MB stack, where a recursive free overflows.
+# record cells in turn) must not grow the C stack per level.
 FREE_DEEP_THREADS := 1 8
 
 test-free-deep: $(TARGET) build
@@ -2770,13 +2685,11 @@ test-evf-passthrough: $(TARGET) build
 	  || { echo "evf-passthrough DIFF"; diff ../examples/effects/$$name.out.expected build/s2-$$name.out; exit 1; }; \
 	echo "evf-passthrough OK (forwarded frame passed through, handler site builds one)"
 
-# Issue #501 — handler that does not call `resume`, on a `Nothing`-
-# returning op, with the handle stmt-expr's value consumed by an
-# outer let. Compiled with `-O2` so the optimiser is allowed to
-# hoist the discard slot read across the longjmp. Without the
-# `volatile` qualifier on `_discard` (emit_handle in compiler.kai)
-# the binary segfaults — the bug reported in the issue. Three
-# shapes: Int let, String let, no-let.
+# A handler that does not call `resume`, on a `Nothing`-returning op,
+# with the handle stmt-expr's value consumed by an outer let. Compiled
+# with `-O2`: the discard slot is read after the longjmp, so the
+# optimiser must not hoist that read across it. Three shapes: Int let,
+# String let, no-let.
 ISSUE_501_FIXTURES := issue_501_handler_no_resume_nothing_op_int_let \
                       issue_501_handler_no_resume_string \
                       issue_501_handler_no_resume_unused
@@ -2794,12 +2707,10 @@ test-issue-501: $(TARGET) build
 	    || { echo "issue-501 DIFF $$name"; diff ../examples/effects/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #743 — a field access on a generic effect-op payload. The fix
-# is a timing one in the field-access path (deferred field read
-# decision), not effect propagation. Positive: `b.id` on a `Repo[Box,_]`
-# payload type-checks against Box and runs `found`. Negative
-# (the Tier 1 escape): `b.zzz` (nonexistent field) must now be REJECTED
-# at compile time on Box, instead of compiling silently.
+# A field access on a generic effect-op payload. Positive: `b.id` on a
+# `Repo[Box,_]` payload type-checks against Box and runs `found`.
+# Negative (the Tier 1 escape): `b.zzz` (nonexistent field) must be
+# REJECTED at compile time on Box.
 test-issue-743: $(TARGET) build
 	@set -e; \
 	pos=issue_743_generic_effect_payload_field; \
@@ -2817,7 +2728,7 @@ test-issue-743: $(TARGET) build
 	  && echo "issue-743 OK $$neg (rejected on Box)" \
 	  || { echo "issue-743 FAIL $$neg (wrong diagnostic)"; cat build/$$neg.err; exit 1; }
 
-# Issue #842 — a parametric effect's op payload field access when the
+# A parametric effect's op payload field access when the
 # effect has 2+ type params AND two ops raise the same row label (one
 # concrete, one with a free payload). The row dedup must unify the two
 # labels' ty_args, not drop the free one — else `Some(u)`'s payload
@@ -2841,12 +2752,12 @@ test-issue-842: $(TARGET) build
 	  && echo "issue-842 OK $$neg (rejected on User)" \
 	  || { echo "issue-842 FAIL $$neg (wrong diagnostic)"; cat build/$$neg.err; exit 1; }
 
-# Issue #1542 — a row-kind slot of a nominal type carrying a concrete
-# effect. The slot used to be collected as a generalised row variable,
-# so every call site instantiated it fresh: any two rows unified and
-# even a non-effect name passed, leaving the unhandled effect to abort
-# at runtime. Positive checks the matching slot still runs; the two
-# negatives are the Tier 1 escape canaries (wrong effect, non-effect).
+# A row-kind slot of a nominal type carrying a concrete effect. A slot
+# collected as a generalised row variable is instantiated fresh at every
+# call site: any two rows unify, even a non-effect name passes, and the
+# unhandled effect aborts at runtime. Positive checks the matching slot
+# still runs; the two negatives are the Tier 1 escape canaries (wrong
+# effect, non-effect).
 test-issue-1542: $(TARGET) build
 	@set -e; \
 	pos=issue_1542_row_kind_slot_rejected; \
@@ -2867,14 +2778,8 @@ test-issue-1542: $(TARGET) build
 	  echo "issue-1542 OK $$neg (rejected)"; \
 	done
 
-# Issue #107 — ASAN+UBSan sibling for the Signal trap fixture. The
-# Signal handler manipulates a sigset_t static, allocates a Sig
-# variant inside `_kai_signal_to_variant`, and resumes through the
-# normal effect-op continuation path. ASan catches a UAF / botched
-# consume edit on any of those; UBSan catches a signed-overflow
-# regression in the signo lookup. Wired into the top-level
-# `tier1-asan` rule so it runs alongside the trace-asan and
-# runtime-shadow-asan gates.
+# ASAN+UBSan sibling of the Signal trap fixture: covers the sigset_t
+# static and the Sig variant allocation in `_kai_signal_to_variant`.
 SIGNAL_TRAP_FIXTURES := issue_107_signal_trap signal_pending_before_await
 
 test-signal-trap-asan: $(TARGET) build
@@ -2904,15 +2809,8 @@ test-signal-trap-asan: $(TARGET) build
 	         echo "--- stderr (KAI_TRACE_PARK) ---"; cat build/$$name-asan.err; exit 1; }; \
 	done
 
-# Issue #141 — ASAN+UBSan sibling for the Log default-handler
-# fixture. The default handler chains `clock_gettime` +
-# `gmtime_r` + `strftime` + `fputs(stderr)` + `fflush(stderr)` per
-# call; ASan catches a UAF on the message KaiValue's `as.s.bytes`
-# (e.g. a botched consume edit elsewhere returning a dropped
-# string into the op call), and UBSan catches signed-overflow /
-# misaligned-load regressions in the strftime path. Wired into
-# the top-level `tier1-asan` rule so it runs alongside the
-# trace-asan and signal-trap-asan gates.
+# ASAN+UBSan sibling of the Log default-handler fixture: covers the
+# message string's buffer and the strftime path.
 LOG_DEFAULT_FIXTURES := issue_141_log_default
 
 test-log-asan: $(TARGET) build
@@ -2944,20 +2842,6 @@ test-log-asan: $(TARGET) build
 	  echo "log-asan OK $$name"; \
 	done
 
-# Issue #140 — ASAN+UBSan sibling for the SecureRandom basic
-# fixture. The default handler heap-allocates a buffer per draw,
-# fills it via getrandom / arc4random_buf, walks back to build a
-# `[Int]` cons list, then frees. ASan catches a UAF / botched
-# free if the buffer lifetime ever broke; UBSan catches signed
-# overflow in the int_range modulo arithmetic. Wired into the
-# top-level `tier1-asan` rule alongside the other ASAN gates.
-# Issue #103 — ASAN+UBSan sibling for the trap-exit / outer Cancel
-# handler regression fixture. The fix touches the link table walk
-# and the evidence-lookup hook for the Cancel effect; ASan catches
-# UAF in either path (e.g. a stale KaiLinkNode walked at trampoline
-# tail, or a miscompiled longjmp landing pad), and UBSan catches
-# signed misuse in the link traversal. Wired into the top-level
-# `tier1-asan` rule alongside the other ASAN gates.
 # The ref `Monitor.monitor` returns owns its own reference to the pid; the
 # fixtures drop it, demonitor with it, and receive the down notice.
 MONITOR_REF_ASAN_FIXTURES := monitor_ref_release monitor_ended_actor monitor_after_scope_close nested_mailbox_monitor
@@ -3044,28 +2928,11 @@ test-cancel-clause-ubsan: $(TARGET) build
 	  && echo "cancel-clause-ubsan OK" \
 	  || { echo "cancel-clause-ubsan DIFF"; diff ../examples/effects/$$name.out.expected build/cc-$$name.out; exit 1; }
 
-# Issue #126 — ASAN+UBSan sibling for the Process default-handler
-# fixture. The handler does posix_spawnp(3) + waitpid(2): the
-# argv-build path malloc's per-element strdup'd C strings, freed
-# once the child has been spawned. ASan catches a UAF / double-free in either path; UBSan
-# catches a signed-overflow regression in the WIFEXITED /
-# WEXITSTATUS macros. The parent process is what is instrumented;
-# /bin/echo runs as a separate process and is not under ASan, so
-# the harness pattern matches the runtime-shadow-asan / signal-
-# trap-asan precedents — diagnostics on the parent are what gate
-# the lane. Wired into the top-level `tier1-asan` rule alongside
-# the other ASAN gates. The process_piped_* fixtures extend the
-# sweep over the stdio-pipe plumbing: pipe()/dup2 fd wiring, the
-# pid-keyed pipe table (malloc'd entries freed at wait), the separate
-# stderr pipe, the chunked read buffer, the EPIPE dead-reader write
-# path, and the readiness parks of a reader whose child stays silent and
-# of a writer whose child stops reading.
 # stdlib/time.kai smoke test — exercises the Clock effect (wall_now,
 # monotonic_now, sleep_ns) plus pure Duration / Instant arithmetic.
-# v0 has no default Clock handler (m8.x scope); the fixture installs
-# its own stub handler with fixed return values so the golden stays
-# deterministic. Compiled with `--path ../stdlib` so the resolver
-# finds the module.
+# The fixture installs its own stub handler with fixed return values so
+# the golden stays deterministic. Compiled with `--path ../stdlib` so
+# the resolver finds the module.
 test-time: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib ../examples/time/main.kai > build/time.c; \
@@ -3075,10 +2942,10 @@ test-time: $(TARGET) build
 	  && echo "time OK" \
 	  || { echo "time DIFF"; diff ../examples/time/main.out.expected build/time.out; exit 1; }
 
-# m12.6.x #2 — interval propagation walker pinning. Only the
+# Interval propagation walker pinning. Only the
 # `basic.kai` fixture pins `--dump-intervals` output; the other
 # fixtures (alpha_equiv, operator_flip, call_site_*) target the
-# call-site analysis (Issue #83) and pin `--dump-call-elision` /
+# call-site analysis and pin `--dump-call-elision` /
 # `--check` instead — see test-call-elision and test-call-elision-neg
 # below.
 test-intervals: $(TARGET) build
@@ -3222,7 +3089,7 @@ test-mutate-surface-shapes: $(TARGET) build
 
 .PHONY: test-mutate-surface-shapes
 
-# Issue #83 — call-site contract elision report. For each positive
+# Call-site contract elision report. For each positive
 # fixture, run `--dump-call-elision` and diff against the golden.
 # The fixture set covers alpha-matching (alpha_equiv), operator
 # canonicalisation (operator_flip), literal call-site (call_site_literal),
@@ -3247,7 +3114,7 @@ test-call-elision: $(TARGET) build
 	    || { echo "call-elision DIFF $$name"; diff $$exp build/ce-$$name.out; exit 1; }; \
 	done
 
-# Issue #83 — negative call-site fixture. The caller's refinement
+# Negative call-site fixture. The caller's refinement
 # is strictly weaker than the callee's pre, so the typer rejects
 # it at compile time. The fixture pins stderr (and a non-zero exit)
 # via `kaic2 --check`.
@@ -3263,7 +3130,7 @@ test-call-elision-neg: $(TARGET) build
 	  && echo "call-elision-neg OK too_loose" \
 	  || { echo "call-elision-neg DIFF too_loose"; diff $$exp build/ce-too-loose.err; exit 1; }
 
-# Issue #381 — unused-binding warning fixtures. Each `<name>.kai`
+# Unused-binding warning fixtures. Each `<name>.kai`
 # under `examples/typer/` ships a `<name>.warn.expected` golden that
 # pins the diagnostic stream emitted on stderr. Compilation must
 # always succeed (warnings never fail the build); the gate is the
@@ -3292,10 +3159,9 @@ test-unused-bindings: $(TARGET) build
 # on values alone is a `test` block in tests/stdlib instead
 # (docs/testing-tiers.md, "Stdlib tests").
 #
-# Hanga Roa: the core module set (core/*, math/numeric, math/complex,
+# The core module set (core/*, math/numeric, math/complex,
 # protocols, effects, array) is loaded automatically by the compiler
-# from the compile-time KAI_STDLIB_PATH — there is no "prelude" and no
-# `--prelude` flag (both retired in 7c1bb4b). Fixtures that use an
+# from the compile-time KAI_STDLIB_PATH. Fixtures that use an
 # opt-in stdlib module (base64, hex, json, collections, encoding/math/
 # crypto, decimal, uuid, regexp, path, random*) must `import`
 # it themselves.
@@ -3338,10 +3204,8 @@ test-stdlib-fixture-%: $(TARGET) build core-cache-warm
 STDLIB_FIXTURES := $(filter-out bench_% check_% %_lib qualified_call_in_prelude issue_219_typer_modcall issue_318_kai_test_prelude_scope,$(basename $(notdir $(wildcard ../examples/stdlib/*.kai))))
 
 test-stdlib: $(addprefix test-stdlib-fixture-,$(STDLIB_FIXTURES))
-	@# m13: bit ops lower to the `kaix_core_bit_*` intrinsics, never to a
-	@# `kai_bit_*` runtime helper (a leak would be an emit-pass miss). Each
-	@# intrinsic is one inline raw operator over the decoded operands, in
-	@# the runtime the printed C includes.
+	@# Bit ops over raw operands lower to one inline raw operator each, never
+	@# to a `kai_bit_*` helper or a `kaix_core_bit_*` call.
 	@for f in bits_basic bits_dotted; do \
 	  if grep -q 'kai_bit_' build/stdlib-$$f.c; then \
 	    echo "stdlib FAIL $$f (intrinsic leaked as kai_bit_* call)"; grep 'kai_bit_' build/stdlib-$$f.c; exit 1; \
@@ -3371,8 +3235,6 @@ test-stdlib: $(addprefix test-stdlib-fixture-,$(STDLIB_FIXTURES))
 	rt ushr  '((uint64_t) kai_intf(a)) >> (kai_intf(b) & 63)'; \
 	echo "stdlib OK boxed bit entries masked"
 
-# Issue #139 — crypto_hash_basic under ASAN+UBSan. SHA-2 + HMAC are
-# heavy on byte-buffer churn (per-block 64-element message schedules,
 # Unit-of-measure surface (docs/design.md §units). Positives must run
 # and print their golden; fixtures with an `.err.expected` sidecar must be
 # rejected with every golden line present in the diagnostic. The
@@ -3409,14 +3271,6 @@ test-units: $(TARGET) build
 	  echo "units OK $$name"; \
 	done
 
-# Typed holes (M10): every example under examples/holes/ must
-# (a) produce a --holes report with at least one "type hole" entry (a
-#     "pattern hole" with its exhaustiveness section for pattern.kai),
-# (b) produce a valid --holes-json array,
-# (c) fail under --strict-holes with non-zero exit,
-# (d) compile clean through both backends, and
-# (e) if the runtime aborts, the message must contain "unfilled hole:"
-#     (expression holes panic; pattern holes fall through to arm body).
 test-explain: $(TARGET) build
 	@set -e; \
 	for f in ../examples/explain/*.kai; do \
@@ -3427,6 +3281,14 @@ test-explain: $(TARGET) build
 	done; \
 	echo "explain OK"
 
+# Typed holes: every example under examples/holes/ must
+# (a) produce a --holes report with at least one "type hole" entry (a
+#     "pattern hole" with its exhaustiveness section for pattern.kai),
+# (b) produce a valid --holes-json array,
+# (c) fail under --strict-holes with non-zero exit,
+# (d) compile clean through the C backend, and
+# (e) if the runtime aborts, the message must contain "unfilled hole:"
+#     (expression holes panic; pattern holes fall through to arm body).
 test-holes: $(TARGET) build
 	@set -e; \
 	for f in ../examples/holes/*.kai; do \
@@ -3458,13 +3320,16 @@ test-holes: $(TARGET) build
 test-hole-panic-parity-native: $(TARGET) bin-kai
 	@sh ../examples/holes_panic/run.sh
 
-# Issue #477: end-to-end check that `kai build --holes` and
+# `bin/kai` resolves stdlib and the backend; targets that drive the compiler
+# through the wrapper depend on this, not on $(TARGET) alone.
+bin-kai: $(TARGET)
+	@$(MAKE) -s -C ../tools/kai kai
+
+# End-to-end check that `kai build --holes` and
 # `kai build --holes-json` (the driver-level surface) wire through to
-# kaic2's typed-hole reporting passes. test-holes above exercises the
-# compiler in isolation (no stdlib auto-load); these fixtures go
-# through the driver with the full stdlib preludes loaded so the
-# scope-resolution path that an LLM agent will actually hit is what
-# we measure.
+# kaic2's typed-hole reporting passes. test-holes runs the compiler
+# directly; these fixtures go through the driver, the scope-resolution
+# path an LLM agent actually hits.
 #
 # Fixtures live in examples/typed_holes/. Each .kai file declares one
 # or more holes whose expected_type is known up front; the assertions
@@ -3473,11 +3338,6 @@ test-hole-panic-parity-native: $(TARGET) bin-kai
 #     headers must appear once per hole.
 #   * JSON: validate_holes_json.py confirms the stable schema; in
 #     addition we check the right number of entries.
-# `bin/kai` resolves stdlib and the backend; targets that drive the compiler
-# through the wrapper depend on this, not on $(TARGET) alone.
-bin-kai: $(TARGET)
-	@$(MAKE) -s -C ../tools/kai kai
-
 test-driver-holes: $(TARGET) bin-kai build
 	@set -e; \
 	KAI=../bin/kai; \
@@ -5263,13 +5123,7 @@ test-effects-wc: $(TARGET) build core-cache-warm
 	  && echo "effects OK wc (#801 demo: lines/words/chars in one fold over read_lines)" \
 	  || { echo "effects FAIL wc (output mismatch; want '2 9 44 <path>')"; cat build/s2-wc.out; exit 1; }
 
-# Syntax sugars, one target per fixture. Each .kai under
-# `examples/sugars/` either compiles + runs to a known stdout
-# (positive cases — diffed against `<name>.out.expected`) or fails
-# with a specific diagnostic (negative cases — every line of
-# `<name>.err.expected` must be a substring of the compiler's stderr).
-
-# kai lint (#966). Each .kai under `examples/lint/` runs through the
+# kai lint. Each .kai under `examples/lint/` runs through the
 # `--lint` and `--lint-json` reporter modes; the human text is diffed
 # against `<name>.lint.expected` and the JSON against
 # `<name>.lint-json.expected`. A lint never blocks a build, so a
@@ -5317,7 +5171,7 @@ test-lint: $(TARGET) build
 	  echo "lint OK $$name"; \
 	done
 
-# Issue #445 — m11 v1 diagnostic templates. Same `.err.expected`
+# Diagnostic templates. Same `.err.expected`
 # substring discipline as `test-sugars` / `test-records`. Negative
 # fixtures must reject; every line of the golden must be a substring
 # of stderr. Positive fixtures (no `.err.expected`) must compile +
@@ -5450,43 +5304,17 @@ test-match-native:
 	@echo "test-match-native: SKIP (KAI_LLVM != 1)"
 endif
 
-# Single-dispatch protocols, one target per fixture. Each .kai under
-# `examples/protocols/` either compiles + runs to a known stdout
-# (positive cases — diffed against `<name>.out.expected`) or fails
-# with a specific diagnostic substring (negative cases — every line
-# of `<name>.err.expected` must appear in the compiler's stderr).
-
-# Self-hosting: per-compiler determinism.
-#
-# We compile stage2/compiler.kai with `kaic2` (which was built by
-# stage1 a few targets up), then compile the same source again with
-# the freshly built `kaic2b`, and require `kaic2b.c == kaic2c.c`.
-#
-# What this protects: the mature compiler is deterministic — given
-# the same input, it produces the same C output. Catches hashmap
-# iteration order leaks, timestamps in metadata, pointer addresses
-# used as identifiers, race conditions in emission.
-#
-# What this does NOT require: that the C produced by stage1 (which
-# has no typer) match the C produced by stage2 (which has full HM +
-# effects + Perceus). Stage1 and stage2 are structurally distinct
-# compilers and may legitimately diverge on type-driven decisions
-# like match tag-compare, niche-filling, devirtualisation. See
-# docs/decisions/bootstrap-relax-byte-identical-2026-05-22.md.
-# m7a #5: smoke test for the handler-stack runtime primitives.
-# Builds a small C program against runtime.h and runs it. m7a #6
-# will provide the end-to-end coverage from compiled kaikai code.
+# Smoke test for the handler-stack runtime primitives: builds a small C
+# program against runtime.h and runs it.
 test-effect-runtime: build
 	@$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 tests/effect_runtime_test.c -o build/effect_runtime_test $(LDLIBS_M)
 	@./build/effect_runtime_test \
 	  && echo "effect-runtime OK" \
 	  || { echo "effect-runtime FAIL"; exit 1; }
 
-# Phase 5: smoke test for the Link runtime registry. Exercises
+# Smoke test for the Link runtime registry. Exercises
 # kai_link_add_bidirectional + kai_link_propagate_terminate on
 # bare KaiFiber structs without going through scheduler dispatch.
-# A kaikai-level link-cascade demo defers to Phase 5.5+ (needs
-# spawn_actor / pid handoff machinery the v1 actor surface lacks).
 test-link-runtime: build
 	@$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 tests/link_runtime_test.c -o build/link_runtime_test $(LDLIBS_M)
 	@./build/link_runtime_test \
@@ -5603,13 +5431,11 @@ test-segment-runtime-tsan: build
 	done
 	@echo "segment-runtime-tsan OK"
 
-# m4c #4 — real specialisation regression. Each demo exercises a
-# polymorphic body called with two distinct call-site type tuples;
-# the gate is "both backends emit, link, and run, and the C output
-# carries the post-monomorph mangled symbols". Pre-fix the embedded
-# `EHandle` clause symbols collided across the two specialisations
-# and the C linker rejected the binary. Pinned in
-# `docs/m4c-real-specialisation.md`.
+# Real specialisation regression. Each demo exercises a polymorphic
+# body called with two distinct call-site type tuples; the C build must
+# link and run, and its output carry the post-monomorph mangled symbols.
+# The embedded `EHandle` clause symbols must not collide across the two
+# specialisations.
 test-m4c: $(TARGET) build
 	@set -e; \
 	for f in ../examples/effects/m4c_run_with.kai ../examples/effects/m4c_handler_in_body.kai ../examples/effects/m4c_flow_through.kai; do \
@@ -5655,9 +5481,9 @@ test-m4c: $(TARGET) build
 	done; \
 	echo "m4c OK m4c_flow_through outer + inner specialisations emitted and matched"
 
-# m7a #9: régime-cost benchmark. Trivial-clause Counter.tick() loop
-# vs a C-direct call with the same side effect. Threshold 5× ns/op
-# (Doc C §*Open questions* #6). Compiled at -O2 to match how kaikai
+# Régime-cost benchmark. Trivial-clause Counter.tick() loop
+# vs a C-direct call with the same side effect. Threshold 5× ns/op.
+# Compiled at -O2 to match how kaikai
 # code will be released; -O0 would over-penalise the effect path
 # (more frame overhead) without changing the design conclusion.
 bench-effects: build
@@ -5691,6 +5517,11 @@ selfhost-emit: $(TARGET) build
 	  echo "selfhost warnings: the compiler's own sources must compile without a warning"; exit 1; \
 	fi
 
+# Per-compiler determinism: kaic2 emits kaic2b.c, the kaic2b built from
+# it emits kaic2c.c, and the two must be identical (catches hashmap
+# iteration order leaks, timestamps, pointer addresses used as
+# identifiers, emission races). The C that stage1 emits need not match:
+# docs/decisions/bootstrap-relax-byte-identical-2026-05-22.md.
 selfhost: selfhost-emit
 	@set -e; \
 	$(CC) $(SELFHOST_CFLAGS) $(CPPFLAGS_CORE) $(COMPILER_DEFS) $(KAI_MAIN_STACK) -I ../stage0 build/kaic2b.c -o build/kaic2b $(LDLIBS_M) ; \
@@ -5699,13 +5530,9 @@ selfhost: selfhost-emit
 	  && echo "selfhost determinism: OK (kaic2b.c == kaic2c.c)" \
 	  || { echo "selfhost determinism: DIFF (kaic2b.c != kaic2c.c)"; exit 1; }
 
-# m12.8 Phase 3 — Core demos. Each demo lives in its own
-# `examples/<name>/<name>.kai` directory, ships an `<name>.out.expected`
-# golden, and (if the demo reads stdin) an `<name>.in` fixture fed via
-# shell redirect. Builds each demo with the same `--prelude` chain
-# `bin/kai` uses (core + protocols + effects), runs both backends, and
-# diffs the output. Drives the "Core REOPENED" automatable golden gate
-# Eric called for in the m12.8 review.
+# Core demos. Each lives in `examples/<name>/<name>.kai` with an
+# `<name>.out.expected` golden and, if it reads stdin, an `<name>.in`
+# fixture fed via shell redirect. Built on the C backend and diffed.
 DEMOS_CORE := portfolio usd_to_eur
 
 test-demos-core: $(TARGET) build
@@ -5733,12 +5560,8 @@ test-demos-core: $(TARGET) build
 	    || { echo "demos-core DIFF $$name (C)"; diff $$exp build/demo-$$name.out; exit 1; }; \
 	done
 
-# m12.8.x post-Core REOPEN — Eric level 3: aspirational unplanned
-# program. Verifies that `make -C demos verify` was not the only
-# probe pushing the typer beyond the milestone-planned paths. Each
-# demo under examples/aspirational/ exercises a feature combination
-# the milestone did not anticipate; failures here mean the close
-# criterion is not met.
+# Aspirational programs. Each demo under examples/aspirational/ combines
+# features no single targeted fixture exercises together.
 ASPIRATIONAL_DEMOS := event_logger audit_handler pipeline_reorder_smoke calculator issue_312_real_division
 
 test-aspirational: $(TARGET) build
@@ -5763,10 +5586,6 @@ test-aspirational: $(TARGET) build
 # Inference branch-isolation canary. Stresses st_restore_entries +
 # heterogeneous generic instantiation across sibling match arms +
 # both-flex row-tail unification (the `bind_row_tails` row_fresh bump).
-# Authored during the Front A investigation (see
-# docs/lane-experience-front-a-rc-churn.md) and kept as standalone
-# coverage of the substitution/backtracking interaction it exercises,
-# independent of any st_unify change.
 test-match-backtrack-unify: $(TARGET) build
 	@set -e; \
 	f=../examples/perceus/match_backtrack_unify.kai; \
@@ -5781,7 +5600,7 @@ test-match-backtrack-unify: $(TARGET) build
 	  && echo "match-backtrack OK $$name" \
 	  || { echo "match-backtrack DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }
 
-# Tier 2.5 unboxing fixtures (see docs/unboxing-phase2-design.md).
+# Unboxing fixtures.
 # Each fixture compiles, runs, and is structurally inspected to
 # assert that arithmetic on unboxable types collapses to raw
 # `int64_t` (no `kai_int(` / `kai_op_add(` survives in the inner loop).
@@ -5822,14 +5641,12 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL cond (kai_op_lt survived inside body)"; exit 1; }
 	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond.c unbox_phase2_cond__cond_inner_loop 'kaix?_op_truthy\(' \
 	  || { echo "unbox FAIL cond (kai_op_truthy survived inside body)"; exit 1; }
-	@# M5 grep: match fixture must use a C `switch` on the raw
-	@# scalar — no `kai_decref(_scr)` (the boxed-alias cleanup) and
-	@# no `kai_op_eq(` (per-arm equality chain) inside the body.
+	@# Match fixture: the scrutinee binder and the result are raw scalars.
 	@../tools/c-probe.sh raw build/perceus-unbox_phase2_match.c int64_t n \
 	  || { echo "unbox FAIL match (scrutinee binder not raw)"; exit 1; }
 	@grep -q '^int64_t kaiu_unbox_phase2_match__classify_raw(void) {' build/perceus-unbox_phase2_match.c \
 	  || { echo "unbox FAIL match (match result not returned raw)"; exit 1; }
-	@# match-raw unboxing (asu): a `match` whose RESULT is a raw scalar
+	@# A `match` whose RESULT is a raw scalar
 	@# (boxed variant scrutinee, Int arms) lowers `_r` as a raw int64_t —
 	@# no `_r = kai_unit()` boxed accumulator, no per-arm `kai_int(`
 	@# round-trip on the match result. This fixture is the ONLY thing
@@ -5840,7 +5657,7 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL match_scalar (match result not raw in area)"; exit 1; }
 	@grep -q '^int64_t kaiu_unbox_phase2_match_scalar__sides(KaiValue \* p0) {' build/perceus-unbox_phase2_match_scalar.c \
 	  || { echo "unbox FAIL match_scalar (panic catch-all blocked raw promotion in sides)"; exit 1; }
-	@# Tongariki Real-unboxing — arith fixture. The chain must lower
+	@# Real arith fixture. The chain must lower
 	@# to raw `double kair_*` locals with no `kai_op_add(` / `kai_op_mul(` /
 	@# `kai_op_sub(` / `kai_op_div(` survival inside the body. The single
 	@# `kai_real(` call is the boundary wrap on the return value.
@@ -5856,7 +5673,7 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL arith_real (kai_op_sub survived inside body)"; exit 1; }
 	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_arith_real.c unbox_phase2_arith_real__arith_inner_loop_real 'kaix?_op_div\(' \
 	  || { echo "unbox FAIL arith_real (kai_op_div survived inside body)"; exit 1; }
-	@# Tongariki Real-unboxing — cond fixture. Comparisons on `double`
+	@# Real cond fixture. Comparisons on `double`
 	@# operands must collapse to native C `<` / `==` / `!=`; the boolean
 	@# results are raw `int kair_<name>`. No `kai_op_lt(` / `kai_op_truthy(`
 	@# / `kai_op_eq_v(` may survive inside the body.
@@ -5872,22 +5689,9 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL cond_real (kai_op_truthy survived inside body)"; exit 1; }
 	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_cond_real.c unbox_phase2_cond_real__cond_inner_loop_real 'kaix?_op_eq_v\(' \
 	  || { echo "unbox FAIL cond_real (kai_op_eq_v survived inside body)"; exit 1; }
-	@# Issue #94 / R8 — let-bound Int referenced through a `#{...}`
-	@# interpolation slot.
-	@#
-	@# Original bug: emit re-parsed `#{...}` at codegen time without
-	@# consulting the unbox alias map, so `int_to_string(n)` inside an
-	@# interp body resolved to the boxed name `kai_n` while the unbox
-	@# pass had emitted `int64_t kair_n` — link fail. The historical
-	@# fix forced `n` to MBoxed via the unbox_stmt SLet branch.
-	@#
-	@# An interpolation is a `string_concat_all([...])` ECall from
-	@# surface lowering on, long BEFORE the unbox pass runs, so
-	@# the re-parse no longer happens — `int_to_string(n)` is a regular
-	@# ECall the codegen handles by calling `kai_int(kair_n)` at the
-	@# use site. The MBoxed demote is no longer needed and would
-	@# regress unboxing for free; the correct shape today is `int64_t
-	@# kair_n = 42LL`. The check below pins that shape.
+	@# Interpolation is lowered to an ECall before the unbox pass, so a
+	@# let-bound Int read through `#{...}` stays a raw int64_t and must not
+	@# be demoted to boxed.
 	@diff -q ../examples/perceus/unbox_phase2_r8_let_in_interp.out.expected \
 	        build/perceus-unbox_phase2_r8_let_in_interp.out > /dev/null \
 	  || { echo "unbox FAIL r8_let_in_interp (output mismatch)"; \
@@ -5896,14 +5700,11 @@ test-unbox-phase2: $(TARGET) build
 	@grep -q '^    r_n_[0-9][0-9]* = 42LL;' build/perceus-unbox_phase2_r8_let_in_interp.c \
 	  && ../tools/c-probe.sh raw build/perceus-unbox_phase2_r8_let_in_interp.c int64_t n \
 	  || { echo "unbox FAIL r8_let_in_interp (n not unboxed — interpolation lowering regressed?)"; exit 1; }
-	@# Issue #90 — `^` (integer power) and integer division on raw
+	@# `^` (integer power) and integer division on raw
 	@# operands must inline. The C emit unrolls `b ^ n` into
 	@# `(b)*(b)*…` and lowers `a / b` (Int / Int) to native `/`. Diff
 	@# against the expected output, then grep the inner-loop body to
 	@# assert no `kai_op_pow_int(` / `kai_op_div(` calls survived.
-	@# (Post-#315 the dedicated `//` operator is gone; `Int / Int`
-	@# already produces truncating division via the `Div[Int]` impl,
-	@# and the unbox pass routes raw-Int `/` to native C `/` directly.)
 	@diff -q ../examples/perceus/unbox_phase2_pow_idiv.out.expected \
 	        build/perceus-unbox_phase2_pow_idiv.out > /dev/null \
 	  || { echo "unbox FAIL pow_idiv (output mismatch)"; \
@@ -5917,15 +5718,10 @@ test-unbox-phase2: $(TARGET) build
 	  || { echo "unbox FAIL pow_idiv (kai_op_pow_int survived inside body)"; exit 1; }
 	@../tools/c-probe.sh lacks build/perceus-unbox_phase2_pow_idiv.c unbox_phase2_pow_idiv__pow_idiv_inner_loop 'kaix?_op_div\(' \
 	  || { echo "unbox FAIL pow_idiv (kai_op_div survived inside body)"; exit 1; }
-	@# Issue #91 — PBind catch-all in the M5 fast path. The fixture
+	@# PBind catch-all in the match fast path. The fixture
 	@# lives outside the `unbox_phase2_*.kai` glob (its scope is
 	@# match-emit, not the broader unboxing fixtures), so it gets an
-	@# explicit compile + run + grep here. The body of a PBind
-	@# catch-all must bind the raw scrutinee as `int64_t kair_n` in
-	@# the `default:` block, and the body must use `kair_n` (raw)
-	@# inside `n + 1` instead of routing through `kai_op_eq` /
-	@# `kai_op_add`. The boxed match path's per-arm `kai_op_eq` chain
-	@# and `kai_decref(_scr)` cleanup must not appear inside the body.
+	@# explicit compile + run + grep here: a PBind catch-all returns raw.
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib ../examples/perceus/match_pbind_catchall_raw.kai > build/perceus-match_pbind_catchall_raw.c \
 	  || { echo "unbox FAIL match_pbind_catchall_raw (kaic2 errored)"; exit 1; }
 	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/perceus-match_pbind_catchall_raw.c -o build/perceus-match_pbind_catchall_raw $(LDLIBS_M) \
@@ -5962,11 +5758,9 @@ test-unbox-phase3: $(TARGET) build
 	    || { echo "unbox-phase3 DIFF $$name"; diff ../examples/perceus/phase3/$$name.out.expected build/phase3-$$name.out; exit 1; }; \
 	done
 
-# Issue #892 — a monomorphic spec of a `fn[T:P]` whose body uses a
+# A monomorphic spec of a `fn[T:P]` whose body uses a
 # parameter more than once must carry a CONCRETE unboxed signature
-# (int64_t params), matching the direct non-generic twin. Before the
-# fix the spec kept `Param.ptype = TyName("T")`, the unbox classifier
-# rejected it, and the spec ran boxed (per-call kai_int/kai_intf + RC).
+# (int64_t params), matching the direct non-generic twin.
 # Grep the emitted C: the spec signature must be raw int64_t, identical
 # to `larger_int`, with no boxing in the hot loop body.
 test-issue-892-mono-arg-unbox: $(TARGET) build
@@ -5985,14 +5779,13 @@ test-issue-892-mono-arg-unbox: $(TARGET) build
 	  || { echo "892 FAIL (boxing survived in loop_g body)"; exit 1; }
 	@echo "issue-892 mono-arg-unbox OK"
 
-# Issue #37 — verify the C emitter rewrites self-tail-calls into
+# The C emitter rewrites self-tail-calls into
 # constant-stack goto-loops. The fixture's `count_down(50_000_000)`
 # would consume ~3 GiB of C-stack at no-TCO (50 M frames at
 # ~60 B each), far past Linux's 8 MiB main-thread default and
 # even past the runtime constructor's 256 MiB bump. With the
-# rewrite, it runs in O(1) C-stack. We only run via stage 2 here
-# — kaic1 still emits recursive C calls (the rewrite has not been
-# mirrored into stage 1 yet), so a kaic1 build of this fixture
+# rewrite, it runs in O(1) C-stack. We only run via stage 2 here:
+# kaic1 emits recursive C calls, so a kaic1 build of this fixture
 # would deterministically blow the stack.
 test-tco: $(TARGET) build
 	@set -e; \
@@ -6003,16 +5796,10 @@ test-tco: $(TARGET) build
 	  && echo "tco OK (50M-deep self-tail-call ran in O(1) stack)" \
 	  || { echo "tco DIFF"; diff ../examples/tco/main.out.expected build/tco.out; exit 1; }
 
-# Issue #43 — `list.nth(xs, i)`-shape fixture. Documents the
-# canonical shape that the precise per-call-site dropmask
-# (rule 3) would fix. Under the conservative dropmask shipped in
-# `main` today, the function compiles and runs end-to-end with the
-# expected output; the cons-cell leak the rule would close lives
-# in the goto-block emit and is not visible to a stdout-only
-# golden. See issue #92 (R6) for the full diagnosis and the
-# failed re-land history. This target stays
-# under `test` so any future re-land attempt has a fixed shape
-# to validate against — but it does NOT enforce rule 3 today.
+# `list.nth(xs, i)`-shape fixture. Checks only that it compiles, runs
+# and prints the expected output: the per-call-site dropmask (rule 3)
+# is NOT enforced, since a cons-cell leak in the goto block is invisible
+# to a stdout-only golden.
 test-tco-regression: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/list_nth_shape.kai > build/tco-nth.c; \
@@ -6022,14 +5809,10 @@ test-tco-regression: $(TARGET) build
 	  && echo "tco-regression OK (issue #43 list.nth-shape fixture compiles + runs; conservative dropmask, R6 leak documented but not enforced)" \
 	  || { echo "tco-regression DIFF"; diff ../examples/tco/list_nth_shape.out.expected build/tco-nth.out; exit 1; }
 
-# Issue #102 — R12 regression fixture. A zero-arg fn whose body has
-# a self-tail-call. Before the fix, `tcrec_make_sentinel` emitted a
-# trailing `|` for empty pnames, leaking an empty-string element
-# into the goto block's rebinds and producing `kai_ = _t0;` against
-# undeclared identifiers. The fixture's `round_n()` is exactly the
-# shape the bug needs; termination is bounded via a `State[Int]`
-# handler so the test cannot hang. Lives under `examples/perceus/`
-# because TCO's per-call-site dropmask is a Perceus output.
+# A zero-arg fn with a self-tail-call (empty param list). Termination
+# is bounded via a `State[Int]` handler so the test cannot hang. Lives
+# under `examples/perceus/` because TCO's per-call-site dropmask is a
+# Perceus output.
 test-tco-zero-arg: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/perceus/r12_zero_arg_recursive.kai > build/tco-zero.c; \
@@ -6039,19 +5822,9 @@ test-tco-zero-arg: $(TARGET) build
 	  && echo "tco-zero-arg OK (issue #102 zero-arg self-tail-call compiles + runs to completion)" \
 	  || { echo "tco-zero-arg DIFF"; diff ../examples/perceus/r12_zero_arg_recursive.out.expected build/tco-zero.out; exit 1; }
 
-# Issue #309 — match-arm tail tcrec sentinel + _scr leak fixture.
-# `count_down` here uses `match` (not `if`); the recursive call sits
-# in the tail of an arm body. Pre-fix, every iteration leaked one
-# `int` because `emit_match_default`'s synthetic `_scr =
-# kai_internal_dup(scrut)` alias was decrefed AFTER the do-while,
-# but the tcrec goto bypassed that decref by jumping out of the
-# enclosing statement-expression. The fix injects
-# `kai_decref(_scr)` inside the arm body's stmt-expr (before the
-# goto fires) when every tail leaf of the body is a sentinel call
-# (`tcrec_tail_always_sentinel` predicate). The fixture validates
-# both sides: 1M-deep tail recursion runs in O(1) C-stack (TCO
-# preserved) AND under `KAI_TRACE_RC=1` the `int` tag's `live`
-# count at exit is 0 (leak closed).
+# Match-arm tail self-call: `count_down` uses `match`, with the
+# recursive call in the tail of an arm body. It must loop 1M deep in
+# O(1) C-stack without decref'ing the raw scrutinee.
 test-tco-309: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/issue_309_countdown.kai > build/tco-309.c; \
@@ -6068,22 +5841,11 @@ test-tco-309: $(TARGET) build
 	  && echo "tco-309 OK (issue #309 match-arm tail sentinel; 1M iters; raw or boxed scrut path validated; leak closed)" \
 	  || { echo "tco-309 DIFF"; diff ../examples/tco/issue_309_countdown.out.expected build/tco-309.out; exit 1; }
 
-# Issue #89 — perceus-wrap TCO regression fixture. The
-# `bench_loop` driver in unbox_bench.kai is a self-tail-recursive
-# fn whose body has multi-use parameters that perceus wraps in
-# `EBlock([SLet("__pcs_ret", body), exit_drops], Some(EVar("__pcs_ret")))`.
-# Pre-fix the TCO walker ran AFTER perceus and missed the tail
-# position because of the wrap, so the loop allocated a stack
-# frame per iteration and overflowed past ~50 k iterations. The
-# fix that landed via issues #42 / #102 runs the TCO rewrite
-# BEFORE perceus; the sentinel callee survives the wrap (its
-# name is not in any param scope) and `emit_fn_body` plants
-# `_kai_<sym>_entry:` ahead of the wrap's `return`. N is set to
-# 1_000_000 — well past the pre-fix overflow point — so any
-# future regression of the same shape produces a deterministic
-# stack overflow under tier1 instead of bit-rotting in a doc.
-# We also grep the emitted C to assert the goto-loop label
-# actually lands on `kai_bench_loop`.
+# `bench_loop` in unbox_bench.kai is a self-tail-recursive fn with
+# multi-use params. The TCO rewrite must run BEFORE Perceus, or the
+# exit-drop wrap hides the tail call. N is 1_000_000 so that a lost
+# loop overflows the stack. Also greps the emitted C for the goto-loop
+# label in `bench_loop`.
 test-tco-perceus-wrap: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/perceus/unbox_bench.kai > build/tco-perceus.c; \
@@ -6098,14 +5860,11 @@ test-tco-perceus-wrap: $(TARGET) build
 	  && echo "tco-perceus-wrap OK (issue #89 1M-deep self-tail-call through perceus wrap; goto label emitted; runs to completion)" \
 	  || { echo "tco-perceus-wrap DIFF"; diff ../examples/perceus/unbox_bench.out.expected build/tco-perceus.out; exit 1; }
 
-# Issue #812 Finding B — the KAI_TRACE_RC incref/decref counters must
-# COUNT even in a binary built WITHOUT `-DKAI_TRACE_RC` (the `kai build`
-# default path). Build the fixture WITHOUT the define and assert the
-# env-gated exit report shows incref_total AND decref_total both > 0. The
-# counters used to sit behind `#ifdef KAI_TRACE_RC` while the per-tag
-# alloc counters were always-compiled, so every `kai build` binary
-# reported 0/0 and every "RC balanced" gate passed VACUOUSLY — this gate
-# regression-tests that silent-zero mode for good.
+# The KAI_TRACE_RC incref/decref counters must COUNT even in a binary
+# built WITHOUT `-DKAI_TRACE_RC` (the `kai build` default path), or every
+# "RC balanced" gate passes VACUOUSLY. Build the fixture WITHOUT the
+# define and assert the env-gated exit report shows incref_total AND
+# decref_total both > 0.
 test-perceus-812-tracer: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/rc_counters_nonzero.kai; \
@@ -6121,12 +5880,11 @@ test-perceus-812-tracer: $(TARGET) build
 	  && echo "perceus-812-tracer OK (incref_total=$$inc decref_total=$$dec — counters non-zero without -DKAI_TRACE_RC; vacuous-zero mode regressed)" \
 	  || { echo "perceus-812-tracer FAIL (counters VACUOUS: incref_total=$$inc decref_total=$$dec — the #ifdef hid them again)"; exit 1; }
 
-# Issue #1219 — the C bootstrap must not eager-seed the builtin nullary ctors
-# (None, Sig*) as immortal `variant` singletons; the native path already
-# excludes them. A program constructing none of them must trace ZERO `variant`
-# allocations, keeping the KAI_TRACE_RC `leaked` baseline str-only and
-# backend-comparable. Pre-fix the emitter seeded all 11 reserved builtins, 6 of
-# them nullary, so every C binary reported `tag variant allocs=6` at bootstrap.
+# The C bootstrap must not eager-seed the builtin nullary ctors
+# (None, Sig*) as immortal `variant` singletons; the native path
+# excludes them. A program constructing none of them must trace ZERO
+# `variant` allocations, keeping the KAI_TRACE_RC `leaked` baseline
+# str-only and backend-comparable.
 test-perceus-1219-bootstrap-seed: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/bootstrap_no_builtin_nullary_seed_1219.kai; \
@@ -6143,15 +5901,12 @@ test-perceus-1219-bootstrap-seed: $(TARGET) build
 	fi; \
 	echo "perceus-1219-bootstrap-seed OK (no variant bootstrap allocs; builtin nullary seed excluded on C, native-parity)"
 
-# Issue #817 — `list.filter`/`map`/`flat_map` over HEAP elements must not
+# `list.filter`/`map`/`flat_map` over HEAP elements must not
 # leak the extracted arm-binder per kept element. The fixture filters over
-# freshly-split heap strings 5000 times; with the leak, `leaked` grows
-# ~14/iter (≈70000); fixed, it is a small constant. Build WITHOUT
-# `-DKAI_TRACE_RC` (the user-facing path) and assert `leaked` < 1000.
-# Also asserts the per-tag `str`/`cons` allocs are reclaimed (free_total
-# within a constant of alloc_total). Cross-checks the iterative cons-spine
-# free (#817 runtime) by running over the loop without a fiber-stack
-# overflow on the long result lists.
+# freshly-split heap strings 5000 times; `leaked` must stay a small
+# constant. Build WITHOUT `-DKAI_TRACE_RC` (the user-facing path) and
+# assert `leaked` < 1000. The long result lists also exercise the
+# iterative cons-spine free without a fiber-stack overflow.
 test-perceus-817-filter-leak: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/filter_heap_bounded_817.kai; \
@@ -6168,13 +5923,11 @@ test-perceus-817-filter-leak: $(TARGET) build
 	  && echo "perceus-817-filter-leak OK (leaked=$$leaked < 1000 over 5000 filter-over-heap iters; arm-binder leak closed)" \
 	  || { echo "perceus-817-filter-leak FAIL (leaked=$$leaked — arm-binder leak regressed, grows with iters)"; exit 1; }
 
-# Issue #1117 — a map pipe (`|`) whose closure PROJECTS a field of a record
-# element leaks the record box, one per element. `map_loop` hands `h` to `f`
-# as an owned arg, but a closure body only DUPs its param reads, so the
-# param's birth ref is never consumed. The fix drops each closure param at
-# the end of the lifted thunk. The fixture maps a field-projecting closure
-# over 1000 heap records, 20 times; with the leak `leaked` grows ~1000/iter
-# (≈20000), fixed it is a small constant. Built WITHOUT `-DKAI_TRACE_RC`
+# A map pipe (`|`) whose closure PROJECTS a field of a record
+# element: a closure body only DUPs its param reads, so the lifted thunk
+# must drop each closure param at its end, or one record box leaks per
+# element. The fixture maps a field-projecting closure over 1000 heap
+# records, 20 times. Built WITHOUT `-DKAI_TRACE_RC`
 # (user-facing path) and asserts `leaked` < 1000.
 test-perceus-1117-map-pipe-record-leak: $(TARGET) build
 	@set -e; \
@@ -6239,12 +5992,11 @@ test-tco-borrow-drop-1902: $(TARGET) build
 	done; \
 	echo "tco-borrow-drop-1902 OK — a borrowed self-call arg takes the goto drop, a released one does not"
 
-# Issue #1134 — map-pipe deforestation, purity gate. Three adjacent pure
+# Map-pipe deforestation, purity gate. Three adjacent pure
 # `map` stages fuse into one traversal (functor law), so the run builds
 # one result spine over a 100-element source. The gate asserts cons
 # allocations stay under the single-map budget (< 400; three unfused maps
-# would be ~600) AND the output is exact. A regression that stops fusing
-# pushes cons allocs back toward ~600 and trips the threshold.
+# would be ~600) AND the output is exact.
 test-perceus-1134-pipe-fusion: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/pipe_fusion_purity_1134.kai; \
@@ -6262,11 +6014,10 @@ test-perceus-1134-pipe-fusion: $(TARGET) build
 	  && echo "perceus-1134-pipe-fusion OK (cons allocs=$$cons < 400; three pure maps fused into one)" \
 	  || { echo "perceus-1134-pipe-fusion FAIL (cons allocs=$$cons — fusion regressed, intermediates rebuilt)"; exit 1; }
 
-# Issue #1134 — effect-ordering soundness. Both stages perform `Stdout`,
+# Effect-ordering soundness. Both stages perform `Stdout`,
 # so their rows are impure and the fusion gate must decline: the golden
-# pins the non-interleaved `d d d i i i` order. A soundness regression
-# that fused effectful stages would interleave (`d i d i d i`) and fail
-# the diff.
+# pins the non-interleaved `d d d i i i` order (fused effectful stages
+# would interleave `d i d i d i`).
 test-perceus-1134-pipe-fusion-ordering: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/pipe_fusion_ordering_1134.kai; \
@@ -6279,13 +6030,12 @@ test-perceus-1134-pipe-fusion-ordering: $(TARGET) build
 	  && echo "perceus-1134-pipe-fusion-ordering OK (effectful stages declined fusion; order preserved)" \
 	  || { echo "perceus-1134-pipe-fusion-ordering FAIL (order diff — effectful fusion fired)"; diff $$exp build/s2-1134pfo.out; exit 1; }
 
-# Issue #1134 — terminal-fold + range-head deforestation. A pure
-# `[1..1M] | stage |> foldl(init, combine)` fuses the range head, the map
+# Terminal-fold + range-head deforestation. A pure
+# `[1..1M] |> stage |> foldl(init, combine)` fuses the range head, the map
 # stage, and the terminal fold into one counting loop that materialises
 # nothing. The gate asserts alloc_total stays in the bookkeeping range
 # (< 100; materialising the range alone would be ~1M) AND the output is
-# exact. A regression that stops fusing rematerialises the range and
-# trips the threshold.
+# exact.
 test-perceus-1134-pipe-fusion-terminal: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/pipe_fusion_terminal_1134.kai; \
@@ -6303,7 +6053,7 @@ test-perceus-1134-pipe-fusion-terminal: $(TARGET) build
 	  && echo "perceus-1134-pipe-fusion-terminal OK (alloc_total=$$tot < 100; range + map + fold fused, nothing materialised)" \
 	  || { echo "perceus-1134-pipe-fusion-terminal FAIL (alloc_total=$$tot — range rematerialised, fusion regressed)"; exit 1; }
 
-# Issue #1143 — inline-lambda stages fuse like named ones. A lambda left
+# Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element
 # path allocation-free. Gate: exact output + alloc_total < 100.
@@ -6324,7 +6074,7 @@ test-perceus-1143-pipe-fusion-lambda: $(TARGET) build
 	  && echo "perceus-1143-pipe-fusion-lambda OK (alloc_total=$$tot < 100; lambda stages fused, nothing per-element)" \
 	  || { echo "perceus-1143-pipe-fusion-lambda FAIL (alloc_total=$$tot — per-element allocation returned)"; exit 1; }
 
-# Issue #1143 — sum/product/length recognized as fusion terminals over
+# sum/product/length are recognized as fusion terminals over
 # range / step-range / list sources, including a non-Int Numeric ring;
 # an effectful stage still declines. Gate: exact output (pins the
 # decline's per-element effects too) + alloc_total < 100.
@@ -6345,14 +6095,11 @@ test-perceus-1143-pipe-fusion-ring: $(TARGET) build
 	  && echo "perceus-1143-pipe-fusion-ring OK (alloc_total=$$tot < 100; ring terminals fused, nothing materialised)" \
 	  || { echo "perceus-1143-pipe-fusion-ring FAIL (alloc_total=$$tot — a recognized terminal rematerialised)"; exit 1; }
 
-# Issue #1186 — a map-pipe `| (r) => r.field` piped into a fusible
-# terminal (`sum`) must fuse AND type-check. The purity gate synthesised
-# each stage in isolation; a record-field stage with an unannotated param
-# deferred the field against a receiver tyvar the probe never pinned, so
-# the orphan drained to "type annotation needed". No per-PR suite
-# compiled demos/vs/ so only the serial parity harness caught it. Gate:
-# compiles + exact output + the emitted C still calls the fused `map_sum`
-# (a regression that disabled fusion to dodge the type bug fails here).
+# A map-pipe `| (r) => r.field` piped into a fusible terminal (`sum`)
+# must fuse AND type-check: the purity gate synthesises each stage in
+# isolation, so a field read on an unannotated param must not stay
+# deferred on an unpinned receiver. Gate: compiles + exact output + the
+# emitted C still calls the fused `map_sum`.
 test-perceus-1186-map-pipe-terminal-field: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/pipe_fusion_terminal_field_1186.kai; \
@@ -6367,7 +6114,7 @@ test-perceus-1186-map-pipe-terminal-field: $(TARGET) build
 	  && echo "perceus-1186-map-pipe-terminal-field OK (field-stage map-pipe fused into map_sum and typed)" \
 	  || { echo "perceus-1186-map-pipe-terminal-field FAIL (output diff)"; diff $$exp build/s2-1186mptf.out; exit 1; }
 
-# Issue #1205 (native) — closure specialisation. The idiomatic `vec.foldl`
+# Closure specialisation, native. The idiomatic `vec.foldl`
 # over a pure lambda must (a) produce the exact sum and (b) emit a
 # specialised loop with ZERO per-element `call_ind` — the lambda body is
 # inlined into the tcrec loop. Native-gated (tier1-native).
@@ -6459,9 +6206,9 @@ test-closure-spec-self-homonym: $(TARGET) bin-kai build
 	fi; \
 	echo "closure-spec-self-homonym OK (homonym declined like its twin; c and native agree)"
 
-# Issue #1208 (native) — grounding a return-only tparam from the call
+# Native: grounding a return-only tparam from the call
 # site. `let v: Vec[Point] = [a..b] | stage` collects into a Vec whose
-# element type is return-only; mono now grounds it from the annotated
+# element type is return-only; mono grounds it from the annotated
 # return type, so the specialised collect loop unboxes (`i64` indices,
 # record ctor inlined) and carries zero per-element indirect calls.
 # Native-gated (tier1-native).
@@ -6486,7 +6233,7 @@ test-collect-ground-1208: $(TARGET) bin-kai build
 	fi; \
 	echo "collect-ground-1208 OK (sum matches; return-only element grounded from call site, collect loop unboxed with zero per-element call_ind)"
 
-# Issue #1208 (native) — bind-once in the beta-reducer. A specialised
+# Native: bind-once in the beta-reducer. A specialised
 # stage that reads a BOXED param more than once (`p => R { a: p.a, b: p.b }`)
 # must bind it to one let, else naive substitution duplicates the value and
 # perceus drops it once per read (second read = freed memory). Every field
@@ -6505,16 +6252,12 @@ test-collect-multiread-1208: $(TARGET) bin-kai build
 	  || { echo "collect-multiread-1208 FAIL (no bind-once binder emitted — the multi-read guard did not fire)"; exit 1; }; \
 	echo "collect-multiread-1208 OK (every boxed field round-trips; bind-once binder present)"
 
-# Issue #1120 — borrow annotations on read-only Array prims collapse the
-# per-access container refcounting. The Array[Int] sum over N=100 used to
-# cost 2 rc ops per access (200 incref) — one container incref + decref
-# each. Borrowing the container drops those to 0, leaving only the element
-# incref (100, the value escaping the array). The gate asserts the total
-# rc traffic fell below the pre-borrow container-inclusive floor (< 150,
-# vs 200 before) AND the output is exact. Runs the C oracle (this target)
-# and the native backend (the -native variant) so both inherit the same
-# borrow KIR. A regression that re-emits the container dup pushes incref
-# back to ~200 and trips the threshold.
+# Borrow annotations on read-only Array prims drop the per-access
+# container refcounting: summing an Array[Int] of N=100 leaves only the
+# element increfs (100, the value escaping the array). The gate asserts
+# incref_total < 150 (~200 when the container is dup'd) AND the output is
+# exact. Runs the C oracle (this target) and the native backend (the
+# -native variant) so both inherit the same borrow KIR.
 test-perceus-1120-array-borrow: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/array_borrow_read_1120.kai; \
@@ -6532,7 +6275,7 @@ test-perceus-1120-array-borrow: $(TARGET) build
 	  && echo "perceus-1120-array-borrow OK (incref_total=$$inc < 150 over 100 reads; container per-access RC elided, only the element escapes)" \
 	  || { echo "perceus-1120-array-borrow FAIL (incref_total=$$inc — container dup regressed, expected ~200 pre-borrow)"; exit 1; }
 
-# Issue #1135 stage 1 — Vec[T] pure value vector: uniqueness in-place /
+# Vec[T] pure value vector: uniqueness in-place /
 # copy-on-write discipline plus unboxed element storage. Four gates:
 #   1. unique linear chain (100 sets + 50 pushes): output exact AND the
 #      trace shows vec_inplace=150 vec_cow=0 — zero copies, the writes
@@ -6575,7 +6318,7 @@ test-perceus-1135-vec-value: $(TARGET) build
 	  || { echo "perceus-1135-vec FAIL (pure-row output diff)"; diff $$exp build/s2-vec_pure_row.out; exit 1; }; \
 	echo "perceus-1135-vec OK (in-place=150/cow=0 unique, cow=1 shared, 3 storage kinds round-trip, rows stay pure)"
 
-# Issue #1135 stage 2 — Vec[T] raw element paths. Three gates:
+# Vec[T] raw element paths. Three gates:
 #   1. raw fusion on the inline-record carrier: fused push/set/get-field
 #      round-trip (output exact), PENDING classified through the raw
 #      push, and the trace shows vec_inplace=101 vec_cow=2 — the raw
@@ -6639,12 +6382,11 @@ test-perceus-1135-vec-raw-native: $(TARGET) bin-kai build
 
 # A read of a vector that feeds its own write is a lend that ends before the
 # write runs. Each entry is `fixture:in-place:copies`: the output must match
-# the golden and the KAI_TRACE_RC counters must be exactly those. The first
-# two write a uniquely owned vector in place whether the read sits in the
-# write's arguments or in an earlier `let`, on a param or on a local. The
-# third reads after the write, so each of its writes must copy. The last two
-# write a vector its holder hands over first: a `var` slot refilled by the
-# write, and a constructor cell the match releases as the arm starts.
+# the golden and the KAI_TRACE_RC counters must be exactly those. A uniquely
+# owned vector is written in place whether the read sits in the write's
+# arguments or in an earlier `let`, and also when its holder hands it over
+# first (`var` slot, constructor cell, handler state, captured var).
+# `vec_read_after_write` and the `*_keeps_copy` entries need their copies.
 PERCEUS_VEC_LEND_FIXTURES := vec_lend_then_write:600:0 vec_lend_then_write_local:4:0 vec_read_after_write:0:4 \
   vec_var_loop_write:470:0 vec_in_ctor_write:400:0 ref_vec_take_write:200:0 ref_vec_take_keeps_copy:0:4 var_captured_vec_write:200:0 var_captured_keeps_copy:0:4 \
   vec_own_record_fresh:20000:0 vec_own_record_spread:20000:0 vec_own_record_pattern:20000:0 \
@@ -6668,12 +6410,11 @@ test-perceus-vec-lend-write: $(TARGET) build
 	done; \
 	echo "perceus-vec-lend-write OK (lent-then-written vectors stay in place; a read after the write copies)"
 
-# Issue #1151 — recursive vec_push growth from empty. A loop threading
+# Recursive vec_push growth from empty. A loop threading
 # the vec through the stdlib module call appends on the SHARED (CoW)
 # path every iteration; the clone capacity must grow only when the vec
-# is full — unconditional doubling overflowed the size computation at
-# ~100 pushes ("out of memory" with kilobytes of live data). Fixture 1
-# is the issue repro (Int + record, N=100); fixture 2 stresses both
+# is full — unconditional doubling overflows the size computation at
+# ~100 pushes. Fixture 1 is Int + record, N=100; fixture 2 stresses both
 # append regimes (module CoW + builtin raw) to 100k with probe sums
 # over the grown range.
 PERCEUS_1151_GROWTH_FIXTURES := vec_push_growth_1151 vec_push_growth_stress_1151
@@ -6691,7 +6432,7 @@ test-perceus-1151-vec-push-growth: $(TARGET) build
 	done; \
 	echo "perceus-1151-vec-push-growth OK (recursive push growth linear on both append regimes)"
 
-# Issue #1153 — module-call consumer linearity + forwarder inlining.
+# Module-call consumer linearity + forwarder inlining.
 # Both fixtures assert exact counters: every vec write in the loops
 # lands in place (vec_cow=0), on the qualified non-forwarder call
 # (modcall_linear_1153) and on the idiomatic stdlib surface
@@ -6770,7 +6511,7 @@ test-rc-runs-every-thread-count test-rc-runs-every-thread-count-native: $(TARGET
 	done; \
 	echo "rc-runs OK ($(RC_RUNS_BACKEND): KAI_TRACE_RC_RUNS honoured at 1 and 4 threads, equal growth on $(words $(RC_RUNS_FIXTURES)) fixtures)"
 
-# Issue #1338 — cross-thread KAI_TRACE_RC ledger reduction. Eight fibers
+# Cross-thread KAI_TRACE_RC ledger reduction. Eight fibers
 # thread private vecs, so above one scheduler thread the in-place writes
 # land on several workers' TLS ledgers and the exit report is only exact
 # if it sums every registered ledger plus the folds of exited threads.
@@ -6792,7 +6533,7 @@ test-perceus-1338-ledger-mn: $(TARGET) build
 	done; \
 	echo "perceus-1338-ledger-mn OK (ledger sums across scheduler threads)"
 
-# Issue #1150 — Vec surface stage 3: seamless slices, literal minting,
+# Vec surface: seamless slices, literal minting,
 # fused pipeline collect. Gates:
 #   1. descent: `[h, ...t]` binds an O(1) view and a unique view
 #      re-slices IN PLACE — vec_cow=0 and alloc_total < 50 over a
@@ -6832,16 +6573,10 @@ test-perceus-1150-vec-surface: $(TARGET) build
 	  || { echo "perceus-1150-vec-surface FAIL (collect alloc_total=$$ctot — chain rematerialised)"; exit 1; }; \
 	echo "perceus-1150-vec-surface OK (descent alloc=$$tot cow=0, pin exact, mint, collect alloc=$$ctot)"
 
-# Issue #1126 — the tail-recursive read loop must drop its re-threaded
-# Array container. Post-#1120 the borrow read stopped consuming the
-# container but the dup fallback still fired on the re-thread, so the goto
-# re-bound the array to itself without dropping the original: one leaked
-# container ref per iteration. With Array[Record] the un-freed array
-# pinned all N boxed records, so `leaked` scaled with N (~1004 for N=1000).
-# The fix suppresses that dup while keeping the base arm's exit drop, so
-# the array — and its records — are reclaimed and `leaked` is bounded
-# (constant, independent of N). Gates the record + Int fixtures on BOTH
-# backends: output exact, `leaked` well under the O(N) regression floor.
+# The tail-recursive read loop must drop its re-threaded Array container:
+# otherwise one container ref leaks per iteration and, with Array[Record],
+# pins all N boxed records. Record + Int fixtures: output exact, `leaked`
+# bounded (constant, independent of N).
 PERCEUS_1126_FIXTURES := array_read_loop_drop_1126 array_read_loop_drop_int_1126
 
 test-perceus-1126-read-loop-drop: $(TARGET) build
@@ -6862,16 +6597,12 @@ test-perceus-1126-read-loop-drop: $(TARGET) build
 	  echo "perceus-1126-read-loop-drop OK ($$name: C leaked=$$leaked < 100; array + records reclaimed)"; \
 	done
 
-# Issue #1127 — borrow generalized to user parameters. The closure probe
-# (`go(n, acc, f)`) threads a closure through a tail-recursive loop; under
-# the owned convention it paid 2 rc ops per iteration (caller incref +
-# callee decref of `f`). The relaxed inference borrows `f` (no annotation —
-# `go` is non-`pub`). A CLOSURE param is not borrowed in codegen — the
-# runtime `kai_apply` consumes it and there is no borrowing call variant —
-# so this gate pins SOUNDNESS: the `^` serializes in the ABI but the closure
-# stays owned, neither leaked nor double-freed. `leaked` stays bounded
-# (constant, not O(iterations)). The RC collapse is gated on a borrowing
-# call variant (follow-up). The stdlib HOF gate mirrors this.
+# Borrow generalized to user parameters. The closure probe
+# (`go(n, acc, f)`) threads a closure through a tail-recursive loop; the
+# inference borrows `f` (no annotation — `go` is non-`pub`). The closure
+# must be neither leaked nor double-freed: `leaked` < 100 and
+# incref_total < 100 (constant, not O(iterations)). The stdlib HOF gate
+# mirrors this.
 test-perceus-1127-borrow-closure: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/borrow_closure_1127.kai; \
@@ -6926,7 +6657,7 @@ test-perceus-1127-borrow-hof: $(TARGET) build
 	  && echo "perceus-1127-borrow-hof OK (#1130: stdlib map/filter/foldl ^ closure ACTIVE — foldl borrow-through, map/filter dup-on-consume at the owned loop; leaked=$$leaked bounded, no UAF)" \
 	  || { echo "perceus-1127-borrow-hof FAIL (leaked=$$leaked — closure ^ orphaned the closure or double-freed)"; exit 1; }
 
-# Issue #1127 — TCO preserved for a borrowed self-recursive descent. A
+# TCO preserved for a borrowed self-recursive descent. A
 # borrow-through tail call plants no drop, so a 1M-deep left-descent runs
 # without growing the stack. A regression that broke tailness would SIGSEGV
 # (stack overflow) here.
@@ -6960,7 +6691,7 @@ test-trmc-qualified-nullary: $(TARGET) build
 	  && echo "trmc-qualified-nullary OK (1M-deep build, qualified nullary slot, O(1) stack)" \
 	  || { echo "trmc-qualified-nullary FAIL (output diff)"; diff $$dir/main.out.expected build/s2-trmcqn.out; exit 1; }
 
-# Issue #1130 — a `^`-borrowed closure through the apply-pipe (`a |> f`)
+# A `^`-borrowed closure through the apply-pipe (`a |> f`)
 # AND a later direct call. A regression that let the pipe consume the
 # skip-set closure crashes "non-callable value" on the second read.
 test-perceus-1130-borrow-pipe: $(TARGET) build
@@ -6978,7 +6709,7 @@ test-perceus-1130-borrow-pipe: $(TARGET) build
 	  && echo "perceus-1130-borrow-pipe OK (apply-pipe borrow sound over two reads; leaked=$$leaked bounded)" \
 	  || { echo "perceus-1130-borrow-pipe FAIL (leaked=$$leaked)"; exit 1; }
 
-# Issue #1130 — a freshly materialised closure passed to a borrowed HOF
+# A freshly materialised closure passed to a borrowed HOF
 # slot in the caller's TAIL position, inside a 5000-iteration loop. The
 # caller owns the closure but the HOF borrows it, so the drop-after-call
 # must free it each iteration WITHOUT breaking the caller's tailness. A
@@ -6998,7 +6729,6 @@ test-perceus-1130-hof-tail-drop: $(TARGET) build
 	  && echo "perceus-1130-hof-tail-drop OK (5000 tail-position closures dropped, leaked=$$leaked bounded; TCO intact)" \
 	  || { echo "perceus-1130-hof-tail-drop FAIL (leaked=$$leaked — closure leaked per iter, drop-after-call regressed)"; exit 1; }
 
-# --- issue #1131 targets (appended on rebase over #1132) ---
 test-perceus-1131-borrow-descent: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/borrow_descent_1127.kai; \
@@ -7031,13 +6761,12 @@ test-perceus-1131-modular-escape: modular-selfhost-bin-c
 	  && echo "perceus-1131-modular-escape OK (modular compiler compiles the escape shape byte-identically to single-TU)" \
 	  || { echo "perceus-1131-modular-escape FAIL (modular emit differs from single-TU)"; exit 1; }
 
-# Issue #1295 — borrow-aware max-path discount over-applied to a COMPOUND
-# arg in a borrowed callee slot. The fixture's filter loop reads its binder
-# nested inside a borrowed slot (`opt_same(rec_mo(r), mo)`) and stores it on
-# the kept path; the discount once made every read raw, so the inner owned
-# call consumed the binder's only ref and the input list's elements hit rc 0
-# while still referenced — the gen2-compiler heap-use-after-free. The gate
-# re-reads the input after two filter passes and diffs the golden.
+# Borrow-aware max-path discount on a COMPOUND arg in a borrowed callee
+# slot. The filter loop reads its binder nested inside a borrowed slot
+# (`opt_same(rec_mo(r), mo)`) and stores it on the kept path: the nested
+# read must keep its ref, or the inner owned call consumes the binder's
+# only one (use-after-free). The gate re-reads the input after two filter
+# passes and diffs the golden.
 test-perceus-1295-borrow-slot-nested-arg: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/borrow_slot_nested_arg_1295.kai; \
@@ -7051,12 +6780,11 @@ test-perceus-1295-borrow-slot-nested-arg: $(TARGET) build
 	  && echo "perceus-1295-borrow-slot-nested-arg OK" \
 	  || { echo "perceus-1295-borrow-slot-nested-arg FAIL (output diff — nested-arg borrow discount regressed)"; diff $$exp build/s2-1295bsna.out; exit 1; }
 
-# Issue #1303 — a single-use owned param whose only read sits on one branch
-# must be released on every path that never reaches the read. The fixture's
-# `tag_of` consumes its owned list only in the final else-arm; the 5000-iter
-# driver always takes an early-return arm. Pre-fix each such call leaked the
-# list spine (~3 cons/iter, leaked≈15000); fixed, `leaked` is the small
-# static-string constant, independent of the loop count.
+# A single-use owned param whose only read sits on one branch must be
+# released on every path that never reaches the read. `tag_of` consumes its
+# owned list only in the final else-arm while the 5000-iter driver always
+# takes an early-return arm: `leaked` stays the small static-string
+# constant, independent of the loop count.
 test-perceus-1303-single-use-branch-leak: $(TARGET) build
 	@set -e; \
 	name=single_use_param_branch_leak_1303; \
@@ -7074,13 +6802,11 @@ test-perceus-1303-single-use-branch-leak: $(TARGET) build
 	  && echo "perceus-1303-single-use-branch-leak OK (leaked=$$leaked < 100 over 5000 skip-path calls; branchy single-use param released)" \
 	  || { echo "perceus-1303-single-use-branch-leak FAIL (leaked=$$leaked — single-use param leaks on paths that skip its read)"; exit 1; }
 
-# Issue #1302 — the tcrec goto-tail path must release the enclosing
-# owned match scrutinees and the arm's not-yet-consumed bind-increfs
-# the skipped epilogues would have dropped. The fixture walks a 10k
-# deconstructing list whose guarded arm tail-recurses; before the fix
-# every iteration leaked the cons cell + the arm binder set (leaked
-# grows linearly with list length, ~33k at 10k nodes); after, the RC
-# report stays flat (a handful of constant startup/report allocations).
+# The tcrec goto-tail path must release the enclosing owned match
+# scrutinees and the arm's not-yet-consumed bind-increfs that the skipped
+# epilogues would have dropped. The fixture walks a 10k list whose guarded
+# arm tail-recurses; the RC report stays flat (a handful of constant
+# startup/report allocations).
 test-perceus-1302-tcrec-goto-drops: $(TARGET) build
 	@set -e; \
 	name=tcrec_goto_owned_binder_1302; \
@@ -7116,12 +6842,12 @@ test-perceus-1635-goto-move-collision: $(TARGET) build
 	  && echo "perceus-1635-goto-move-collision OK" \
 	  || { echo "perceus-1635-goto-move-collision FAIL (output diff — a moved binder was over-released)"; diff ../examples/perceus/$$name.out.expected build/s2-1635gmc.out; exit 1; }
 
-# Issue #1758 — an owned param consumed by an if CONDITION in a
-# non-recursive tail arm and re-threaded through the self-call in a
-# sibling arm. The borrow-move-last derivation strips the dup on every
-# read while the exit drop stays for the base arms; the condition
-# evaluates on the base path too, so one ref was released twice and the
-# caller (holding its own ref across the call) freed a dead value.
+# An owned param consumed by an if CONDITION in a non-recursive tail arm
+# and re-threaded through the self-call in a sibling arm. The
+# borrow-move-last derivation strips the dup on every read while the exit
+# drop stays for the base arms; the condition evaluates on the base path
+# too, so stripping it releases one ref twice and the caller (holding its
+# own ref across the call) frees a dead value.
 test-perceus-1758-cond-exit-drop: $(TARGET) build
 	@set -e; \
 	name=owned_param_bare_pass_selfrec_1758; \
@@ -7603,8 +7329,8 @@ test-perceus-1961-trmc-real-elision: $(TARGET) build
 	  || { echo "perceus-1961-trmc-real-elision FAIL (leaked=$$leaked, a Real orphaned per rebuilt spine node)"; exit 1; }; \
 	echo "perceus-1961-trmc-real-elision OK (leaked=$$leaked)"
 
-# Issue #1768 — positions the use collector sees but the move gates did
-# not reason about: assert conditions and messages, match guards,
+# Positions the use collector sees that the move gates must also handle:
+# assert conditions and messages, match guards,
 # projection last uses, handler-clause reads, interpolation reads. One
 # fixture per position; each pins the gate-vs-collector alignment plus
 # the runtime layer that balances it (emit's receiver decref for
@@ -7629,7 +7355,7 @@ test-perceus-1768-move-gate-positions: $(TARGET) build
 	done; \
 	echo "perceus-1768-move-gate-positions OK (5 fixtures, ledger bounded)"
 
-# Issue #1771 — a borrowed raw Int param as match scrutinee. The
+# A borrowed raw Int param as match scrutinee. The
 # `__perceus_borrow` wrap must be stripped by the literal-arm switch
 # fast path; a leak mints an undeclared `kaiv___perceus_borrow` and the
 # emitted C does not compile (the cc step below is the gate — set -e).
@@ -7645,16 +7371,15 @@ test-perceus-1771-borrow-raw-scrutinee: $(TARGET) build
 	  && echo "perceus-1771-borrow-raw-scrutinee OK" \
 	  || { echo "perceus-1771-borrow-raw-scrutinee FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1771brs.out; exit 1; }
 
-# Issue #1770 — a cons-arm binder whose reads all sit in the tail of a
-# goto-tail arm (if condition / inner match guard) and land in borrowed
-# callee slots: no read pays the bind's birth ref and the goto skips
-# every exit release. The arm-drop pass closes each self-call leaf with
-# a distributed drop. Issue #1774 — binders bound before a FAILING
-# guard: the falsy edge falls through without running the body, so the
-# guard carries `__perceus_guard_drop` payments for the binders its own
-# evaluation did not consume. Ledger bound on BOTH backends catches the
-# per-iteration leak; the ASAN companions catch an over-distributed
-# drop (double release).
+# A cons-arm binder whose reads all sit in the tail of a goto-tail arm (if
+# condition / inner match guard) and land in borrowed callee slots: no read
+# pays the bind's birth ref and the goto skips every exit release, so the
+# arm-drop pass closes each self-call leaf with a distributed drop. Binders
+# bound before a FAILING guard: the falsy edge falls through without
+# running the body, so the guard carries `__perceus_guard_drop` payments for
+# the binders its own evaluation did not consume. Ledger bound on BOTH
+# backends catches the per-iteration leak; the ASAN companions catch an
+# over-distributed drop (double release).
 ARM_BIRTH_1770_FIXTURES := arm_birth_cond_read_1770 arm_birth_guard_read_1770
 GUARD_FAIL_1774_FIXTURES := guard_fail_binder_release_1774 guard_fail_unread_binder_1774 guard_inner_match_dup_1774
 BIRTH_PAY_1777_FIXTURES := zero_use_rest_binder_1777 zero_use_named_binder_1777 shortcircuit_move_cond_1778
@@ -7687,13 +7412,10 @@ test-perceus-1770-arm-birth-leak: $(TARGET) build
 	done; \
 	echo "perceus-1770-arm-birth-leak OK (15 fixtures, ledger bounded, reuse floor held)"
 
-# Issue #1783 — every interpolation of a DISTINCT value pinned one
-# immortal cell: the runtime's number-to-string conversions routed
-# their transient buffers through the string-intern table (kai_str),
-# which never frees an entry, so the ledger grew one cell per unique
-# value until the 1024-bucket table saturated. The fixture runs 2000
-# unique-value interpolations; leaked was 1024 before the runtime
-# routed data-derived strings through kai_str_dyn.
+# Data-derived strings (number-to-string conversions) must use
+# kai_str_dyn, never the string-intern table (kai_str), which never frees
+# an entry. The fixture runs 2000 unique-value interpolations and `leaked`
+# must not grow with them.
 test-perceus-1783-interp-intern-leak: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/interp_intern_leak_1783.kai; \
@@ -7709,7 +7431,7 @@ test-perceus-1783-interp-intern-leak: $(TARGET) build
 	  && echo "perceus-1783-interp-intern-leak OK (leaked=$$leaked < 100 over 2000 unique interpolations)" \
 	  || { echo "perceus-1783-interp-intern-leak FAIL (leaked=$$leaked — data-derived strings pinned in the intern table)"; exit 1; }
 
-# Issue #1784 — recognised variant rebuilds must pay the donor's claim on a
+# Recognised variant rebuilds must pay the donor's claim on a
 # diagonally-kept child (the alias guard skips the old-slot decref) and, on
 # the native move path, drop the old child of a slot the rebuild abandons.
 # Ledger bounded on BOTH backends; the reuse floor guards against a fix
@@ -7759,11 +7481,10 @@ test-perceus-1786-record-rebuild: $(TARGET) build
 	done; \
 	echo "perceus-1786-record-rebuild OK (3 fixtures, ledger bounded, reuse floor held)"
 
-# Issue #1791 — sibling arms binding the same name shared one fn-wide use
-# table: every read looked non-last and dup'd, leaking the binder's
-# extraction ref in call shapes. The incref budget pins the per-arm use
-# scope (24000 before, 20000 after); the reuse floor guards the rebuild
-# shape's recognition alongside the sentinel compensation.
+# Sibling arms binding the same name each need their own use scope, or
+# every read looks non-last, dups, and leaks the binder's extraction ref.
+# The incref budget pins the per-arm use scope; the reuse floor guards the
+# rebuild shape's recognition alongside the sentinel compensation.
 ARM_USE_SCOPE_1791_FIXTURES := arm_use_scope_collision_1791
 
 test-perceus-1791-arm-use-scope: $(TARGET) build
@@ -7829,7 +7550,7 @@ test-perceus-1803-op-arg-free: $(TARGET) build
 	done; \
 	echo "perceus-1803-op-arg-free OK (primitive-payload op arg matched in the clause)"
 
-# Issue #1765 — an owned param consumed by an `==` under a BINOP tail
+# An owned param consumed by an `==` under a BINOP tail
 # in a non-recursive arm and re-threaded through the self-call in a
 # sibling arm. The binop tail has no self-call carve-out in the
 # borrow-move-last walker: the gate must scan the whole node and
@@ -7866,7 +7587,7 @@ test-perceus-1324-char-binder-goto: $(TARGET) build
 	  && echo "perceus-1324-char-binder-goto OK" \
 	  || { echo "perceus-1324-char-binder-goto FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1324cbg.out; exit 1; }
 
-# Issue #1395 — a Char param is mask-raw (Perceus emits no dups for its
+# A Char param is mask-raw (Perceus emits no dups for its
 # reads), so the native backend must carry it as a raw u32 register and
 # box a fresh cell per consuming use; a boxed param aliased N times
 # against one ref frees a live heap Char. The fixture interposes an
@@ -7883,11 +7604,11 @@ test-perceus-1395-char-param-raw: $(TARGET) build
 	  && echo "perceus-1395-char-param-raw OK" \
 	  || { echo "perceus-1395-char-param-raw FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1395cpr.out; exit 1; }
 
-# Issue #1410 — Byte rides a raw SByte/uint8_t register on both backends:
+# Byte rides a raw SByte/uint8_t register on both backends:
 # the `u8` op family must mask at 8 bits at EACH op, and every boxed
 # border (call, record field, effect op, list element, match literal)
 # must box fresh — a shared box eaten N times against one ref is the
-# Char under-ref scar.
+# Char under-ref trap.
 test-perceus-1410-byte-raw-ops: $(TARGET) build
 	@set -e; \
 	name=byte_raw_ops_1410; \
@@ -7900,12 +7621,12 @@ test-perceus-1410-byte-raw-ops: $(TARGET) build
 	  && echo "perceus-1410-byte-raw-ops OK" \
 	  || { echo "perceus-1410-byte-raw-ops FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1410bro.out; exit 1; }
 
-# Issue #1457 — Int32/UInt32/UInt64 ride a raw per-type register on both
+# Int32/UInt32/UInt64 ride a raw per-type register on both
 # backends: `+`/`-`/`*` wrap at the register width (signed for Int32,
 # unsigned for UInt32/UInt64), `/`/`%` route through the signed/unsigned
 # checked helper, cmp is signed/unsigned per width, and every boxed border
 # (call, record field, effect op, list element, match literal) boxes fresh
-# through the right constructor — a shared box eaten N times is the #1008 scar.
+# through the right constructor — a shared box eaten N times is an under-ref.
 test-perceus-1457-fixed-raw-ops: $(TARGET) build
 	@set -e; \
 	name=fixed_raw_ops_1457; \
@@ -7934,7 +7655,7 @@ test-perceus-1464-fixed-raw-ops: $(TARGET) build
 	  && echo "perceus-1464-fixed-raw-ops OK" \
 	  || { echo "perceus-1464-fixed-raw-ops FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1464fro.out; exit 1; }
 
-# Issue #1637 — the Int operator family rides the wrapping discipline end
+# The Int operator family rides the wrapping discipline end
 # to end: shifts wrap their shifted-out bits (uint64 compute) and mask
 # the count `& 63`, unary `-` and `^` wrap like `*`, and every printed
 # value is the exact two's-complement result on both backends.
@@ -7950,12 +7671,12 @@ test-perceus-1637-int-wrap-ops: $(TARGET) build
 	  && echo "perceus-1637-int-wrap-ops OK" \
 	  || { echo "perceus-1637-int-wrap-ops FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1637iwo.out; exit 1; }
 
-# Issue #1454 — a `Vec[t]<n>` with a concrete `<n>` habitant lays out as a
+# A `Vec[t]<n>` with a concrete `<n>` habitant lays out as a
 # flat inline C aggregate (no heap block, no `{len,cap}`, no RC header) and
 # a static index elides the bounds check. The acceptance is a size-probe on
-# the emitted C: the fixed locals emit `KaiFixedVec_*` typedefs + `.a[k]`
-# field loads, and NONE of the dynamic-vec machinery (`vec_reserve`,
-# `KaiVecMeta`, `vec_get`, `vec_bounds`).
+# the emitted C: the fixed locals `__builtin_alloca` their buffer and load
+# through a cast, and NONE of the dynamic-vec machinery (reserve, push,
+# get, bounds check) appears.
 test-issue-1454-fixed-vec: $(TARGET) build
 	@set -e; \
 	name=fixed_vec_inline_1454; \
@@ -7999,11 +7720,9 @@ test-issue-1454-fixed-vec-native: $(TARGET) bin-kai build
 	  && echo "issue-1454-fixed-vec-native OK (inline [n x elem], no dynamic vec, C parity)" \
 	  || { echo "issue-1454-fixed-vec-native FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1454fvn.out; exit 1; }
 
-# Issue #1481 — the fixed-vec BOXED BORDER. An inline `Vec[t]<n>` flowing
+# The fixed-vec BOXED BORDER. An inline `Vec[t]<n>` flowing
 # to a dynamic-`Vec` consumer (a `[n: Dim]` param, a `linalg` call) must
-# materialise into a real heap `Vec`; before the fix native passed the bare
-# `[n x elem]` alloca pointer and the consumer trapped ("vec_get: not a
-# vec"). C half: the golden.
+# materialise into a real heap `Vec`. C half: the golden.
 test-issue-1481-fixed-vec-border: $(TARGET) build
 	@set -e; \
 	name=fixed_vec_border_1481; \
@@ -8036,7 +7755,7 @@ test-issue-1481-fixed-vec-border-native: $(TARGET) bin-kai build
 	diff -q ../examples/perceus/$$name.out.expected build/s2-1481fvbn.out > /dev/null \
 	  && echo "issue-1481-fixed-vec-border-native OK (border materialised, inline repr kept, C parity)" \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1481fvbn.out; exit 1; }
-# Issue #1480 — the three fixed-vec access shapes #1454 declined: a dynamic
+# The fixed-vec access shapes: a dynamic
 # index, list-pattern match arms, and a map-pipe collect. Each must stay in
 # the inline representation: the C acceptance is that no dynamic-vec op
 # (`vec_reserve`/`vec_push`/`vec_get`) reaches the emitted region, plus the
@@ -8078,7 +7797,7 @@ test-issue-1480-fixed-vec-collect-neg: $(TARGET) build
 	  && echo "issue-1480-fixed-vec-collect-neg OK (unprovable length declined)" \
 	  || { echo "issue-1480-fixed-vec-collect-neg FAIL (diagnostic drift)"; cat build/s2-1480neg.err; exit 1; }
 
-# Native half of #1480: the same three shapes must lower to the inline
+# Native half: the same three shapes must lower to the inline
 # `[n x elem]` aggregate in native IR too — no dynamic-vec call survives —
 # with stdout parity against the C goldens.
 test-issue-1480-fixed-vec-shapes-native: $(TARGET) bin-kai build
@@ -8100,11 +7819,10 @@ test-issue-1480-fixed-vec-shapes-native: $(TARGET) bin-kai build
 	  && echo "issue-1480-fixed-vec-shapes-native OK (inline [n x elem], bounds-checked dynamic index, C parity)" \
 	  || { echo "issue-1480-fixed-vec-shapes-native FAIL (dynamic index emitted no bounds check)"; exit 1; }
 
-# Issue #1491 — a CONCRETE fixed-width `Vec[t]<n>` PARAMETER. The value
-# materialises to a dynamic heap vec at the boxed border, but the callee's
-# parameter is still typed fixed, so every read lowered to the inline
-# aggregate load against a boxed pointer: no valid C, and a SILENT garbage
-# read on native. The read now dispatches on the base's mode.
+# A CONCRETE fixed-width `Vec[t]<n>` PARAMETER. The value materialises to a
+# dynamic heap vec at the boxed border while the callee's parameter is still
+# typed fixed, so each read must dispatch on the base's mode: an inline
+# aggregate load against the boxed pointer reads garbage.
 test-issue-1491-fixed-vec-param: $(TARGET) build
 	@set -e; \
 	name=fixed_vec_param_1491; \
@@ -8136,11 +7854,9 @@ test-issue-1491-fixed-vec-param-native: $(TARGET) bin-kai build
 	  && echo "issue-1491-fixed-vec-param-native OK (boxed base reads through the runtime, inline repr kept, C parity)" \
 	  || { echo "issue-1491-fixed-vec-param-native FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1491fvpn.out; exit 1; }
 
-# Issue #1518 — the same concrete fixed-vec PARAMETER read in RAW position
-# (an arithmetic operand). That path picked the inline read unconditionally,
-# so a boxed base was GEP'd into an aggregate that is not there and native
-# returned a word out of the `KaiValue` header — a silent miscompile. Both
-# paths now pick the read by the base's mode.
+# The same concrete fixed-vec PARAMETER read in RAW position (an arithmetic
+# operand): this path too must pick the read by the base's mode, or native
+# returns a word out of the `KaiValue` header (a silent miscompile).
 test-issue-1518-fixed-vec-param-raw: $(TARGET) build
 	@set -e; \
 	name=fixed_vec_param_raw_1518; \
@@ -8171,12 +7887,10 @@ test-issue-1518-fixed-vec-param-raw-native: $(TARGET) bin-kai build
 	  && echo "issue-1518-fixed-vec-param-raw-native OK (raw-position reads hit the runtime slot, inline repr kept, C parity)" \
 	  || { echo "issue-1518-fixed-vec-param-raw-native FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1518fvrn.out; exit 1; }
 
-# Issue #1517 — shipped `math.linalg` over both backends, by VALUE. A row of a
+# Shipped `math.linalg` over both backends, by VALUE. A row of a
 # `Matrix[t]<m,n>` is a fixed-vec LITERAL flowing into a boxed slot with no
-# binder in between; native gated the materialise on the node being an `EVar`,
-# so the bare `[n x elem]` aggregate pointer was stored as if already boxed and
-# every later row read type-confused it. C gates on the mode alone and was
-# correct throughout.
+# binder in between, so the materialise must not be gated on the node being
+# an `EVar`.
 test-issue-1517-linalg-matrix-ops: $(TARGET) build
 	@set -e; \
 	name=linalg_matrix_ops; \
@@ -8210,11 +7924,10 @@ test-issue-1517-linalg-matrix-ops-native: $(TARGET) bin-kai build
 	  && echo "issue-1517-linalg-matrix-ops-native OK (row literals materialise at the border, inline repr kept, C parity)" \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1517linn.out; exit 1; }
 
-# Issue #1394 — a Byte literal must box through the Byte constructor:
-# the KIR lowering minted a `u8`-suffixed (or Byte-retagged) Int literal
-# as a tagged-immediate Int, and any Byte consumer's tag deref of that
-# immediate segfaulted. Record field, annotated let, list element,
-# variant payload, plus the fixed-width sibling sweep (i32/u32/u64/i128).
+# A Byte literal must box through the Byte constructor: a Byte consumer's
+# tag deref of a tagged-immediate Int segfaults. Record field, annotated
+# let, list element, variant payload, plus the fixed-width sibling sweep
+# (i32/u32/u64/i128).
 test-issue-1394-byte-box: $(TARGET) build
 	@set -e; \
 	name=byte_field_box_1394; \
@@ -8227,7 +7940,7 @@ test-issue-1394-byte-box: $(TARGET) build
 	  && echo "issue-1394-byte-box OK" \
 	  || { echo "issue-1394-byte-box FAIL (output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1394bb.out; exit 1; }
 
-# Issue #1315 — a match on a BORROWED scrutinee must not under-release:
+# A match on a BORROWED scrutinee must not under-release:
 # the owner's drop of a local whose LAST use sits in a borrowed slot,
 # and the unused rest-binder's non-bind. Two payload twins (String /
 # [Int]) so a payload-specific fix cannot false-close the gate; each
@@ -8251,13 +7964,12 @@ test-perceus-1315-borrowed-match-release: $(TARGET) build
 	    || { echo "perceus-1315-borrowed-match-release FAIL ($$name leaked=$$leaked — borrowed-scrutinee release regressed)"; exit 1; }; \
 	done
 
-# Issue #1355 — a capturing lambda is not closure-specialised, so its
-# `kai_closure` temp reaches the HOF's borrowed slot as an unbound owned
-# rvalue; without a drop-after-call one closure cell leaks per executed
-# call site (1000 waves leaked 1005 cells pre-fix). The fixture also
-# carries the non-capturing twin, which specialises away and must stay
-# leak-free — an over-eager drop there is a double-free the ASAN
-# companion catches.
+# A capturing lambda is not closure-specialised, so its `kai_closure` temp
+# reaches the HOF's borrowed slot as an unbound owned rvalue; without a
+# drop-after-call one closure cell leaks per executed call site. The fixture
+# also carries the non-capturing twin, which specialises away and must stay
+# leak-free — an over-eager drop there is a double-free the ASAN companion
+# catches.
 test-perceus-1355-closure-temp-release: $(TARGET) build
 	@set -e; \
 	name=closure_temp_borrowed_hof_1355; \
@@ -8275,7 +7987,7 @@ test-perceus-1355-closure-temp-release: $(TARGET) build
 	  && echo "perceus-1355-closure-temp-release OK ($$name leaked=$$leaked < 100 over 1000 closure temps)" \
 	  || { echo "perceus-1355-closure-temp-release FAIL ($$name leaked=$$leaked — closure temp in borrowed HOF slot leaks again)"; exit 1; }
 
-# Issue #1328 — a multi-use local read only through borrowed slots must
+# A multi-use local read only through borrowed slots must
 # release its birth ref at end of scope, including when the block tail is
 # the self-tail-call (drop planted per path, before the goto, TCO intact).
 # selftail/tail_read are the leak gates (leaked flat over the iteration
@@ -8299,13 +8011,13 @@ test-perceus-1328-selftail-borrowed-local: $(TARGET) build
 	    || { echo "perceus-1328-selftail-borrowed-local FAIL ($$name leaked=$$leaked — borrowed multi-use local release regressed)"; exit 1; }; \
 	done
 
-# Issue #878 — KAI_MAX_HEAP heap ceiling. The fixture doubles a string
+# KAI_MAX_HEAP heap ceiling. The fixture doubles a string
 # toward a bounded ~256 MB target. Under a LOW cap (64m) the runtime must
 # abort clean ("kai: heap limit exceeded", exit 1) before reaching it;
 # under a HIGH cap / unset it must complete and print the length. Each run
 # is wrapped in `timeout` as a host-safety backstop — a regression that
-# breaks the cap cannot then exhaust the host (the exact hazard #878 fixes;
-# `ulimit -v` is a no-op on macOS, so `timeout` is the real ceiling here).
+# breaks the cap cannot then exhaust the host (`ulimit -v` is a no-op on
+# macOS, so `timeout` is the real ceiling here).
 test-heap-limit: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/heap_limit_runaway_878.kai; \
@@ -8355,16 +8067,12 @@ test-read-line: $(TARGET) build
 	chk "$$exact\n$$exact" "[$$exact]\n[$$exact]\nlines=2"; \
 	echo "read-line OK"
 
-# Issue #747 / #1054 — a variant REAL slot bound in a match arm and consumed by
-# the arm body is a native use-after-free: the native reads the Real slot as a
-# boxed borrow (`KProj`/`kaix_variant_arg`, mask 0 -> `.ptr`, no incref), while
-# `pat_alias_binders` excluded Real slots, so no structural dup protected the
-# borrow. A consuming builtin (`real_to_string` decref's its arg) freed the
-# shared box, then the arm-exit scrutinee drop re-decref'd the freed slot
-# (SIGSEGV 139 in the self-compile). The fix descends Real slots in
-# `pat_alias_binders`. The gate builds NATIVE under ASAN + no-cell-pool so the
-# double free trips the redzone, then checks output parity; without the dup the
-# binary aborts on the UAF. Native-gated (tier1-native).
+# A variant REAL slot bound in a match arm and consumed by the arm body:
+# native reads the slot as a boxed borrow (`KProj`/`kaix_variant_arg`, no
+# incref), so `pat_alias_binders` must descend Real slots for a structural
+# dup, or a consuming builtin frees the shared box and the arm-exit
+# scrutinee drop frees it again. The gate builds NATIVE under ASAN +
+# no-cell-pool and checks output parity. Native-gated (tier1-native).
 test-perceus-747-native-real-slot-uaf: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/native_variant_real_slot_uaf_747.kai; \
@@ -8406,17 +8114,13 @@ test-perceus-1053-nested-rotation-reuse: $(TARGET) bin-kai build
 	  && echo "perceus-1053-nested-rotation-reuse OK (native alloc_total=$$alloc < 1000000 over 100k sequential inserts; balance rebuilds donate the outer + inner shells)" \
 	  || { echo "perceus-1053-nested-rotation-reuse FAIL (native alloc_total=$$alloc — balance rebuilds fresh-alloc again, nested reuse regressed)"; exit 1; }
 
-# Issue #1104 Lane 1 — interprocedural reuse-token donation across the
-# balance-call boundary. The `insert_loop` Black arm captures the parent as
-# an arm-top token, then tails into `balance_left/right` out-of-line. Without
-# donation the token cannot cross the call — the arm epilogue frees it (~4.24
-# per insert) and the rotation fresh-allocs its third cell (~5.24 alloc per
-# insert). With the hidden `_donor` param the caller MOVES the token in and
-# the rotation consumes it: ~1 alloc per insert (Koka parity), zero freed
-# tokens. Gate: alloc_total < 150000 over 100k sequential inserts (1.5/insert
-# ceiling; baseline ≈524K) AND no reuse_freed line (every token consumed).
-# C backend — the donation lives in emit_c.kai (the shared front-end lever);
-# the native codegen path is a separate lane (Lane N) and still fresh-allocs.
+# Interprocedural reuse-token donation across the balance-call boundary.
+# The `insert_loop` Black arm captures the parent as an arm-top token, then
+# tails into `balance_left/right` out-of-line. With the hidden `_donor`
+# param the caller MOVES the token in and the rotation consumes it: ~1 alloc
+# per insert, zero freed tokens. Gate: alloc_total < 150000 over 100k
+# sequential inserts (1.5/insert ceiling) AND no reuse_freed line (every
+# token consumed). C backend.
 test-perceus-1104-balance-token-donation: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/balance_token_donation_1104.kai; \
@@ -8436,12 +8140,10 @@ test-perceus-1104-balance-token-donation: $(TARGET) build
 	  && echo "perceus-1104-balance-token-donation OK (alloc_total=$$alloc < 150000, no reuse_freed — arm token donated across balance)" \
 	  || { echo "perceus-1104-balance-token-donation FAIL (reuse_freed=$$freed — arm token freed instead of donated)"; exit 1; }
 
-# Issue #1164 — the SAME cross-call donation shape on the NATIVE backend.
-# The C target above proves emit_c donates the arm token across the
-# balance call; this one proves the KIR/native path does too (the KFn
-# donor ABI). Same fixture, same gates: alloc_total < 150000 over 100k
-# sequential inserts (native baseline without donation ≈ 815K) AND no
-# reuse_freed line (every captured token is consumed, in-arm or donated).
+# The SAME cross-call donation shape on the NATIVE backend (the KFn donor
+# ABI). Same fixture, same gates: alloc_total < 150000 over 100k sequential
+# inserts AND no reuse_freed line (every captured token is consumed, in-arm
+# or donated).
 test-perceus-1164-cross-call-donation: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/balance_token_donation_1104.kai; \
@@ -8460,16 +8162,12 @@ test-perceus-1164-cross-call-donation: $(TARGET) bin-kai build
 	  && echo "perceus-1164-cross-call-donation OK (native alloc_total=$$alloc < 150000, no reuse_freed — arm token donated across balance)" \
 	  || { echo "perceus-1164-cross-call-donation FAIL (native reuse_freed=$$freed — arm token freed instead of donated)"; exit 1; }
 
-# Issue #1104 Lane 2 — owned sibling-param move + reuse-in-place RC elision
-# (Koka Parc `ownedInScope` + incref/exit-decref fusion). `balance_left`'s
-# owned `r` (and `balance_right`'s `l`) was dup'd in every RBNode arm plus
-# dropped at fn exit; the reuse-in-place unique path incref'd `_scr` to
-# survive a blanket exit decref. This lane moves the sibling param at its
-# single use (dropping it only in the RBLeaf arm) and lets the rewritten
-# cell move out with `_scr = NULL`. Net: incref_total + decref_total per
-# insert 22.4 -> 4.0 (baseline ~2.24M over 100k). Gate: sum < 600000
-# (6/insert ceiling; a regression toward the dup+exit-drop shape blows past
-# it) AND output byte-identical AND alloc_total at Lane 1 parity (< 150000).
+# Owned sibling-param move + reuse-in-place RC elision (Koka Parc
+# `ownedInScope` + incref/exit-decref fusion). `balance_left`'s owned `r`
+# (and `balance_right`'s `l`) moves at its single use (dropped only in the
+# RBLeaf arm), and the rewritten cell moves out with `_scr = NULL`. Gate:
+# incref_total + decref_total < 600000 over 100k (6/insert ceiling) AND
+# output byte-identical AND alloc_total < 150000.
 test-perceus-1104-sibling-param-move: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/balance_sibling_param_move_1104.kai; \
@@ -8491,7 +8189,7 @@ test-perceus-1104-sibling-param-move: $(TARGET) build
 	  && echo "perceus-1104-sibling-param-move OK (incref+decref=$$sum < 600000 — sibling-param move + reuse RC elision landed; alloc_total=$$alloc)" \
 	  || { echo "perceus-1104-sibling-param-move FAIL (incref+decref=$$sum >= 600000 — dup+exit-drop or reuse incref regressed)"; exit 1; }
 
-# Issue #1136 — sized-exact variant representation gates. Three fixtures:
+# Sized-exact variant representation gates. Three fixtures:
 # static-kind slot tests (enum / literal / nested-ctor discrimination),
 # the raw ctor-slot rebuild (write-side raw permit, 200k-deep TRMC spine),
 # and the polymorphic frontier (sized variants through generic map / eq /
@@ -8510,7 +8208,7 @@ test-perceus-1136-sized-variant: $(TARGET) build
 	done; \
 	echo "perceus-1136-sized-variant OK (static-kind tests + raw rebuild + poly frontier, C oracle)"
 
-# Issue #1180 — lazy ranges. Correctness gate: a range VALUE through
+# Lazy ranges. Correctness gate: a range VALUE through
 # every consumer shape (match fallback incl. multi-element patterns,
 # reverse/append/length/map/filter/eq/show, steps, descending, empty)
 # prints exactly what the eager cons build printed, and a zero step
@@ -8562,7 +8260,7 @@ test-perceus-1180-range-sum: $(TARGET) build
 	  && echo "perceus-1180-range-sum OK (alloc_total=$$tot < 100; sum fused, reduce lazy, nothing materialised)" \
 	  || { echo "perceus-1180-range-sum FAIL (alloc_total=$$tot — range materialised)"; exit 1; }
 
-# Issue #1200 — generalised pipe fusion for a `Shape` protocol container.
+# Generalised pipe fusion for a `Shape` protocol container.
 # A user arity-1 `Chain` implementing `Sequence` fuses its `map`-into-`foldl`
 # pipeline: the emitted C must call the impl's `foldl` but NEVER its `map`
 # (the mapped chain is never materialised), and the alloc count must match
@@ -8586,7 +8284,7 @@ test-shape-fusion-1200: $(TARGET) build
 	  && echo "shape-fusion-1200 OK (foldl fused, map never called; alloc_total=$$tot ~= source-build only)" \
 	  || { echo "shape-fusion-1200 FAIL (alloc_total=$$tot — intermediate materialised)"; exit 1; }
 
-# Issue #1200 — autogenerated Functorial law-checks. A lawful impl
+# Autogenerated Functorial law-checks. A lawful impl
 # passes every synthesised identity/fusion check; a non-functorial impl
 # is caught by a counterexample; the same impl marked axiom generates
 # zero checks (the escape hatch). Runs the --prop-check harness the
@@ -8614,7 +8312,7 @@ test-shape-laws-1200: $(TARGET) build
 	  || { echo "shape-laws-1200 FAIL (a user type named List: expected 2/2 passed)"; cat build/s2-shape_kind_laws_list_homonym.out; exit 1; }; \
 	echo "shape-laws-1200 OK (lawful 6/6, violation caught, axiom exempts, List homonym 2/2)"
 
-# Issue #1156 — widened-register escape gate. Two sibling arms bind the
+# Widened-register escape gate. Two sibling arms bind the
 # same name on kind-1 Int slots with opposite rawness verdicts (raw
 # compare+store vs boxed call use); the shared register widens to SBoxed
 # and the raw arm's KLet store must box at the border or the boxed reads
@@ -8631,7 +8329,7 @@ test-perceus-1156-raw-widen: $(TARGET) build
 	  || { echo "perceus-1156-raw-widen FAIL ($$name output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1156-$$name.out; exit 1; }; \
 	echo "perceus-1156-raw-widen OK (widened-register raw/boxed arm collision, C oracle)"
 
-# Issue #1157 — full variant_slot_mask parity gate. One ctor carries all
+# Full variant_slot_mask parity gate. One ctor carries all
 # four slot kinds (pointer / enum / Real / Int); the fixture exercises
 # construction, the static enum/Real/Int slot tests, binder reads, the
 # unique and shared reuse rebuilds and a 200k-deep TRMC spine, and its
@@ -8649,17 +8347,7 @@ test-perceus-1157-full-mask: $(TARGET) build
 	  || { echo "perceus-1157-full-mask FAIL ($$name output diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1157-$$name.out; exit 1; }; \
 	echo "perceus-1157-full-mask OK (full slot-mask layout, C oracle)"
 
-# Issue #882 — native rotation-reuse crash gate. The gap3 balance rotation
-# (`Node(l,k,r) -> match l { match ll { Node(..) -> Node(Node(...), lk,
-# Node(lr, k, r)) } }`) reuses an INNER cell while OUTER arms drop their own
-# scrutinee at exit. Pre-fix the outer arm's #858 structural dup was
-# suppressed (the reuse anywhere in the body gate descended into the inner
-# match), leaving `r` embedded with no protecting incref → double-free →
-# recycled into a cycle → SIGSEGV in `size`. The C oracle returns 8 cleanly;
-# this gate asserts the native binary does too (exit 0 + "8") and that the
-# bounded-N rotation leaves no O(rotations) leak. Run under `timeout`: a
-# regression manifests as a hang (cyclic `size`), not a clean abort.
-# issue #1160 — de-opaque regression family, one fixture per stage: the
+# De-opaque regression family, one fixture per stage: the
 # inline tag read (stage 1), the static-kind boxed slot read incl. the
 # heap-Int mint (stage 2), the tagged-compare fast path with its generic
 # slow paths (stage 3) and the raw call-arg binder verdict with sibling-arm
@@ -8679,7 +8367,7 @@ test-perceus-1160-de-opaque: $(TARGET) build
 	  echo "perceus-1160-de-opaque OK ($$name, C oracle)"; \
 	done
 
-# Issue #1158 — the KIR inliner must not corrupt the TRMC spine of a
+# The KIR inliner must not corrupt the TRMC spine of a
 # caller it pastes into: the leaf helper inlines ahead of the modulo-cons
 # step, and the 1M build still runs O(1)-stack with the right checksum.
 test-kir-inline-trmc-1158: $(TARGET) bin-kai build
@@ -8698,7 +8386,7 @@ test-kir-inline-trmc-1158: $(TARGET) bin-kai build
 	  && { echo "kir-inline-trmc-1158 FAIL (classify call survived — leaf inline regressed)"; exit 1; } \
 	  || echo "kir-inline-trmc-1158 OK (helper inlined, trmc-step intact, 1M build O(1)-stack, checksum matches)"
 
-# Issue #1158 — the while/until fusion chain: combinator + lambdas paste
+# The while/until fusion chain: combinator + lambdas paste
 # into main, the var cells stop escaping, and the canonical State
 # handlers rewrite to registers. The KIR must show slots, not dispatch.
 test-kir-while-slot-1158: $(TARGET) bin-kai build
@@ -8718,7 +8406,7 @@ test-kir-while-slot-1158: $(TARGET) bin-kai build
 	  || { echo "kir-while-slot-1158 FAIL (no var-cell register in main — neither a raw cell nor a vcell)"; exit 1; }; \
 	echo "kir-while-slot-1158 OK (loop inline, var cells are registers, no State dispatch in main)"
 
-# Issue #1173 — a while whose predicate captures a NON-alias register
+# A while whose predicate captures a NON-alias register
 # (the loop bound is a fn param). The dead-closure sweep must clear
 # the fused predicate closure so the var cells still rewrite to slots.
 test-kir-while-param-slot-1173: $(TARGET) bin-kai build
@@ -8757,9 +8445,9 @@ test-kir-while-vcell-moved-set: $(TARGET) bin-kai build
 	  || { echo "kir-while-vcell-moved-set FAIL (no __vcell_ register in main)"; exit 1; }; \
 	echo "kir-while-vcell-moved-set OK (moved-v set clauses recognised, var cells are registers)"
 
-# Issue #1173 negative — a var whose closure SURVIVES the inliner (it
-# is stored in a list and called through a pattern binding) must keep
-# its dispatched State handler; a slot there would be stale memory.
+# Negative: a var whose closure SURVIVES the inliner (it is stored in a
+# list and called through a pattern binding) must stay a Ref cell; a
+# register slot there would be stale memory.
 test-kir-var-escape-state-1173: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/var_escapes_stays_state_1173.kai; \
@@ -8776,7 +8464,7 @@ test-kir-var-escape-state-1173: $(TARGET) bin-kai build
 	  || { echo "kir-var-escape-state-1173 FAIL (the Ref cell is gone from main — an escaping var was demoted to a slot)"; exit 1; }; \
 	echo "kir-var-escape-state-1173 OK (surviving closure keeps the cell a Ref)"
 
-# Issue #1414 — an inlined while whose predicate tail is a raw Int
+# An inlined while whose predicate tail is a raw Int
 # comparison lowers a raw i1 condbr (no bool.box, no truthy) and the
 # value-discarded body carries no dead unit ops. Both backends must
 # print the same output.
@@ -8809,7 +8497,7 @@ test-kir-while-raw-cond-1414: $(TARGET) bin-kai build
 	  || { echo "kir-while-raw-cond-1414 FAIL (no raw i1 comparison in spin's loop header)"; exit 1; }; \
 	echo "kir-while-raw-cond-1414 OK (raw i1 condbr, no bool.box/truthy, no dead unit ops in the body)"
 
-# Issue #1414 negative — a predicate comparing against a record field is
+# Negative: a predicate comparing against a record field is
 # not raw-marked and must KEEP the boxed condition (the raw shortcut
 # fires only when the comparison is proven raw).
 test-kir-while-boxed-cond-1414: $(TARGET) bin-kai build
@@ -8896,7 +8584,7 @@ test-perceus-1083-variant-spine-free: $(TARGET) bin-kai build
 	  || { echo "perceus-1083-variant-spine-free FAIL (native decref_total=$$ndec >= 220000 — teardown pays the per-slot cascade again)"; exit 1; }; \
 	echo "perceus-1083-variant-spine-free OK (both backends golden; C decref_total=$$cdec, native decref_total=$$ndec < 220000 over ~151k-node teardown)"
 
-# Issue #1083 — native runtime-op inlining gate. Asserts the emitter stamps
+# Native runtime-op inlining gate. Asserts the emitter stamps
 # host target-features so the opt pipeline folds the `kaix_*` runtime ops into
 # the rb-tree hot loop. Without the stamp the residual `bl kaix_*` call count
 # jumps from ~168 back past 1000 (areInlineCompatible blocks every inline).
@@ -8905,7 +8593,7 @@ test-native-1083-inline-gate test-native-cgen-quality test-native-cache-edits-na
 test-native-1083-inline-gate: $(TARGET) bin-kai
 	@CC="$(CC)" LLVM_CONFIG="$(LLVM_CONFIG)" ../tools/native-perf/inline-gate.sh
 
-# Issue #1083 — native pointer-slot borrow soundness. A `match` arm that binds
+# Native pointer-slot borrow soundness. A `match` arm that binds
 # a variant's POINTER children (kind-0, read as a direct `.ptr` borrow via
 # `KProjBorrow`/`kaix_variant_arg_borrow`, skipping the mask branch) on every
 # level of the rb-tree navigation shape. The driver builds and discards 2000
@@ -8913,7 +8601,7 @@ test-native-1083-inline-gate: $(TARGET) bin-kai
 # cannot run --backend=native). Asserts (1) native output parity with the
 # golden, (2) native output == C output, and (3) native alloc_total does NOT
 # exceed the C oracle's under KAI_TRACE_RC — the direct borrow keeps the same
-# RC balance the mask read had (both are #747 borrows, no incref).
+# RC balance the mask read had (both are borrows, no incref).
 test-native-1083-field-read: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/native_field_read.kai; \
@@ -8937,7 +8625,7 @@ test-native-1083-field-read: $(TARGET) bin-kai build
 	  && echo "native-1083-field-read OK (native==C output; native alloc_total=$$nalloc <= C alloc_total+10=$$(($$calloc + 10)); pointer borrow keeps RC balance)" \
 	  || { echo "native-1083-field-read FAIL (native alloc_total=$$nalloc > C=$$calloc — pointer borrow disturbed RC)"; exit 1; }
 
-# Eje 1 — the native backend reads variant slots INLINE (`GEP(&v->as)[i]` +
+# The native backend reads variant slots INLINE (`GEP(&v->as)[i]` +
 # typed load) instead of the `kaix_variant_arg*` shim: an Int slot (kind-1,
 # `.i64`), a Real slot (kind-2, `.r`), and pointer slots (kind-0, `.ptr`), all
 # in hot match-arms of a binary tree. Native output must be BYTE-IDENTICAL to
@@ -8966,7 +8654,7 @@ test-native-static-slot-read: $(TARGET) bin-kai build
 	  && echo "native-static-slot-read OK (native==C output; native alloc_total=$$nalloc <= C+10; inline slot read keeps RC balance)" \
 	  || { echo "native-static-slot-read FAIL (native alloc_total=$$nalloc > C=$$calloc — inline read disturbed RC)"; exit 1; }
 
-# Issue #1139 -- the purity attribute closure. A confirmed-pure scalar fn
+# The purity attribute closure. A confirmed-pure scalar fn
 # carries `memory(none)` in the native IR (and NEVER `willreturn`); an
 # allocating fn carries only `nounwind`. Binary acceptance: `opt -O2`
 # CSEs two identical pure calls to one. Native-gated: a C-only kaic2
@@ -8998,12 +8686,10 @@ test-native-purity-attrs: $(TARGET) bin-kai build
 	  && echo "native-purity OK (heavy=memory(none), noisy=nounwind, no willreturn, duplicate pure call CSE'd to $$ncalls)" \
 	  || { echo "native-purity FAIL (pure call NOT CSE'd: $$ncalls calls)"; exit 1; }
 
-# Issue #1110 — a kind-1 Int arm binder read raw AND rebuilt into a reused
-# variant Int slot must produce output byte-identical to the C oracle. Before
-# the fix the native reuse-in-place path corrupted the value (444 -> 368) or
-# handed a raw i64 to a tagged dispatch (self-compile SIGSEGV). The single
-# backend-aware rawness verdict keeps the binder's mode and KSlot in lockstep,
-# so native and C agree bit-for-bit.
+# A kind-1 Int arm binder read raw AND rebuilt into a reused variant Int
+# slot must produce output byte-identical to the C oracle: a single
+# backend-aware rawness verdict keeps the binder's mode and KSlot in
+# lockstep.
 test-native-1110-reuse-int-slot: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/native_reuse_int_slot_rebuild_1110.kai; \
@@ -9022,11 +8708,9 @@ test-native-1110-reuse-int-slot: $(TARGET) bin-kai build
 	  || { echo "native-1110-reuse FAIL (native vs C output diff)"; diff build/s2-r1110-c.out build/s2-r1110.out; exit 1; }
 
 # A kind-1 Int match-arm sub-binder seeded raw in a hot Ty walker must carry
-# ONE rawness verdict across unbox/perceus/KIR-lowering. Before the fix the
-# KSlot re-derived rawness by scanning the perceus-mutated body; a dropped
-# `MUnboxed` read desynced KSlot from the register. The position-keyed side
-# table keeps the unbox seed's verdict and the KSlot in lockstep, so native and
-# C agree bit-for-bit (the bind_slot_kslot-rescan class, refs #1229).
+# ONE rawness verdict across unbox/perceus/KIR-lowering. The position-keyed
+# side table keeps the unbox seed's verdict and the KSlot in lockstep even
+# when perceus drops an `MUnboxed` read, so native and C agree bit-for-bit.
 test-native-1229-arm-int-binder: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/native_arm_int_binder_walker_1229.kai; \
@@ -9044,13 +8728,13 @@ test-native-1229-arm-int-binder: $(TARGET) bin-kai build
 	  && echo "native-1229-arm-int-binder OK (native==C output; raw arm-binder verdict single-sourced)" \
 	  || { echo "native-1229-arm-int-binder FAIL (native vs C output diff)"; diff build/s2-r1229-c.out build/s2-r1229.out; exit 1; }
 
-# The WRITE-side of #1229. A hot Ty walker rebuilds nodes reusing the unique
-# scrutinee; one arm binds a kind-1 Int sub-binder inside a NESTED match, a
-# sibling arm rebuilds via a reuse fork with no nested match. The nested match's
-# `<join>$sd` exit-drop register used to leak into the sibling arms — their
-# reuse fork read the stale `mscr`, so the exit drop freed the wrong register
-# (a raw i64 from the nested arm dropped as a pointer). Restoring `mscr` per
-# group keeps each arm's exit drop on its own scrutinee; native == C bit-for-bit.
+# The WRITE side of the raw-binder case above. A hot Ty walker rebuilds
+# nodes reusing the unique scrutinee; one arm binds a kind-1 Int sub-binder
+# inside a NESTED match, a sibling arm rebuilds via a reuse fork with no
+# nested match. The nested match's `<join>$sd` exit-drop register must not
+# leak into sibling arms, or their reuse fork reads a stale `mscr` and the
+# exit drop frees the wrong register (a raw i64 dropped as a pointer).
+# Restoring `mscr` per group keeps each arm's exit drop on its own scrutinee.
 test-native-1229-writeside: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/native_reuse_mscr_stale_1229.kai; \
@@ -9068,7 +8752,7 @@ test-native-1229-writeside: $(TARGET) bin-kai build
 	  && echo "native-1229-writeside OK (native==C output; per-group mscr restore, reuse-fork exit drop sound)" \
 	  || { echo "native-1229-writeside FAIL (native vs C output diff)"; diff build/s2-r1229w-c.out build/s2-r1229w.out; exit 1; }
 
-# Issue #500 — native build profiles. Drives examples/build-modes/check.sh:
+# Native build profiles. Drives examples/build-modes/check.sh:
 # --debug emits DWARF whose line table names the .kai source and a panic
 # prints a kaikai-source stack trace; --release strips and is smaller than
 # the default. The script SKIPs (exit 0) on a cc-only kaic2 (DWARF is
@@ -9100,7 +8784,7 @@ test-native-runtime-decl: $(TARGET) bin-kai build
 test-ncore-prekey: $(TARGET) bin-kai build
 	@../tools/ncore-prekey-gate.sh $$(pwd)/../bin/kai $$(pwd)/build/ncore-prekey-work
 
-# Issue #950 — the native backend runs `test` blocks. `kai test` on the
+# The native backend runs `test` blocks. `kai test` on the
 # fixture must produce the SAME summary + exit code on native as on the C
 # oracle (a pass, a caught failing assertion, and a test after the
 # failure), and the native runner must balance RC on both the pass and
@@ -9155,14 +8839,10 @@ test-native-check-runner: $(TARGET) bin-kai build
 	  || { echo "native-check-runner FAIL (RC native $$nl vs C $$cl)"; grep KAI_TRACE_RC build/s2-ckr-native.raw; exit 1; }; \
 	echo "native-check-runner OK (native == C: summary 2/5, exit 1, RC $${nl:-inert})"
 
-# Issue #92 — rule 3 fires. The `walk` fn matches on `xs` (single
-# scrutinee read, count==1) and recurses with `(t, acc + h)`. `xs`
-# does not appear anywhere in the recursive call's args, so rule 3
-# (LUAt + count==1 + p NOT in args) drops `xs` in the goto block.
-# The C-side assertion is the explicit `kai_internal_drop(kai_xs)`
-# inside the goto-block emission; without rule 3 the drop is absent
-# and a cons cell leaks per iteration. The runtime check confirms
-# the program still completes with the expected sum.
+# `walk` matches on `xs` and recurses on the tail. Rule 3 skips a match
+# scrutinee, so the goto block must not drop `xs`: the early decref already
+# covers it and a second drop double-frees. The runtime check confirms the
+# expected sum.
 test-tco-rule3-basic: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/rule3_basic.kai > build/tco-r3b.c; \
@@ -9178,13 +8858,11 @@ test-tco-rule3-basic: $(TARGET) build
 	  && echo "tco-rule3-basic OK (issue #92: rule 3 correctly skips match-scrutinee xs; perceus early-decref closes the leak; sum matches)" \
 	  || { echo "tco-rule3-basic DIFF"; diff ../examples/tco/rule3_basic.out.expected build/tco-r3b.out; exit 1; }
 
-# Issue #92 — rule 3 does NOT misfire. The `id_walk` fn reads `xs`
-# exactly once — as the recursive call's first arg — so count==1 and
-# p IS in args. Rule 3 must NOT fire (otherwise the goto-block drop
-# would double-free the head cell evaluated by the arg). The C-side
-# assertion is the absence of `kai_internal_drop(kai_xs)` inside the
-# `id_walk` goto block. The runtime check confirms the program runs
-# to completion under glibc strict-malloc without abort.
+# Rule 3 does NOT misfire. `id_walk` reads `xs` exactly once, as the
+# recursive call's first arg, so count==1 and p IS in args: the goto block
+# must not drop `xs`, or the head cell the arg evaluates is freed twice.
+# The runtime check confirms the program runs to completion under glibc
+# strict-malloc without abort.
 test-tco-rule3-no-misfire: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/rule3_no_misfire.kai > build/tco-r3n.c; \
@@ -9200,20 +8878,10 @@ test-tco-rule3-no-misfire: $(TARGET) build
 	  && echo "tco-rule3-no-misfire OK (issue #92 rule 3 correctly skips xs when in args; runs without abort)" \
 	  || { echo "tco-rule3-no-misfire DIFF"; diff ../examples/tco/rule3_no_misfire.out.expected build/tco-r3n.out; exit 1; }
 
-# Issue #678 — stdout line-buffered when fd is a pipe / regular file.
-# Pre-fix the libc default of full-buffering swallowed every
-# Stdout.print on signal-driven termination (SIGTERM / SIGINT
-# without a Signal handler) when the program was piped or redirected.
-# Fix: setvbuf(stdout, NULL, _IOLBF, 0) at process entry.
-#
-# This target runs the fixture redirecting stdout to a file (the
-# non-TTY path that triggered the bug) and diffs against the
-# golden. The runtime check is conservative: a normal exit
-# (return 0 from main) flushes anyway via atexit, so this golden
-# also passes pre-fix. The signal-driven path the bug report
-# describes is exercised by the inline kill -TERM step below
-# which asserts the first line lands before the buffer would
-# normally flush.
+# Stdout redirected to a file (block-buffered off a TTY) must hold the
+# golden after the run. A normal exit flushes anyway, so this does not
+# exercise signal termination; tools/test-runtime-io.sh has the kill -TERM
+# cases.
 test-issue-678-stdout-buffered: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/runtime/issue_678_stdout_line_buffered.kai > build/iss678.c; \
@@ -9223,10 +8891,7 @@ test-issue-678-stdout-buffered: $(TARGET) build
 	  && echo "issue-678 OK (line-buffered stdout: three lines land in redirected file)" \
 	  || { echo "issue-678 DIFF"; diff ../examples/runtime/issue_678_stdout_line_buffered.out.expected build/iss678.out; exit 1; }
 
-# Issue #1588 — the Int `main` returns IS the process exit status.
-# Both entry points (the emitted `int main` for C, runtime_llvm.c's for
-# native) previously discarded it and returned 0, so a CLI signalling
-# failure always looked successful to a shell / `set -e` / CI gate.
+# The Int `main` returns IS the process exit status, on both backends.
 # Two assertions per backend: an Int main exits with that value AND its
 # buffered stdout still lands (returning the status keeps libc's full
 # exit path, unlike os.process.exit's _exit(2)); a Unit main exits 0.
@@ -9273,7 +8938,7 @@ test-random-inverted-range-native: $(TARGET) bin-kai build
 	  || { echo "random-inverted-range FAIL (native): diagnostic missing"; cat build/random-inv-n.run; exit 1; }; \
 	echo "random-inverted-range OK (native)"
 
-# Issue #1590 — Stdout/Stderr/Stdin.is_tty() bridging to isatty(3).
+# Stdout/Stderr/Stdin.is_tty() bridging to isatty(3).
 # Under a pipe/redirection all three answer false (the deterministic
 # half a harness can gate). The true half runs under a pseudo-TTY via
 # util-linux `script -c` where available (Linux CI); BSD script has a
@@ -9330,23 +8995,14 @@ test-runtime-io-native:
 	@echo "runtime-io-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# Issue #679 — Spawn.cancel reaches a fiber parked on the reactor.
-# Pre-fix a fiber blocked in time.sleep / NetTcp.accept / Stdin.read_line
-# / Signal.await stayed parked until the underlying event arrived,
-# regardless of cancel. The canceller sibling's Spawn.cancel(target)
-# only set the cancel_requested flag — never observed because the
-# parked fiber never reached the next op-call boundary.
-#
-# Fix: kai_default_spawn_cancel detaches the target from its reactor
-# waiter list and unparks it. kai_sched_park runs the cancel
-# yield-point check on resume, longjmping to cancel_pad before the
-# syscall retry loop loops back to EAGAIN. kai_default_spawn_await
-# also accepts state CANCELLED so the awaiter side of the nursery
-# does not panic on a cancelled target.
+# Spawn.cancel reaches a fiber parked on the reactor: the cancel detaches
+# and unparks it, the yield-point check runs before the syscall retry, and
+# `await` accepts CANCELLED so the awaiting side of the nursery does not
+# panic.
 #
 # The fixture uses time.sleep (timer park) so it does not depend on
-# the network stack. The canceller fires after 100ms; without the
-# fix the sleeper would block for 60 seconds.
+# the network stack. The canceller fires after 100ms; a cancel that does not
+# reach the park leaves the sleeper blocked for 60 seconds.
 test-issue-679-cancel-parked: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -9357,21 +9013,15 @@ test-issue-679-cancel-parked: $(TARGET) build
 	  && echo "issue-679 OK (Spawn.cancel detaches reactor-parked target; nursery end reached)" \
 	  || { echo "issue-679 DIFF"; diff ../examples/effects/issue_679_cancel_reaches_parked.out.expected build/iss679.out; exit 1; }
 
-# Issue #1539 — Spawn.select races instead of returning the head.
-# Pre-fix select scanned once for an already-DONE fiber and otherwise
-# parked on the HEAD of the list, so completion order was ignored and
-# the documented race / with_timeout patterns waited on whichever
-# candidate happened to be written first.
+# Spawn.select races its candidates instead of waiting on the head: the
+# selector links a waiter node into every candidate's select chain (a
+# separate chain because awaiters_next is a single link and a selector waits
+# on all candidates at once), so the first to terminate wakes it; losers are
+# then cancel-requested and detached from the reactor so the nursery can
+# join them.
 #
-# Fix: the selector links a waiter node into every candidate's select
-# chain (a separate chain because awaiters_next is a single link and a
-# selector waits on all candidates at once), so the first to terminate
-# wakes it; losers are then cancel-requested and detached from the
-# reactor so the nursery can join them.
-#
-# The head sleeps 60s and the second candidate returns at once, so the
-# two behaviours differ in kind, not just in timing: pre-fix this
-# blocks for a minute, post-fix it prints 7 immediately.
+# The head sleeps 60s and the second candidate returns at once, so waiting
+# on the head differs in kind, not just in timing.
 test-issue-1539-select-races: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -9382,25 +9032,13 @@ test-issue-1539-select-races: $(TARGET) build
 	  && echo "issue-1539 OK (Spawn.select returns the first to finish, not the head)" \
 	  || { echo "issue-1539 DIFF"; diff ../examples/effects/issue_1539_select_races.out.expected build/iss1539.out; exit 1; }
 
-# Issue #682 — Spawn.cancel from a sibling fiber runs the user
-# `with Cancel { raise(_) -> ... }` handler installed in the target
-# before terminating the fiber. Pre-fix `kai_check_cancel_yield_point`
-# longjmped straight to the trampoline's `cancel_pad`, marking the
-# target CANCELLED without visiting any user Cancel handler in the
-# body — the synchronous `Cancel.raise()` path DID dispatch through
-# the user clause, so the two paths produced different observable
-# behaviour for the same documented "inject Cancel at next yield
-# point" contract (`kai info fibers`).
-#
-# Fix: the yield-point hook walks the evidence stack first. If a
-# user Cancel handler (with a live `handle_jmp`) is in scope, the
-# hook dispatches through it as a synchronous op call site would —
-# clause invoke, discard, longjmp to the handle's landing pad. Falls
-# back to `cancel_pad` when no user handler is in scope.
-#
-# Builds on the #679 fix (sibling-initiated cancel reaches the
-# parked fiber); without #679 the worker would still be parked when
-# the test timed out.
+# Spawn.cancel from a sibling fiber runs the user
+# `with Cancel { raise(_) -> ... }` handler installed in the target before
+# terminating the fiber, the same contract as a synchronous `Cancel.raise()`
+# (`kai info fibers`). The yield-point hook walks the evidence stack,
+# dispatches through a live user Cancel handler (clause invoke, discard,
+# longjmp to the handle's landing pad) and falls back to `cancel_pad` when
+# none is in scope.
 test-issue-682-cancel-sibling-handler: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -9411,8 +9049,7 @@ test-issue-682-cancel-sibling-handler: $(TARGET) build
 	  && echo "issue-682 OK (sibling-initiated Spawn.cancel runs user Cancel handler before terminating target)" \
 	  || { echo "issue-682 DIFF"; diff ../examples/effects/issue_682_cancel_sibling_handler.out.expected build/iss682.out; exit 1; }
 
-# Issue #1533 — pins the remote-cancel dispatch contract that #682
-# shipped, against the two ways it can silently regress:
+# The remote-cancel dispatch contract, against two ways it can regress:
 #
 #   1. Innermost-first. The target nests a Cancel handle inside
 #      another; the evidence walk must stop at the inner frame. An
@@ -9421,10 +9058,6 @@ test-issue-682-cancel-sibling-handler: $(TARGET) build
 #   2. The no-handler fallback survives alongside it. A sibling with
 #      no user Cancel frame in scope still unwinds through the
 #      trampoline pad and stays joinable.
-#
-# `docs/fibers-honesty-targets.md` claimed the opposite of #682 long
-# after the fix landed (user clauses "not invoked"); this gate is what
-# keeps the corrected doc honest.
 test-issue-1533-remote-cancel-runs-handler: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -9435,21 +9068,14 @@ test-issue-1533-remote-cancel-runs-handler: $(TARGET) build
 	  && echo "issue-1533 OK (remote cancel dispatches innermost user Cancel clause; no-handler target falls back to pad)" \
 	  || { echo "issue-1533 DIFF"; diff ../examples/effects/issue_1533_remote_cancel_runs_handler.out.expected build/iss1533.out; exit 1; }
 
-# Issue #1970 — a nursery's re-raise after a child crash reaches a user
-# `with Cancel`, at any nesting level. Pre-fix `Spawn.scope_exit` took
-# one of two paths that both went around the handler stack: longjmp to
-# the fiber's cancel pad, or banner + exit(1) at the program root.
+# A nursery's re-raise after a child crash reaches a user `with Cancel`, at
+# any nesting level: it dispatches through
+# `kai_cancel_dispatch_user_handler` and falls back to the cancel pad /
+# banner only when no user Cancel frame is in scope.
 #
-# Fix: the re-raise dispatches through `kai_cancel_dispatch_user_handler`
-# first — the same walk the remote-cancel yield point uses — and only
-# falls back to pad / banner when no user Cancel frame is in scope.
-#
-# Four fixtures, run as one gate because the contract is the contrast
-# between them: the nursery re-raise in the root fiber and one fiber
-# down (the two that used to exit 1), pinned against a direct
-# `Cancel.raise()` and a scheduler-delivered cancel (the two that
-# already worked and must keep working). A fix that reached the handler
-# by breaking either reference shape fails here.
+# Four fixtures run as one gate because the contract is the contrast between
+# them: the nursery re-raise in the root fiber and one fiber down, against a
+# direct `Cancel.raise()` and a scheduler-delivered cancel.
 ISSUE_1970_FIXTURES := \
   issue_1970_nursery_reraise_handler_root \
   issue_1970_cancel_raise_direct_handler \
@@ -9694,11 +9320,9 @@ test-mailbox-scope-unwind-native:
 	@echo "mailbox-scope-unwind native: SKIP (KAI_LLVM != 1)"
 endif
 
-# issue #2062 — a core builtin named bare as a map pipe's function
-# (`bytes(s) | byte_to_int`). The native backend aborted on the bare name
-# ("unbound register") and the C backend named a thunk the runtime never
-# defined, so the fixture is pinned on BOTH backends against one golden,
-# next to the user-fn and lambda forms that already worked.
+# A core builtin named bare as a map pipe's function
+# (`bytes(s) | byte_to_int`), pinned on BOTH backends against one golden,
+# next to the user-fn and lambda forms.
 ISSUE_2062_FIXTURE := ../examples/pipes/pipe_core_builtin
 
 define issue_2062_run
@@ -9978,10 +9602,9 @@ test-variant-capacity: $(TARGET) bin-kai build
 	  echo "variant-capacity OK"; \
 	else echo "variant-capacity FAIL (rc $$rc)"; head -5 build/variant-capacity.err; exit 1; fi
 
-# Issue #1537 — cancellation unwinds a scope that installs no Cancel
-# handler. The scheduler's cancel path drains the evidence chain, so the
-# scope's `finally` releases the resource on the way out; before the fix
-# the longjmp to the fiber's pad skipped it entirely.
+# Cancellation unwinds a scope that installs no Cancel
+# handler: the scheduler's cancel path drains the evidence chain, so the
+# scope's `finally` releases the resource on the way out.
 test-issue-1537-finally-cancel-scope: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -9991,12 +9614,10 @@ test-issue-1537-finally-cancel-scope: $(TARGET) build
 	diff -q ../examples/effects/finally_cancel_scope.out.expected build/iss1537c.out > /dev/null \
 	  && echo "issue-1537 OK (cancel runs the unwound scope's finally)" \
 	  || { echo "issue-1537 DIFF"; diff ../examples/effects/finally_cancel_scope.out.expected build/iss1537c.out; exit 1; }
-# Issue #1565 — a stateful handler's `state` / `log` aliases must not capture
-# an enclosing binding of the same name. Pre-fix the alias won unconditionally:
-# the clause saw the handler's Int state under `log`, so `array_set(log, ...)`
-# failed to type-check, and forcing it through segfaulted on the emit side.
-# Both backends must agree: the C prologue and the native register seed each
-# skip an alias whose name the surrounding scope already binds.
+# A stateful handler's `state` / `log` aliases must not capture an enclosing
+# binding of the same name. Both backends must agree: the C prologue and the
+# native register seed each skip an alias whose name the surrounding scope
+# already binds.
 test-issue-1565-handler-alias-shadow: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib \
@@ -10028,12 +9649,10 @@ test-issue-1565-handler-alias-shadow: $(TARGET) build
 	done; \
 	echo "issue-1565 OK (a binding read only inside handler clauses is used)"
 
-# Issue #978 — a fiber spawned inside a nursery performs an effect whose handler
-# is installed in the PARENT fiber. A child starts with an empty evidence stack,
-# so the parent's handler is not reachable from inside it. The spawn boundary is
-# settled at COMPILE time: the program must be REJECTED by the typer, never
-# built and never run. Supersedes the earlier runtime-diagnostic contract, which
-# accepted the program and aborted with `effect not handled in fiber` at rc 1.
+# A fiber spawned inside a nursery performs an effect whose handler
+# is installed in the PARENT fiber. A child starts with an empty evidence
+# stack, so the parent's handler is not reachable from inside it: the typer
+# must REJECT the program.
 test-issue-978-spawn-parent-handled-effect: $(TARGET) build
 	@set -e; \
 	neg=issue_978_spawn_parent_handled_effect; \
@@ -10045,17 +9664,14 @@ test-issue-978-spawn-parent-handled-effect: $(TARGET) build
 	  && echo "issue-978 OK $$neg (unhandled effect on a spawned thunk rejected at compile time)" \
 	  || { echo "issue-978 FAIL $$neg (wrong diagnostic)"; cat build/$$neg.err; exit 1; }
 
-# Issue #1051 — a fiber spawned inside a nursery performs a BUILTIN effect with
-# a stdlib default block (`Log`, `Env`) whose handler is installed in the PARENT
-# fiber. Evidence is per-fiber (#820): the child starts with an empty stack, the
-# parent handler does not cross the spawn, so the child resolves the effect to
-# its default. Pre-fix the parent handler absorbed the effect from main's row,
-# the default node was never initialised, and the child's perform dereferenced a
-# zero-init node -> segfault (rc 139). Now the default runs in the child (rc 0),
-# byte-identical to the no-parent-handler control. The Log op-field must land on
-# `info` (not `warn`): the handler's op-thunks are reordered to the effect's
-# default-block order, so a perform crossing handler->default indexes the same
-# slot. Native op-field parity is enforced by the serial backend-parity sweep.
+# A fiber spawned inside a nursery performs a BUILTIN effect with a stdlib
+# default block (`Log`, `Env`) whose handler is installed in the PARENT
+# fiber. Evidence is per-fiber, so the child resolves the effect to its
+# default (rc 0), byte-identical to the no-parent-handler control. The Log
+# op-field must land on `info` (not `warn`): the handler's op-thunks follow
+# the effect's default-block order, so a perform crossing handler->default
+# indexes the same slot. Native op-field parity is enforced by the serial
+# backend-parity sweep.
 test-issue-1051-spawn-parent-handled-builtin-default: $(TARGET) build
 	@set -e; \
 	name=issue_1051_spawn_parent_handled_builtin_default; \
@@ -10077,21 +9693,12 @@ test-issue-1051-spawn-parent-handled-builtin-default: $(TARGET) build
 	  && echo "issue-1051 OK $$name (Env default runs in spawned fiber, parent handler does not cross)" \
 	  || { echo "issue-1051 DIFF $$name"; diff ../examples/effects/$$name.out.expected build/$$name.out; exit 1; }
 
-# Issue #1067 — a runtime trap (index out of range) inside a fiber unwinds to
-# the fiber pad like Cancel, so a trap-exit supervisor contains the fault and
-# the process survives — instead of exit(1) killing the whole process. Two
-# fixtures: (1) contained — a trapping child delivers a distinguishable
-# "Trapped: ..." reason to the supervisor's mailbox (not the "Crashed" a Cancel
-# would give), and the program runs to completion (rc 0). (2) top-level — a
-# trap with NO pad installed still terminates the process with a message and a
-# non-zero exit, the pre-existing behaviour the pad-routing must not silence.
-# Issue #1331 — an effect-op argument reaches its handler as an owned
-# reference and a block-local whose only read sits in the tail must still be
-# released. Both were orphaned on this shape, and each one alone pins a fiber
-# wrapper at rc >= 1 for the life of the process, so its 64 KiB stack mmap is
-# never reclaimed. Gated on the RC ledger (the output alone cannot see a leak)
-# at KAI_THREADS=1, because the ledger reports one thread's counters (#1338).
-# Reference point: the same fixture leaked 3103 cells before the fix.
+# An effect-op argument reaches its handler as an owned reference, and a
+# block-local whose only read sits in the tail must still be released. Either
+# orphan alone pins a fiber wrapper at rc >= 1 for the life of the process,
+# so its 64 KiB stack mmap is never reclaimed. Gated on the RC ledger (the
+# output alone cannot see a leak) at KAI_THREADS=1. An orphaned pair leaks
+# 3103 cells on this fixture, against a ceiling of 100.
 test-issue-1331-op-arg-release: $(TARGET) build
 	@set -e; \
 	name=issue_1331_op_arg_release; \
@@ -10108,6 +9715,13 @@ test-issue-1331-op-arg-release: $(TARGET) build
 	  && echo "issue-1331 OK $$name (leaked=$$leaked < 100 over 1000 fibers; op arg + tail-read local released)" \
 	  || { echo "issue-1331 FAIL $$name (leaked=$$leaked — op arg, tail-read local, or closure temp orphaned)"; exit 1; }
 
+# A runtime trap (index out of range) inside a fiber unwinds to
+# the fiber pad like Cancel, so a trap-exit supervisor contains the fault and
+# the process survives. Two fixtures: (1) contained — a trapping child
+# delivers a distinguishable "Trapped: ..." reason to the supervisor's
+# mailbox (not the "Crashed" a Cancel would give), and the program runs to
+# completion (rc 0). (2) top-level — a trap with NO pad installed terminates
+# the process with a message and a non-zero exit.
 test-issue-1067-fiber-trap-isolation: $(TARGET) build
 	@set -e; \
 	name=issue_1067_trap_in_fiber_contained; \
@@ -10129,12 +9743,11 @@ test-issue-1067-fiber-trap-isolation: $(TARGET) build
 	  && echo "issue-1067 OK $$name (top-level trap terminates with message + non-zero exit)" \
 	  || { echo "issue-1067 FAIL $$name (trap message missing on stderr)"; cat build/$$name.err; exit 1; }
 
-# Issue #1093 — raw integer `/0`, `%0` and INT64_MIN/-1 were silent UB
-# returning divergent garbage across backends. They now trap cleanly (same
-# mechanism as an out-of-range index): non-zero exit + a message on stderr,
-# identical on the native and C backends. Three negative fixtures (each traps
-# with its own message) plus one positive control proving normal integer
-# div/mod are unchanged and Real `1.0 / 0.0` still yields inf (not a trap).
+# Raw integer `/0`, `%0` and INT64_MIN/-1 trap like an
+# out-of-range index: non-zero exit + a message on stderr, identical on the
+# native and C backends. Three negative fixtures (each traps with its own
+# message) plus one positive control proving normal integer div/mod are
+# unchanged and Real `1.0 / 0.0` still yields inf (not a trap).
 test-issue-1093-divzero-trap: $(TARGET) build
 	@set -e; \
 	for pair in "issue_1093_div_by_zero_traps:divide by zero" \
@@ -10160,14 +9773,13 @@ test-issue-1093-divzero-trap: $(TARGET) build
 	  && echo "issue-1093 OK $$name (normal div/mod intact, Real 1.0/0.0 = inf)" \
 	  || { echo "issue-1093 DIFF $$name"; diff ../examples/effects/$$name.out.expected build/$$name.out; exit 1; }
 
-# Issue #997 — a spawned fiber that reads/writes an enclosing `var` (a State
-# cell) type-checked but segfaulted (rc 139, both backends): the cell's evidence
-# is fiber-local (#820) and the by-id lookup on the child fiber returned NULL,
-# whose handler deref crashed. The escape check now rejects the common shapes at
-# compile time; a runtime guard turns the residue the static check cannot see
-# (a cell read reached through a rebound closure alias) into a clean diagnostic
-# instead of a segfault. Three reject fixtures, one runtime-floor fixture, two
-# positive controls (a fiber's own inner cell; a spawn that never touches it).
+# A spawned fiber that reads/writes an enclosing `var` (a State cell): the
+# cell's evidence is fiber-local, so the by-id lookup on the child fiber
+# returns NULL. The escape check rejects the common shapes at compile time; a
+# runtime guard turns the residue the static check cannot see (a cell read
+# reached through a rebound closure alias) into a clean diagnostic. Reject
+# fixtures, runtime-floor fixtures, and positive controls (a fiber's own
+# inner cell; a spawn that never touches it).
 test-issue-997-spawn-cell-fiber-local: $(TARGET) build
 	@set -e; \
 	for name in issue_997_spawn_cell_read_rejected issue_997_spawn_cell_write_rejected \
@@ -10204,19 +9816,11 @@ test-issue-997-spawn-cell-fiber-local: $(TARGET) build
 	    || { echo "issue-997 DIFF $$name"; diff ../examples/effects/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #680 — polymorphic recursive fold with a closure-typed
-# parameter. Pre-fix the body `fold_events(f(initial, ev1), rest, f)`
-# tripped a double-decref of `initial` on the third TCO iteration when
-# the list length was >= 4. The misalignment lived between
-# `pcs_branch_aware_skip_params` (which classified `initial` as
-# skip-eligible pre-perceus) and the post-perceus re-analysis in
-# `tcrec_rewrite_decl` (which did NOT, because the closure callee
-# had been wrapped in `__perceus_dup(...)` and the linearity
-# predicate refused to look through the wrap). The fix lives in
-# `pcs_call_consumers_linear` (look through outer `__perceus_dup`)
-# and validates here by running the canonical shape at depths
-# 1, 2, 3, 4, 8, 16, 64 — any double-decref would crash the
-# >=4 cases before completion.
+# Polymorphic recursive fold with a closure-typed
+# parameter (`fold_events(f(initial, ev1), rest, f)`): the consumer
+# linearity check (`pcs_call_consumers_linear`) must look through an outer
+# `__perceus_dup`, or `initial` is decref'd twice once the list length is
+# >= 4. Runs the shape at depths 1, 2, 3, 4, 8, 16, 64.
 test-tco-issue-680: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/issue_680_polymorphic_fold.kai > build/tco-680.c; \
@@ -10226,14 +9830,13 @@ test-tco-issue-680: $(TARGET) build
 	  && echo "tco-issue-680 OK (polymorphic fold with closure param at depths 1..64 completes; double-decref under post-#599 skip-set fixed)" \
 	  || { echo "tco-issue-680 DIFF"; diff ../examples/tco/issue_680_polymorphic_fold.out.expected build/tco-680.out; exit 1; }
 
-# Issue #1031 — self-tail goto-loop rebind vs same-named binder shadow.
+# Self-tail goto-loop rebind vs same-named binder shadow.
 # An arm pattern (or block let) binding a name equal to a fn param
-# shadows the C param local at the sentinel site; a by-name rebind wrote
-# the shadow and froze the param at its first-call value (Array writes
-# all landed on slot 0). The fixture covers pattern shadow with/without
-# an effectful store, let shadow, a raw unboxed scalar param, and the
-# TRMC modulo-cons loop — all rebinding through the `_kai_tcrp<N>`
-# param pointers.
+# shadows the C param local at the sentinel site, so the rebind goes through
+# the `_kai_tcrp<N>` param pointers: a by-name rebind writes the shadow and
+# freezes the param at its first-call value. The fixture covers pattern
+# shadow with/without an effectful store, let shadow, a raw unboxed scalar
+# param, and the TRMC modulo-cons loop.
 test-tco-param-shadow: $(TARGET) build
 	@set -e; \
 	$(KAIC2) $(TEST_CORE_CACHE) ../examples/tco/param_shadow_rebind.kai > build/tco-param-shadow.c; \
@@ -10295,8 +9898,8 @@ test-string-escape-depth-native:
 	@echo "string-escape-depth-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# Issue #82 — Perceus leak-audit fixture. Exercises four RC
-# discipline gaps that survived the m5.x flip: match-scrutinee
+# Perceus leak-audit fixture. Exercises four RC
+# disciplines: match-scrutinee
 # decref at exit, kai_op_truthy on fresh `if` conds, kai_field
 # borrowing reads in record-pattern test paths, and the
 # kai_core_mailbox_* helpers consuming their KaiValue * params.
@@ -10316,17 +9919,13 @@ test-perceus-issue82: $(TARGET) build
 	    || { echo "perceus-issue82 DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #703 — two consecutive `match v` on the same let-bound variant
-# in an unboxed-signature (UFn) fn body panicked `non-exhaustive match`
-# on the C backend (a Perceus use-after-drop) while LLVM was right by
-# accident. Pre-fix `perceus_decl` skipped the WHOLE UFn body, so the
-# boxed local `v` never received the dup-at-non-last-read the match
-# emitter assumes (it `kai_decref`s its scrutinee on every match exit);
-# the first match freed `v`, the second dispatched on the freed tag.
-# Post-fix the UFn body runs the dup/exit-drop walk with an empty param
-# scope, so `v` stays live across both reads and is freed exactly once
-# (strict RC: variant frees == variant allocs). The ASAN sibling is the
-# real gate: a too-early drop is a use-after-free, a too-late one a leak.
+# Two consecutive `match v` on the same let-bound variant in an
+# unboxed-signature (UFn) fn body. The match emitter `kai_decref`s its
+# scrutinee on every exit, so the UFn body needs the dup/exit-drop walk
+# (with an empty param scope): `v` stays live across both reads and is freed
+# exactly once (strict RC: variant frees == variant allocs). The ASAN
+# sibling is the real gate: a too-early drop is a use-after-free, a too-late
+# one a leak.
 PERCEUS_ISSUE703_FIXTURES := double_match_same_variant
 
 test-perceus-issue703: $(TARGET) build
@@ -10340,7 +9939,7 @@ test-perceus-issue703: $(TARGET) build
 	    || { echo "perceus-issue703 DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #779 — a multi-statement EBlock with a raw tail emits the tail RAW
+# A multi-statement EBlock with a raw tail emits the tail RAW
 # (no `kai_int(...)` box + `(...)->as.i` unbox round-trip). The fixture
 # returns raw scalars through blocks whose statements include a heap String
 # read twice (a Perceus exit DROP). The drop must thread unchanged before
@@ -10383,7 +9982,7 @@ test-exit-report-asan: $(TARGET) build
 	fi; \
 	echo "exit-report-asan OK (unstarted actor cancelled and joined before the slabs are freed)"
 
-# Enum-as-int slot representation (#210 follow-up). A nullary-only sum
+# Enum-as-int slot representation. A nullary-only sum
 # type used as a constructor slot is packed as its immediate variant_tag
 # (KAI_VAR_SLOT_ENUM) instead of a pointer to its singleton — removing
 # one heap deref per field read. The fixture exercises the SOUNDNESS
@@ -10403,17 +10002,11 @@ test-perceus-enum-slot: $(TARGET) build
 	    || { echo "perceus-enum-slot DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #298 — closure capture lifecycle. Pre-fix `kai_apply` borrowed
-# its closure argument and the emitter at every callsite handed it the
-# binding raw; for a let-bound closure invoked exactly once Perceus
-# transferred the original ref but no path ever decref'd it, leaking
-# 27.97% of all closure allocations during kaic2 self-compile. The
-# fixture exercises the four shapes that drove that leak: single-use
-# let-bound closure, multi-use let-bound closure, chained higher-order
-# helpers (map / filter), and recursive churn (fresh closure per
-# iteration). The golden assertions are functional outputs; under
-# `-DKAI_TRACE_RC=1` the closure tag's `live` count holds at single
-# digits.
+# Closure capture lifecycle: single-use and multi-use let-bound closures,
+# chained higher-order helpers (map / filter) and recursive churn (fresh
+# closure per iteration) must not leak. The golden assertions are functional
+# outputs; under `-DKAI_TRACE_RC=1` the closure tag's `live` count holds at
+# single digits.
 PERCEUS_ISSUE298_FIXTURES := closure_lifecycle_298
 
 test-perceus-issue298: $(TARGET) build
@@ -10427,13 +10020,9 @@ test-perceus-issue298: $(TARGET) build
 	    || { echo "perceus-issue298 DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #350 — Gap 3 of three rb-tree leak gaps. Pattern bindings
-# introduced by match arms with multi-use reads inside the arm body
-# now receive an exit `__perceus_drop` (mirror of the SLet exit-drop
-# pass from #342). The fix reduces rb_tree benchmark `leaked` from
-# 21.96 M to ~3.6 M and RSS from 1929 MB to ~325 MB at 1 M inserts.
-# Fixtures cover the variant, record-shaped, and minimal-balance
-# rotation shapes that drive the leak.
+# Pattern bindings introduced by match arms with multi-use reads inside the
+# arm body receive an exit `__perceus_drop` (mirror of the SLet exit-drop
+# pass).
 PERCEUS_ISSUE350_FIXTURES := gap3_tail_rebuild_variant \
                               gap3_tail_rebuild_record \
                               gap3_balance_minimal
@@ -10468,15 +10057,14 @@ test-perceus-trmc-spread: $(TARGET) build
 	    || { echo "perceus-trmc-spread DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Nested-pattern reuse-in-place (rb-tree balance rotations). Guards the
-# lane that taught the 1:1 variant reuse to fire on arms with a one-level
-# nested sub-pattern (`Node(_, Node(Red, lx,..), ..)`), reusing BOTH the
-# outer matched cell and the inner deconstructed cell (Koka 2-of-3
-# rotation reuse). Unlike gap3_balance_minimal (color dropped), this keeps
-# the color slot — the slot that makes the sub-pattern nested, i.e. the
-# exact shape `pcs_sub_is_flat` now admits. The golden is the post-insert
-# node count: a token used by the rebuild AND freed afterward (the
-# double-use bug the lane hit) drops a subtree, so size comes out SHORT.
+# Nested-pattern reuse-in-place (rb-tree balance rotations): the 1:1
+# variant reuse fires on arms with a one-level nested sub-pattern
+# (`Node(_, Node(Red, lx,..), ..)`, the shape `pcs_sub_is_flat` admits),
+# reusing BOTH the outer matched cell and the inner deconstructed cell
+# (Koka 2-of-3 rotation reuse). Unlike gap3_balance_minimal (color dropped),
+# this keeps the color slot, which makes the sub-pattern nested. The golden
+# is the post-insert node count: a token used by the rebuild AND freed
+# afterward drops a subtree, so size comes out SHORT.
 PERCEUS_NESTED_REUSE_FIXTURES := nested_pattern_reuse_balance native_variant_reuse_leak_872 native_variant_reuse_double_use_872 reuse_nested_subpattern reuse_nested_shared_donor nested_reuse_shared_consumed_leaf reuse_token_arity_mismatch
 
 test-perceus-nested-reuse: $(TARGET) build
@@ -10494,7 +10082,7 @@ test-perceus-nested-reuse: $(TARGET) build
 test-perceus-nested-reuse-asan-native: $(TARGET) bin-kai build
 	@../tools/asan-native-fixtures.sh perceus-nested-reuse-asan-native examples/perceus $(PERCEUS_NESTED_REUSE_FIXTURES) $(REUSE_NESTED_REBUILD)
 
-# Phase 1.A (perceus-int-cache) — widened small-int cache. The
+# Widened small-int cache. The
 # canonical reuse-in-place `bump` shape: cons cells reused in place
 # (zero new cons across passes), and every `h + 1` value falls in the
 # widened [-65536,65535] cache so no boxed Int is minted. The golden
@@ -10535,8 +10123,7 @@ test-int-field-inline: $(TARGET) build
 	    || { echo "int-field-inline DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Issue #118 — Perceus reuse-in-place (Anga Roa wave v1).
-# Fixtures cover:
+# Perceus reuse-in-place. Fixtures cover:
 #   - reuse_cons_basic       cons recogniser fires on the textbook
 #                            `[h+1, ...recur(t)]` shape (positive).
 #   - reuse_alias_aborts     aliased input ⇒ `kai_check_unique`
@@ -10547,28 +10134,24 @@ test-int-field-inline: $(TARGET) build
 #                            inside `kaix_cons_reuse_move`
 #                            balances the match-exit `kai_decref`
 #                            (RC discipline check).
-#   - reuse_record_basic     issue #210 — record recogniser fires on
+#   - reuse_record_basic     record recogniser fires on
 #                            `{ x, y, z } -> Point { x: f(x), y, z }`
 #                            shape; typer-aware predicate confirms
 #                            same-TyCon scrutinee and rebuild.
-#   - reuse_variant_basic    issue #210 — variant recogniser fires on
+#   - reuse_variant_basic    variant recogniser fires on
 #                            `TNode(...) -> TNode(...)` rebuild over
 #                            same-TyCon scrutinee.
 #   - reuse_variant_no_misfire
-#                            issue #210 — typer-aware shape predicate
+#                            typer-aware shape predicate
 #                            rejects `Some(d) -> Some(false)` over a
 #                            `Maybe[Int]` scrutinee (would rebuild a
 #                            `Maybe[Bool]`, distinct mangle); the
 #                            sibling `Some(d) -> Some(d+1)` arm DOES
-#                            fire. Pins the regression that the
-#                            pre-#210 lexical predicate hit.
+#                            fire. A lexical predicate cannot tell them apart.
 #   - tco_double_incref_repro
-#                            issue #212 — TCO + Perceus dup
-#                            interaction on `[n, ...acc]`. Pre-fix
-#                            the spread tail emit double-incref'd
-#                            the accumulator. Wired here so any
-#                            future regression of the same shape
-#                            lands in tier1 + tier1-asan.
+#                            TCO + Perceus dup interaction on
+#                            `[n, ...acc]`: the spread tail emit must
+#                            not double-incref the accumulator.
 PERCEUS_ISSUE118_FIXTURES := reuse_cons_basic reuse_alias_aborts \
                               reuse_pass_ordering reuse_record_basic \
                               reuse_variant_basic \
@@ -10589,36 +10172,14 @@ test-perceus-issue118: $(TARGET) build
 	    || { echo "perceus-issue118 DIFF $$name"; diff ../examples/perceus/$$name.out.expected build/$$name.out; exit 1; }; \
 	done
 
-# Tier S1 lane #3 — net.http client. The pure helpers
-# (`http_serialize_request`, `http_parse_response`, `http_parse_url`)
-# manipulate Strings and HttpHeader records, and the
-# `drain_client` recv loop in the fixture allocates a [Int]
-# accumulator across many short recvs. Both shapes have surfaced
-# RC-discipline regressions in past stdlib lanes (issue #82
-# match-scrutinee, issue #115 default-handler typed dispatch).
-# This ASAN sibling exercises the fixture under ASan+UBSan so a
-# botched decref / consume edit lands as a sanitizer diagnostic
-# instead of a quiet leak. Wired into the root `tier1-asan`
-# alongside the runtime-shadow / Signal / trap-exit gates.
-# Issue #127 — `Env.set_var` / `Env.unset_var` / `Env.vars` round
-# trip under ASAN+UBSan. POSIX `setenv` / `unsetenv` have a long
-# history of buffer-ownership footguns on macOS (libsystem holds
-# the original pointer, kaikai's local stack-buffer copy plus the
-# heap-duplicated value buffer line up with that contract) and on
-# glibc (older versions leak on overwrite). The fixture exercises
-# set / overwrite / `vars()` walk / unset / unset-of-absent in one
-# pass so a botched lifetime lands as a sanitizer diagnostic
-# instead of a silent leak. Wired into the root `tier1-asan`
-# alongside the http-client / runtime-shadow / Signal gates.
-# issue #376 — fixtures for transparent type aliases. `type Foo = T`
-# (single-component, no `|`) restores the structural-alias contract
-# from `docs/kaikai-minimal.md` lines 194-195. Mirrors `test-unions`:
+# Fixtures for transparent type aliases. `type Foo = T`
+# (single-component, no `|`) is a structural alias. Mirrors `test-unions`:
 # each `.kai` either compiles + runs to a known stdout (positive —
 # diffed against `<name>.out.expected`) or fails with a specific
 # diagnostic (negative — every line of `<name>.err.expected` must be
 # a substring of the compiler's stderr). The
 # `union_two_components_unchanged` fixture is the regression guard
-# for issue #187 (multi-component nominal-union semantics).
+# for multi-component nominal-union semantics.
 test-aliases: $(TARGET) build
 	@set -e; \
 	for f in ../examples/types/*.kai; do \
@@ -10653,7 +10214,7 @@ test-aliases: $(TARGET) build
 	  fi; \
 	done
 
-# issue #296 — per-call-site leak attribution. Compiles the fixture
+# Per-call-site leak attribution. Compiles the fixture
 # under `-DKAI_TRACE_RC=1`, verifies the program prints the expected
 # stdout AND the runtime emits a `top sites by leak` line on stderr
 # with a non-empty `aslr_slide=` and at least one `site` row. Vanilla
@@ -10744,7 +10305,7 @@ test-violations: $(TARGET) build
 	  fi; \
 	done
 
-# Issue #608 — `#[...]` attribute syntax. Each fixture in
+# `#[...]` attribute syntax. Each fixture in
 # examples/attributes/ has either an `.out.expected` (positive: compile,
 # run, diff) or an `.err.expected` (negative: kaic2 must reject; every
 # line of the expected file must appear in the error output as a
@@ -10783,7 +10344,7 @@ test-attributes: $(TARGET) build
 	  fi; \
 	done
 
-# Issue #681 — #[doc(...)] attribute JSON surfaces. Three checks:
+# `#[doc(...)]` attribute JSON surfaces. Three checks:
 #  (a) --doc-json goldens: module_doc + per-item docs of each fixture,
 #      pinned byte-exact against its .doc.expected;
 #  (b) --holes-json carries the surrounding declaration's doc text;
@@ -10808,7 +10369,7 @@ test-doc-attr: $(TARGET) build
 	  && echo "doc-attr OK builtins-doc-json" \
 	  || { echo "doc-attr FAIL builtins-doc-json"; exit 1; }
 
-# Issue #748 — separate compilation (`--emit=c-modular`). Emits a
+# Separate compilation (`--emit=c-modular`). Emits a
 # program as per-module `.c` translation units + per-TU header slices
 # (kai_types_<stem>.h / kai_decls_<stem>.h), splits the marker-delimited
 # stream into files, compiles
@@ -10880,7 +10441,7 @@ test-modular-build-case-%: $(TARGET) build
 	  echo "modular OK $$name (no golden, linked + ran clean)"; \
 	fi
 
-# Pointer-identity gate for the shared runtime state (issue #1033). stdout
+# Pointer-identity gate for the shared runtime state. stdout
 # diffs cannot see identity: two disjoint per-TU copies of a singleton or the
 # intern table still print the same bytes, and structural `==` is unaffected.
 # A successful link does not prove uniqueness either — an internal-linkage
@@ -10908,7 +10469,7 @@ test-modular-identity: test-modular-build
 	[ $$fail = 0 ] || exit 1; \
 	echo "modular-identity OK (shared runtime state is one copy per process)"
 
-# Issue #963 Part A — cross-module monomorphization home-TU discipline.
+# Cross-module monomorphization home-TU discipline.
 # One generic (`boxer.box[T]`) instantiated at the SAME type (Int) from two
 # sibling modules dedups to a SINGLE whole-program spec. This default
 # single-TU target pins the program's OUTPUT; `test-modular-build` runs the
@@ -11163,40 +10724,29 @@ test-modular-selfhost: modular-selfhost-bin-$(MODULAR_SELFHOST_BACKEND)
 	  || { echo "modular-selfhost FAIL (emitted C differs from single-TU kaic2)"; exit 1; }; \
 	echo "modular-selfhost OK (linked modularly + --version + compiles byte-identically)"
 
-# Lane tier1-perf — the five "costly" subtargets each compile the
-# whole compiler (`main.kai`, ~4 GB RSS, ~20 s) in a different dump
-# mode: tokens, ast, types, env, and a clean check. They write to
-# disjoint output suffixes (build/s2-$$name.{tok,ast,types,env};
-# test-check writes nothing) so they are race-free under `make -j`.
-# We `$(MAKE) -j$(COSTLY_JOBS)` them as a group: serial they are
-# ~106 s, in parallel ~72 s (1.47x; capped by main.kai being
-# memory-bound, not CPU-bound). `$(TARGET) build` is depended on
-# here so kaic2 is fully cooked before the `-j` fan-out — the five
-# children then find it up-to-date and never race to rebuild it.
-# COSTLY_JOBS defaults to 5 (one per subtarget); override to 1 to
-# force the old serial behaviour.
+# The five "costly" subtargets each compile the whole compiler
+# (`main.kai`, ~4 GB RSS) in a different dump mode: tokens, ast, types, env,
+# and a clean check. They write to disjoint output suffixes
+# (build/s2-$$name.{tok,ast,types,env}; test-check writes nothing) so they
+# are race-free under `make -j`. `$(TARGET) build` is depended on here so
+# the five children find kaic2 up to date and never race to rebuild it.
+# COSTLY_JOBS defaults to 5 (one per subtarget); override to 1 to run them
+# serially.
 COSTLY_JOBS ?= 5
 test-costly-parallel: $(TARGET) build
 	@$(MAKE) -j$(COSTLY_JOBS) test-tokens test-ast test-types test-env test-check
 
-# tier1 wall-time reduction (2026-06-05). The ~90 light subtargets below
-# each run kaic2 over SMALL fixtures (kaic2 -> C/LLVM -> run -> diff),
-# not the whole compiler, so they are CPU-bound with modest RSS — unlike
-# the five `test-costly-parallel` ones (4 GB each, capped at -j5). The
-# light group used to run serially as plain `test:` prerequisites, which
-# left a 16-core Linux runner idle one fixture at a time and pushed the
-# battery past the 25-min timeout once the LLVM lanes made every fixture
-# actually run. Fan them out with `$(MAKE) -jN`.
+# The light subtargets each run kaic2 over SMALL fixtures, so they are
+# CPU-bound with modest RSS and fan out with `$(MAKE) -jN`.
 #
-# Race-safety (verified): every target depends on `$(TARGET) build` (a
-# common prereq, so kaic2 is cooked ONCE before the fan-out — children
-# never race to rebuild it); none rebuilds kaic2 or runs `selfhost` in
-# its recipe (selfhost lives in test-stage2, not here); each writes
-# build/ files under a target-specific prefix (s2-/u2-/viol-/...), so
+# Race-safety: every target depends on `$(TARGET) build` (a common prereq,
+# so kaic2 is cooked ONCE before the fan-out — children never race to
+# rebuild it); none rebuilds kaic2 or runs `selfhost` in its recipe; each
+# writes build/ files under a target-specific prefix (s2-/u2-/viol-/...), so
 # outputs are disjoint. The asan targets are NOT in this list. TEST_JOBS
 # is the cap — memory contention (not build/ races) is the only flakiness
-# axis, so it is bounded well below nproc; override TEST_JOBS=1 to force
-# the old serial behaviour.
+# axis, so it is bounded well below nproc; override TEST_JOBS=1 to run
+# serially.
 TEST_JOBS ?= 8
 
 # Shared core-parse cache for the fixture loops (KAI_CORE_CACHE=0 disables,
@@ -11458,13 +11008,8 @@ test: $(TARGET) build
 # Use `make test` for the end-of-block gate.
 test-fast: test-infer test-infer-check test-lint test-dump-typed test-dump-mono test-purity test-run test-blocks test-modules test-modules-path test-modules-qualified test-modules-qualified-neg test-modules-collision test-modules-derive-export test-modules-const-export test-modules-const-export-native test-modules-transitive-privacy test-modules-uom-privacy test-modules-privacy-matrix test-issue-1723-import-diag-file test-holes test-driver-holes test-effects test-effect-runtime test-dir-sugars test-dir-pipes test-dir-pipes-collections test-match test-dir-literals test-dir-string test-loop test-diagnostics test-reader test-writer test-trace test-time test-intervals test-call-elision test-call-elision-neg test-stdlib test-dir-protocols test-demos-core test-aspirational test-tco test-tco-regression test-tco-zero-arg test-tco-309 test-tco-perceus-wrap test-tco-param-shadow test-foreign-prelude test-prelude-qualified-call test-issue-219-modcall test-issue-318 test-issue-746 test-issue-668 test-trmc-list-build test-region-1123 test-issue-1194-reassigned-record-field-in-interp test-issue-779 test-dir-unions test-aliases test-dir-sequence test-dir-methods test-ffi-scalar-char test-ffi-v2-struct test-ffi-v2-opaque test-ffi-v2-negatives test-ffi-v2-native-struct test-ffi-in-test-blocks test-ffi-cflags-shim test-ffi-cflags-shim-native test-ffi-cflags-include test-ffi-cflags-include-native test-issue-1556-main-thread-affinity test-issue-1556-main-thread-affinity-native test-native-modular test-issue-1706-runner-mode-key test-issue-1426-cross-module-derive-show-native test-issue-1852-cross-module-derive-json-native test-native-core-obj test-ffi-pub-axiom-cross-module test-issue-260-261-extern-c-fn test-numeric-fixed-width test-numeric-bigint test-numeric-decimal-rational test-numeric-div-by-zero-traps test-numeric-literal-mint test-issue-315-no-double-slash test-issue-248-loop-sugars test-issue-1179-var-slot-loop test-issue-1214-nonliteral-init test-tco-rule3-basic test-tco-rule3-no-misfire test-tco-issue-680 test-issue-678-stdout-buffered test-issue-679-cancel-parked test-issue-1539-select-races test-issue-682-cancel-sibling-handler test-issue-1533-remote-cancel-runs-handler test-issue-1565-handler-alias-shadow test-issue-1565-handler-alias-shadow-native test-issue-1537-finally-cancel-scope test-issue-978-spawn-parent-handled-effect test-issue-1051-spawn-parent-handled-builtin-default test-issue-1067-fiber-trap-isolation test-issue-1331-op-arg-release test-issue-1093-divzero-trap test-issue-997-spawn-cell-fiber-local test-unused-bindings test-issue-963-cross-module-mono test-issue-1426-cross-module-derive-show test-issue-1852-cross-module-derive-json test-home-tu-partition test-kir test-packages test-issue-1588-main-exit-status test-issue-1588-main-exit-status-native test-issue-1590-isatty test-issue-1590-isatty-native test-issue-1682-user-symbol-namespace test-issue-1682-user-symbol-namespace-native test-issue-1875-success-diag-forwarded
 
-# Package-mode harness (issue #569). Exercises kaikai as a package
-# consumer through tools/test-packages.sh; covers the 9-category
-# matrix from the issue plus the pre-existing driver-level checks
-# (lockfile_reproducibility, add_failure, init_invalid_names,
-# manifest_parse_error). Without this target, the entire
-# package-manager surface stays a CI blind spot — bugs like #565
-# and #567 only surfaced because ahu tried to integrate.
+# Package-mode harness: exercises kaikai as a package consumer through
+# tools/test-packages.sh.
 test-packages: $(TARGET) bin-kai
 	@../tools/test-packages.sh
 
@@ -11492,7 +11037,7 @@ test-ffi-header: $(TARGET) bin-kai
 test-prune-differential: $(TARGET) bin-kai
 	@../tools/prune-differential.sh --backend c combos-subset
 
-# Issue #455 Phase B — user-file incremental cache invalidation gate.
+# User-file incremental cache invalidation gate.
 # Runs the negative fixtures (edit source / edit import / edit
 # transitive import / version bump / corrupt blob) plus the positive
 # cold==warm==oracle differential and the chain/diamond dependency-memo
@@ -11513,13 +11058,6 @@ test-user-cache: $(TARGET) bin-kai
 .PHONY: test-selfcompile-cache-identity
 test-selfcompile-cache-identity: $(TARGET)
 	@sh ../examples/cache/selfcc_cold_warm_identical.sh
-# Issue #825 — core (auto-loaded stdlib) post-parse cache invalidation
-# gate. Runs the positive cold==warm==oracle differential plus three
-# negatives (edit a core file / version bump / corrupt blob). Serving a
-# stale core typechecks every program against wrong stdlib symbols — a
-# correctness bug worse than no cache — so this is a hard gate, not a
-# smoke test. The kaic2 binary must be built first because the fixtures
-# invoke bin/kai (which uses it) and kaic2 directly.
 # Pruning reaches a protocol through its operations' names; this calls
 # every operation the core declares, generated from the protocol
 # declarations, and checks each builds pruned whenever it builds whole.
@@ -11552,6 +11090,12 @@ test-check-threads: $(TARGET) build
 test-core-front: $(TARGET)
 	@../tools/core-front-gate.sh
 
+# Core (auto-loaded stdlib) post-parse cache invalidation gate. Runs the
+# positive cold==warm==oracle differential plus negatives (edit a core file /
+# version bump / corrupt blob). Serving a stale core typechecks every program
+# against wrong stdlib symbols — worse than no cache — so this is a hard
+# gate. The kaic2 binary must be built first because the fixtures invoke
+# bin/kai (which uses it) and kaic2 directly.
 CORE_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,corec_*.sh emitc_*.sh wrapper_*.sh ncoreobj_*.sh nmodular_*.sh))))
 test-core-cache: $(TARGET) bin-kai
 	@$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(addprefix test-cache-fixture-,$(CORE_CACHE_FIXTURES))
@@ -11564,14 +11108,14 @@ test-cache-fixture-%:
 	printf '%s\n' "$$report"; \
 	[ "$$rc" -eq 0 ] || { echo "cache fixture FAIL: $*"; exit 1; }
 
-# KIR Lane 0 — KIR dumper goldens + determinism gate. Goldens pin the RAW
+# KIR dumper goldens + determinism gate. Goldens pin the RAW
 # lowering (`--emit=kir-noinline`), decoupled from inline thresholds; the
 # determinism gate covers both dump modes.
 # For each fixture in ../examples/kir/*.kai: dump KIR, extract just the
 # USER functions (named in the matching `<name>.kir.fns` list, so the
 # golden stays stable across stdlib churn), diff against the
 # `.kir.expected` golden, and confirm a second dump is byte-identical
-# (Risk 2 determinism). The extractor is the same awk used to author the
+# (determinism). The extractor is the same awk used to author the
 # goldens, kept here as the single source so author == check.
 test-kir: $(TARGET) build
 	@set -e; \
@@ -11594,7 +11138,7 @@ test-kir: $(TARGET) build
 	  echo "kir OK $$name"; \
 	done
 
-# Differential independence oracle (#962): the soundness gate proving
+# Differential independence oracle: the soundness gate proving
 # core's typecheck is byte-identical with and without an adversarial
 # user file. RED if any user file shifts (or breaks) core's typed AST —
 # the standing proof the root_fns + lower_protocols cuts hold. Drives
@@ -11618,7 +11162,7 @@ test-report-modes-imports: $(TARGET) build
 test-independence-oracle: $(TARGET)
 	@KAIC2="$$(pwd)/$(TARGET)" bash ../tools/independence-oracle.sh
 
-# #962 Lane 4 — proves `--batch-list` keeps separate inputs isolated:
+# Proves `--batch-list` keeps separate inputs isolated:
 # each file's batch `.c` is byte-identical to its standalone `.c`.
 test-batch-isolation: $(TARGET)
 	@KAIC2="$$(pwd)/$(TARGET)" bash ../tools/batch-isolation.sh
@@ -11632,11 +11176,11 @@ test-job-budget: $(TARGET) bin-kai
 
 # Native self-host gate: compile the compiler (stage2/main.kai) with the
 # native backend and count the `unbound register` subset-gap aborts against
-# tools/native-selfhost-baseline.txt. FAILS only on regression (count rises);
-# the known gap is a documented expected-fail that PASSES. The script relinks
-# kaic2 with KAI_LLVM=1 itself and SKIPs (exit 0) where libLLVM is absent —
-# native-only, does not touch the C bootstrap. No $(TARGET) prereq: the script
-# owns the native relink (mirrors test-native-parity.sh).
+# tools/native-selfhost-baseline.txt. FAILS only on a count above it. The
+# script relinks kaic2 with KAI_LLVM=1 itself and SKIPs (exit 0) where
+# libLLVM is absent — native-only, does not touch the C bootstrap. No
+# $(TARGET) prereq: the script owns the native relink (mirrors
+# test-native-parity.sh).
 test-native-selfhost-gate:
 	@CC="$(CC)" LLVM_CONFIG="$(LLVM_CONFIG)" bash ../tools/test-native-selfhost-gate.sh
 
@@ -11699,8 +11243,7 @@ rc-detector: bin-kai
 # Namespace collision corpus. Each subdir under examples/namespace-collisions/
 # is self-contained: a `main.kai` plus helper modules, compiled with the
 # subdir as the import root. The fixtures encode the CORRECT behaviour
-# under docs/namespaces-design.md; the ones the implementation has not
-# reached yet fail here, by design.
+# under docs/namespaces-design.md.
 #
 # The fixture lists are not written here: they come from the `axes`
 # column of tests/namespace_matrix.tsv, so a fixture the matrix counts is
@@ -11713,10 +11256,9 @@ rc-detector: bin-kai
 # Positive axes diff stdout against `main.out.expected`; negative axes
 # must fail to compile with the first line of `main.err.expected` as a
 # stderr substring. A fixture's optional `main.flags` (e.g. an edition)
-# is passed to the bare-compiler axes; `bin/kai` axes carry their own. The negative goldens pin the DIAGNOSTIC, not merely
-# a non-zero exit: several fail for the wrong reason today (a type
-# mismatch where the real fault is an ambiguous name), and a bare
-# exit-code check would pass on that.
+# is passed to the bare-compiler axes; `bin/kai` axes carry their own. The
+# negative goldens pin the DIAGNOSTIC, not merely a non-zero exit: a bare
+# exit-code check would pass on the wrong failure.
 NSCOL_RATCHET = ../tools/nscol-ratchet.sh
 NSCOL_RUN = NSCOL_KAIC2='$(KAIC2)' NSCOL_CORE_CACHE='$(TEST_CORE_CACHE)' \
   NSCOL_CC='$(CC) $(LIGHT_CFLAGS) $(CPPFLAGS_CORE) -I ../stage0' NSCOL_LDLIBS='$(LDLIBS_M)' \

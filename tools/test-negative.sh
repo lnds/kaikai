@@ -1,5 +1,5 @@
 #!/bin/sh
-# Negative-space test runner (issue #511).
+# Negative-space test runner.
 #
 # For every negative fixture under examples/negative/**, run kaic2
 # (the stage 2 compiler) and assert two things:
@@ -13,11 +13,6 @@
 #   Single-file fixture:
 #     examples/negative/<category>/<name>.kai
 #     examples/negative/<category>/<name>.err.expected
-#
-#   Single-file fixture loaded as prelude:
-#     examples/negative/<category>/<name>.kai
-#     examples/negative/<category>/<name>.err.expected
-#     examples/negative/<category>/<name>.prelude.kai   (optional sibling)
 #
 #   Multi-file fixture:
 #     examples/negative/<category>/<name>/main.kai
@@ -45,15 +40,11 @@
 #   MISS <fixture>  — language rejects but with a different diagnostic.
 # The script exits non-zero if any fixture FAILs or MISSes.
 #
-# Parallelism (lane tier1-perf): the per-fixture kaic2 invocations are
-# independent — each writes only to its own temp errfile keyed by the
-# fixture's relative path. The orchestrator therefore fans the goldens
-# out over `xargs -P$JOBS`, re-invoking this script in a worker mode
-# (`__worker <exp>`) that processes exactly one golden and prints its
-# single PASS/FAIL/MISS line. The summary is recomputed from the
-# collected lines, so the exit-code contract is byte-identical to the
-# old serial loop. JOBS defaults to the core count and is overridable
-# via KAI_TEST_JOBS; KAI_TEST_JOBS=1 restores fully serial behaviour.
+# Each fixture is independent (its temp errfile is keyed by its relative path),
+# so they fan out over `xargs -P$JOBS`: a worker mode (`__worker <tmpdir> <exp>`)
+# processes one golden and prints its PASS/FAIL/MISS line, and the summary is
+# recomputed from those lines. KAI_TEST_JOBS overrides the core count; =1 is
+# serial.
 
 set -eu
 
@@ -296,8 +287,7 @@ results="$tmp/results"
 
 cat "$results"
 
-# Counters recomputed from the results file — identical contract to the
-# old serial loop (subshell/parallel counter loss is a non-issue).
+# Counters recomputed from the results file: a subshell's counters are lost.
 pass=$(grep -c '^PASS ' "$results" 2>/dev/null || true)
 fail=$(grep -c '^FAIL ' "$results" 2>/dev/null || true)
 miss=$(grep -c '^MISS ' "$results" 2>/dev/null || true)

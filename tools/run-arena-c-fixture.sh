@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# issue #120 — opt-in Perceus regions: P0 runtime arena gate harness.
+# Perceus regions: the runtime arena gate harness.
 #
 # Compiles examples/perceus/region_arena.c against stage0/runtime.h and
 # runs it, first with a plain build and then with AddressSanitizer +
 # UndefinedBehaviorSanitizer. The fixture asserts the bump-arena
-# invariants (see its header comment and docs/issue-120-regions-design.md).
-# The ASAN run is the load-bearing half: it confirms the bulk free path
-# touches no freed memory and has no use-after-free / overflow — the
-# bug-class (#697/#703) that only ASAN catches.
+# invariants (see its header comment). The ASAN run is the load-bearing
+# half: only ASAN proves the bulk free path has no use-after-free or
+# overflow.
 #
 # detect_leaks is intentionally NOT forced on: LeakSanitizer is
 # unsupported on macOS/Darwin (the runner aborts with "detect_leaks is

@@ -1,5 +1,5 @@
 #!/bin/sh
-# KAI_EVIDENCE_FRAME_ONLY gate (#820) — grep-oracle for the hybrid dispatch model.
+# KAI_EVIDENCE_FRAME_ONLY gate — grep-oracle for the hybrid dispatch model.
 #
 # A user / value-transportable effect's named instance must resolve through its
 # capability slot (`kai_<recv>` for a §6 named instance, `__evf[]` for a frame

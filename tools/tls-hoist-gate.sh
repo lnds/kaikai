@@ -12,12 +12,10 @@
 # that keeps it — then it is resolved and consumed within one activation, on
 # whatever thread is running, and no caller frame can cache it across a switch.
 #
-# WHY BITCODE AND NOT TEXT. A textual ban on bare `kai_active_fiber` is both too
-# strict and too loose: a dozen bare uses in runtime.h are provably fine (pre-swap
-# writes on a thread that has not switched; fresh-entry reads at the top of a
-# trampoline), while a use that looks identical inside an inlinable helper is not.
-# The invariant is about where the address materialises after optimisation, which
-# is a question only the bitcode can answer.
+# WHY BITCODE AND NOT TEXT. The invariant is about where the address
+# materialises after optimisation: a use that is safe in one frame looks
+# identical to an unsafe one inside an inlinable helper. Only the bitcode can
+# tell them apart.
 #
 # THE COMPANION GATE. gen-runtime-bc.sh already proves no function in the hot
 # bitcode reaches swapcontext — that the CALLEE does not switch. It cannot prove

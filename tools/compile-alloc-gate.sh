@@ -2,12 +2,9 @@
 # Compile-allocation gate — a ceiling on the cells the compiler allocates
 # compiling a fixed generated program.
 #
-# Several compiler passes used to accumulate into a list inside a walk
-# over the program: an append per module, a membership scan per lambda.
-# Each is O(n^2) in program size and invisible to output-diffing tests —
-# the compiler emits the right C and merely allocates more doing it.
-# Pinning a ceiling on a fixed input catches a reintroduction: the sites
-# this guards were together worth about half the cells this program costs.
+# The ceiling catches O(n^2) accumulation (an append per module, a membership
+# scan per lambda): output-diffing tests cannot see it, since the compiler
+# emits the right C and merely allocates more doing it.
 #
 # The ceiling has headroom for ordinary drift and is not a baseline to
 # re-pin on every improvement; lower it when a lane wins real ground.

@@ -6,6 +6,7 @@
 #   kaic-boot.sh fresh <out.c>         exit 0 iff <out.c> may be reused
 #   kaic-boot.sh seal  <out.c> <bin>   record the kaic2 linked from <out.c>
 #   kaic-boot.sh release-id            print the release boot's name and sha256
+#   kaic-boot.sh compat-flags <out.c>  print the extra cc flags <out.c> needs
 #
 # The boot comes from $KAIC_BOOT (docs/build-system.md §KAIC_BOOT):
 #   release (or unset)  the kaic2 of the newest published release up to VERSION
@@ -421,5 +422,5 @@ case "${1:-}" in
   seal)  [ $# -eq 3 ] || die "usage: kaic-boot.sh seal <out.c> <bin>";  cmd_seal "$2" "$3" ;;
   compat-flags) [ $# -eq 2 ] || die "usage: kaic-boot.sh compat-flags <out.c>"; cmd_compat_flags "$2" ;;
   release-id) [ $# -eq 1 ] || die "usage: kaic-boot.sh release-id";     cmd_release_id ;;
-  *)     die "usage: kaic-boot.sh emit|fresh|seal|release-id ..." ;;
+  *)     die "usage: kaic-boot.sh emit|fresh|seal|compat-flags|release-id ..." ;;
 esac

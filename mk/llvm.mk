@@ -17,9 +17,6 @@
 # `.ll` text. None of these run from `all`, `tier0`, or `tier1` —
 # invocation is explicit. The components below are the libLLVM surface
 # the C-API path needs (codegen + target + object writer + linker).
-#
-# See docs/lane-experience-l0-llvm-static-prep.md for the full retro,
-# size measurements, and CI plan.
 
 LLVM_VERSION ?= 22.1.8
 LLVM_THIRD_PARTY := stage0/third_party
@@ -134,7 +131,7 @@ llvm-configure: llvm-fetch
 
 # llvm-build: actually compile the static libs. This is the long step
 # (10-30 min cold). The target list is narrow on purpose; expanding it
-# raises the linked binary size in L3 roughly linearly. Prebuilt archives
+# raises the linked binary size roughly linearly. Prebuilt archives
 # for this exact configuration are the same output, so they are left alone.
 llvm-build:
 	@if [ "$$(cat $(LLVM_BUILD_DIR)/.prebuilt 2>/dev/null)" = "$$(scripts/llvm-prebuilt.sh name)" ]; then \
@@ -156,10 +153,8 @@ llvm-prebuilt:
 llvm-pack:
 	@scripts/llvm-prebuilt.sh pack dist
 
-# llvm-size: sum-of-.a measurement. The number L3 needs to estimate
-# the linked-kaic2 binary size. Static link drops a lot via dead-code
-# elimination, so the linked footprint is typically 30-50% of the
-# sum-of-.a, not 100%.
+# llvm-size: sum-of-.a measurement. Static link drops a lot via dead-code
+# elimination, so the linked footprint is typically 30-50% of the sum-of-.a.
 llvm-size:
 	@if [ ! -d "$(LLVM_BUILD_DIR)/lib" ]; then \
 	  echo "llvm-size: no build yet, run \`make llvm-build\` first"; \

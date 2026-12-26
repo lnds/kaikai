@@ -1,7 +1,7 @@
 #!/bin/sh
 # Usage: core-homonym-gate.sh [mode...]   (modes: c native modular native-modular; default c native)
 #
-# A bare name reaches the nearest binding of it. Three programs check that
+# A bare name reaches the nearest binding of it. Four programs check that
 # for every name the core answers to — the runtime builtins, the functions
 # the core modules declare, and the protocol operations:
 #

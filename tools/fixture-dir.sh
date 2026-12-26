@@ -45,7 +45,7 @@
 #
 # FIXTURE_BACKEND picks the backend (c, the default, or native). Native builds
 # through the kai wrapper named by FIXTURE_KAI, which owns the stdlib path and
-# the link, and supports no marks.
+# the link, and rejects the `test`, `no-stdlib` and `target=` marks.
 #
 # Environment (set by stage2/Makefile): KAIC2 CC CFLAGS CPPFLAGS_CORE
 # LDLIBS_M TEST_CORE_CACHE FIXTURE_JOBS FIXTURE_BACKEND.

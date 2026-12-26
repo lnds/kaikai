@@ -56,11 +56,10 @@ done
 
 # Self-check: every stage sub-make must consider its binary up-to-date.
 # The ROOT `kaic0/kaic1/kaic2` targets are .PHONY, so they always run the
-# sub-make regardless of mtime — checking the root `-q` would be a false
-# negative. What actually matters is that each sub-make (`make -C stageN -q`)
-# finds nothing to rebuild; that is the recompile the shards were paying.
-# stage0's binary depends on its .o objects, which the artifact now ships and
-# this script touches — the missing .o was the cascade trigger.
+# sub-make regardless of mtime and `-q` on them is a false negative: ask each
+# sub-make (`make -C stageN -q`) instead. stage0's binary depends on its .o
+# objects: the artifact ships them and this script touches them, or the whole
+# cascade rebuilds.
 rebuild=0
 for s in "stage0 kaic0" "stage1 kaic1" "stage2 kaic2"; do
   dir=${s% *}; tgt=${s#* }

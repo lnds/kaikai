@@ -198,13 +198,8 @@ fi
 # Shard the corpus across runners via $BACKEND_PARITY_DIRS (newline- or
 # space-separated; docs/ci-time-analysis.md §7). Each shard runs a disjoint
 # subset; the union must equal the default in tools/lib/corpus.sh so the
-# gate's coverage is unchanged. Sharding is safe ONLY while the ratchet
-# baseline (native-parity-baseline.txt) is empty: the new-gap check is
-# per-fixture (a gap in a shard's subset fails that shard), but the
-# closed-gap "suggest tightening" pass compares against the FULL baseline,
-# so a non-empty baseline would mis-report baseline entries outside a
-# shard's subset as closed. Keep the baseline empty, or de-shard, if that
-# changes.
+# gate's coverage is unchanged. The ratchet compares a shard against the
+# baseline entries of its own entry points.
 KAI_CORPUS_DIRS="${BACKEND_PARITY_DIRS:-$KAI_CORPUS_DEFAULT_DIRS}"
 
 tmp="$(mktemp -d)"
@@ -451,15 +446,11 @@ refused=$(grep -c '^R$' "$results" 2>/dev/null || true)
 echo ""
 echo "test-backend-parity: $TARGET_BACKEND vs $ORACLE_BACKEND — pass=$pass fail=$fail skip=$skip$({ [ "$TARGET_BACKEND" = wasi ] || [ "$WASM_BACKEND" = native ]; } && echo " refused=$refused") total=$total"
 
-# Ratchet mode (Lane 1.5). With NATIVE_PARITY_RATCHET=1 the gate does NOT
-# require zero failures — the native backend is at ~60% corpus parity and
-# the flip is blocked on closing the rest. Instead it compares the set of
-# failing fixtures against tools/native-parity-baseline.txt (the allowed
-# gaps) and enforces the anti-regression contract:
-#   - a fixture failing NOW that is NOT in the baseline => FAIL (a new gap).
-#   - a baseline fixture that now PASSES => OK, prompt to remove it.
+# Ratchet mode. With NATIVE_PARITY_RATCHET=1 the gate compares the set of
+# failing fixtures against the allowed gaps in $PARITY_BASELINE:
+#   - a fixture failing that is NOT in the baseline => FAIL (a new gap).
+#   - a baseline fixture that PASSES => OK, prompt to remove it.
 #   - failing set == baseline => OK at baseline.
-# This locks the burn-down: lanes can only move the count DOWN.
 if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
   baseline_file="$PARITY_BASELINE"
   [ -f "$baseline_file" ] || { echo "ratchet FAIL — baseline missing: $baseline_file"; exit 1; }
@@ -480,21 +471,12 @@ if [ "${NATIVE_PARITY_RATCHET:-0}" = "1" ]; then
   # now passing.
   new_gaps="$(comm -23 "$tmp/failing.now" "$tmp/failing.base")"
   closed_gaps="$(comm -13 "$tmp/failing.now" "$tmp/failing.base")"
-  # Flakiness guard. A handful of fixtures are NON-DETERMINISTIC under
-  # --backend=native (output carrying raw pointers / addresses, RC or
-  # hash-order dependence) — they pass on one run and fail the next. A
-  # strict set-equality ratchet would fail CI at random on those, so a
-  # candidate "new gap" is RE-VERIFIED before it is allowed to be called
-  # flaky. The bar is asymmetric on purpose: a single converging run is
-  # NOT evidence of flakiness — the parallel walk's evaluation order can
-  # make a 100%-reproducible failure happen to converge once. A flaky
-  # verdict therefore requires N CONSECUTIVE clean rechecks (a divergence
-  # that reproduces even ONCE across the rechecks is a REAL gap, exactly
-  # as it would be without any recheck). N=2 means a divergence is only
-  # downgraded after THREE total confirmations the failure is gone (the
-  # original walk plus N rechecks); a deterministic failure reproduces
-  # well within two extra runs, while a genuine 1-in-many timing flake is
-  # rare and the loud `flaky_warn` annotation covers it.
+  # Flakiness guard. Some fixtures are non-deterministic under a backend
+  # (raw pointers in output, RC or hash-order dependence), so a candidate new
+  # gap is re-run before it is called flaky. One converging run proves nothing
+  # (the parallel walk can make a deterministic failure converge once): a flaky
+  # verdict needs PARITY_RECHECKS CONSECUTIVE clean rechecks, and a single
+  # divergence makes it a real gap.
   PARITY_RECHECKS="${PARITY_RECHECKS:-2}"
   # Verdict codes: 0 = real gap (diverged at least once), 1 = flaky
   # (converged on all N rechecks), 2 = unjudgeable (oracle won't build

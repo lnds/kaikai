@@ -1,30 +1,16 @@
 #!/bin/bash
-# tier1-native (KIR Lane 1.2, docs/kir-design.md §"Lane 1.2").
+# tier1-native: the native-backend parity harness (docs/kir-design.md §7.2).
 #
-# The in-process libLLVM native backend (`kaic2 --emit=native`,
-# docs/kir-design.md §7.2) builds an LLVM module IN MEMORY via the C
-# API, emits a native object — no `.ll` text, no `clang` subprocess —
-# and the driver links that object against the effects runtime. This
-# harness gates that path on every native fixture: for each
-# examples/native/*.kai it
-#   1. builds the object with the native backend (`kaic2 --emit=native`),
-#      links it against stage0/runtime_llvm.c, runs it;
-#   2. builds the same fixture with the C-direct backend (the oracle),
+# The in-process libLLVM native backend (`kaic2 --emit=native`) builds an LLVM
+# module IN MEMORY via the C API and emits a native object — no `.ll` text, no
+# `clang` subprocess — which is linked against the effects runtime. For each
+# examples/native/*.kai this harness:
+#   1. builds the object with the native backend, links it against the runtime,
 #      runs it;
+#   2. builds the same fixture with the C-direct backend (the oracle), runs it;
 #   3. diffs stdout + exit code. Any divergence is a native-backend bug.
 #
-# Why this exists: Lane 1 (PR #780) validated `main -> 42` BY HAND, so
-# when the rebase left kaic1 emitting the native prims through the
-# generic `kai_apply` closure path (a non-callable forwarder => runtime
-# panic), CI was green and the break shipped. A backend that is opt-in
-# is invisible to tier1 unless a path-gated workflow exercises it; this
-# is that workflow's harness (mirrors tools/test-backend-parity.sh for
-# the C<->LLVM axis).
-#
-# SCOPE: the native backend currently emits the `main -> 42` spine
-# (the generic KIR walk is Parte B). Fixtures here must be programs the
-# spine emits faithfully. As the walk grows, more fixtures land and the
-# diff widens to real behaviour — the harness shape does not change.
+# The C-only tier1 jobs cannot see native breakage; tier1-native runs this.
 #
 # REQUIRES libLLVM: the native kaic2 links against libLLVM (discovered
 # via llvm-config). With no llvm-config in PATH the harness SKIPs with
@@ -49,12 +35,10 @@ KAIC2="$ROOT/stage2/kaic2"
 # this gate must exercise.
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 RUNTIME_LLVM_C="$ROOT/stage0/runtime_llvm.c"
-# P2 (docs/native-codegen-perf-plan.md §P2): when the runtime bitcode is
-# present (the stage2 KAI_LLVM build generated it via clang 18), exercise the
-# P2 path — point kaic2 at the .bc so it links it before O2, and link the
-# self-contained object without runtime_llvm.c. Absent → the legacy path
-# (cc links runtime_llvm.c). Either way the oracle is C-direct, so this gate
-# proves P2 keeps parity, not just that it runs.
+# When the runtime bitcode is present (the stage2 KAI_LLVM build generates it),
+# point kaic2 at the .bc so it links it before O2, and link the self-contained
+# object without runtime_llvm.c; otherwise cc links runtime_llvm.c. The oracle
+# is C-direct either way.
 RUNTIME_LLVM_BC="$ROOT/stage0/runtime_llvm.bc"
 [ -f "$RUNTIME_LLVM_BC" ] || RUNTIME_LLVM_BC=""
 
@@ -72,11 +56,10 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Since the #1234 hot/owner split the runtime bitcode is LEAF-ONLY: a native
-# object references main, the singletons, the scheduler, and every non-leaf
-# kaix_* as external — they come from the cc-compiled runtime OWNER object
-# (KAI_RUNTIME_OWNER), exactly as bin/kai's native link resolves them. Compile
-# it ONCE here (not per fixture).
+# The runtime bitcode is LEAF-ONLY: a native object references main, the
+# singletons, the scheduler, and every non-leaf kaix_* as external — they come
+# from the cc-compiled runtime OWNER object (KAI_RUNTIME_OWNER), exactly as
+# bin/kai's native link resolves them. Compile it ONCE here (not per fixture).
 OWNER_O=""
 if [ -n "$RUNTIME_LLVM_BC" ]; then
   OWNER_O="$WORK/native-parity-owner.o"

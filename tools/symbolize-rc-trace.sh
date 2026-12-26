@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/symbolize-rc-trace.sh — issue #296
+# tools/symbolize-rc-trace.sh
 #
 # Translate the addresses in a `[KAI_TRACE_RC] site` report into
 # nearest-symbol names by reading `nm <binary>` and the slide line

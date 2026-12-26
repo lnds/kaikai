@@ -1,6 +1,5 @@
 #!/bin/sh
-# Regenerate metrics/build-history.tsv from all docs/lane-experience-*.md
-# retros. Run from repo root after each lane merge.
+# Regenerate metrics/build-history.tsv from docs/lane-experience-*.md.
 #
 # Usage: ./metrics/regen.sh
 

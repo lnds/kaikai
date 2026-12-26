@@ -33,7 +33,7 @@ expect() {
   fi
 }
 
-# status <command...>: the exit status alone, output discarded.
+# status_of <command...>: the exit status alone, output discarded.
 status_of() {
   st=0
   "$@" >/dev/null 2>&1 || st=$?
@@ -390,7 +390,7 @@ case "$got" in
   '"enclosing": "a.util.f/1" "enclosing": "b.util.f/1" ') ok "mutate: enclosing names the module by its package path" ;;
   *) fail "mutate: enclosing of same-named modules"; printf '        got: %s\n' "$got" ;;
 esac
-# `--limit` caps a listing across modules as it caps a run: greet.kai has 7 sites, helper.kai 2.
+# `--limit` caps a listing across modules as it caps a run: greet.kai has 8 sites, helper.kai 3.
 all="$(cd "$U" && "$KAI" mutate --list --json 2>&1)"
 expect "mutate: --list --json --limit caps the sites across modules" 0 "$(printf '%s\n' "$all" | head -n 8)" \
   sh -c 'cd "$1" && "$2" mutate --list --json --limit 8' _ "$U" "$KAI"

@@ -1,9 +1,9 @@
 #!/bin/bash
 #
 # Coverage probe — for each `## ` heading in the runtime / language
-# design docs, look for at least one fixture under `examples/effects/`
-# whose comment block names the heading. Headings without a fixture
-# are reported as **coverage gaps**.
+# design docs, look for at least one fixture under examples/{effects,holes,
+# sugars,stdlib}/ whose first 30 lines or file name carry the heading's
+# longest word. Headings without one are reported as **coverage gaps**.
 #
 # This is preventive: when a doc grows a new section but no fixture
 # follows, the probe catches it before someone hits the bug at
@@ -61,10 +61,8 @@ is_trivial() {
   return 1
 }
 
-# Slugify a heading into a fixture-prefix candidate. "## Mailbox policies"
-# → "mailbox" / "Bounded(_, BlockSender)" → "bounded" / etc. We do a
-# loose match — any fixture whose comment mentions any of the heading's
-# significant words counts.
+# Split a heading into lowercase words. "## Mailbox policies" → "mailbox
+# policies"; the caller matches fixtures on the longest one.
 slugify() {
   echo "$1" | tr '[:upper:]' '[:lower:]' \
     | sed -E 's/[^a-z0-9]+/ /g' \
@@ -149,7 +147,7 @@ fi
 
 if [ "$gap_count" -gt "$baseline" ]; then
   echo "coverage-probe FAIL — gap count $gap_count > baseline $baseline"
-  echo "fix path: add a fixture under examples/effects/ whose comment"
+  echo "fix path: add a fixture under examples/{effects,holes,sugars,stdlib}/ whose comment"
   echo "          mentions the heading's keyword, OR add the marker"
   echo "          '<!-- coverage: skip -->' on the line after the"
   echo "          heading if it documents a non-testable concern."

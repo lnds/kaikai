@@ -67,16 +67,14 @@ test-demos: kaic2
 	  echo "demo OK $$name"; \
 	done
 
-# issue #233 — `bin/kai run` auto-discovers sibling modules and
-# nested directories under the entry file.
+# `bin/kai run` auto-discovers sibling modules and nested directories under the
+# entry file.
 #
 # Two invocation modes per fixture:
-#   abs: from a foreign cwd (`/`) with an absolute source path. Exercises
-#        the original PR #236 contract — `--path "$(dirname "$src")"`
-#        evaluated to an absolute string.
-#   rel: cd into the fixture dir and run `kai run main.kai`. Exercises
-#        the user-facing flow from issue #237 — `dirname` returning `.`
-#        and the cd+pwd absolutization in `bin/kai`.
+#   abs: from a foreign cwd (`/`) with an absolute source path, so
+#        `--path "$(dirname "$src")"` is absolute.
+#   rel: cd into the fixture dir and run `kai run main.kai`, where `dirname`
+#        returns `.` and `bin/kai` must absolutize it.
 test-multi-module: kaic2
 	@set -e; \
 	root=$$(pwd); \
@@ -99,10 +97,10 @@ test-multi-module: kaic2
 	  echo "$$case OK (abs+rel)"; \
 	done
 
-# Issue #279 regression — `kai run` must pass the resolved stdlib root as
-# `--path`, not `$$ROOT/stdlib`, which does not exist in an installed
-# layout; `import loop` (any non-prelude stdlib import) breaks otherwise.
-# Driven through `bin/kai run`, not kaic2, so kai's argv is exercised.
+# `kai run` must pass the resolved stdlib root as `--path`, not `$$ROOT/stdlib`,
+# which does not exist in an installed layout; `import loop` (any non-prelude
+# stdlib import) breaks otherwise. Driven through `bin/kai run`, not kaic2, so
+# kai's argv is exercised.
 test-import-stdlib: kaic2
 	@set -e; \
 	root=$$(pwd); \
@@ -117,11 +115,10 @@ test-import-stdlib: kaic2
 	rm -f "$$out"; \
 	echo "import_loop_basic OK"
 
-# Issue #425 regression: importing a prelude-loaded module
-# (`encoding.json`, `core.list`) must be a no-op
-# instead of producing duplicate `kai_<mod>__*` symbols in the C
-# output. Drives the fix end-to-end through `bin/kai run` so the
-# prelude wiring + the resolver dedup both participate.
+# Importing a prelude-loaded module (`encoding.json`, `core.list`) must be a
+# no-op instead of producing duplicate `kai_<mod>__*` symbols in the C output.
+# Driven through `bin/kai run` so the prelude wiring + the resolver dedup both
+# participate.
 test-import-prelude-dedup: kaic2
 	@set -e; \
 	root=$$(pwd); \
@@ -138,10 +135,9 @@ test-import-prelude-dedup: kaic2
 	  echo "$$case OK"; \
 	done
 
-# Issue #456 regression — qualified record literal `mod.Type { ... }`
-# parses + resolves end-to-end. Each case lives in its own directory
-# (main + 1..2 sibling modules) so the resolver walks the same
-# multi-file discovery path the issue's reproducer uses.
+# Qualified record literal `mod.Type { ... }` parses + resolves end-to-end. Each
+# case lives in its own directory (main + 1..2 sibling modules) so the resolver
+# walks the multi-file discovery path.
 test-import-qualified-record: kaic2
 	@set -e; \
 	root=$$(pwd); \
@@ -165,11 +161,9 @@ test-import-qualified-record: kaic2
 demos-verify: kaic2
 	$(MAKE) -C stage2 test-demos-core
 
-# m12.8.x post-Core REOPEN — Eric level 3 gate. Runs the full demo
-# probe set under demos/ and fails when the OK + PASS count drops
-# below the baseline pinned in `demos/baseline.txt`. Used at every
-# milestone close to prevent silent regressions in features the
-# Core demo gate (`demos-verify`) does not exercise.
+# Demo probe gate. Runs the full demo probe set under demos/ and fails when the
+# OK + PASS count drops below the baseline pinned in `demos/baseline.txt`,
+# covering what the Core demo gate (`demos-verify`) does not exercise.
 demos-no-regression: kaic2
 	$(MAKE) -C demos no-regression
 
@@ -224,7 +218,7 @@ warm-core: kaic2
 # Tier 0: pre-commit gate. ~30-60s. Every agent / human runs this
 # before every commit. If it fails, no commit happens.
 tier0: selfhost tier0-gates
-	@echo "tier0 OK — selfhost deterministic (kaic2b.c == kaic2c.c), emitted kai_* confined to the runtime namespace on both backends, a non-identifier basename still mints valid C symbols, demos baseline holds, arena gate passes, heap ceiling contains, evidence-frame gate holds, runtime globals classified, no thread-local escapes into an inlinable hot-bitcode function, timeout shim honours its exit-code contract, P2 status distinguishes its three states, header prerequisites declared, forced KAI_LLVM=1 without llvm-config stops loud, the parity gate cannot silently downgrade a native tree, kaic1 rejects its negative fixtures, kaic1 resolves imports across a multi-module package, two modules declaring one function name mint two C symbols, a symbol's owner is a module symbol's id, unbox, perceus and KPerform read the resolved ids, every stage2 module is reachable from main.kai, RC-string prims keep their shared-let binders in Perceus scope, #!/bin/sh scripts parse under dash, the native self-host gate consumes the published kaic2 instead of rebuilding it, the compiler allocates within its ceiling compiling a fixed program, the whole core types and emits, a KAI_LLVM=1 kaic2 that cannot emit native is not left installed, every target that runs bin/kai depends on what builds it, no new hand-rolled ExprKind or Decl walker closed by a catch-all, every builtin has its C and native thunk at its arity"
+	@echo "tier0 OK — selfhost deterministic (kaic2b.c == kaic2c.c), emitted kai_* confined to the runtime namespace on both backends, a non-identifier basename still mints valid C symbols, demos baseline holds, arena gate passes, heap ceiling contains, evidence-frame gate holds, runtime globals classified, no thread-local escapes into an inlinable hot-bitcode function, timeout shim honours its exit-code contract, P2 status distinguishes its three states, header prerequisites declared, forced KAI_LLVM=1 without llvm-config stops loud, the parity gate cannot silently downgrade a native tree, kaic1 rejects its negative fixtures, kaic1 resolves imports across a multi-module package, two modules declaring one function name mint two C symbols, unbox, perceus and KPerform read the resolved ids, every stage2 module is reachable from main.kai, RC-string prims keep their shared-let binders in Perceus scope, #!/bin/sh scripts parse under dash, the native self-host gate consumes the published kaic2 instead of rebuilding it, the compiler allocates within its ceiling compiling a fixed program, the whole core types and emits, a KAI_LLVM=1 kaic2 that cannot emit native is not left installed, every target that runs bin/kai depends on what builds it, no new hand-rolled ExprKind or Decl walker closed by a catch-all, every builtin has its C and native thunk at its arity"
 
 # tier0 minus the selfhost. The selfhost is two whole compiler generations
 # and dominates tier0's wall clock; the remaining gates are seconds. CI runs
@@ -343,8 +337,6 @@ test-stage1-shadow-capture: kaic1
 test-stage2-graph:
 	@./tools/test-stage2-graph.sh
 
-# A symbol's owner is a module symbol's id: two homonymous modules are
-# two ids, and resolution decides between their declarations by id.
 # Every builtin the registry derives from builtin_table has a thunk in
 # both runtimes at its arity; `--self-test` proves the check can fail.
 .PHONY: test-builtin-table
@@ -362,7 +354,8 @@ test-kai-builtins: kaic2
 # with the core pruned and against the whole core (KAI_CORE_PRUNE=off), and
 # the two must agree. `test-prune-differential` runs a fixed subset of the
 # generated demand-route pairs; `prune-differential-combos` sweeps every pair
-# (daily) and `prune-differential` adds every example (nightly workflow).
+# and `prune-differential` adds every example. The prune-differential.yml
+# workflow runs both sweeps nightly.
 .PHONY: prune-differential prune-differential-combos
 test-prune-differential: kaic2 bin/kai
 	@./tools/prune-differential.sh --backend c combos-subset
@@ -552,22 +545,22 @@ test-p2-status:
 test-native-probe:
 	@bash tools/test-native-probe.sh
 
-# #820 — KAI_EVIDENCE_FRAME_ONLY gate. A user effect's named instance must
-# resolve through its capability slot, never the by-name walk (retained only for
+# KAI_EVIDENCE_FRAME_ONLY gate. A user effect's named instance must resolve
+# through its capability slot, never the by-name walk (retained only for
 # fiber-local + Ffi builtins). Binary grep-oracle over the emitted C.
 test-evidence-frame: kaic2
 	@bash tools/evidence-frame-gate.sh
 
-# issue #120 — opt-in Perceus regions: P0 runtime arena gate. Plain +
-# ASAN build of the C-level bump-arena fixture. Fast (~1s), no kaic2
-# dependency, so it runs in tier0 and again under tier1-asan.
+# Perceus arena gate. Plain + ASAN build of the C-level bump-arena fixture.
+# Fast (~1s), no kaic2 dependency, so it runs in tier0 and again under
+# tier1-asan.
 test-arena:
 	@echo "== test-arena: bump-arena runtime gate (plain + ASAN) =="
 	@bash tools/run-arena-c-fixture.sh
 
-# issue #878 — KAI_MAX_HEAP host-safety gate. A bounded-growth fixture
-# aborts clean under a low cap and completes under a high/unset cap.
-# Host-safe: every run is wrapped in `timeout` inside the stage2 target.
+# KAI_MAX_HEAP host-safety gate. A bounded-growth fixture aborts clean under a
+# low cap and completes under a high/unset cap. Host-safe: every run is wrapped
+# in `timeout` inside the stage2 target.
 test-heap-limit: kaic2
 	@$(MAKE) -C stage2 test-heap-limit
 
@@ -585,16 +578,16 @@ test-modular-selfhost: kaic2
 test-perceus-1131-modular-escape: kaic2
 	@$(MAKE) -C stage2 test-perceus-1131-modular-escape
 
-# Issue #1207 F1 — M:N scheduler ThreadSanitizer + determinism gate. Builds
-# the cross-thread concurrency fixture with -fsanitize=thread and runs it at
-# KAI_THREADS=4: zero data races AND N=1==N=4 output. TSAN is slow, so this
-# rides a dedicated CI job (tier1-tsan in tier1.yml), never TEST_LIGHT.
+# M:N scheduler ThreadSanitizer + determinism gate. Builds the cross-thread
+# concurrency fixture with -fsanitize=thread and runs it at KAI_THREADS=4: zero
+# data races AND N=1==N=4 output. TSAN is slow, so this rides a dedicated CI job
+# (tier1-tsan in tier1.yml), never TEST_LIGHT.
 test-mn-tsan: kaic2
 	@bash tools/run-mn-tsan.sh
 
-# Issue #1207 F1 — M:N determinism-only gate (no TSAN, fast). The multi-actor
-# bench and the cross-thread copy stress print the same total at N=1 and N=4;
-# a scheduling-order divergence trips it. Cheap enough for tier1.
+# M:N determinism-only gate (no TSAN, fast). The multi-actor bench and the
+# cross-thread copy stress print the same total at N=1 and N=4; a
+# scheduling-order divergence trips it. Cheap enough for tier1.
 test-mn-determinism: kaic2
 	@bash tools/run-mn-determinism.sh
 
@@ -613,11 +606,11 @@ test-mn-deadlock-banner: kaic2
 test-mn-corpus: kaic2
 	@bash tools/run-mn-corpus-determinism.sh
 
-# F2 no-starvation regression gate: a sleeper on the reactor timer wheel
-# wakes on time while CPU hogs occupy the other scheduler threads. Fails on
-# the F1 inline reactor (the poll is pinned to thread 0), passes once the
-# reactor runs on its own thread. Timing-based, so it rides the dedicated
-# concurrency job (tier1-tsan in tier1.yml), not the fast tier1 path.
+# No-starvation gate: a sleeper on the reactor timer wheel wakes on time while
+# CPU hogs occupy the other scheduler threads. Fails if the reactor poll is
+# pinned to a scheduler thread instead of running on its own. Timing-based, so
+# it rides the dedicated concurrency job (tier1-tsan in tier1.yml), not the fast
+# tier1 path.
 test-mn-reactor-bench: kaic2
 	@bash tools/run-mn-reactor-bench.sh
 
@@ -628,11 +621,11 @@ test-mn-reactor-bench: kaic2
 test-mn-idle-cpu: kaic2
 	@bash tools/run-mn-idle-cpu.sh
 
-# M:N throughput comparison against the BEAM (issue #1207 step 5). Prints
-# the kaikai KAI_THREADS=1..16 scaling curve beside Elixir's, for the same
-# multi-actor workload. REPORTED, NEVER A GATE: wall-clock on a developer
-# box is noisy, and a perf regression should be visible without blocking
-# merges on host noise. Skips the BEAM columns when elixirc is absent.
+# M:N throughput comparison against the BEAM. Prints the kaikai
+# KAI_THREADS=1..16 scaling curve beside Elixir's, for the same multi-actor
+# workload. REPORTED, NEVER A GATE: wall-clock on a developer box is noisy, and
+# a perf regression should be visible without blocking merges on host noise.
+# Skips the BEAM columns when elixirc is absent.
 bench-mn-throughput: kaic2
 	@bash benchmarks/mn-throughput/run.sh
 
@@ -640,15 +633,13 @@ bench-mn-throughput: kaic2
 # PR description should include the trailing line of this output (or
 # a CI link) — without it, the merge does not happen.
 tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
-	@echo "tier1 OK — full make test + demos baseline + fmt fixtures + fmt self-hosting ratchet (issue #786) + bench smoke + check smoke + library-mode probes + diagnostics-collected fixtures + negative-space fixtures + stdlib modules compile clean + independence oracle (#962 soundness gate) + package-mode harness (issue #569) + whole-compiler c-modular link (issue #1012) + private-type shadow audit + private-record shadow audit + canonical-only alias audit + M:N determinism (N=1==N=4) + kai info smoke + kai doc smoke + Perceus RC leak ledger (240 fixtures pinned)"
+	@echo "tier1 OK — full make test + demos baseline + fmt fixtures + fmt self-hosting ratchet (issue #786) + bench smoke + check smoke + library-mode probes + diagnostics-collected fixtures + negative-space fixtures + stdlib modules compile clean + independence oracle (#962 soundness gate) + package-mode harness (issue #569) + whole-compiler c-modular link (issue #1012) + private-type shadow audit + private-record shadow audit + M:N determinism (N=1==N=4) + kai info smoke + kai doc smoke + Perceus RC leak ledger"
 
 # CI sharding (docs/ci-time-analysis.md §7). The tier1 work is split across
 # SEPARATE runners (each with its own memory bus — in-job `-j` is
-# bandwidth-capped). These shards PARTITION the `tier1` work: every phase of
-# `tier1` above appears in exactly one shard, so the union is the full gate
-# with identical coverage. The CI workflow runs them in parallel on a shared
-# pre-built kaic2 and an aggregator job (`tier1`) gates on all of them — the
-# Required check name is unchanged.
+# bandwidth-capped), in parallel on a shared pre-built kaic2; the aggregator job
+# (`tier1`, the Required check) gates on them. `tier1-unsharded` holds the
+# `tier1` prerequisites no shard names, and some phases are split across shards.
 #
 # Every shard carries one light slice. The slices are planned by measured
 # cost (tools/tier1-light-plan.sh), and each shard's fixed work below is its
@@ -683,28 +674,10 @@ tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity de
 # less fixed work without their self-compiles), so CI passes the same value to
 # every shard: shards that saw different values would compute different slices.
 #
-# Coverage invariant (do not break): the set
-#   { test-costly-parallel, test-heap-limit, test-user-cache,
-#     test-core-cache, test-modular-selfhost, test-perceus-1131-modular-escape,
-#     test-selfcompile-cache-identity, light(1/8) .. light(8/8), test-fmt-property,
-#     test-fmt, test-fmt-package, test-fmt-paths, test-migrate-paths, test-fmt-width, test-fmt-selfhost,
-#     test-fmt-help-scope, test-bench, test-check, test-typecheck,
-#     test-check-parity, test-library-mode, test-lsp,
-#     test-diagnostics-collected, test-native-diag-path,
-#     test-watch-survives-error, test-negative, test-stdlib-modules,
-#     test-independence-oracle, test-packages, test-editions,
-#     test-private-type-shadow-audit, test-private-record-shadow-audit,
-#     test-canonical-aliases, test-info, test-doc, test-upgrade-resolver,
-#     test-release-platforms, test-kaic-boot, test-cli-flags, test-kai-cli,
-#     test-kai-cli-rebuilds,
-#     test-partition-linearity, test-binserialize-linearity,
-#     test-stdlib-values, test-core-text, test-http-redirects }
-# plus both halves of rc-leak-gate and tier0's demos-no-regression cover the
-# prerequisites of `tier1` (the
-# light slices union to TEST_LIGHT_TARGETS, asserted by
-# `test-light-partition` in tier0). `test-doc-blocks` is the exception: it
-# runs in its own tier1.yml job so doc-only PRs run it too.
-# Adding a phase to `tier1` means adding it to a shard.
+# Adding a phase to `tier1` means adding it to a shard. `test-doc-blocks` is the
+# exception: it runs in its own tier1.yml job so doc-only PRs run it too. The
+# light slices union to TEST_LIGHT_TARGETS, asserted by `test-light-partition`
+# in tier0.
 TIER1_LIGHT_SLICES := 11
 TIER1_SELFHOSTS ?= 1
 # A fixture's C build is almost all clang optimising the runtime and the
@@ -737,7 +710,7 @@ tier1-shard-1: kaic2
 
 # The matrix gate runs right after the C-only namespace-collision axes so it
 # reads their ratchet status (tests/namespace_matrix.sh refuses green over a
-# red axis). The C-modular axes run on shard 3; each fails its own target
+# red axis). The C-modular axes run on shard 7; each fails its own target
 # when red, and the matrix gate reads only the statuses on its runner.
 tier1-shard-2: kaic2
 	$(tier1-shard-start)
@@ -829,9 +802,9 @@ tier1-shard-11: kaic2
 	$(call tier1-shard-wall,11)
 	@echo "tier1-shard-11 OK — kai CLI rebuild scripts + light slice 11/$(TIER1_LIGHT_SLICES)"
 
-# `kai info` smoke (no kaic2 required; pure shell + awk + python3 for
-# JSON validation). Guards against deleted .md, broken cmd_info
-# dispatcher, JSON-escape regressions in the awk converter.
+# `kai info` smoke (shell + awk + python3 for JSON validation). Guards against
+# deleted .md, broken cmd_info dispatcher, JSON-escape regressions in the awk
+# converter.
 test-info: kaic2
 	@tools/test-info.sh
 
@@ -843,8 +816,8 @@ test-doc-blocks: kaic2 bin/kai
 
 # `kai doc` smoke (pure shell + awk + python3 for JSON validation).
 # Guards the human reader over the stdlib #[doc(...)] attributes and
-# the `kai --help` heredoc against the #807 unescaped-backtick
-# regression. Needs kaic2 (the extractor) and bin/kai.
+# the `kai --help` heredoc against unescaped backticks. Needs kaic2
+# (the extractor) and bin/kai.
 test-doc: kaic2
 	@tools/test-doc.sh
 
@@ -936,31 +909,20 @@ test-kaic-boot:
 test-prebuilt-kaic2:
 	@tools/test-prebuilt-kaic2.sh
 
-# Issue #643 — institutional regression gate for the private-type
-# leak fix. `tools/audit-prelude-private-types.sh` walks every
-# non-`pub type` declaration in `stdlib/` and verifies a minimal
-# user program that redeclares the same name still compiles. The
-# arity-aware variant walker discriminates diff-arity collisions
-# (the canonical `Tree` book ch5 case); same-arity collisions
-# (`SplitN`, `NB_FragR`) remain a documented limitation in the
-# audit script's skip-list and are tracked as a follow-up.
+# Every non-`pub type` sum declaration in stdlib/ can be redeclared by a user
+# program without leaking the prelude's variants into the user's scope. Record
+# names are left to the record audit below.
 test-private-type-shadow-audit: kaic2
 	@./tools/audit-prelude-private-types.sh
 
-# Issue #648 — record-side companion to the audit above. Walks every
-# non-`pub type X = { ... }` record declaration in `stdlib/` and
-# verifies a minimal user program that redeclares `X` with a
-# distinct field set still compiles. Failure means the typer's
-# record-table walker (`rec_find_with_field`, issue #648) regressed
-# and leaked the prelude's field set into the user's scope.
+# Record-side companion: every non-`pub type X = { ... }` record in stdlib/ can
+# be redeclared with a distinct field set; a failure means the typer leaked the
+# prelude's field set into the user's scope.
 test-private-record-shadow-audit: kaic2
 	@./tools/audit-prelude-private-records.sh
 
-# Option E canonical-name audit (m14 follow-up, closed 2026-05-17).
-# Walks every m14 follow-up module and confirms the canonical
-# `<module>.<op>` surface exists with no surviving `<prefix>_<op>`
-# legacy aliases. The qualified-call resolver's legacy-prefix
-# fallback was retired together with this gate flip.
+# Canonical-name audit: fails when an audited stdlib module has a
+# `<prefix>_<op>` pub fn with no canonical `<module>.<op>` sibling.
 test-canonical-aliases:
 	@out=$$(./tools/audit-canonical-aliases.sh 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | tail -6
@@ -996,10 +958,9 @@ test-perceus-position-audit:
 test-perceus-read-audit:
 	@./tools/perceus-read-audit.sh --self-test
 
-# A new hand-rolled ExprKind or Decl walker closed by a catch-all fails:
-# walkers go through xp_positions or the decl_map mappers. Existing sites
-# are pinned in the baseline.
-# Pure text, no compiler; `--self-test` proves it can fail.
+# Every diagnostic the compiler prints goes through the one structured channel;
+# the sites that print by hand are pinned in tools/baselines/diag-channel.
+# Pure text, no compiler.
 test-diag-channel-audit:
 	@./tools/diag-channel-audit.sh
 
@@ -1013,8 +974,16 @@ test-record-layout:
 test-stdlib-naming: kaic2
 	@./tools/stdlib-naming-gate.sh
 
+# A new hand-rolled ExprKind or Decl walker closed by a catch-all fails:
+# walkers go through xp_positions or the decl_map mappers. Existing sites
+# are pinned in the baseline.
+# Pure text, no compiler; `--self-test` proves it can fail.
 test-walker-catchall-audit:
 	@./tools/walker-catchall-audit.sh --self-test
+
+test-asan-switch-gate:
+	@./tools/asan-switch-gate.sh --self-test
+	@./tools/asan-switch-gate.sh
 
 # The other half of the KAI_HOT_ONLY soundness argument. gen-runtime-bc.sh
 # proves no function IN the hot bitcode reaches swapcontext; this proves no
@@ -1024,16 +993,12 @@ test-walker-catchall-audit:
 # optimisation level: no function that materialises a thread-local can switch
 # context, and the scheduler's thread-local is read by kai_worker_here alone.
 # `--self-test` is hermetic — hand-written IR, no compiler — so both
-# discriminators are gated on hosts where P2 is opted out too.
+# discriminators are gated on hosts where the hot bitcode is opted out too.
 #
 # The generator runs in the middle deliberately. It is a no-op when the .bc is
-# fresh and a clean exit when there is no clang 18, but when the gate rejects
-# what it built it DROPS the .bc — which would otherwise leave the third step
-# with nothing to inspect and the failure invisible. Here it propagates.
-test-asan-switch-gate:
-	@./tools/asan-switch-gate.sh --self-test
-	@./tools/asan-switch-gate.sh
-
+# fresh and a clean exit when there is no matching clang, but when the gate
+# rejects what it built it DROPS the .bc — which would otherwise leave the third
+# step with nothing to inspect and the failure invisible. Here it propagates.
 test-tls-hoist-gate:
 	@./tools/tls-hoist-gate.sh --self-test
 	@./tools/gen-runtime-bc.sh
@@ -1066,28 +1031,26 @@ test-migrate-paths: kaic2
 # keeps lines inside the budget. This measures two numbers over
 # examples/fmt/width/ — over-budget lines the writer could have broken,
 # and lines it removed from hand-wrapped source — and requires both at
-# zero, pinned in tools/fmt-width-baseline.txt. Runs in ~1 s: 18
-# fixtures, one fmt each.
+# zero, pinned in tools/fmt-width-baseline.txt. One fmt per fixture.
 test-fmt-width: kaic2
 	@./tests/fmt_width.sh
 
 # The formatter's quality ledger: the width numbers above alongside
 # `km score` per formatter module. A REPORT, not a gate — run it before
-# and after a lane, the PR carries the delta.
+# and after a change; the PR carries the delta.
 test-fmt-ledger: kaic2
 	@./tests/fmt_ledger.sh
 
-# Issue #1047 — `kai migrate` edition-migration fixtures. Asserts the
-# rewrite matches the golden, is idempotent, re-parses, and reports
-# un-migratable changes as `manual:` (see examples/migrate/).
+# `kai migrate` edition-migration fixtures. Asserts the rewrite matches the
+# golden, is idempotent, re-parses, and reports un-migratable changes as
+# `manual:` (see examples/migrate/).
 test-migrate: kaic2
 	@./tests/migrate_fixtures.sh
 
-# Issue #786 — `kai fmt` self-hosting ratchet. For every source under
-# stdlib/ + stage2/compiler/, asserts `kai fmt` exits 0 (no refusal)
-# and is byte-identically idempotent (fmt(fmt) == fmt). Locks in the
-# full-surface coverage shipped in #784 so it cannot regress. The
-# skip-list inside the script must stay empty in steady state.
+# `kai fmt` self-hosting ratchet. For every source under stdlib/ +
+# stage2/compiler/, asserts `kai fmt` exits 0 (no refusal) and is
+# byte-identically idempotent (fmt(fmt) == fmt). The skip-list inside the
+# script must stay empty in steady state.
 test-fmt-selfhost: kaic2
 	@./tests/fmt_selfhost.sh
 
@@ -1096,28 +1059,19 @@ test-fmt-selfhost: kaic2
 # re-acquire the stale "refused with an explicit error" promise.
 test-fmt-help-scope: kaic2
 	@./tests/fmt_help_scope.sh
-# `kai fmt` meaning-preservation gate. The fixture suite covers shapes
-# somebody wrote down; the selfhost ratchet covers shapes that occur in
-# stdlib/ + stage2/compiler/. Neither checks that fmt PRESERVES MEANING,
-# which is how a run of writer bugs shipped that left files unparseable
-# after an in-place, silent rewrite. Over every examples/**/*.kai this
-# asserts: fmt exits 0, its output re-parses, the parsed AST matches the
-# input's modulo position, and fmt is idempotent. examples/ is the point
-# — it exercises surface (rest-patterns, kind-annotated type params,
-# delimited record literals in condition position) that the selfhost
-# corpus never uses. The exception lists inside the script are numbered
-# by issue and must reach zero.
+# `kai fmt` meaning-preservation gate. The fixture suite covers shapes somebody
+# wrote down, the selfhost ratchet those in stdlib/ + stage2/compiler/; neither
+# checks that fmt PRESERVES MEANING. For every corpus file the script asserts
+# exit 0, re-parsable output, an unchanged AST modulo position, idempotency and
+# no identifier added or lost. examples/ exercises surface the selfhost corpus
+# never uses. The exception lists inside the script must stay empty.
 #
-# Cost: four kaic2 invocations per file over ~1800 files. Serial that is
-# ~18 min, so the script fans out over $(nproc) workers
-# (FMT_PROPERTY_JOBS to override).
+# The script fans out over $(nproc) workers (FMT_PROPERTY_JOBS to override).
 #
-# Shard placement has two constraints, and both bite. It cannot ride
-# shard-1 (its sibling fmt gates): that shard already runs ~30 min, the
-# job's ceiling, and this gate pushes it over. It cannot sit under a shard's
-# `TIER1_SELFHOSTS` guard either: on a PR that changes no compiler source
-# that work is skipped, and the corpus this gate checks can regress from a
-# stdlib or fixture change. Shards 3, 6 and 8 run a third each, unguarded.
+# Shard placement: too slow to share one shard with the other fmt gates, so
+# shards 3, 6 and 8 run a third each. Never under a `TIER1_SELFHOSTS` guard: on
+# a PR that changes no compiler source that work is skipped, and the corpus can
+# still regress from a stdlib or fixture change.
 test-fmt-property: kaic2
 	@./tests/fmt_property.sh
 
@@ -1170,13 +1124,11 @@ test-compiler-lint-ratchet: bin/kai
 test-km-new-files:
 	@./tools/km-new-files-gate.sh
 
-# bench v1.x (issues #40 + #437) — smoke for `kai bench`. Builds +
-# runs the `examples/stdlib/bench_basic.kai` and
-# `examples/stdlib/bench_median_mad.kai` fixtures and verifies the
-# new median + MAD output format. Numeric values vary per run so we
-# grep for the pattern rather than diffing against a golden file.
-# Also exercises the --iters CLI flag and the KAI_BENCH_WARMUP env
-# var to make sure both paths feed through to the runtime.
+# Smoke for `kai bench`. Builds + runs the `examples/stdlib/bench_basic.kai` and
+# `examples/stdlib/bench_median_mad.kai` fixtures and verifies the median + MAD
+# output format. Numeric values vary per run so we grep for the pattern rather
+# than diffing against a golden file. Also exercises the --iters CLI flag and
+# the KAI_BENCH_ITERS / KAI_BENCH_WARMUP env vars.
 # Failure modes:
 #   - kai bench exits non-zero (compile / runtime error)
 #   - any expected bench result line is missing or malformed
@@ -1222,16 +1174,15 @@ test-bench: kaic2
 	fi; \
 	echo "test-bench OK — basic ($$matched), --iters ($$matched_mm), env ($$matched_env) bench formats verified"
 
-# check v1 (issue #44) — smoke for `kai check`. Builds + runs the
-# `examples/stdlib/check_basic.kai` fixture and verifies the output
-# format. The fixture is constructed so every property holds for
-# every value the generators can produce; if a counterexample
-# appears it indicates a real regression in the runtime, the
+# Smoke for `kai check`. Builds + runs the `examples/stdlib/check_basic.kai`
+# fixture and verifies the output format. The fixture is constructed so every
+# property holds for every value the generators can produce; if a
+# counterexample appears it indicates a real regression in the runtime, the
 # emitter, or the generator range, not just an unlucky seed.
 # Failure modes:
 #   - kai check exits non-zero (compile / runtime / counterexample)
-#   - any of the four check result lines is missing or malformed
-#   - the trailing `4/4 checks passed` summary is missing
+#   - any of the five check result lines is missing or malformed
+#   - the trailing `5/5 checks passed` summary is missing
 test-check: kaic2
 	@./bin/kai check examples/stdlib/check_basic.kai > /tmp/kaikai-check-basic.out 2>&1; \
 	rc=$$?; \
@@ -1270,12 +1221,12 @@ test-check: kaic2
 	fi; \
 	echo "test-check OK — $$matched property blocks passed; shrinking produced $$shrunk minimised counterexamples"
 
-# `kai typecheck` (issue #1427) — verb smoke. Front-end only: a clean
-# program exits 0 with silent streams, a broken one exits non-zero
-# with the same diagnostic a build prints (the corpus-wide identity
-# gate is test-check-parity), and the JSON report mounts ride the verb.
-# The --holes-json step reuses the clean fixture: its convention-pipe
-# dispatch pins that the hole driver sees the build's front-end.
+# `kai typecheck` verb smoke. Front-end only: a clean program exits 0 with
+# silent streams, a broken one exits non-zero with the same diagnostic a build
+# prints (the corpus-wide identity gate is test-check-parity), and the JSON
+# report mounts ride the verb. The --holes-json step reuses the clean fixture:
+# its convention-pipe dispatch pins that the hole driver sees the build's
+# front-end.
 test-typecheck: kaic2
 	@./bin/kai typecheck examples/typecheck/clean.kai > /tmp/kaikai-typecheck.out 2> /tmp/kaikai-typecheck.err; \
 	rc=$$?; \
@@ -1313,19 +1264,18 @@ test-typecheck: kaic2
 	  || { echo "test-typecheck FAIL — --effects-json records must name their file"; head -c 2000 /tmp/kaikai-typecheck-ej.out; exit 1; }; \
 	echo "test-typecheck OK — clean exit 0, negative rejected with build-identical diagnostic, JSON mounts live"
 
-# Check-vs-build diagnostic identity (issue #1427): every compile-time
-# negative fixture must be rejected by `kaic2 --check` with the same
-# exit code and byte-identical stderr as a full build.
+# Check-vs-build diagnostic identity: every compile-time negative fixture must
+# be rejected by `kaic2 --check` with the same exit code and byte-identical
+# stderr as a full build.
 test-check-parity: kaic2
 	@./tools/test-check-parity.sh
 
-# Issue #454 — `--library-mode` regression. Each fixture under
-# examples/library_mode/ embeds `# @probe <kind> L:C` markers; kaic2
-# emits a single JSON object per file with the resolved type / def /
-# enclosing-node answer for each probe. A diff against `.out.expected`
-# pins the JSON byte-for-byte so regressions in the typer (positions
-# drift, ty_to_string format changes, lower passes lose source spans)
-# fail this gate before they reach the LSP / cache lanes downstream.
+# `--library-mode` regression. Each fixture under examples/library_mode/ embeds
+# `# @probe <kind> L:C` markers; kaic2 emits a single JSON object per file with
+# the resolved type / def / enclosing-node answer for each probe. A diff against
+# `.out.expected` pins the JSON byte-for-byte so regressions in the typer
+# (positions drift, ty_to_string format changes, lower passes lose source spans)
+# fail this gate before they reach the LSP downstream.
 test-library-mode: kaic2
 	@set -e; \
 	root=$$(pwd); \
@@ -1412,13 +1362,10 @@ test-diagnostics-collected: kaic2
 	  echo "diags-collected $$fx OK"; \
 	done
 
-# Negative-space test suite (issue #511). Every fixture under
-# examples/negative/** must be rejected by kaic2 (non-zero exit)
-# AND must surface the expected diagnostic substring stored in the
-# sibling `.err.expected` golden. Existence of this target is the
-# point: positive tests alone proved insufficient (#510 — `pub` was
-# silently unenforced for the full life of the language because no
-# negative test asserted the contract).
+# Negative-space test suite. Every fixture under examples/negative/** must be
+# rejected by kaic2 (non-zero exit) AND must surface the expected diagnostic
+# substring stored in the sibling `.err.expected` golden: positive tests alone
+# cannot show that a contract is enforced.
 test-negative: kaic2
 	@./tools/test-negative.sh
 
@@ -1460,26 +1407,19 @@ test-core-text: bin/kai
 	KAI_TEST_DRIVER="$(KAI_TEST_DRIVER)" KAI_TEST_BACKEND="$(KAI_TEST_BACKEND)" tools/test-core-modules.sh
 	KAI_STDLIB="$(CURDIR)/stdlib" "$(KAI_TEST_DRIVER)" check --backend=c tests/stdlib/core_text_properties_test.kai
 
-# Differential independence oracle (#962): proves core's typecheck is
-# byte-identical with and without an adversarial user file — the
-# soundness gate behind reusing a typechecked stdlib TyEnv. RED if a
-# user `protocol` or root fn shifts (or breaks) core's typed AST.
-# Belongs in tier1: a contaminated core typecheck is silent
-# incorrectness, so it must not land via PR.
+# Differential independence oracle: proves core's typecheck is byte-identical
+# with and without an adversarial user file — the soundness gate behind reusing
+# a typechecked stdlib TyEnv. RED if a user `protocol` or root fn shifts (or
+# breaks) core's typed AST. Belongs in tier1: a contaminated core typecheck is
+# silent incorrectness, so it must not land via PR.
 test-independence-oracle: kaic2
 	@$(MAKE) -C stage2 test-independence-oracle
 
-# Package-mode harness (issue #569). The compiler's self-host
-# never exercises kaikai-as-a-package — stdlib lives flat under
-# `stdlib/`, not behind manifests. Without this harness the entire
-# package-manager surface (manifest discovery, kai-pkg paths,
-# transitive imports, cross-package effects, auto-install) stays
-# a CI blind spot, surfacing regressions only when downstream
-# consumers (ahu, henua, kohau) try to integrate — which is how
-# #565 and #567 shipped to main. The harness lives in tools/ and
-# delegates the 9-category matrix from the issue plus the
-# pre-existing driver-level checks (lockfile_reproducibility,
-# add_failure, init_invalid_names, manifest_parse_error).
+# Package-mode harness. The compiler's self-host never exercises
+# kaikai-as-a-package — stdlib lives flat under `stdlib/`, not behind manifests
+# — so this covers the package-manager surface (manifest discovery, kai-pkg
+# paths, transitive imports, cross-package effects, auto-install) and the
+# driver-level checks.
 test-packages: kaic2
 	@tools/test-packages.sh
 	@tests/kai_pkg.sh
@@ -1660,10 +1600,10 @@ tier1-backend-parity: bin/kai
 # C half costs two whole compiler generations.
 #
 # CI splits `daily` across parallel jobs (.github/workflows/daily.yml): the
-# seven tier1 shards, `tier1-unsharded`, and `daily-tail`. Their union is
-# `daily`; a phase added here or to `tier1` needs an owner among them.
+# tier1 shards, `tier1-unsharded`, and `daily-tail`. A phase added here or to
+# `tier1` needs an owner among them.
 daily: tier1 daily-tail
-	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + RC budget + BinSerialize budget"
+	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget"
 
 daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget
 	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget"
@@ -1672,9 +1612,8 @@ daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget
 tier1-unsharded: demos-no-regression test-stage0 test-stage1 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-migrate test-mn-determinism test-runtime-global-audit rc-leak-gate
 	@echo "tier1-unsharded OK — demos baseline + stage0/stage1 tests + phase4 demos + multi-module/import probes + migrate + M:N determinism + runtime-global audit + Perceus RC leak ledger"
 
-# Stress fixtures: closed regressions that exercise patterns the
-# per-feature suite does not — R3 scrutinee-reuse RC
-# (interp_recursive_walk) and m4c Phase 3 polymorphic flow-through
+# Stress fixtures: patterns the per-feature suite does not exercise —
+# scrutinee-reuse RC (interp_recursive_walk) and polymorphic flow-through
 # (m4c_flow_through). Hard gates: a failure here fails the daily.
 stress-fixtures: kaic2
 	@set -e; \
@@ -1701,15 +1640,11 @@ stress-nmodular-pool: bin/kai
 coverage-probe:
 	@./tools/coverage-probe.sh
 
-# BinSerialize perf gate (issue #489). Wall-time ceiling over 100
-# decodes of a 500-node / ~40 KB payload. Tier 2 (not Tier 1)
-# because perf telemetry belongs at daily cadence, not per-PR.
-# Ceiling lives in tools/binserialize-budget.txt; ratchet down as
-# future lanes improve. Guards against silent re-introduction of
-# O(N) shape on the decode path that the round-trip correctness
-# tests would not catch (issue #485 was 19 s; PR #487 dropped that
-# to ~7 ms/decode; the budget defends that work for the cache lanes
-# (#452 Phase A.0 onwards) that build on top of this substrate).
+# BinSerialize perf gate. Wall-time ceiling over 100 decodes of a 500-node /
+# ~40 KB payload. Tier 2 (not Tier 1) because perf telemetry belongs at daily
+# cadence, not per-PR. Ceiling and rationale live in
+# tools/binserialize-budget.txt. Guards against an O(N) shape on the decode path
+# that the round-trip correctness tests would not catch.
 test-binserialize-budget: kaic2
 	@tools/binserialize-budget-gate.sh
 

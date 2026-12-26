@@ -1,5 +1,5 @@
 #!/bin/sh
-# tools/test-packages.sh — package-mode CI harness (issue #569).
+# tools/test-packages.sh — package-mode CI harness.
 #
 # Exercises kaikai as a package consumer (manifest-driven builds,
 # multi-package layouts, transitive imports, cross-package effects,
@@ -71,8 +71,7 @@ run_positive() {
   }
   # Drop the driver's "kai: building package …" preamble before
   # diffing — that line is informational, not part of the program
-  # output. tail -n 1 keeps the last line, which matches the
-  # single-line goldens our positive fixtures use.
+  # output.
   actual="$(echo "$out" | grep -v '^kai:' || true)"
   expected="$(cat "$abs_golden")"
   if [ "$actual" = "$expected" ]; then
@@ -110,13 +109,8 @@ run_negative() {
   fi
 }
 
-# Parity: build + run the package with the C and native backends and
-# assert their stdout matches. This is the ONLY place package fixtures
-# get native-vs-C parity coverage — the file-mode parity harness
-# (tools/test-backend-parity.sh) cannot resolve a package's manifest
-# deps, so package parity lives here, where the git-fixture setup +
-# package-mode build already exist (decided 2026-05-27). `kai run .`
-# honors KAI_BACKEND, verified on local_path + auto_install.
+# Parity: build + run the package through `kai run .` with the C and native
+# backends (KAI_BACKEND) and assert their stdout matches.
 #
 # The native backend needs a kaic2 built with libLLVM (KAI_LLVM=1). When
 # it is absent (the C-only bootstrap that `tier1` uses), each fixture
@@ -192,13 +186,12 @@ run_check_script() {
 
 printf '== package-mode harness (issue #569) ==\n'
 
-# Issue's coverage matrix — each entry maps to a fixture under
-# examples/packages/. Keep this list in sync with that issue.
+# Coverage matrix — each entry maps to a fixture under examples/packages/.
 
-# #1 — self-import (regression guard for #567)
+# #1 — self-import
 run_positive  "1-self_import"         "self_import/examples/demo"  "self_import/examples/demo/main.out.expected"
 
-# #2 — transitive privacy (regression guard for #565)
+# #2 — transitive privacy
 run_positive  "2-transitive_privacy"  "transitive_privacy/consumer" "transitive_privacy/consumer/main.out.expected"
 
 # #3 — pub leak (negative companion to #2)
@@ -220,7 +213,7 @@ run_positive  "7-same_name_shadow"    "same_name_shadowing"         "same_name_s
 # #8 — stdlib visible across deps
 run_positive  "8-stdlib_across_deps"  "stdlib_across_deps/consumer" "stdlib_across_deps/consumer/main.out.expected"
 
-# #9 — auto-install on first compile (regression guard for #512)
+# #9 — auto-install on first compile
 run_check_script "9-auto_install"     "auto_install/check.sh"
 
 # The other arm of the same check: a lock naming a cache dir that is
@@ -228,8 +221,7 @@ run_check_script "9-auto_install"     "auto_install/check.sh"
 # lock walk, which fails open when the host awk rejects its regex.
 run_check_script "stale_cache_detect" "stale_cache_detect/check.sh"
 
-# Pre-existing driver-level checks — keep them green to confirm
-# the broader package surface still works.
+# Driver-level checks of the broader package surface.
 run_check_script "lockfile_repro"     "lockfile_reproducibility/check.sh"
 run_check_script "add_failure"        "add_failure/check.sh"
 run_check_script "fetch_failure"      "fetch_failure/check.sh"
@@ -363,8 +355,8 @@ run_rendered() {
 }
 run_rendered "simple_dep"             "simple_dep"             "simple_dep/main.out.expected"
 # transitive's golden run is excluded: kai-pkg OOMs re-resolving a
-# transitive chain from an existing lockfile on Linux (#1762). Its
-# run_parity entry below still covers it where native kaic2 exists.
+# transitive chain from an existing lockfile on Linux. Its run_parity
+# entry below still covers it where native kaic2 exists.
 
 # [native] manifest table: a dep's vendored C shim reaches every verb
 # through dependency resolution — build/run/test/install, plus the

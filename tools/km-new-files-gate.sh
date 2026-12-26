@@ -8,12 +8,12 @@
 # The floor is the whole C band: C-, C and C+ land, as does every B and
 # A grade. Anything below C- does not. Modifiers are
 # part of the grade, so the accepted set is spelled out rather than
-# matched by prefix - an earlier `A*|B)` accepted a bare B while
-# rejecting the better B+. An empty grade means km failed, which is a
+# matched by prefix: `A*|B)` would accept a bare B while rejecting the
+# better B+. An empty grade means km failed, which is a
 # failure to judge, not a pass.
 #
 # `km` comes from the kimun release binaries, pinned to one version by
-# the tier0 workflow so a kimun release cannot redden a PR that touched
+# the tier1 workflow so a kimun release cannot redden a PR that touched
 # no code. A developer without it gets a skip; CI does not, because a
 # gate that can quietly skip is not a gate.
 

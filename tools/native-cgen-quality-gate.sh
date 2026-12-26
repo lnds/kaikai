@@ -8,11 +8,7 @@
 # self-host stays byte-identical, and the build-modes check still passes,
 # so only a number like this one can fail.
 #
-# The history this exists to prevent: dropping the TargetMachine codegen
-# level to `None` for unqualified builds bought ~33% off the back-half of a
-# 41-module rebuild and cost +116% retired instructions in every emitted
-# program (spills in this loop went 349 -> 1508, 17% -> 40%). It shipped
-# green and stood for twelve releases.
+# A TargetMachine codegen level of `None` makes this loop spill.
 #
 # Ratio, not absolute count: the loop's instruction count moves with every
 # front-end change, but the fraction of it that is spill traffic is a

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Shared fixture-corpus walk.
 #
-# Two gates walk the same entry-point corpus under the same skip rules —
-# backend parity (native vs the C oracle) and M:N corpus determinism (N=1
-# vs N>1). One walk in one place is what stops them from drifting into
-# covering different corpora while both report "the corpus".
+# Backend parity (native vs the C oracle), M:N corpus determinism (N=1 vs
+# N>1) and the prune differential walk the same entry-point corpus under the
+# same skip rules. One walk in one place is what stops them from drifting
+# into covering different corpora while each reports "the corpus".
 #
 # Entry-point detection: kaikai fixtures live in two shapes —
 #   - flat:    <dir>/<name>.kai is a standalone program with main.

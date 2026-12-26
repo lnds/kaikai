@@ -49,11 +49,11 @@ repeats_for() {
 FIXTURES=(
   "demos/parallel_actors/main.kai"
   "examples/effects/mn_cross_thread_copy_stress.kai"
-  # F2 reactor: I/O (reactor timer wheel) and CPU fibers make progress
+  # Reactor: I/O (reactor timer wheel) and CPU fibers make progress
   # concurrently, and the summed total is identical at N=1/N=4/N=8. Guards
   # the dedicated-reactor handback against a scheduling-order divergence or
-  # a lost-wakeup that would strand a sleeper (the shutdown-hang check below
-  # catches the deadlock this lane closed).
+  # a lost wakeup that would strand a sleeper (caught by the shutdown-hang
+  # check below).
   "examples/effects/mn_reactor_io_cpu_mix.kai"
   # Work-stealing must not corrupt a parked fiber's identity: the resume
   # store of kai_active_fiber has to re-resolve its thread-local slot on the
@@ -102,7 +102,7 @@ FIXTURES=(
   # than theoretical.
   "examples/effects/mn_deep_stack_migration.kai"
   # The cross-thread memory invariant: no value with a non-atomic rc may be
-  # reachable from two scheduler threads. One fixture per way that used to
+  # reachable from two scheduler threads. One fixture per way that can
   # happen — a message's scalar leaves, a fiber result taken by several
   # awaiters at once, the string intern table. TSAN is what proves each of
   # them; here they assert the weaker but always-on property that the total
