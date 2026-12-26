@@ -97,15 +97,9 @@ byte-offset machinery.
   pattern binds — `Some(x)`, `[h, ...t]`, `T { f: y }`, `(a, b)`,
   `as`-aliases, narrow binds, named holes — and closure captures
   resolving to outer scopes). Variant constructors in expression
-  position (`MkPair(...)` as a builder) and cross-module
-  declarations still return `null`; both are LSP v2 work (#447).
-- The `def` answer's `file` field always reports the queried file's
-  path, not the import origin. Cross-module *resolution* works
-  (an `import helper_mod` followed by a `triple()` call resolves
-  to `triple`'s declaration site in the imported file's source
-  coordinates), but the `file` field still reports the entry point.
-  Phase A (#452) attaches per-decl origin information through the
-  cache loader.
+  position (`MkPair(...)` as a builder) still return `null`; that is
+  LSP v2 work (#447). A name an import declares answers with the
+  `file` that declares it.
 - Innermost-enclosing uses `start ≤ pos` and document-order
   recursion. That is correct for non-overlapping AST regions,
   which kaikai's grammar guarantees, but it does *not* require

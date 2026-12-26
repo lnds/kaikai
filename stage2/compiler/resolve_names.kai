@@ -11,6 +11,8 @@ import compiler.resolve_state
 import compiler.handler_alias
 import compiler.resolve_env
 import compiler.scope_view
+import compiler.scoped_map
+import compiler.mutation_carriers
 import compiler.written
 import compiler.name_report
 import compiler.pipe_fusion
@@ -643,7 +645,7 @@ fn settle_decl(d: Decl, cx: SettleCx) : Decl = match d {
       d
     } else {
       let at = SettleCx { ...cx, rs: rs_at_home(cx.rs, written_text(sym_home(cx.rs.tab, t))) }
-      let scoped = map(tys_preds([te]), p => settle(p, at))
+      let scoped = map(tys_preds([te]), p => settle(p, [], at))
       match tys_with_preds([te], pn_settle_all(scoped, tys_bases([te]), at.rs.view, cx.names)) {
         [te1, ..._] -> DType(pb, t, tps, TBAlias(te1), l, c, nl, nc, mo, xs)
         [] -> d
@@ -652,17 +654,25 @@ fn settle_decl(d: Decl, cx: SettleCx) : Decl = match d {
   _ -> d
 }
 
-# Only the forms that bind nothing are walked, so every name met here is
-# free in the predicate.
-fn settle(e: Expr, cx: SettleCx) : Expr = match e.kind {
-  EName(w) -> settle_read(e, written_text(w), cx)
+# `sh` holds the names the predicate itself binds around `e`; every other
+# name is free in it.
+fn settle(e: Expr, sh: [String], cx: SettleCx) : Expr = match e.kind {
+  EName(w) -> settle_read(e, written_text(w), sh, cx)
   ECall(f, xs) ->
-    settled(e, ECall(settle_callee(f, list_length(xs), cx), map(xs, x => settle(x, cx))))
-  EBinop(op, a, b) -> settled(e, EBinop(op, settle(a, cx), settle(b, cx)))
-  EUnop(op, x) -> settled(e, EUnop(op, settle(x, cx)))
-  EField(b, f) -> settled(e, EField(settle(b, cx), f))
-  EIndex(a, b) -> settled(e, EIndex(settle(a, cx), settle(b, cx)))
-  _ -> e
+    settled(e, ECall(settle_callee(f, list_length(xs), sh, cx), settle_all(xs, sh, cx)))
+  EPipe(a, rhs) -> settled(e, EPipe(settle(a, sh, cx), settle_stage(a, rhs, sh, cx)))
+  _ -> scoped_map(e, sh, (x, inner) => settle(x, inner, cx))
+}
+
+fn settle_all(xs: [Expr], sh: [String], cx: SettleCx) : [Expr] = map(xs, x => settle(x, sh, cx))
+
+# The right side of `a |> rhs` is a callee; the piped value counts as an argument.
+fn settle_stage(a: Expr, rhs: Expr, sh: [String], cx: SettleCx) : Expr {
+  let n = list_length(pipe_call_args(a, rhs))
+  match rhs.kind {
+    ECall(f, xs) -> settled(rhs, ECall(settle_callee(f, n, sh, cx), settle_all(xs, sh, cx)))
+    _ -> settle_callee(rhs, n, sh, cx)
+  }
 }
 
 fn settled(e: Expr, k: ExprKind) : Expr = Expr { ...e, kind: k }
@@ -676,8 +686,10 @@ fn near(cx: SettleCx, name: String, fits: (SymId) -> Bool) : RsCall =
 
 # A name read as a value: the nearest declaration of it, unless a
 # protocol operation outranks the far rungs.
-fn settle_read(e: Expr, name: String, cx: SettleCx) : Expr =
-  if is_self(name) {
+fn settle_read(e: Expr, name: String, sh: [String], cx: SettleCx) : Expr =
+  if list_has(sh, name) {
+    e
+  } else if is_self(name) {
     settled(e, ELocal(pred_self()))
   } else if list_has(cx.ops, name) and (not near_answers(near(cx, name, s => true))) {
     e
@@ -694,16 +706,16 @@ fn near_answers(c: RsCall) : Bool = match c {
 }
 
 # A bare callee climbs the ladder with the call's arity.
-fn settle_callee(f: Expr, n: Int, cx: SettleCx) : Expr = match f.kind {
+fn settle_callee(f: Expr, n: Int, sh: [String], cx: SettleCx) : Expr = match f.kind {
   EName(w) -> {
     let name = written_text(w)
-    if is_self(name) {
-      settle_read(f, name, cx)
+    if is_self(name) or list_has(sh, name) {
+      settle_read(f, name, sh, cx)
     } else {
       settle_call(f, name, s => ct_fits(cx.ct, s, n), cx)
     }
   }
-  _ -> settle(f, cx)
+  _ -> settle(f, sh, cx)
 }
 
 fn settle_call(f: Expr, name: String, fits: (SymId) -> Bool, cx: SettleCx) : Expr =
@@ -804,8 +816,8 @@ fn base_ty_name(t: TypeExpr) : Option[String] = match t.tkind {
   _ -> None
 }
 
-# Two names before the resolver: the same binder when they spell alike.
-fn same_text(a: Written, b: Written) : Bool = written_text(a) == written_text(b)
+#[doc("Two names before the resolver: the same binder when they spell alike.")]
+pub(pkg) fn same_text(a: Written, b: Written) : Bool = written_text(a) == written_text(b)
 
 # Drop the ident from the LHS of an `<ident> <cmp> <literal>` comparison
 # and render the remaining `<cmp> <literal>` text (the self-elided

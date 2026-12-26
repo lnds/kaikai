@@ -128,14 +128,18 @@ pub fn uc_lookup(cache_dir: String, home: String, src: String) : UcLookup / Cons
 
 #[doc("Publish a cache blob atomically: write to a temp path next to the final one, then rename onto it, so a concurrent reader never sees a torn entry. Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]
 pub fn cache_publish(final_path: String, blob: String) : Unit / Console + File {
-  let tmp = cache_tmp_path(final_path, string_hash(blob))
-  cache_commit(__file_write(tmp, blob), tmp, final_path)
+  match cache_claim_tmp(final_path, 0) {
+    Some(tmp) -> cache_commit(__file_write(tmp, blob), tmp, final_path)
+    None -> ()
+  }
 }
 
 #[doc("`cache_publish` for a binary blob.")]
 pub fn cache_publish_bytes(final_path: String, blob: Array[Byte]) : Unit / Console + File {
-  let tmp = cache_tmp_path(final_path, cache_fnv_bytes("", blob))
-  cache_commit(__file_write_bytes(tmp, blob), tmp, final_path)
+  match cache_claim_tmp(final_path, 0) {
+    Some(tmp) -> cache_commit(__file_write_bytes(tmp, blob), tmp, final_path)
+    None -> ()
+  }
 }
 
 #[doc("Mark the blob at `path` as used by republishing it once it is an hour older than its bucket's `.used` stamp: the cache trim goes by modification time.")]
@@ -162,23 +166,32 @@ fn cache_mtime(path: String) : Option[Int] / File = match file_metadata(path) {
   _ -> None
 }
 
-# The temp name derives from the blob's hash: concurrent publishers of
-# different content use distinct temps, and same-content publishers
-# interleave identical bytes harmlessly. Directory creation stays in
-# bin/kai (mkdir -p before invoking kaic2).
-fn cache_tmp_path(final_path: String, blob_hash: Int) : String =
-  concat_all([final_path, ".", int_to_string(blob_hash), ".tmp"])
+# A temp file belongs to the publisher that created it: a second one opening
+# the same path would truncate what the first is about to rename. A name
+# left behind by a killed compile is passed over. Directory creation stays
+# in bin/kai (mkdir -p before invoking kaic2).
+fn cache_claim_tmp(final_path: String, i: Int) : Option[String] / File {
+  let tmp = concat_all([final_path, ".", int_to_string(i), ".tmp"])
+  match __file_create_new(tmp, "", 438) {
+    Ok(_) -> Some(tmp)
+    Err(_) -> if i < 16 { cache_claim_tmp(final_path, i + 1) } else { None }
+  }
+}
 
 fn cache_commit(
   written: Result[Unit, String],
   tmp: String,
   final_path: String
 ) : Unit / Console + File = match written {
-  Err(_) -> ()
+  Err(_) -> cache_drop_tmp(tmp)
   Ok(_) -> match __file_rename(tmp, final_path) {
-    Err(_) -> ()
+    Err(_) -> cache_drop_tmp(tmp)
     Ok(_) -> ()
   }
+}
+
+fn cache_drop_tmp(tmp: String) : Unit / File {
+  let _ = __file_delete(tmp)
 }
 
 #[doc("Write decls to the cache for the given content key: serialise via the reused KAB2 codec and publish the blob atomically to its content-addressed path in `cache_dir`, which must already exist (bin/kai creates it before invoking kaic2). Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]

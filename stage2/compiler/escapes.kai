@@ -407,7 +407,7 @@ fn iscan_collect_rev(span: String, end: Int, st: IScan) : [IPart] {
     iscan_flush(span, IScan { ...st, i: end })
   } else if iscan_opens(span, st.i, end) {
     let expr_start = st.i + 2
-    let expr_end = iscan_expr_end(span, expr_start, end, 1)
+    let expr_end = iscan_expr_end(span, expr_start, end)
     let parts =
       [IpExp(string_slice(span, expr_start, expr_end - expr_start)), ...iscan_flush(span, st)]
     let next_i = if expr_end < end { expr_end + 1 } else { expr_end }
@@ -429,17 +429,73 @@ fn iscan_flush(span: String, st: IScan) : [IPart] =
     st.parts
   }
 
-fn iscan_expr_end(span: String, i: Int, end: Int, depth: Int) : Int =
-  if depth == 0 or i >= end {
-    i
+fn iscan_expr_end(span: String, i: Int, end: Int) : Int = match hole_end(span, i, end) {
+  HoleEnd(j) -> j
+  HoleBad(_, _) -> end
+}
+
+#[doc("Where a scan of a `#{...}` body stopped: at the character that closes it, or at a defect with its message.")]
+pub(pkg) type HoleScan = HoleEnd(Int) | HoleBad(Int, String)
+
+#[doc("The `}` that closes the `#{...}` body starting at `i`, before `n`. A brace or a quote inside a string or a char literal of the body closes nothing.")]
+pub(pkg) fn hole_end(s: String, i: Int, n: Int) : HoleScan = hole_scan(s, i, n, 1)
+
+fn hole_scan(s: String, i: Int, n: Int, depth: Int) : HoleScan =
+  if i >= n {
+    HoleBad(i, "unterminated interpolation in string")
   } else {
-    match char_at(span, i) {
-      None -> i
-      Some('{') -> iscan_expr_end(span, i + 1, end, depth + 1)
-      Some('}') -> if depth == 1 { i } else { iscan_expr_end(span, i + 1, end, depth - 1) }
-      _ -> iscan_expr_end(span, i + 1, end, depth)
+    match char_at(s, i) {
+      Some('{') -> hole_scan(s, i + 1, n, depth + 1)
+      Some('}') -> if depth == 1 { HoleEnd(i) } else { hole_scan(s, i + 1, n, depth - 1) }
+      Some('"') -> match hole_string_end(s, i + 1, n) {
+        HoleEnd(j) -> hole_scan(s, j + 1, n, depth)
+        bad -> bad
+      }
+      Some('\'') -> hole_scan(s, hole_char_end(s, i, n), n, depth)
+      _ -> hole_scan(s, i + 1, n, depth)
     }
   }
+
+#[doc("The quote that closes the string whose text starts at `i`, inside a `#{...}` body.")]
+pub(pkg) fn hole_string_end(s: String, i: Int, n: Int) : HoleScan =
+  if i >= n {
+    HoleBad(i, "unterminated string inside interpolation")
+  } else if char_at(s, i) == Some('"') {
+    HoleEnd(i)
+  } else if iscan_opens(s, i, n) {
+    match hole_end(s, i + 2, n) {
+      HoleEnd(j) -> hole_string_end(s, j + 1, n)
+      bad -> bad
+    }
+  } else if char_at(s, i) != Some('\\') {
+    hole_string_end(s, i + 1, n)
+  } else if i + 1 >= n {
+    HoleBad(i + 1, "unterminated string inside interpolation")
+  } else {
+    match esc_decode_at(s, i, i + 1, n) {
+      EscBad(msg, _) -> HoleBad(i, msg)
+      EscOk(_, next) -> hole_string_end(s, next, n)
+    }
+  }
+
+#[doc("The position past the char literal that opens at `i`, or past its quote when none closes there.")]
+pub(pkg) fn hole_char_end(s: String, i: Int, n: Int) : Int {
+  let body = if char_at(s, i + 1) == Some('\\') {
+    match esc_decode_at(s, i + 1, i + 2, n) {
+      EscOk(_, next) -> next
+      EscBad(_, _) -> i + 1
+    }
+  } else {
+    utf8_continuation_end(s, i + 2)
+  }
+  if body < n and char_at(s, body) == Some('\'') { body + 1 } else { i + 1 }
+}
+
+#[doc("Past the UTF-8 continuation bytes that follow a lead byte.")]
+pub(pkg) fn utf8_continuation_end(s: String, i: Int) : Int {
+  let b = string_byte_at_int(s, i)
+  if b >= 128 and b < 192 { utf8_continuation_end(s, i + 1) } else { i }
+}
 
 #[doc("Where the body of a `#{...}` that opens at `p` starts.")]
 pub(pkg) fn interp_pos_body(p: InterpPos) : InterpPos = InterpPos { line: p.line, col: p.col + 2 }

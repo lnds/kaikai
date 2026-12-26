@@ -25,6 +25,7 @@ import compiler.infer_state
 import compiler.infer_call_labels
 import compiler.infer_local_mutation
 import compiler.infer_arms_vec
+import compiler.vec_surface
 
 pub(pkg) fn env_bind_sym(env: TyEnv, s: SymId, sc: TyScheme) : TyEnv =
   env_entry_add(env, TyEntry { key: KSym(s), scheme: sc })
@@ -372,8 +373,8 @@ fn ctor_sums(env: TyEnv, cs: [SymId]) : [SymId] = match cs {
 pub type PatCtor = PcOne(Option[CtorPick]) | PcTie([SymId])
 
 # The rewrite's contract, diagnosed before building: no guards, heads
-# are simple binders, and the arms cover every length (a catch-all, or
-# `[]` plus a spread arm — the list-exhaustiveness rule).
+# are simple binders, and the arms cover every length (a catch-all, or a
+# spread arm plus one arm for each shorter length).
 pub(pkg) fn vec_match_validate(
   st: InferState,
   arms: [Arm],
@@ -381,20 +382,67 @@ pub(pkg) fn vec_match_validate(
   col: Int
 ) : VecMatchGate / Console + File {
   let g = vec_match_check_arms(st, arms)
-  let exhaustive = any_arm(arms, vec_arm_catchall)
-    or (any_arm(arms, arm_pat_empty_list) and any_arm(arms, arm_pat_spread_list))
-  if exhaustive {
+  if any_arm(arms, vec_arm_catchall) {
     g
   } else {
-    let perr = mk_diag(
-      SevError,
-      g.st.file,
-      line,
-      col,
-      "non-exhaustive match on Vec: cover both `[]` and a spread pattern (`[_, ...rest]`), or add a wildcard `_` arm",
-      []
-    )
-    VecMatchGate { st: st_bump_err(st_push_diag(g.st, perr)), ok: false }
+    let shapes = flat_map(arms, vec_arm_lengths)
+    match vec_length_missed(shapes, 0) {
+      None -> g
+      Some(n) -> {
+        let perr = mk_diag(SevError, g.st.file, line, col, vec_missing_text(shapes, n), [])
+        VecMatchGate { st: st_bump_err(st_push_diag(g.st, perr)), ok: false }
+      }
+    }
+  }
+}
+
+# The lengths a list arm takes: exactly `n`, or `n` and up under a spread.
+type VecLen = VecExactly(Int) | VecAtLeast(Int)
+
+fn vec_arm_lengths(a: Arm) : [VecLen] = match vec_arm_kind(arm_pat_of(a)) {
+  VArmList(ps, rest) -> [vec_len(ps, rest)]
+  VArmAs(_, ps, rest) -> [vec_len(ps, rest)]
+  VArmCatch(_) -> []
+  VArmUnsupported -> []
+}
+
+fn vec_len(ps: [Pattern], rest: Option[Binder]) : VecLen = match rest {
+  Some(_) -> VecAtLeast(list_length(ps))
+  None -> VecExactly(list_length(ps))
+}
+
+# The shortest length from `n` up that no arm takes.
+fn vec_length_missed(ls: [VecLen], n: Int) : Option[Int] =
+  if any(ls, l => vec_open_at(l, n)) {
+    None
+  } else if any(ls, l => vec_exact_at(l, n)) {
+    vec_length_missed(ls, n + 1)
+  } else {
+    Some(n)
+  }
+
+fn vec_open_at(l: VecLen, n: Int) : Bool = match l {
+  VecAtLeast(k) -> k <= n
+  VecExactly(_) -> false
+}
+
+fn vec_exact_at(l: VecLen, n: Int) : Bool = match l {
+  VecExactly(k) -> k == n
+  VecAtLeast(_) -> false
+}
+
+fn vec_missing_text(ls: [VecLen], n: Int) : String {
+  let open = any(
+    ls,
+    l => match l {
+      VecAtLeast(_) -> true
+      VecExactly(_) -> false
+    }
+  )
+  if n == 0 or (not open) {
+    "non-exhaustive match on Vec: cover both `[]` and a spread pattern (`[_, ...rest]`), or add a wildcard `_` arm"
+  } else {
+    "non-exhaustive match on Vec: no arm covers length #{n}; add an arm for it, or a wildcard `_` arm"
   }
 }
 

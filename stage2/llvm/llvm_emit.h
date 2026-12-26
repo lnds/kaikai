@@ -228,6 +228,11 @@ static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
             return 1;
         }
     }
+    if (kai_llvm_bc_arch_clash(src, LLVMGetTarget(mod), bc_path)) {
+        for (size_t i = 0; i < pre_n; i++) free(pre[i]);
+        free(pre);
+        return 1;
+    }
     {
         const char *dst_triple = LLVMGetTarget(mod);
         if (dst_triple) LLVMSetTarget(src, dst_triple);

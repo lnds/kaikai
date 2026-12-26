@@ -889,7 +889,7 @@ test-issue-1969-typer-diag-file: $(TARGET) build
 # import its file does use is never reported, a `lazy [...]` counting as
 # a use of the module that declares `Seq`. Each fixture's warning and
 # help lines must equal its golden exactly, on both backends.
-IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename
+IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole
 
 test-import-verdicts: $(TARGET) bin-kai build
 	@set -e; \
@@ -7255,11 +7255,11 @@ test-perceus-pipe-borrowed-slot-alignment: $(TARGET) build
 # an order of magnitude more than the others.
 test-compiler-units: $(TARGET) bin-kai build
 	@set -e; \
-	for t in chars diag util; do \
+	for t in chars diag util ffi_abi cache_canon; do \
 	  ../bin/kai test tests/test_$$t.kai > build/s2-unit-$$t.out 2>&1 \
 	    || { echo "compiler-units FAIL ($$t)"; cat build/s2-unit-$$t.out; exit 1; }; \
 	done; \
-	echo "compiler-units OK (chars, diag, util)"
+	echo "compiler-units OK (chars, diag, util, ffi_abi, cache_canon)"
 
 test-compiler-intervals: $(TARGET) bin-kai build
 	@set -e; \
@@ -8307,6 +8307,9 @@ test-shape-laws-1200: $(TARGET) build
 	run shape_kind_laws_axiom; \
 	grep -q '0/0 checks passed' build/s2-shape_kind_laws_axiom.out \
 	  || { echo "shape-laws-1200 FAIL (axiom: expected 0/0 escape hatch)"; cat build/s2-shape_kind_laws_axiom.out; exit 1; }; \
+	run shape_kind_laws_extra_field; \
+	grep -q '2/2 checks passed' build/s2-shape_kind_laws_extra_field.out \
+	  || { echo "shape-laws-1200 FAIL (a constructor with a field of another type: expected 2/2 passed)"; cat build/s2-shape_kind_laws_extra_field.out; exit 1; }; \
 	run shape_kind_laws_list_homonym; \
 	grep -q '2/2 checks passed' build/s2-shape_kind_laws_list_homonym.out \
 	  || { echo "shape-laws-1200 FAIL (a user type named List: expected 2/2 passed)"; cat build/s2-shape_kind_laws_list_homonym.out; exit 1; }; \
@@ -8680,6 +8683,13 @@ test-native-purity-attrs: $(TARGET) bin-kai build
 	grep -Eq "^attributes $$ngrp = \{ nounwind \}" build/s2-purity.ll \
 	  || { echo "native-purity FAIL (noisy $$ngrp should be nounwind only)"; grep "^attributes" build/s2-purity.ll; exit 1; }; \
 	if grep -q 'willreturn' build/s2-purity.ll; then echo "native-purity FAIL (willreturn stamped)"; exit 1; fi; \
+	KAI_NATIVE_DUMP_IR=build/s2-todo.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/purity_todo.kai -o build/s2-todo 2> build/s2-todo.err \
+	  || { echo "native-purity FAIL (purity_todo build errored)"; cat build/s2-todo.err; exit 1; }; \
+	tdef=$$(grep -E 'define .*@kaiu_purity_todo__pending\(' build/s2-todo.ll) \
+	  || { echo "native-purity FAIL (no definition of pending)"; exit 1; }; \
+	tgrp=$$(echo "$$tdef" | grep -oE '#[0-9]+' || echo '#none'); \
+	if grep -E "^attributes $$tgrp = " build/s2-todo.ll | grep -q nounwind; then \
+	  echo "native-purity FAIL (a body that is a todo is stamped nounwind)"; exit 1; fi; \
 	printf 'declare i64 @h(i64) #0\ndefine i64 @t(i64 %%a) {\n  %%x = call i64 @h(i64 %%a)\n  %%y = call i64 @h(i64 %%a)\n  %%r = add i64 %%x, %%y\n  ret i64 %%r\n}\nattributes #0 = { nounwind memory(none) }\n' > build/s2-purity-cse.ll; \
 	ncalls=$$("$$($(LLVM_CONFIG) --bindir)/opt" -O2 -S build/s2-purity-cse.ll 2>/dev/null | grep -c 'call i64 @h'); \
 	[ "$$ncalls" = "1" ] \
@@ -11164,6 +11174,14 @@ test-independence-oracle: $(TARGET)
 
 # Proves `--batch-list` keeps separate inputs isolated:
 # each file's batch `.c` is byte-identical to its standalone `.c`.
+.PHONY: test-native-bitcode-arch
+test-native-bitcode-arch: $(TARGET) bin-kai
+	@../tests/native_bitcode_arch.sh
+
+.PHONY: test-compiler-cli
+test-compiler-cli: $(TARGET)
+	@KAIC2="$$(pwd)/$(TARGET)" bash ../tools/compiler-cli-gate.sh
+
 test-batch-isolation: $(TARGET)
 	@KAIC2="$$(pwd)/$(TARGET)" bash ../tools/batch-isolation.sh
 

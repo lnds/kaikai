@@ -10,6 +10,8 @@ import compiler.written
 import compiler.util
 import compiler.symtab
 import compiler.scope_view
+import compiler.scoped_map
+import compiler.mutation_carriers
 
 fn pred_self_key() : String = "self"
 
@@ -187,7 +189,7 @@ pub(pkg) type PredCx = { tab: SymTab, views: FileViews, decls: [Decl] }
 pub(pkg) fn pn_none() : PredCx = PredCx { tab: st_empty(), views: fv_empty(), decls: [] }
 
 fn pn_settle(pred: Expr, base: TypeExpr, v: ScopeView, cx: PredCx) : Expr =
-  walk(pred, At { cx: cx, v: v, base: type_sym(cx.tab, v, base) })
+  walk(pred, [], At { cx: cx, v: v, base: type_sym(cx.tab, v, base) })
 
 #[doc("`pn_settle` over the predicates `ps` of some types and the bases `bs` they refine, both in `tys_preds` order.")]
 pub(pkg) fn pn_settle_all(ps: [Expr], bs: [TypeExpr], v: ScopeView, cx: PredCx) : [Expr] =
@@ -202,20 +204,33 @@ pub(pkg) fn pn_settle_all(ps: [Expr], bs: [TypeExpr], v: ScopeView, cx: PredCx) 
 # One predicate's position: the file it is written in and the type it refines.
 type At = { cx: PredCx, v: ScopeView, base: SymId }
 
-# Only the forms that bind nothing are walked, so every name met is free
-# in the predicate.
-fn walk(e: Expr, at: At) : Expr = match e.kind {
-  EName(w) -> read(e, written_text(w), at)
-  ECall(f, xs) -> call(e, f, map(xs, x => walk(x, at)), at)
-  EBinop(op, a, b) -> with_kind(e, EBinop(op, walk(a, at), walk(b, at)))
-  EUnop(op, x) -> with_kind(e, EUnop(op, walk(x, at)))
-  EField(b, f) -> with_kind(e, EField(walk(b, at), f))
-  EIndex(a, b) -> with_kind(e, EIndex(walk(a, at), walk(b, at)))
-  _ -> e
+# `sh` holds the names the predicate itself binds around `e`; every other
+# name is free in it.
+fn walk(e: Expr, sh: [String], at: At) : Expr = match e.kind {
+  EName(w) -> if list_has(sh, written_text(w)) { e } else { read(e, written_text(w), at) }
+  ECall(f, xs) -> call(e, f, walk_all(xs, sh, at), sh, at)
+  EPipe(a, rhs) -> {
+    let a1 = walk(a, sh, at)
+    with_kind(e, EPipe(a1, stage(a1, rhs, sh, at)))
+  }
+  _ -> scoped_map(e, sh, (x, inner) => walk(x, inner, at))
 }
 
+fn walk_all(xs: [Expr], sh: [String], at: At) : [Expr] = map(xs, x => walk(x, sh, at))
+
 # The arguments are settled first: a tied callee reads their types.
-fn call(e: Expr, f: Expr, xs: [Expr], at: At) : Expr = with_kind(e, ECall(callee(f, xs, at), xs))
+fn call(e: Expr, f: Expr, xs: [Expr], sh: [String], at: At) : Expr =
+  with_kind(e, ECall(callee(f, xs, sh, at), xs))
+
+# The right side of `a |> rhs` is a callee; the piped value counts as an argument.
+fn stage(a: Expr, rhs: Expr, sh: [String], at: At) : Expr = match rhs.kind {
+  ECall(f, xs) -> {
+    let ys = walk_all(xs, sh, at)
+    let rhs1 = with_kind(rhs, ECall(f, ys))
+    with_kind(rhs, ECall(callee(f, pipe_call_args(a, rhs1), sh, at), ys))
+  }
+  _ -> callee(rhs, [a], sh, at)
+}
 
 fn with_kind(e: Expr, k: ExprKind) : Expr = Expr { ...e, kind: k }
 
@@ -233,8 +248,13 @@ fn read(e: Expr, name: String, at: At) : Expr = match own_ctor(at, name) {
 
 # A bare callee settles as a read does; a tie between functions is
 # broken by the type of the first argument.
-fn callee(f: Expr, xs: [Expr], at: At) : Expr = match f.kind {
-  EName(w) -> match own_ctor(at, written_text(w)) {
+fn callee(f: Expr, xs: [Expr], sh: [String], at: At) : Expr = match f.kind {
+  EName(w) -> if list_has(sh, written_text(w)) { f } else { free_callee(f, w, xs, at) }
+  _ -> walk(f, sh, at)
+}
+
+fn free_callee(f: Expr, w: Written, xs: [Expr], at: At) : Expr =
+  match own_ctor(at, written_text(w)) {
     Some(c) -> settled(f, c)
     None -> match on_ladder(at, written_text(w)) {
       SvSym(s) -> settled(f, s)
@@ -245,8 +265,6 @@ fn callee(f: Expr, xs: [Expr], at: At) : Expr = match f.kind {
       _ -> f
     }
   }
-  _ -> walk(f, at)
-}
 
 fn on_ladder(at: At, name: String) : SvRes =
   match sv_resolve_fit(

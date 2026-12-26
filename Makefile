@@ -1287,7 +1287,8 @@ test-library-mode: kaic2
 	          def_at_pattern_record def_at_pattern_shadow \
 	          def_at_pattern_as def_at_closure_capture \
 	          def_at_nested_let def_at_match_arm \
-	          def_at_lambda_param symbols_root_only symbols_protocol; do \
+	          def_at_lambda_param symbols_root_only symbols_protocol \
+	          symbols_axiom sig_at_nested_forms; do \
 	  src="examples/library_mode/$$fx.kai"; \
 	  exp="examples/library_mode/$$fx.out.expected"; \
 	  out=$$(mktemp); \
@@ -1303,6 +1304,7 @@ test-library-mode: kaic2
 	out=$$(mktemp); \
 	"$$root/stage2/kaic2" $(EDITION_FLAG) --path examples/library_mode --library-mode "$$src" > "$$out" 2>/dev/null \
 	  || { echo "library-mode def_at_imports FAIL (kaic2 exit)"; rm -f "$$out"; exit 1; }; \
+	sed "s|$$root/||g" "$$out" > "$$out.rel" && mv "$$out.rel" "$$out"; \
 	diff -q "$$exp" "$$out" > /dev/null \
 	  || { echo "library-mode def_at_imports DIFF"; diff "$$exp" "$$out"; rm -f "$$out"; exit 1; }; \
 	rm -f "$$out"; \

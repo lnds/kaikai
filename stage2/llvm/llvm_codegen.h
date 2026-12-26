@@ -35,6 +35,8 @@ static void *kai_llvm_build_alloca_entry(void *cv, void *ty, KaiValue *name) {
 static void *kai_llvm_build_array_alloca(void *b, void *elemty, void *count, KaiValue *name) {
     LLVMValueRef a = LLVMBuildArrayAlloca((LLVMBuilderRef) b, (LLVMTypeRef) elemty,
                                           (LLVMValueRef) count, name->as.s.bytes);
+    /* The largest alignment a target gives its `jmp_buf`. */
+    LLVMSetAlignment(a, 16);
     kai_decref(name);
     return (void *) a;
 }

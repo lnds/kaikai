@@ -326,7 +326,24 @@ static KaiValue *kai_default_env_vars(void *self, KaiCont *k) {
  * pollable. The op goes on past a cancel of the fiber that asked for it, on
  * another thread, so its arguments are copies nobody else holds, and a chunk
  * op works on a duplicate of the handle's fd: closing the handle meanwhile
- * must not point the op at whatever file reuses the number. */
+ * must not point the op at whatever file reuses the number. Without the pool
+ * the op ends before any close can run, so it borrows the handle's own fd. */
+static int _kai_file_chunk_fd(int fd) {
+#if KAI_HOST_REACTOR
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#else
+    return fd;
+#endif
+}
+
+static void _kai_file_drop_chunk_handle(KaiValue *h) {
+#if KAI_HOST_REACTOR
+    kai_decref(kai_core_file_close(h));
+#else
+    kai_decref(h);
+#endif
+}
+
 static void _kai_file_drop_args(KaiValue *a, KaiValue *b) {
     kai_decref(a);
     if (b) kai_decref(b);
@@ -363,11 +380,11 @@ static KaiValue *_kai_file_run(const KaiFilepoolOp *op, KaiValue *a, KaiValue *b
     return _kai_file_run_with(op, a, b, kai_deep_copy_cross(a));
 }
 
-/* Run a chunk op on a duplicate of `h`, which the op closes. */
+/* Run a chunk op on a handle of its own, which the op drops. */
 static KaiValue *_kai_file_run_chunk(const KaiFilepoolOp *op, KaiValue *h, KaiValue *b) {
     int fd = _kai_file_handle_fd(h);
     if (fd < 0) return _kai_file_err("file handle: not a FileHandle");
-    int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    int own = _kai_file_chunk_fd(fd);
     if (own < 0) return _kai_fs_err("", 0, kai_errno());
     return _kai_file_run_with(op, h, b, _kai_file_make_handle(own));
 }
@@ -386,12 +403,12 @@ static KaiValue *_kai_file_open_write_work(KaiValue *path, KaiValue *none) {
 }
 static KaiValue *_kai_file_read_chunk_work(KaiValue *h, KaiValue *max) {
     KaiValue *r = kai_core_file_read_chunk(kai_incref(h), max);
-    kai_decref(kai_core_file_close(h));
+    _kai_file_drop_chunk_handle(h);
     return r;
 }
 static KaiValue *_kai_file_write_chunk_work(KaiValue *h, KaiValue *data) {
     KaiValue *r = kai_core_file_write_chunk(kai_incref(h), data);
-    kai_decref(kai_core_file_close(h));
+    _kai_file_drop_chunk_handle(h);
     return r;
 }
 static KaiValue *_kai_file_close_work(KaiValue *h, KaiValue *none) {
