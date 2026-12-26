@@ -110,7 +110,7 @@ Savings are shares of the default cold build, in instructions. They are not addi
 
 1. **Do the prologue once per build.** Done; see *The prologue, once per build*. Expected saving: up to 25 %, and most of the wall time of emission. Build the call-site index and the symbol names once and pass them to every partition. Declare functions, and register evidence frames, only for what a partition defines or calls.
 2. **Inline less of the runtime.** Measured; see *Inlining less of the runtime*. A smaller inline body for the reference counts saves 5 % and suits every build. Keeping them as calls saves 39 %, but the programs run slower, so it is an option for development builds only.
-3. **Ship the runtime bitcode already trimmed.** Expected saving: up to 3 % (101 G to parse, trim and link it, and about 10 G of `globaldce`). Every partition has its own LLVM context, so each must parse the file. Today each one also trims it, and `globaldce` then drops 93 % of what was linked. Trimming when the file is built makes every later step smaller. Cause 2 may make this one unnecessary.
+3. **Ship the runtime bitcode already trimmed.** Done; see *Trimming the runtime bitcode once*. Expected saving was up to 3 %; measured 0.9 %.
 4. **Use the fast instruction selector in native `--debug`.** Done; see *The code generator of `--debug`*. Expected saving: 41 % of that build. It ran the O0 pipeline but left codegen at its default level.
 
 Not worth an issue: sharing generic code, the core objects, the link, the wrapper, and the build mode of libLLVM.
@@ -197,6 +197,21 @@ Measured afterwards on the same machine, with cause 4 fixed: `--debug` runs the 
 The `--debug` binary of the second grows from 714,800 to 797,456 bytes. Its default and `--release` binaries are byte-identical before and after.
 
 At this level the branch from a function's prologue into its body is a real instruction. A self-recursive function is a loop, and a line on that branch would hold its breakpoint outside the loop, so the prologue of a loop carries no line.
+
+## Trimming the runtime bitcode once
+
+Every partition used to parse `runtime_inline.bc`, replace the large exported bodies with declarations, and link it. The trim is now done once, when the file is built: `tools/runtime-bc-trim.c` writes the trimmed bitcode, and `tools/gen-runtime-bc.sh` ships that file for the native and the WebAssembly inline twins. A partition parses and links it as it is. The whole-program `runtime_llvm.bc` is not trimmed, as before.
+
+Measured at this commit on the same machine as above, Homebrew LLVM 23.1.8: `kaic2 --emit=native-modular` of the compiler from empty cache and object directories, one process, instructions from `time -l`. These totals are not comparable with the tables above, which were taken another way.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `kaic2`, instructions | 969.7 G | 960.7 G | −0.9 % |
+| `runtime_inline.bc`, bytes | 464,336 | 393,728 | −15 % |
+
+The 445 objects are byte-identical: the two builds produce the same set of object contents, compared by SHA-256.
+
+The trim turns 23 of the 809 function definitions into declarations, which is why the parse saves little.
 
 ## Bugs found on the way
 

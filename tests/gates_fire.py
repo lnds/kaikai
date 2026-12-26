@@ -296,12 +296,14 @@ def binserialize_budget_needs_a_run(tmp):
 
 @case
 def wasm_bitcode_failure_is_an_error(tmp):
-    t = Tree(tmp, "tools/gen-runtime-bc.sh")
+    t = Tree(tmp, "tools/gen-runtime-bc.sh", "tools/runtime-bc-trim.c")
     for f in ("stage0/runtime_llvm.c", "stage2/runtime.h", "stage2/runtime/a.h", "stage2/llvm/a.h", "sysroot/include/wasm32-wasip1/stdio.h"):
         t.write(f, "")
     t.stub("tools/tls-hoist-gate.sh", "exit 0\n")
+    t.stub("trim", 'cp "$1" "$2"\n')
     compile_ok = 'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n'
-    env = {"CLANG18": t.path("clang"), "LLVM_CONFIG": "/nonexistent", "WASI_SYSROOT": t.path("sysroot")}
+    env = {"CLANG18": t.path("clang"), "LLVM_CONFIG": "/nonexistent", "WASI_SYSROOT": t.path("sysroot"),
+           "RUNTIME_BC_TRIM": t.path("trim")}
     t.stub("clang", compile_ok)
     passes(t.run("sh", "tools/gen-runtime-bc.sh", "--force", **env), "runtime bitcode")
     t.stub("clang", 'case "$*" in *--target=wasm32*) echo "wasm compile error" >&2; exit 1 ;; esac\n' + compile_ok)
