@@ -86,7 +86,9 @@ fn lex_new(src: String) : Lexer = lex_new_at(src, 1)
 # sentinels are keyed on (line, col); without disjoint ranges two
 # lambdas at the same position in different files collide and the
 # first one's captures win.
-fn lex_new_at(src: String, line0: Int) : Lexer = Lexer { src: src, pos: 0, line: line0, col: 1 }
+fn lex_new_at(src: String, line0: Int) : Lexer = lex_new_at_pos(src, line0, 1)
+
+fn lex_new_at_pos(src: String, line0: Int, col0: Int) : Lexer = Lexer { src: src, pos: 0, line: line0, col: col0 }
 
 fn lex_at_end(l: Lexer) : Bool = l.pos >= string_length(l.src)
 
@@ -625,9 +627,36 @@ fn tokenize_at(src: String, line0: Int) : [Token] {
   lex_loop(lex_new_at(src, line0), [])
 }
 
+fn tokenize_at_pos(src: String, line0: Int, col0: Int) : [Token] {
+  lex_loop(lex_new_at_pos(src, line0, col0), [])
+}
+
 # ====================================================================
 # token dump (for --tokens)
 # ====================================================================
+
+fn c_escape_loop(s: String, i: Int, n: Int, run: Int, acc: String) : String {
+  if i >= n {
+    concat_all([acc, string_slice(s, run, n - run)])
+  } else {
+    let b = string_byte_at_int(s, i)
+    if b == 92 and i + 1 < n {
+      c_escape_loop(s, i + 2, n, run, acc)
+    } else if b == 34 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\\""]))
+    } else if b == 10 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\n"]))
+    } else if b == 13 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\r"]))
+    } else {
+      c_escape_loop(s, i + 1, n, run, acc)
+    }
+  }
+}
+
+# The body of a string literal (quotes excluded) as a C string literal.
+fn c_string_literal(body: String) : String =
+  cat3("\"", c_escape_loop(body, 0, string_length(body), 0, ""), "\"")
 
 fn tok_text(src: String, t: Token) : String = string_slice(src, t.start, t.length)
 
@@ -1812,8 +1841,7 @@ fn parse_if(p: Parser, t: Token) : PExpr {
                 err_e(p_error_here(p4, "expected `if` or `{` after `else`"))
               }
             } else {
-              ok_e(rc.p, mk_expr(EIf(cond, then_e, None), t.line, t.col))
-              # Note: we return with p3's state (unchanged) since there is no else.
+              ok_e(rt.p, mk_expr(EIf(cond, then_e, None), t.line, t.col))
             }
           }
         }
@@ -2928,16 +2956,17 @@ fn dump_program(decls: [Decl]) : Unit {
 # enters and leaves. Errors accumulate into `had_error`; the driver
 # returns 1 when that flag is set.
 
-type Env = { scopes: [[String]], had_error: Bool, file: String, spans: [Span] }
+type Env = { scopes: [[String]], had_error: Bool, file: String, spans: [Span], ctors: [EVar] }
 
-fn env_new(file: String, spans: [Span]) : Env = Env { scopes: [[]], had_error: false, file: file, spans: spans }
+fn env_new(file: String, spans: [Span]) : Env =
+  Env { scopes: [[]], had_error: false, file: file, spans: spans, ctors: builtin_variants() }
 
 fn env_push(e: Env) : Env =
-  Env { scopes: [[], ...e.scopes], had_error: e.had_error, file: e.file, spans: e.spans }
+  Env { scopes: [[], ...e.scopes], had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
 
 fn env_pop(e: Env) : Env {
   match e.scopes {
-    [_, ...rest] -> Env { scopes: rest, had_error: e.had_error, file: e.file, spans: e.spans }
+    [_, ...rest] -> Env { scopes: rest, had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
     _ -> e
   }
 }
@@ -2945,7 +2974,7 @@ fn env_pop(e: Env) : Env {
 fn env_add(e: Env, name: String) : Env {
   match e.scopes {
     [top, ...rest] ->
-      Env { scopes: [[name, ...top], ...rest], had_error: e.had_error, file: e.file, spans: e.spans }
+      Env { scopes: [[name, ...top], ...rest], had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
     _ -> e
   }
 }
@@ -2967,7 +2996,7 @@ fn scopes_has(scopes: [[String]], target: String) : Bool {
 fn env_has(e: Env, name: String) : Bool = scopes_has(e.scopes, name)
 
 fn env_mark_err(e: Env) : Env =
-  Env { scopes: e.scopes, had_error: true, file: e.file, spans: e.spans }
+  Env { scopes: e.scopes, had_error: true, file: e.file, spans: e.spans, ctors: e.ctors }
 
 fn chk_error(e: Env, line: Int, col: Int, msg: String) : Env {
   eprint("#{span_pos(e.spans, e.file, line, col)}: error: #{msg}")
@@ -3120,26 +3149,70 @@ fn pfield_bindings_loop(fs: [PField], acc: [String]) : [String] {
 
 # ---- expression walker ----
 
+fn ctor_arity(ctors: [EVar], name: String) : Int {
+  match ctors {
+    [] -> 0
+    [EV(n, ar, _), ...rest] -> if n == name { ar } else { ctor_arity(rest, name) }
+  }
+}
+
+fn chk_var(e: Env, x: Expr, name: String, called: Bool) : Env {
+  if not env_has(e, name) {
+    chk_error(e, x.line, x.col, "undefined name `#{name}`")
+  } else if not called and ctor_arity(e.ctors, name) > 0 {
+    chk_error(e, x.line, x.col, "constructor `#{name}` used as a value; apply it to its fields")
+  } else {
+    e
+  }
+}
+
+# Interpolated expressions are re-parsed at emit time; checking them here
+# reports the same errors before any code is produced.
+fn chk_interp(e: Env, x: Expr, span: String, is_triple: Bool) : Env {
+  let n = string_length(span)
+  let body_start = if is_triple { 3 } else { 1 }
+  let body_end = if is_triple { n - 3 } else { n - 1 }
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: x.line, col0: x.col })
+  chk_interp_parts(e, x, parts)
+}
+
+fn chk_interp_parts(e: Env, x: Expr, parts: [IPart]) : Env {
+  match parts {
+    [] -> e
+    [p, ...rest] -> match p {
+      IpLit(_, _) -> chk_interp_parts(e, x, rest)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
+        let e1 = match r.r {
+          Some(sub) -> chk_expr(e, sub)
+          None -> chk_error(e, x.line, x.col, "failed to parse interpolation")
+        }
+        chk_interp_parts(e1, x, rest)
+      }
+    }
+  }
+}
+
 fn chk_expr(e: Env, x: Expr) : Env {
   match x.kind {
     EInt(_)    -> e
     EReal(_)   -> e
     EBool(_)   -> e
     EChar(_)   -> e
-    EStr(_, _) -> e
+    EStr(span, is_triple) -> chk_interp(e, x, span, is_triple)
     EUnit      -> e
     EUnder     -> e
     EPlaceholder -> e
-    EVar(name) -> {
-      if env_has(e, name) { e }
-      else { chk_error(e, x.line, x.col, "undefined name `#{name}`") }
-    }
+    EVar(name) -> chk_var(e, x, name, false)
     ECall(f, xs) -> {
-      let e1 = chk_expr(e, f)
+      let e1 = match f.kind {
+        EVar(name) -> chk_var(e, f, name, true)
+        _ -> chk_expr(e, f)
+      }
       chk_exprs(e1, xs)
     }
     EField(base, _) -> chk_expr(e, base)
-    EIndex(base, idx) -> chk_expr(chk_expr(e, base), idx)
+    EIndex(_, _) -> chk_error(e, x.line, x.col, "unsupported construct: index")
     EBinop(_, a, b) -> chk_expr(chk_expr(e, a), b)
     EUnop(_, inner) -> chk_expr(e, inner)
     EIf(c, a, opt_b) -> {
@@ -3304,11 +3377,15 @@ fn register_one(e: Env, d: Decl) : Env {
   }
 }
 
+fn env_add_ctor(e: Env, name: String, arity: Int) : Env =
+  Env { scopes: e.scopes, had_error: e.had_error, file: e.file, spans: e.spans,
+        ctors: [EV(name, arity, 0), ...e.ctors] }
+
 fn register_variants_env(e: Env, vs: [Variant]) : Env {
   match vs {
     [] -> e
     [v, ...rest] -> match v {
-      Var(name, _) -> register_variants_env(env_add(e, name), rest)
+      Var(name, fields) -> register_variants_env(env_add_ctor(env_add(e, name), name, list_length(fields)), rest)
     }
   }
 }
@@ -4278,16 +4355,27 @@ fn emit_pat_test_record_fields(src: String, fields: [PField], scr: String,
   }
 }
 
+fn variant_declared(variants: [EVar], name: String) : Bool {
+  match variants {
+    [] -> false
+    [EV(n, _, _), ...rest] -> if n == name { true } else { variant_declared(rest, name) }
+  }
+}
+
 fn emit_pat_test_variant_record(src: String, name: String, fields: [PField], scr: String,
                                  fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
-  # Variant with record destructuring: first check variant tag, then
-  # record fields are accessed via kai_op_field on the scrutinee itself
-  # because the emit side stores records directly in variants.
-  let base = concat_all([
-    "(", scr, " && ", scr, "->tag == KAI_VARIANT && strcmp(kai_variant_name_of(",
-    scr, "->variant_tag), \"", name, "\") == 0"
-  ])
-  cat3(base, emit_pat_test_record_fields(src, fields, scr, fns, variants, lams, locals), ")")
+  # Not a constructor: the name is a record type, whose values are KAI_RECORD.
+  if not variant_declared(variants, name) {
+    emit_pat_test_record(src, fields, scr, fns, variants, lams, locals)
+  } else {
+    # Variant with record destructuring: check the variant tag, then read the
+    # fields with kai_op_field on the scrutinee, which holds them directly.
+    let base = concat_all([
+      "(", scr, " && ", scr, "->tag == KAI_VARIANT && strcmp(kai_variant_name_of(",
+      scr, "->variant_tag), \"", name, "\") == 0"
+    ])
+    cat3(base, emit_pat_test_record_fields(src, fields, scr, fns, variants, lams, locals), ")")
+  }
 }
 
 # `is_alias` = the scrutinee shares storage with its producer (variant args,
@@ -4474,7 +4562,7 @@ fn emit_match_expr(src: String, scrut: Expr, arms: [Arm], fns: [EFn], variants: 
 # chain them via kai_string_concat wrapping each expression in
 # kai_to_string.
 
-type IPart = IpLit(String, String) | IpExp(String)   # lit: body_slice, raw_literal; exp: body_slice
+type IPart = IpLit(String, String) | IpExp(String, Int, Int)   # lit: body_slice, raw_literal; exp: source, line, col
 
 fn interp_is_triple(span: String) : Bool {
   let n = string_length(span)
@@ -4496,7 +4584,7 @@ fn interp_is_triple(span: String) : Bool {
 # Walk the inner body of a string span between (start, end), accumulating
 # parts. At `#{`, open a new IpExp until the balanced `}`; otherwise
 # grow the current literal span.
-type IScan = { parts: [IPart], lit_start: Int, i: Int }
+type IScan = { parts: [IPart], lit_start: Int, i: Int, line0: Int, col0: Int }
 
 # `st.parts` accumulates in REVERSE order here for O(1) prepend; the
 # public iscan_collect entry point reverses once at the end.
@@ -4511,16 +4599,17 @@ fn iscan_collect_rev(span: String, end: Int, st: IScan) : [IPart] {
           let with_lit =
             if st.i > st.lit_start {
               let piece = string_slice(span, st.lit_start, st.i - st.lit_start)
-              [IpLit(piece, cat3("\"", piece, "\"")), ...st.parts]
+              [IpLit(piece, c_string_literal(piece)), ...st.parts]
             } else { st.parts }
           let expr_start = st.i + 2
           let expr_end = iscan_expr_end(span, expr_start, end, 1)
           let expr_src = string_slice(span, expr_start, expr_end - expr_start)
-          let new_parts = [IpExp(expr_src), ...with_lit]
+          let new_parts = [IpExp(expr_src, snippet_line(span, st.line0, expr_start),
+                                 snippet_col(span, st.col0, expr_start)), ...with_lit]
           let next_i = if expr_end < end { expr_end + 1 } else { expr_end }
-          iscan_collect_rev(span, end, IScan { parts: new_parts, lit_start: next_i, i: next_i })
+          iscan_collect_rev(span, end, IScan { parts: new_parts, lit_start: next_i, i: next_i, line0: st.line0, col0: st.col0 })
         } else {
-          iscan_collect_rev(span, end, IScan { parts: st.parts, lit_start: st.lit_start, i: st.i + 1 })
+          iscan_collect_rev(span, end, IScan { parts: st.parts, lit_start: st.lit_start, i: st.i + 1, line0: st.line0, col0: st.col0 })
         }
       }
     }
@@ -4529,6 +4618,31 @@ fn iscan_collect_rev(span: String, end: Int, st: IScan) : [IPart] {
 
 fn iscan_collect(span: String, end: Int, st: IScan) : [IPart] =
   list_reverse(iscan_collect_rev(span, end, st))
+
+fn span_newlines_before(span: String, i: Int, off: Int, acc: Int) : Int {
+  if i >= off { acc }
+  else if string_byte_at_int(span, i) == 10 { span_newlines_before(span, i + 1, off, acc + 1) }
+  else { span_newlines_before(span, i + 1, off, acc) }
+}
+
+fn span_last_newline(span: String, i: Int, off: Int, last: Int) : Int {
+  if i >= off { last }
+  else if string_byte_at_int(span, i) == 10 { span_last_newline(span, i + 1, off, i) }
+  else { span_last_newline(span, i + 1, off, last) }
+}
+
+# Source position of `span[off]`, where `span[0]` sits at (line0, col0).
+fn snippet_line(span: String, line0: Int, off: Int) : Int = line0 + span_newlines_before(span, 0, off, 0)
+
+fn snippet_col(span: String, col0: Int, off: Int) : Int {
+  let nl = span_last_newline(span, 0, off, 0 - 1)
+  if nl < 0 { col0 + off } else { off - nl }
+}
+
+# Parses an interpolated expression at its source position, so every lambda
+# and token inside it has the same identity in every pass.
+fn snippet_expr(esrc: String, line: Int, col: Int) : PExpr =
+  parse_expr(parser_new("<interp>", esrc, tokenize_at_pos(esrc, line, col), line))
 
 fn iscan_expr_end(span: String, i: Int, end: Int, depth: Int) : Int {
   if depth == 0 or i >= end { i }
@@ -4550,7 +4664,7 @@ fn iscan_expr_end(span: String, i: Int, end: Int, depth: Int) : Int {
 fn finish_iscan_rev(span: String, end: Int, st: IScan) : [IPart] {
   if st.lit_start < end {
     let piece = string_slice(span, st.lit_start, end - st.lit_start)
-    [IpLit(piece, cat3("\"", piece, "\"")), ...st.parts]
+    [IpLit(piece, c_string_literal(piece)), ...st.parts]
   } else {
     st.parts
   }
@@ -4573,10 +4687,8 @@ fn emit_interp_parts(src: String, parts: [IPart], fns: [EFn], variants: [EVar], 
 fn emit_interp_part(src: String, p: IPart, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   match p {
     IpLit(_, raw) -> cat3("kai_str(", raw, ")")
-    IpExp(expr_src) -> {
-      let toks = tokenize(expr_src)
-      let prs = parser_new("<interp>", expr_src, toks, 1)
-      let r = parse_expr(prs)
+    IpExp(expr_src, line, col) -> {
+      let r = snippet_expr(expr_src, line, col)
       match r.r {
         Some(e) -> cat3("kai_to_string(", emit_expr(src,e, fns, variants, lams, locals), ")")
         None -> "kai_str(\"\")"
@@ -4585,15 +4697,15 @@ fn emit_interp_part(src: String, p: IPart, fns: [EFn], variants: [EVar], lams: [
   }
 }
 
-fn emit_string_expr(src: String, span: String, is_triple: Bool, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
+fn emit_string_expr(src: String, lit: Expr, span: String, is_triple: Bool, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
   # Fast path: if no `#{` appears, emit as a plain C literal.
   if not has_interp(span, body_start, body_end) {
-    cat3("kai_str(", span, ")")
+    cat3("kai_str(", c_string_literal(string_slice(span, body_start, body_end - body_start)), ")")
   } else {
-    let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+    let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
     emit_interp_parts(src, parts, fns, variants, lams, locals)
   }
 }
@@ -4648,7 +4760,7 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
     EReal(_) -> acc
     EBool(_) -> acc
     EChar(_) -> acc
-    EStr(span, is_triple) -> fv_interp(span, is_triple, own, globals, acc)
+    EStr(span, is_triple) -> fv_interp(x, span, is_triple, own, globals, acc)
     EUnit -> acc
     EVar(name) -> {
       if list_has(own, name) { acc }
@@ -4668,7 +4780,7 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
       match opt_b { Some(b) -> fv_expr(b, own, globals, acc1) None -> acc1 }
     }
     EMatch(scr, arms) -> fv_arms(arms, own, globals, fv_expr(scr, own, globals, acc))
-    ELambda(_, _) -> acc                      # nested lambdas collect their own
+    ELambda(ps, body) -> fv_expr(body, lambda_params_own(ps, own), globals, acc)
     ERecordLit(_, fields) -> fv_field_inits(fields, own, globals, acc)
     EList(elems) -> fv_list_elems(elems, own, globals, acc)
     ERange(a, b, opt_step) -> {
@@ -4683,6 +4795,13 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
       match opt_final { Some(f) -> fv_expr(f, r.own, globals, r.acc) None -> r.acc }
     }
     EPipe(a, b) -> fv_expr(b, own, globals, fv_expr(a, own, globals, acc))
+  }
+}
+
+fn lambda_params_own(ps: [Param], own: [String]) : [String] {
+  match ps {
+    [] -> own
+    [p, ...rest] -> lambda_params_own(rest, [p.pname, ...own])
   }
 }
 
@@ -4769,11 +4888,11 @@ fn fv_stmt_scoped(s: Stmt, own: [String], globals: [String], acc: [String]) : Fv
 fn fv_stmt(s: Stmt, own: [String], globals: [String], acc: [String]) : [String] =
   fv_stmt_scoped(s, own, globals, acc).acc
 
-fn fv_interp(span: String, is_triple: Bool, own: [String], globals: [String], acc: [String]) : [String] {
+fn fv_interp(lit: Expr, span: String, is_triple: Bool, own: [String], globals: [String], acc: [String]) : [String] {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
-  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
   fv_interp_parts(parts, own, globals, acc)
 }
 
@@ -4782,10 +4901,8 @@ fn fv_interp_parts(parts: [IPart], own: [String], globals: [String], acc: [Strin
     [] -> acc
     [p, ...rest] -> match p {
       IpLit(_, _) -> fv_interp_parts(rest, own, globals, acc)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let acc1 = match r.r {
           Some(e) -> fv_expr(e, own, globals, acc)
           None -> acc
@@ -4823,7 +4940,7 @@ fn collect_expr(x: Expr, st: LamCollect) : LamCollect {
     EReal(_) -> st
     EBool(_) -> st
     EChar(_) -> st
-    EStr(span, is_triple) -> collect_interp(span, is_triple, st)
+    EStr(span, is_triple) -> collect_interp(x, span, is_triple, st)
     EUnit -> st
     EVar(_) -> st
     EUnder -> st
@@ -4920,11 +5037,11 @@ fn collect_stmt(s: Stmt, st: LamCollect) : LamCollect {
   }
 }
 
-fn collect_interp(span: String, is_triple: Bool, st: LamCollect) : LamCollect {
+fn collect_interp(lit: Expr, span: String, is_triple: Bool, st: LamCollect) : LamCollect {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
-  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
   collect_interp_parts(parts, st)
 }
 
@@ -4933,10 +5050,8 @@ fn collect_interp_parts(parts: [IPart], st: LamCollect) : LamCollect {
     [] -> st
     [p, ...rest] -> match p {
       IpLit(_, _) -> collect_interp_parts(rest, st)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let st1 = match r.r { Some(e) -> collect_expr(e, st) None -> st }
         collect_interp_parts(rest, st1)
       }
@@ -5064,7 +5179,7 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
     EReal(r)     -> cat3("kai_real(", real_to_string(r), ")")
     EBool(b)     -> if b { "kai_bool(1)" } else { "kai_bool(0)" }
     EChar(c)     -> cat3("kai_char(", int_to_string(char_to_int(c)), ")")
-    EStr(span, is_triple) -> emit_string_expr(src, span, is_triple, fns, variants, lams, locals)
+    EStr(span, is_triple) -> emit_string_expr(src, x, span, is_triple, fns, variants, lams, locals)
     EUnit        -> "kai_unit()"
     EVar(name)   -> emit_ident_value(name, fns, variants, locals)
     EUnder       -> "kai_unit() /* _ */"
@@ -5083,7 +5198,7 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
         "; KaiValue *_f = kai_op_field(_b, \"", fname, "\"); kai_decref(_b); _f; })"
       ])
     }
-    EIndex(_, _) -> "kai_unit() /* index: not used by bootstrap examples */"
+    EIndex(_, _) -> "kai_unit() /* rejected by check_program */"
     EBinop(op, a, b) -> {
       if op == "and" {
         # Issue #82: capture lhs in `_a`, ternary into a fresh `_r`,
@@ -5242,17 +5357,16 @@ fn pat_extends_locals_pfields(fs: [PField], locals: [String]) : [String] {
 
 fn emit_let_stmt(src: String, pat: Pattern, rhs: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   let rhs_c = emit_expr(src, rhs, fns, variants, lams, locals)
+  let tmp = concat_all(["_letv_", int_to_string(rhs.line), "_", int_to_string(rhs.col)])
   match pat.pkind {
-    PBind(name) -> concat_all(["KaiValue *kai_", name, " = ", rhs_c, "; "])
+    PBind(name) -> concat_all(["KaiValue *", tmp, " = ", rhs_c, "; KaiValue *kai_", name, " = ", tmp, "; "])
     PWild -> cat3("{ KaiValue *_w = ", rhs_c, "; kai_decref(_w); } ")
     _ -> {
-      # Destructuring let: bind a temp, then run pattern binds.
-      # `_letv` holds the RHS's owned ref. With is_alias=false, PBind
-      # transfers raw and `kai_op_field` increfs each child, so each
-      # binder owns its own ref. The composite `_letv` is no longer
-      # reachable — drop it (#293 Phase 1.3) so its alloc balances.
-      let binds = emit_pat_binds(src, pat, "_letv", true, fns, variants, lams, locals)
-      concat_all(["{ KaiValue *_letv = ", rhs_c, "; ", binds, "kai_decref(_letv); } "])
+      # Destructuring let: the temporary holds the RHS's owned ref. With
+      # is_alias=true each binder takes its own ref, so the temporary is
+      # dropped at the end of the let.
+      let binds = emit_pat_binds(src, pat, tmp, true, fns, variants, lams, locals)
+      concat_all(["KaiValue *", tmp, " = ", rhs_c, "; ", binds, "kai_decref(", tmp, "); "])
     }
   }
 }
@@ -5314,7 +5428,7 @@ fn emit_fn_body(src: String, d: Decl, fns: [EFn], variants: [EVar], lams: [LamIn
       # `return ({ ... });` so the goto inside the statement-
       # expression has a target.
       let label = if tcrec_body_has_sentinel(body) {
-        concat_all(["_kai_", cname, "_entry:;\n    "])
+        concat_all(["_kai_", name, "_entry:;\n    "])
       } else { "" }
       # Scope the body for leak attribution: chunks allocated here are
       # credited to this fn. The guard restores the caller's scope on
@@ -5346,18 +5460,24 @@ fn emit_param_reads(params: [Param], start: Int) : String {
   }
 }
 
+fn thunk_arg_list(params: [Param], i: Int) : String {
+  match params {
+    [] -> ""
+    [_] -> concat_all(["args[", int_to_string(i), "]"])
+    [_, ...rest] -> concat_all(["args[", int_to_string(i), "], ", thunk_arg_list(rest, i + 1)])
+  }
+}
+
 fn emit_fn_thunk(d: Decl, contested: [String]) : String {
   match d {
     DFn(_, name, params, _, _, _, _, mo) -> {
       let cname = fn_cname(name, mo, contested)
-      let param_reads = emit_param_reads(params, 0)
-      let named_args = emit_param_args(params)
       let hdr = concat_all([
         "static KaiValue *_kai_", cname,
         "_thunk(KaiValue *self, KaiValue **args, int n) {\n    (void) self; (void) n;\n"
       ])
-      let call = concat_all(["    return kai_", cname, "(", named_args, ");\n}\n\n"])
-      concat_all([hdr, param_reads, call])
+      let call = concat_all(["    return kai_", cname, "(", thunk_arg_list(params, 0), ");\n}\n\n"])
+      concat_all([hdr, call])
     }
     _ -> ""
   }
@@ -5744,7 +5864,7 @@ fn pcs_collect_uses_kind(k: ExprKind, line: Int, col: Int, scope: [String],
                          in_lam: Bool, acc: [Use]) : [Use] {
   match k {
     EVar(nm) -> if list_has(scope, nm) { [U(nm, line, col, in_lam), ...acc] } else { acc }
-    EStr(span, is_triple) -> pcs_collect_uses_in_interp(span, is_triple, scope, in_lam, acc)
+    EStr(span, is_triple) -> pcs_collect_uses_in_interp(line, col, span, is_triple, scope, in_lam, acc)
     ECall(f, xs) -> pcs_collect_uses_in_exprs(xs, scope, in_lam,
                        pcs_collect_uses_expr(f, scope, in_lam, acc))
     EField(x, _) -> pcs_collect_uses_expr(x, scope, in_lam, acc)
@@ -5872,13 +5992,13 @@ fn pcs_block_loop(stmts: [Stmt], scope: [String], in_lam: Bool,
   }
 }
 
-fn pcs_collect_uses_in_interp(span: String, is_triple: Bool, scope: [String],
+fn pcs_collect_uses_in_interp(line: Int, col: Int, span: String, is_triple: Bool, scope: [String],
                                in_lam: Bool, acc: [Use]) : [Use] {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
   let parts = iscan_collect(span, body_end,
-                            IScan { parts: [], lit_start: body_start, i: body_start })
+                            IScan { parts: [], lit_start: body_start, i: body_start, line0: line, col0: col })
   pcs_collect_uses_interp_parts(parts, scope, in_lam, acc)
 }
 
@@ -5888,10 +6008,8 @@ fn pcs_collect_uses_interp_parts(parts: [IPart], scope: [String], in_lam: Bool,
     [] -> acc
     [p, ...rest] -> match p {
       IpLit(_, _) -> pcs_collect_uses_interp_parts(rest, scope, in_lam, acc)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let acc1 = match r.r {
           Some(e) -> pcs_collect_uses_expr(e, scope, in_lam, acc)
           None -> acc
@@ -5922,7 +6040,7 @@ fn pcs_rewrite_kind(k: ExprKind, line: Int, col: Int, scope: [String],
     # §4b — interp bodies hide their EVar reads inside an opaque source
     # span; mirror stage 2's surgical token rewrite so the inner reads
     # also get `__perceus_dup` wraps.
-    EStr(span, is_triple) -> EStr(pcs_rewrite_estr_span(span, is_triple, scope, uses, in_lam), is_triple)
+    EStr(span, is_triple) -> EStr(pcs_rewrite_estr_span(span, is_triple, line, col, scope, uses, in_lam), is_triple)
     ECall(f, xs) -> ECall(pcs_rewrite_expr(f, scope, uses, in_lam),
                           pcs_rewrite_exprs(xs, scope, uses, in_lam))
     EField(x, fname) -> EField(pcs_rewrite_expr(x, scope, uses, in_lam), fname)
@@ -6112,7 +6230,7 @@ fn pcs_count_non_lam_uses(nm: String, uses: [Use], acc: Int) : Int {
 
 type DupMark = DM(Int, Int)   # line, col of an EVar that needs wrapping
 
-fn pcs_rewrite_estr_span(span: String, is_triple: Bool, scope: [String],
+fn pcs_rewrite_estr_span(span: String, is_triple: Bool, line: Int, col: Int, scope: [String],
                           uses: [Use], in_lam: Bool) : String {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
@@ -6120,7 +6238,7 @@ fn pcs_rewrite_estr_span(span: String, is_triple: Bool, scope: [String],
   if not has_interp(span, body_start, body_end) { span }
   else {
     let parts = iscan_collect(span, body_end,
-                  IScan { parts: [], lit_start: body_start, i: body_start })
+                  IScan { parts: [], lit_start: body_start, i: body_start, line0: line, col0: col })
     let new_parts = pcs_rewrite_iparts(parts, scope, uses, in_lam, [])
     let body = pcs_concat_iparts(new_parts, "")
     let prefix = if is_triple { "\"\"\"" } else { "\"" }
@@ -6135,7 +6253,7 @@ fn pcs_rewrite_iparts(parts: [IPart], scope: [String], uses: [Use],
     [p, ...rest] -> {
       let p1 = match p {
         IpLit(_, _) -> p
-        IpExp(esrc) -> IpExp(pcs_rewrite_interp_src(esrc, scope, uses, in_lam))
+        IpExp(esrc, line, col) -> IpExp(pcs_rewrite_interp_src(esrc, line, col, scope, uses, in_lam), line, col)
       }
       pcs_rewrite_iparts(rest, scope, uses, in_lam, [p1, ...acc])
     }
@@ -6150,15 +6268,15 @@ fn pcs_concat_iparts(parts: [IPart], acc: String) : String {
       # Build the `#{` opener from `"#"` + `"{"` — kaikai has no escape
       # for `#{` in literals so a single `"#{"` would lex as the start
       # of an unterminated interpolation.
-      IpExp(esrc) -> pcs_concat_iparts(rest, concat_all([acc, "#", "{", esrc, "}"]))
+      IpExp(esrc, _, _) -> pcs_concat_iparts(rest, concat_all([acc, "#", "{", esrc, "}"]))
     }
   }
 }
 
-fn pcs_rewrite_interp_src(esrc: String, scope: [String], uses: [Use],
+fn pcs_rewrite_interp_src(esrc: String, line: Int, col: Int, scope: [String], uses: [Use],
                            in_lam: Bool) : String {
-  let toks = tokenize(esrc)
-  let prs = parser_new("<interp>", esrc, toks, 1)
+  let toks = tokenize_at_pos(esrc, line, col)
+  let prs = parser_new("<interp>", esrc, toks, line)
   let r = parse_expr(prs)
   match r.r {
     None -> esrc
@@ -6542,8 +6660,8 @@ fn pcs_make_drop_stmt(nm: String, ln: Int, cl: Int) : Stmt =
 
 # ---- M1 — tail-position walker ------------------------------------
 
-fn tcrec_has_tail_self_call(body: Expr, nm: String, arity: Int) : Bool =
-  tcrec_walk_tail(body.kind, nm, arity, [])
+fn tcrec_has_tail_self_call(body: Expr, nm: String, arity: Int, pnames: [String]) : Bool =
+  tcrec_walk_tail(body.kind, nm, arity, pnames)
 
 fn tcrec_walk_tail(k: ExprKind, nm: String, arity: Int, scope: [String]) : Bool {
   match k {
@@ -6672,14 +6790,14 @@ fn tcrec_rewrite_decl(d: Decl) : Decl {
   match d {
     DFn(is_pub, name, params, opt_ret, body, ln, cl, mo) -> {
       let arity = list_length(params)
-      if not tcrec_has_tail_self_call(body, name, arity) { d }
+      if not tcrec_has_tail_self_call(body, name, arity, map(params, (p) => p.pname)) { d }
       else {
         let pnames = map(params, (p) => p.pname)
         let uses = pcs_collect_uses_expr(body, pnames, false, [])
         if tcrec_any_unused(params, uses) { d }
         else {
           let new_body = tcrec_rewrite_body(body, name, arity, name,
-                                            params, pnames, uses, [])
+                                            params, pnames, uses, pnames)
           DFn(is_pub, name, params, opt_ret, new_body, ln, cl, mo)
         }
       }
@@ -6858,6 +6976,12 @@ fn tcrec_scan_stmts(stmts: [Stmt]) : Bool {
       let here = match s {
         SLet(_, _, e) -> tcrec_body_has_sentinel(e)
         SExprStmt(e) -> tcrec_body_has_sentinel(e)
+        SAssert(c, opt_m) -> if tcrec_body_has_sentinel(c) { true } else {
+          match opt_m {
+            Some(m) -> tcrec_body_has_sentinel(m)
+            None -> false
+          }
+        }
       }
       if here { true } else { tcrec_scan_stmts(rest) }
     }
