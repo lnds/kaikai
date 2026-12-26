@@ -31,3 +31,15 @@ Rect make_rect(float s) {
     Rect r = { { 0.0f, 0.0f }, { s, s } };
     return r;
 }
+
+typedef struct __kai_ffi_Pair64   { int64_t x, y; } Pair64;
+typedef struct __kai_ffi_Triple   { float x, y, z; } Triple;
+
+int64_t after_five(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, Pair64 p, int64_t z) {
+    return a + b + c + d + e == 15 && p.x == 100 && p.y == 200 ? z : -1;
+}
+
+int64_t after_seven(double a, double b, double c, double d, double e, double f, double g,
+                    Triple p, double z) {
+    return a + b + c + d + e + f + g == 28.0 && p.x == 10.0f && p.y == 20.0f && p.z == 30.0f ? (int64_t) z : -1;
+}

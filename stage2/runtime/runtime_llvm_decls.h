@@ -520,6 +520,7 @@ KaiValue *kaix_program_name_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_proto_dispatch1(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *a0);
 KaiValue *kaix_proto_dispatch2(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *a0, KaiValue *a1);
 KaiValue *kaix_proto_dispatch3(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *a0, KaiValue *a1, KaiValue *a2);
+void *kaix_proto_resolve(int64_t pid, int64_t op, const char *pname, const char *opname, KaiValue *recv);
 static inline KaiValue *kaix_range(KaiValue *from, KaiValue *to);
 static inline KaiValue *kaix_range_step(KaiValue *f, KaiValue *t, KaiValue *s);
 KaiValue *kaix_read_bytes_thunk(KaiValue *s, KaiValue **a, int n);

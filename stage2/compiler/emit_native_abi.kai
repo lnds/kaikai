@@ -17,7 +17,9 @@ mirrored from clang's lowering for the two supported targets:
     fields are all float crosses in an SSE register (a float / double
     slot — bit-identical to clang's <2 x float>); any integer field
     makes it INTEGER at the exact remaining width (i64 / i32 / i24 /
-    ...). > 16 bytes crosses in memory (byval param / sret return).
+    ...). > 16 bytes crosses in memory (byval param / sret return), and
+    so does a param the registers left by the earlier ones cannot hold
+    whole.
 
 Pure classification: KFfiField lists in, AbiPass descriptors out. NO
 LLVM handles live here — the emitter (emit_native_ffi) turns slots
@@ -53,9 +55,67 @@ pub(pkg) type AbiPass
 pub(pkg) fn abi_plat_of_code(c: Int) : AbiPlat =
   if c == 1 { PlatA64 } else { if c == 2 { PlatSysV } else { PlatNone } }
 
-#[doc("Classify how a struct-by-value PARAM crosses the boundary on the platform.")]
-pub(pkg) fn abi_classify_param(fields: [KFfiField], plat: AbiPlat) : AbiPass =
-  abi_classify(fields, plat, false)
+#[doc("How each param of a call returning `ret` crosses the boundary on the platform, in order: `None` for one that is no struct.")]
+pub(pkg) fn abi_classify_params(
+  kinds: [KFfiKind],
+  ret: KFfiKind,
+  plat: AbiPlat
+) : [Option[AbiPass]] {
+  let gpr = match ret {
+    KFfiStruct(fields) -> match abi_classify_ret(fields, plat) {
+      AbiSret -> 5
+      _ -> 6
+    }
+    _ -> 6
+  }
+  abi_params_from(kinds, plat, AbiRegs { gpr: gpr, sse: 8 })
+}
+
+# The argument registers SysV has left. AAPCS64 needs no count: LLVM keeps
+# the array form of a coerced aggregate whole.
+type AbiRegs = { gpr: Int, sse: Int }
+
+fn abi_params_from(kinds: [KFfiKind], plat: AbiPlat, left: AbiRegs) : [Option[AbiPass]] =
+  match kinds {
+    [] -> []
+    [KFfiStruct(fields), ...rest] -> {
+      let own = abi_classify(fields, plat, false)
+      let need = abi_regs_of(own)
+      let after = AbiRegs { gpr: left.gpr - need.gpr, sse: left.sse - need.sse }
+      match plat {
+        PlatSysV -> if after.gpr < 0 or after.sse < 0 {
+          [Some(AbiIndirect(true)), ...abi_params_from(rest, plat, left)]
+        } else {
+          [Some(own), ...abi_params_from(rest, plat, after)]
+        }
+        _ -> [Some(own), ...abi_params_from(rest, plat, left)]
+      }
+    }
+    [k, ...rest] -> [None, ...abi_params_from(rest, plat, abi_after_scalar(k, left))]
+  }
+
+fn abi_regs_of(p: AbiPass) : AbiRegs = match p {
+  AbiCoerce(slots, _) -> foldl(
+    slots,
+    AbiRegs { gpr: 0, sse: 0 },
+    (r, s) => match s {
+      ASInt(_) -> AbiRegs { ...r, gpr: r.gpr + 1 }
+      ASF32 -> AbiRegs { ...r, sse: r.sse + 1 }
+      ASF64 -> AbiRegs { ...r, sse: r.sse + 1 }
+    }
+  )
+  _ -> AbiRegs { gpr: 0, sse: 0 }
+}
+
+# A scalar with no register left goes to the stack and takes none.
+fn abi_after_scalar(k: KFfiKind, left: AbiRegs) : AbiRegs = match k {
+  KFfiUnit -> left
+  KFfiReal -> AbiRegs { ...left, sse: less_one(left.sse) }
+  KFfiFixed(_, _, true) -> AbiRegs { ...left, sse: less_one(left.sse) }
+  _ -> AbiRegs { ...left, gpr: less_one(left.gpr) }
+}
+
+fn less_one(n: Int) : Int = if n > 0 { n - 1 } else { 0 }
 
 #[doc("Classify how a struct-by-value RETURN crosses the boundary on the platform.")]
 pub(pkg) fn abi_classify_ret(fields: [KFfiField], plat: AbiPlat) : AbiPass =

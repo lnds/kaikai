@@ -418,11 +418,12 @@ static void *kai_llvm_const_int(void *i64ty, int64_t v) {
 static void *kai_llvm_const_i128_str(void *i128ty, KaiValue *s) {
     const char *txt = s->as.s.bytes;
     size_t len = s->as.s.len;
-    char buf[64];
+    char *buf = (char *) malloc(len + 1);
+    if (!buf) { kai_eprintf("kai: out of memory (integer literal)\n"); kai_exit(1); }
     size_t i = 0, n = 0;
     unsigned radix = 10;
     if (i < len && (txt[i] == '-' || txt[i] == '+')) {
-        if (txt[i] == '-' && n < sizeof buf - 1) buf[n++] = '-';
+        if (txt[i] == '-') buf[n++] = '-';
         i++;
     }
     if (i + 1 < len && txt[i] == '0') {
@@ -430,10 +431,11 @@ static void *kai_llvm_const_i128_str(void *i128ty, KaiValue *s) {
         if (b == 'x' || b == 'X') { radix = 16; i += 2; }
         else if (b == 'b' || b == 'B') { radix = 2; i += 2; }
     }
-    for (; i < len && n < sizeof buf - 1; i++) {
+    for (; i < len; i++) {
         if (txt[i] != '_') buf[n++] = txt[i];
     }
     void *r = (void *) LLVMConstIntOfStringAndSize((LLVMTypeRef) i128ty, buf, (unsigned) n, radix);
+    free(buf);
     kai_decref(s);
     return r;
 }
