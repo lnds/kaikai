@@ -350,12 +350,8 @@ KAI_RT_SHARED int kai_vec_eq(KaiValue *a, KaiValue *b) {
     return 1;
 }
 
-/* m5.x #2: incref each captured value so the closure owns its own
- * reference. Symmetric with `kai_free_value` (KAI_CLOSURE branch),
- * which decrefs every capture on chain-free. Without this incref the
- * closure stores raw aliases of caller-owned bindings; the alias goes
- * dangling as soon as the caller's scope decrefs them — latent under
- * the loose runtime, a use-after-free under linear consumption. */
+/* Each captured value is incref'd so the closure owns its own reference;
+ * `kai_free_value` (KAI_CLOSURE branch) decrefs every capture. */
 static KAI_RC_NOINLINE KaiValue *kai_closure(KaiFn fn, int arity, int n_captures, KaiValue **captures) {
     KaiValue *v = kai_alloc(KAI_CLOSURE);
     v->as.clo.fn = fn;
@@ -481,19 +477,9 @@ static inline KaiValue *kai_bounce_resolve(KaiValue *r) {
 
 /* Invoke a closure dynamically.
  *
- * Issue #298 — kai_apply consumes its closure argument. Pre-fix the
- * helper borrowed `clo`; emitters at every callsite (stage0 emit.c,
- * stage1/stage2 compiler.kai, LLVM kaix_apply) handed it the binding
- * raw and assumed the surrounding scope owned the ref. For let-bound
- * closures invoked exactly once (e.g. `let f = make_adder(n); f(10)`),
- * Perceus picked the `LUAt + count == 1 -> raw transfer` branch and
- * never inserted a drop — so the closure leaked one ref per call. The
- * 27.97% closure leak in kaic2 self-compile was driven by this shape.
- *
- * Post-fix the contract is symmetric with the rest of m5.x: every
- * KaiValue * passed to kai_apply is OWNED by the call. The dispatched
- * fn body cannot read `self` after its own return (it cannot — that
- * pointer is freed before the result hits the caller). */
+ * kai_apply CONSUMES the closure and every KaiValue * in `argv`: the call owns
+ * them. The dispatched body must not read `self` after its own return, as the
+ * closure is released before the result reaches the caller. */
 static KaiValue *kai_apply(KaiValue *clo, int argc, KaiValue **argv) {
     if (!clo || clo->tag != KAI_CLOSURE) {
         kai_eprintf("kai: attempted to call a non-callable value\n");
@@ -504,7 +490,7 @@ static KaiValue *kai_apply(KaiValue *clo, int argc, KaiValue **argv) {
     return kai_bounce_resolve(r);
 }
 
-/* Borrowing indirect call (issue #1130). Invokes the closure WITHOUT
+/* Borrowing indirect call. Invokes the closure WITHOUT
  * consuming it: the caller retains the ref and drops it after its last
  * use. This is the call variant a `^`-borrowed function-typed parameter
  * routes to — the closure threaded through a tail loop pays no per-call
@@ -684,7 +670,7 @@ KAI_RT_SHARED int kai_op_eq(KaiValue *a, KaiValue *b) {
             }
             if (a->variant_tag != b->variant_tag) return 0;
             if (a->var_n_args != b->var_n_args) return 0;
-            /* Phase 2: if either cell carries primitive slots, the
+            /* If either cell carries primitive slots, the
              * masks must agree slot-by-slot (a variant of the same
              * tag/name must have the same layout). Then compare each
              * slot by its kind: pointer slots recurse via kai_op_eq,
@@ -755,7 +741,7 @@ KAI_RT_SHARED int kai_op_eq(KaiValue *a, KaiValue *b) {
         case KAI_FOREIGN: return a->as.foreign.ptr == b->as.foreign.ptr; /* identity */
         case KAI_CONT:    return a == b;
         case KAI_SEQ:     return a == b;
-        case KAI_BYTE:      return a->as.byte_val == b->as.byte_val;    /* Lane 4 (#473) */
+        case KAI_BYTE:      return a->as.byte_val == b->as.byte_val;
         case KAI_INT32:     return a->as.i32 == b->as.i32;
         case KAI_UINT32:    return a->as.u32 == b->as.u32;
         case KAI_UINT64:    return a->as.u64 == b->as.u64;

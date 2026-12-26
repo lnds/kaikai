@@ -1,23 +1,16 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* --- the alloca / load / store model (asu review: every named register
- * is an entry-block alloca; mem2reg promotes it to SSA+phi). --- */
+/* --- the alloca / load / store model: every named register is an
+ * entry-block alloca; mem2reg promotes it to SSA+phi. --- */
 static void *kai_llvm_build_alloca(void *b, void *ty, KaiValue *name) {
     LLVMValueRef a = LLVMBuildAlloca((LLVMBuilderRef) b, (LLVMTypeRef) ty, name->as.s.bytes);
     kai_decref(name);
     return (void *) a;
 }
-/* Build a fixed-size alloca in the CURRENT function's entry block, then
- * restore the builder to where it was. A call-site arg buffer (`kaix_apply`
- * / `kaix_variant` / `kaix_record`) must NOT alloca in a loop body: a
- * `tcrec`/TRMC goto-loop re-executes that block per iteration, so an alloca
- * there grows the stack each iteration (fixed size, but N times) and a fiber
- * (64 KiB stack) overflows after ~8 K iterations — issue #668's `list.map`
- * inside a fiber. The C-direct oracle uses a frame-scoped `KaiValue *args[n]`
- * (allocated once); this hoists the equivalent alloca to the entry block so
- * the goto-loop reuses one slot, exactly the "every alloca is an entry-block
- * alloca" invariant the named registers already follow. Inserts before the
- * entry block's terminator (the `br` to the loop header is already built when
- * a body block emits a call), so the module stays well-formed. */
+/* Build a fixed-size alloca at the top of the CURRENT function's entry block,
+ * then restore the builder. A call-site arg buffer (`kaix_apply` /
+ * `kaix_variant` / `kaix_record`) must NOT alloca in a loop body: a
+ * `tcrec`/TRMC goto-loop re-executes that block, so the stack grows on every
+ * iteration and overflows a fiber stack. */
 static void *kai_llvm_build_alloca_entry(void *cv, void *ty, KaiValue *name) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     LLVMBuilderRef b = (LLVMBuilderRef) c->b;
@@ -239,18 +232,12 @@ static void *kai_llvm_build_ibit(LLVMBuilderRef bld, int64_t op, LLVMValueRef la
         default: return (void *) LLVMBuildAnd(bld, LLVMBuildLShr(bld, la, sh, ""), one, "");
     }
 }
-/* Raw `i64` arithmetic for the unboxed-Int path (KIR mode-slave to the
- * unbox pass). `op`: 0=`add`, 1=`sub`, 2=`mul` — matching the C-direct
- * oracle's `kair_a + kair_b` on a raw `int64_t`. NO `nsw`/`nuw` flags:
- * kaikai Int arithmetic WRAPS (the C emitter casts through `uint64_t`), so
- * signed overflow must be defined two's-complement wrap, not UB the
- * optimiser could exploit. The plain `LLVMBuildAdd`/`Sub`/`Mul` emit
- * wrapping ops (no-wrap flags unset). Cases 3/4 (`sdiv`/`srem`) remain for
- * completeness but the raw div/mod path no longer routes through them — it
- * calls the checked helper `kai_idiv_chk`/`kai_imod_chk` so div-by-zero and
- * INT64_MIN/-1 trap. Operands + result are `i64`, NOT boxed Ints: no RC, so
- * the use-after-free the boxed path hit on a multi-use raw operand cannot
- * arise. */
+/* Raw `i64` arithmetic for the unboxed-Int path. `op`: 0=`add`, 1=`sub`,
+ * 2=`mul`, 3=`sdiv`, 4=`srem`. NO `nsw`/`nuw` flags: Int arithmetic WRAPS, so
+ * signed overflow must be two's-complement wrap, not UB the optimiser could
+ * exploit. 3/4 are only for a literal divisor other than 0 and -1; every other
+ * raw div/mod calls `kai_idiv_chk`/`kai_imod_chk`, which trap. Operands and
+ * result are raw `i64`: no RC. */
 static void *kai_llvm_build_ibinop(void *b, int64_t op, void *a, void *c) {
     LLVMBuilderRef bld = (LLVMBuilderRef) b;
     LLVMValueRef la = (LLVMValueRef) a, lc = (LLVMValueRef) c;
@@ -341,9 +328,7 @@ static void *kai_llvm_build_global_string(void *b, KaiValue *s) {
 static void *kai_llvm_build_string_span(void *b, KaiValue *s) {
     /* The literal arrives ALREADY DECODED from the compiler's shared
      * escape table (compiler/escapes.kai), carrying its own length, so
-     * an embedded NUL survives. This used to re-decode C99 escapes here
-     * to match what `cc` did for the C backend's verbatim
-     * `kai_str("...")` — two tables that drifted apart. */
+     * an embedded NUL survives. */
     const char *buf = s->as.s.bytes;
     size_t w = s->as.s.len;
     /* Module-level private constant (NOT a builder instruction) — same
@@ -403,38 +388,25 @@ static void *kai_llvm_add_global_extern_decl(void *m, void *ty, KaiValue *name) 
     return (void *) g;
 }
 
-/* (The `i32 variant_tag` reader the emitted object calls for a `KTagOf`
- * — `kaix_variant_tag_of` — is a RUNTIME symbol in stage0/runtime_llvm.c
- * next to `kaix_is_variant_tag`, not a C-API builder prim: the native
- * object links it, the compiler does not call it.) */
-
-/* --- DWARF debug info (#500) ---------------------------------------------
- * The native backend emits DWARF line tables in --debug so `lldb`/`gdb`
- * break on kaikai source lines and a panic resolves to `<file>.kai:<line>`
- * via `atos`/`addr2line`. The metadata lives in the off-RC `KaiNativeCtx`
- * (same vehicle as every other LLVM handle — a `DIBuilderRef` must never
- * ride a kaikai record/list). The kaikai walk calls six high-level prims;
- * the per-DI-node LLVM sequence stays in C so the emit_native code reads as
- * "enable / open subprogram / set line / finalize", not raw DIBuilder.
+/* --- DWARF debug info ----------------------------------------------------
+ * --debug builds emit line tables so `lldb`/`gdb` break on kaikai source lines
+ * and a panic resolves to `<file>.kai:<line>`. The metadata lives in the
+ * off-RC `KaiNativeCtx` (a `DIBuilderRef` must never ride a kaikai record or
+ * list); the per-node LLVM sequence stays in C.
  *
- * Scope: one DIFile + DICompileUnit per module, one DISubprogram per fn (a
- * void() subroutine type — enough for line tables; we do not describe
- * parameter/local types, which is out of scope per #500). A `set_loc`
- * attaches the current subprogram as the location scope. Every prim is a
- * NO-OP when DI was never enabled (`c->dib == NULL`), so a release/default
- * build that never calls `native_di_enable` is byte-identical. */
+ * One DIFile + DICompileUnit per module, one DISubprogram per fn with a
+ * void() subroutine type: enough for line tables, parameter and local types
+ * are not described. Every prim is a NO-OP when DI was never enabled
+ * (`c->dib == NULL`), so a non-debug module is unaffected. */
 
 /* Enable DWARF for module `m`'s ctx: build the DIBuilder, the DIFile from
  * (filename, directory), and the compile unit, and set the module's DWARF
  * version + debug-info-version flags (without them the backend drops the
  * metadata silently). Idempotent — a second call is a no-op.
  *
- * Gated on KAI_BUILD_MODE=debug, read HERE in C — the same place the opt
- * level is gated (`kai_llvm_pass_pipeline` reads KAI_NATIVE_OPT). The
- * kaikai walk calls this unconditionally; a non-debug build leaves `c->dib`
- * NULL, so every later DI prim is a no-op and the module is byte-identical
- * to before this lane. Keeping the gate in C means the emit_native walk
- * needs no env-var prim. */
+ * Gated on KAI_BUILD_MODE=debug, read HERE in C, so the emit_native walk calls
+ * this unconditionally and needs no env-var prim; in a non-debug build
+ * `c->dib` stays NULL. */
 static KaiValue *kai_native_di_enable(void *cv, KaiValue *fnamev, KaiValue *dirv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     if (!kai_llvm_debug_build()) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
@@ -493,8 +465,8 @@ static int64_t kai_native_di_enabled(void *cv) {
 static KaiValue *kai_native_di_subprogram(void *cv, void *fnval, KaiValue *namev, int64_t line) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     if (!c->dib) { kai_decref(namev); return kai_unit(); }
-    /* A `void ()` subroutine type — line tables need a type but not the
-     * parameter shapes (out of scope per #500). */
+    /* A `void ()` subroutine type: line tables need a type but not the
+     * parameter shapes. */
     LLVMMetadataRef subty = LLVMDIBuilderCreateSubroutineType(
         (LLVMDIBuilderRef) c->dib, (LLVMMetadataRef) c->difile, NULL, 0, LLVMDIFlagZero);
     const char *name = namev->as.s.bytes;
@@ -561,25 +533,15 @@ static KaiValue *kai_native_di_debug_marker(void *cv) {
     return kai_unit();
 }
 
-/* --- optimisation pass pipeline (L4, issue #498) ---
- * Run the LLVM New-PM pipeline in-process on the module before codegen,
- * matching the `-O2` the out-of-process C/LLVM-text paths get from
- * `clang -O2`. Two profiles selected by `KAI_NATIVE_OPT`:
- *   release (default / "2") — `default<O2>`: the per-module pipeline
- *     `clang -O2` builds (inlining, vectorisation, unrolling); same
- *     pass set, so native matches the C path's runtime perf.
- *   debug ("0") — `default<O0>`: minimum legalisation, no inlining,
- *     fast compile, symbols kept. Selected by `bin/kai --debug`.
- * Levels "1"/"3"/"s"/"z" map straight to `default<O1|O3|Os|Oz>`; any
- * other value falls back to O2. The pipeline string format is the same
- * as `opt -passes=` and stable across the LLVM 18.x series.
+/* --- optimisation pass pipeline ---
+ * Run the LLVM New-PM pipeline on the module before codegen. `KAI_NATIVE_OPT`
+ * picks it: unset or "2" is `default<O2>` (parity with `clang -O2`), "0" is
+ * `default<O0>` (selected by `bin/kai --debug`), "1"/"3"/"s"/"z" map to
+ * `default<O1|O3|Os|Oz>`, anything else falls back to O2.
  *
- * Runs AFTER verify (a pass set assumes verified IR; verify catches a
- * codegen bug with a clear message before a pass turns it into an opaque
- * LLVM crash) and reuses the SAME TargetMachine the emit step builds, so
- * the pipeline's TargetTransformInfo cost model matches the emission
- * target exactly (asu review). Returns 0 on success, non-zero on a pass
- * error (surfaced like a verify failure). */
+ * Runs AFTER verify (a pass assumes verified IR) and reuses the TargetMachine
+ * of the emit step, so the cost model matches the target. Returns 0 on success,
+ * non-zero on a pass error. */
 static const char *kai_llvm_pass_pipeline(void) {
     const char *lvl = getenv("KAI_NATIVE_OPT");
     if (!lvl || !lvl[0]) return "default<O2>";   /* default: release */

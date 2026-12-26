@@ -1,15 +1,9 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ---------- bench harness hooks (used by --bench runs) ----------
- * bench v1.x (issue #437): per-iteration timings collected into a
- * sample buffer; on finalize we sort and report median + MAD + mean
- * + range. The emitted bench wrapper runs KAI_BENCH_WARMUP untimed
- * iterations first to take JIT/cache effects out of the timed
- * window, then KAI_BENCH_ITERS timed iterations. Both knobs read
- * from getenv() at startup so the user can override without
- * recompiling. KAI_BENCH_ITERS_DEFAULT is the compile-time fallback.
- *
- * Selfhost-bench (the compiler measuring itself) deferred to v1.y;
- * see issue #40 for the split plan.
+ * Per-iteration timings go into a sample buffer; finalize sorts and reports
+ * median, MAD, mean and range. KAI_BENCH_WARMUP untimed iterations run first,
+ * then KAI_BENCH_ITERS timed ones; both are read from the environment, with
+ * the *_DEFAULT macros as fallbacks.
  */
 
 #define KAI_BENCH_ITERS_DEFAULT  1000
@@ -148,14 +142,10 @@ static int kai_bench_summary(void) {
     return 0;
 }
 
-/* Run one bench body through warmup + timed iterations. The C-direct
-   backend weaves this loop inline into each `_kai_bench_<id>`; the
-   native backend emits each body as a fn returning the block's final
-   boxed value and drives them here, decref'ing each result like the
-   C-direct runner. No setjmp pad — an assertion inside a bench should
-   panic, since timing aborted code is meaningless (`kai_assert_check`
-   with `kai_test_in_progress == 0` panics, which is the wanted
-   behaviour). */
+/* Run one bench body through warmup + timed iterations, decref'ing each
+   result. No setjmp pad: an assertion inside a bench should panic, since
+   timing aborted code is meaningless (`kai_assert_check` outside a test
+   panics). */
 static void kai_bench_run_one(const char *desc, KaiValue *(*body)(void)) {
     int iters  = kai_bench_iters();
     int warmup = kai_bench_warmup();
@@ -173,17 +163,10 @@ static void kai_bench_run_one(const char *desc, KaiValue *(*body)(void)) {
 }
 
 /* ---------- check harness hooks (used by --check runs) ----------
- * check v1 (issue #44): property-based testing. Each `check "..."
- * [with p: T, ...] { body }` block is executed KAI_CHECK_ITERS
- * times. Each iteration generates random values for the with-clause
- * params via kai_arbitrary_<T>() and runs the body. The body must
- * produce a Bool — true means the property held for that input,
- * false records a counterexample and exits early.
- *
- * v1 reports the FIRST counterexample only (no shrinking). Shrinking
- * + median-based outlier-counterexample selection deferred to v1.x;
- * protocol-based generators (impl Arbitrary for T) deferred to v2
- * post-protocols maturity (see issue #44 split plan).
+ * Property-based testing. Each `check "..." [with p: T, ...] { body }` block
+ * runs KAI_CHECK_ITERS times with random values from kai_arbitrary_<T>(). The
+ * body returns a Bool; false records a counterexample, which is shrunk, and
+ * ends the block.
  */
 
 #define KAI_CHECK_ITERS 100
@@ -196,9 +179,8 @@ static KAI_TLS const char *kai_check_current_desc = NULL;
 static KAI_TLS char kai_check_cx_buf[KAI_CHECK_CX_BUF];
 static KAI_TLS size_t kai_check_cx_len = 0;
 
-/* xorshift64* PRNG. Seeded once per process with a constant so
-   counterexample reports are reproducible run-to-run; reseed via
-   KAI_CHECK_SEED env var lands in v1.x. */
+/* xorshift64* PRNG, seeded with a constant so counterexample reports are
+   reproducible run to run. */
 static KAI_TLS uint64_t kai_check_seed = 0xC0DECAFE12345678ULL;
 
 static uint64_t kai_check_rand_u64(void) {
@@ -269,7 +251,7 @@ static int kai_check_summary(void) {
     return (kai_check_count_passed == kai_check_count_total) ? 0 : 1;
 }
 
-/* Intrinsic generators (issue #44 path b). Each returns a fresh
+/* Intrinsic generators. Each returns a fresh
    KaiValue * with rc=1 ready for the body to consume or drop. The
    ranges are kept small so counterexamples are human-readable
    (Int in [-50, 50], String len in [0, 10], list len in [0, 7]). */
@@ -298,9 +280,7 @@ static KaiValue *kai_arbitrary_string(void) {
     return kai_str_from_bytes(buf, (size_t) len);
 }
 
-/* List generators by element kind. v1 supports primitive elements
-   only. Structural sum/record/list-of-non-primitive lands in v1.x
-   together with the typer-side derivation. */
+/* List generators by element kind; primitive elements only. */
 #define KAI_DEFINE_ARBITRARY_LIST(NAME, ELEM)                          \
     static KaiValue *NAME(void) {                                      \
         int len = (int)(kai_check_rand_u64() % 8);                     \
@@ -314,30 +294,20 @@ KAI_DEFINE_ARBITRARY_LIST(kai_arbitrary_list_char,   kai_arbitrary_char)
 KAI_DEFINE_ARBITRARY_LIST(kai_arbitrary_list_string, kai_arbitrary_string)
 #undef KAI_DEFINE_ARBITRARY_LIST
 
-/* ---------- shrinkers (issue #438) ---------------------------------
- * Each kai_shrink_<T>(v) returns a NEW KaiValue* (rc=1) that is one
- * greedy step closer to the canonical minimum, or NULL when no smaller
- * candidate exists. Callers own both the input (untouched, still must
- * be decref'd by the caller as before) and the returned value.
+/* ---------- shrinkers ----------------------------------------------
+ * Each kai_shrink_<T>(v) returns a NEW KaiValue* (rc=1) one greedy step closer
+ * to the minimum, or NULL when there is no smaller candidate. The input is
+ * untouched: the caller still owns and decrefs it, and owns the result.
  *
- * Strategy is greedy and per-type:
  *   Int    : halve toward 0 (sign-preserving).
  *   Bool   : true → false; false → NULL.
- *   Char   : bisect toward 'a'; if c == 'a' then NULL.
- *   String : delete first byte; else if non-empty, shrink first non-'a'
- *            byte toward 'a'; else NULL.
- *   List   : delete head element; else shrink first element via the
- *            per-T element shrinker; else NULL.
+ *   Char   : bisect toward 'a'; 'a' → NULL.
+ *   String : delete the first byte; empty → NULL.
+ *   List   : two strategies: drop the head; replace the first element that
+ *            still shrinks.
  *
- * Greedy means each step produces ONE candidate; the runner accepts it
- * only if the predicate still fails. If accepted the runner shrinks
- * again from the new candidate; if rejected the runner asks for the
- * NEXT alternative — encoded by re-calling the shrinker on the same
- * input, which is fine because each shrinker is deterministic and the
- * runner falls through to a different param after one rejection (the
- * only branch we care about for v1.x; integrated multi-strategy
- * backtracking is post-1.0 per #438 out-of-scope). */
-
+ * Each shrinker is deterministic and yields one candidate, which the runner
+ * keeps only if the predicate still fails. */
 static KaiValue *kai_shrink_int(KaiValue *v) {
     if (!kai_is_int(v)) return NULL;
     /* `v` may be a Koka-style tagged immediate (small Int) OR a heap
@@ -441,7 +411,7 @@ KAI_DEFINE_SHRINK_LIST(kai_shrink_list_string, kai_shrink_string)
 #undef KAI_DEFINE_SHRINK_LIST
 
 /* Per-process shrink-iteration cap. KAI_CHECK_SHRINK_ITERS in the env
-   overrides; default 200 per #438. Read once and memoised so we don't
+   overrides the default. Read once and memoised so we don't
    pay getenv cost per shrink step. */
 #define KAI_CHECK_SHRINK_ITERS_DEFAULT 200
 static int kai_check_shrink_iters_cached = -1;
@@ -471,7 +441,7 @@ static void kai_check_cx_save_orig(void) {
 
 /* Reports a shrunk counterexample. If the shrink loop produced a
    strictly smaller value, prints both forms; otherwise (no progress)
-   degrades to the v1 single-form output so noise stays low. */
+   degrades to the single-form output so noise stays low. */
 static void kai_check_fail_shrunk(int iter_at) {
     if (strcmp(kai_check_orig_cx_buf, kai_check_cx_buf) != 0) {
         kai_eprintf(

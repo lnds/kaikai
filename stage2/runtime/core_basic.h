@@ -326,9 +326,8 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
             KaiValue *acc = kai_str(kai_variant_name_of(v->variant_tag));
             if (v->var_n_args > 0) {
                 KaiValue *lp = kai_string_concat(acc, kai_str("(")); kai_decref(acc); acc = lp;
-                /* Phase 2: primitive slots are boxed on-the-fly via
-                 * kai_variant_slot_box; for the mask==0 hot path it
-                 * just returns the stored pointer. */
+                /* Primitive slots are boxed on the fly by
+                 * kai_variant_slot_box. */
                 for (int i = 0; i < v->var_n_args; ++i) {
                     if (i) { KaiValue *sep = kai_string_concat(acc, kai_str(", ")); kai_decref(acc); acc = sep; }
                     uint32_t k = kai_var_slot_kind(kai_slot_mask_of(v->variant_tag), i);
@@ -364,8 +363,7 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
         case KAI_ARRAY:   return kai_str("<array>");
         case KAI_VEC:     return kai_str("<vec>");
         case KAI_REF: {
-            /* Honest render `Ref(<inner>)` — closes the follow-up the
-             * #257 retro left open (length-1 array printed as <array>). */
+            /* A Ref renders as `Ref(<inner>)`. */
             KaiValue *inner = kai_to_string(v->as.ref.cell);
             KaiValue *open  = kai_string_concat(kai_str("Ref("), inner);
             KaiValue *full  = kai_string_concat(open, kai_str(")"));
@@ -377,7 +375,7 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
         case KAI_FOREIGN: return kai_str("<foreign>");
         case KAI_CONT:    return kai_str("<continuation>");
         case KAI_SEQ:     return kai_str("<seq>");
-        case KAI_BYTE:                                       /* Lane 4 (#473) */
+        case KAI_BYTE:
             snprintf(buf, sizeof(buf), "%u", (unsigned) v->as.byte_val);
             return kai_str_dyn(buf);
         case KAI_INT32:
@@ -469,9 +467,9 @@ static KAI_RC_NOINLINE KaiValue *kai_string_join_impl(KaiValue *xs, KaiValue *se
 /* ---------- core: IO ---------- */
 
 /*
- * Calling convention for the core: borrow semantics. Arguments are
- * borrowed from the caller (no incref / no decref on them). Return
- * values are owned by the caller.
+ * Core calling convention: callee consumes. A `kai_core_*` fn decrefs its
+ * arguments and returns an owned value; the `*_borrow` variants and helpers
+ * such as kai_to_string borrow.
  */
 
 /* Payload and trailing '\n' are separate stdio calls; each locks the
@@ -505,11 +503,9 @@ static KaiValue *kai_core_eprint(KaiValue *arg) {
 }
 
 /*
- * Issue #447 (LSP framing): write a String to stdout verbatim with
- * no trailing newline, then flush. LSP JSON-RPC framing requires the
- * body to be exactly `Content-Length` bytes; `print` would inject an
- * extra '\n' that breaks strict clients. Non-String args fall through
- * `kai_to_string` for safety.
+ * Write a String to stdout verbatim, with no trailing newline, then flush: LSP
+ * framing needs the body to be exactly `Content-Length` bytes. Non-String args
+ * go through `kai_to_string`.
  */
 static KaiValue *kai_core_write_stdout(KaiValue *arg) {
     if (!arg) { fflush(stdout); return kai_unit(); }
@@ -525,14 +521,11 @@ static KaiValue *kai_core_write_stdout(KaiValue *arg) {
     return kai_unit();
 }
 
-/* --debug stack trace (#500). `__kai_build_debug` is 0 in a default/release
- * binary and set to 1 by the native backend's debug marker global (emitted
- * only when DWARF is on). A weak definition here means a binary that never
- * defines the strong one still links. When it is 1, a panic resolves its
- * return-address backtrace to `<file>.kai:<line>` via the platform symboliser
- * (`atos` on macOS, `addr2line` on ELF) reading the DWARF this build emitted.
- * In a non-debug binary the flag is 0, so the panic stays the one-line form
- * and pays no symboliser cost. */
+/* --debug stack trace. `__kai_build_debug` is 0 unless the native backend's
+ * debug marker global (emitted only with DWARF) defines the strong symbol; the
+ * weak one lets a binary without it link. When 1, a panic resolves its
+ * backtrace to `<file>.kai:<line>` via `atos` (macOS) or `addr2line` (ELF);
+ * when 0 it stays the one-line form and pays no symboliser cost. */
 __attribute__((weak)) int __kai_build_debug = 0;
 
 #if KAI_HOST_BACKTRACE
@@ -552,11 +545,6 @@ static int kai_self_exe_path(char *buf, size_t n) {
 #endif
 }
 
-/* Resolve and print the panic backtrace as kaikai source positions. Captures
- * the native return addresses, then shells out to the platform symboliser
- * once with all addresses (the DWARF line table maps each back to .kai:line).
- * Silent + harmless when the symboliser is absent or resolves nothing — the
- * caller already printed `panic: <msg>`. */
 /* Single-quote-wrap `src` into `dst` for safe inclusion in a /bin/sh command
  * line, escaping any embedded `'` as `'\''` (close-quote, literal-quote,
  * re-open-quote). Without this a path containing a single quote would break
@@ -614,6 +602,9 @@ static int kai_capture_frames(void **out, int max) {
 }
 #endif
 
+/* Print the panic backtrace as kaikai source positions, symbolising all return
+ * addresses in one call. Silent when the symboliser is absent or resolves
+ * nothing: the caller already printed `panic: <msg>`. */
 KAI_RT_SHARED void kai_panic_backtrace(void) {
 #if KAI_HOST_BACKTRACE
     void *frames[64];
@@ -748,7 +739,7 @@ static KaiValue *kai_core_real_to_int(KaiValue *v) {
     return out;
 }
 
-/* ---------- Lane 4 (#473): Byte nominal scalar conversions + ops ----- */
+/* ---------- Byte nominal scalar conversions + ops ----- */
 
 /* `int_to_byte(n)` returns `Result[Byte, String]` — Err if n is outside
  * 0..255, Ok otherwise. The Result is encoded as a KAI_VARIANT (Ok /
@@ -819,9 +810,8 @@ static KaiValue *kai_core_byte_to_string(KaiValue *v) {
     return kai_str_dyn(buf);
 }
 
-/* Fixed-width integer Show prims (numeric lane A). Each consumes its
- * boxed argument (per the core consume discipline) and renders the
- * raw value via the same width-correct formatting as `kai_to_string`. */
+/* Fixed-width integer Show prims. Each consumes its boxed argument and renders
+ * the raw value with the same width-correct formatting as `kai_to_string`. */
 static KaiValue *kai_core_int32_to_string(KaiValue *v) {
     int32_t n = (v && kai_is_ptr(v) && v->tag == KAI_INT32) ? v->as.i32 : 0;
     if (v) kai_decref(v);
@@ -861,7 +851,7 @@ static KaiValue *kai_core_uint32_to_int(KaiValue *v) { uint32_t n = (v && kai_is
 static KaiValue *kai_core_uint64_to_int(KaiValue *v) { uint64_t n = (v && kai_is_ptr(v) && v->tag == KAI_UINT64) ? v->as.u64  : 0; kai_decref(v); return kai_int((int64_t) n); }
 static KaiValue *kai_core_int128_to_int(KaiValue *v) { __int128 n = (v && kai_is_ptr(v) && v->tag == KAI_INT128) ? kai_i128_load(v) : 0; kai_decref(v); return kai_int((int64_t) n); }
 
-/* ---------- core: math/real libm bindings (issue #343) ----------
+/* ---------- core: math/real libm bindings ----------
  * IEEE-754 pass-through: NaN / Inf propagate per C99 <math.h>.
  * Inspect with kai_core_real_is_nan / kai_core_real_is_inf. */
 

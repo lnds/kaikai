@@ -1,55 +1,10 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* --- runtime bitcode link (P2, docs/native-codegen-perf-plan.md §P2) ---
- *
- * The native walk emits the runtime ops (`kaix_cons`, `kaix_variant_arg`,
- * the list spine, the arithmetic helpers) as external `declare`s; their
- * bodies live in `runtime_llvm.c`, compiled and linked by `cc` AFTER the
- * in-process `default<O2>` pass. With no LTO, O2 sees opaque call barriers
- * it cannot inline through — so a heap-bound loop (`list_fold`, the
- * rb-tree) pays a real call per `kaix_cons` even at O2.
- *
- * This step closes that gap WITHOUT an LTO toolchain dependency or a second
- * source of the runtime: `runtime_llvm.c` is compiled to LLVM bitcode at
- * build time (`tools/gen-runtime-bc.sh`, clang 18, the same `-I stage2 -I
- * stage0` resolution the cc link uses, so its `<runtime.h>` binds to the
- * Koka runtime exactly as the C path does), and that bitcode is
- * `LLVMLinkModules2`'d into the in-process module BEFORE the opt pipeline
- * runs. O2 then sees the runtime BODIES and inlines/specialises them into
- * the hot loop.
- *
- * Symbol model (asu-reviewed): a full link (Model X), NOT an
- * `available_externally` graft (Model Y, the two-convergent-runtimes
- * anti-pattern that killed the text-LLVM backend). After the link the
- * runtime defs are merged physically into this module; we `internalize`
- * every definition except `main` (the OS entry point the linker resolves)
- * so the inliner can DCE the merged bodies it folds away. Because the
- * bitcode supplies `main` + all `kaix_*` + the kaikai entry hooks, the
- * resulting object is SELF-CONTAINED: the driver drops `runtime_llvm.c`
- * from the final `cc` link (re-linking it would be a duplicate symbol).
- *
- * The bitcode path comes from `KAI_NATIVE_RUNTIME_BC` (the `bin/kai`
- * wrapper resolves it next to `runtime_llvm.c`, mirroring how it resolves
- * `RUNTIME_LLVM_C`; the stage2 Makefile builds it). When the env var is
- * unset or the file is absent (a build without clang 18, so no bitcode was
- * produced), this is a NO-OP and the driver falls back to the legacy
- * `cc`-links-runtime_llvm.c path — correct, just unoptimised. The opt level
- * is unchanged.
- *
- * MUST run after the module's target triple + data layout are set (this
- * function copies them onto the bitcode source before linking, so the merge
- * is clean and layout-correct) and BEFORE the opt pipeline. Returns 0 on
- * success OR no-op; non-zero only on a real parse/link failure (a corrupt or
- * incompatible bitcode), which the caller surfaces like a verify failure
- * rather than emitting a half-linked module. */
 /* The program-emitted entry points the runtime OWNER object (cc-compiled
- * runtime_llvm.c) calls into this whole-program object: its `main` invokes
- * these across the object boundary, so they MUST stay external through the
- * internaliser or the final cc link cannot resolve them. Before the hot/owner
- * split `main` lived in the merged bitcode and called `kai_main` intra-module,
- * so internalising all-but-`main` was enough; now `main` is owner-only. */
+ * runtime_llvm.c) calls into this whole-program object: they MUST stay external
+ * through the internaliser or the final cc link cannot resolve them. */
 static int kai_llvm_is_owner_entry_point(const char *nm) {
     if (!nm) return 0;
-    return strcmp(nm, "main") == 0                       /* OS entry (owner-defined now) */
+    return strcmp(nm, "main") == 0                       /* OS entry (owner-defined) */
         || strcmp(nm, "kai_main") == 0                   /* program body the owner's main runs */
         || strcmp(nm, "_kai_proto_init_llvm") == 0       /* proto table init */
         || strcmp(nm, "kai_main_install_defaults") == 0  /* default-handler install */
@@ -97,6 +52,12 @@ static int kai_llvm_bc_arch_clash(LLVMModuleRef src, const char *dst_triple, con
     return 1;
 }
 
+/* --- runtime bitcode link ---
+ * Link the runtime bitcode at KAI_NATIVE_RUNTIME_BC into the module so the opt
+ * pipeline sees the bodies behind the `kaix_*` calls and can inline them; a
+ * no-op when the variable is unset. Run it AFTER the target triple and data
+ * layout are set (they are copied onto the source) and BEFORE the passes.
+ * Returns 0 on success or no-op, non-zero on a read, parse or link failure. */
 static int64_t kai_llvm_link_runtime_bc(void *m) {
     const char *bc_path = getenv("KAI_NATIVE_RUNTIME_BC");
     if (!bc_path || !bc_path[0]) return 0;             /* opt-out: legacy cc-links path */
@@ -152,19 +113,6 @@ static int64_t kai_llvm_link_runtime_bc(void *m) {
     return 0;
 }
 
-/* Modular runtime-bc merge: link the SEPARATE-COMPILATION runtime bitcode (its
- * state globals are `external`, owned by the one runtime TU at link) into a
- * partition so O2 inlines the `kaix_*` hot ops, WITHOUT duplicating runtime
- * STATE across the N partition objects.
- *
- * The whole-program path internalises everything-but-main, which would strip
- * the external linkage a cross-partition user call depends on. This path
- * relinks only the RUNTIME functions the merge brought in — a function is
- * "from the runtime" iff it was NOT defined in the partition before the
- * merge. The user's own fns keep their linkage, and the runtime's state
- * globals stay `external` references resolved by the runtime owner, so one
- * runtime-state instance survives. Returns 0 on success or no-op (bc path
- * unset), non-zero only on a real parse/link failure. */
 /* Exported runtime bodies above this many instructions are never worth
  * inlining; the runtime owner object defines them. */
 #define KAI_LLVM_TRIM_MAX_INSNS 30
@@ -208,6 +156,19 @@ static int kai_llvm_trim_runtime_bc(LLVMModuleRef src) {
     return 0;
 }
 
+/* Modular runtime-bc merge: link the SEPARATE-COMPILATION runtime bitcode (its
+ * state globals are `external`, owned by the one runtime TU at link) into a
+ * partition so O2 inlines the `kaix_*` hot ops, WITHOUT duplicating runtime
+ * STATE across the N partition objects.
+ *
+ * The whole-program path internalises everything-but-main, which would strip
+ * the external linkage a cross-partition user call depends on. This path
+ * relinks only the RUNTIME functions the merge brought in — a function is
+ * "from the runtime" iff it was NOT defined in the partition before the
+ * merge. The user's own fns keep their linkage, and the runtime's state
+ * globals stay `external` references resolved by the runtime owner, so one
+ * runtime-state instance survives. Returns 0 on success or no-op (bc path
+ * unset), non-zero only on a real parse/link failure. */
 static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
     const char *bc_path = getenv("KAI_NATIVE_RUNTIME_INLINE_BC");
     if (!bc_path || !bc_path[0]) return 0;             /* opt-out: runtime stays an owner-TU call */
@@ -461,10 +422,6 @@ static void kai_llvm_wasm_prepare(LLVMModuleRef m) {
 }
 
 /* --- object emission --- */
-/* Verify the module, then emit it as a native object file at `path`
- * using the host target machine. Returns 0 on success, non-zero on a
- * verify or codegen failure (the driver surfaces the error and aborts).
- * One process: no `.ll` text, no `clang` subprocess. */
 /* Record the FNV-1a digest of the object at `obj` (decimal) in `<dest>.sum`,
  * published by rename before the object itself so a reader that sees the new
  * record with the old object, or the reverse, finds a mismatch. A cached
@@ -500,6 +457,10 @@ static void kai_obj_seal(const char *obj, const char *dest) {
     if (!wrote || rename(tmp, sum) != 0) unlink(tmp);
 }
 
+/* Verify the module, link the runtime bitcode, optimise, and emit a native
+ * object at `out`, in process. `link_runtime`: 1 = whole-program, 2 = modular
+ * partition. Returns 0 on success, non-zero on a verify, link, pass or codegen
+ * failure. */
 static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runtime) {
     int64_t rc = 0;
     char *err = NULL;
@@ -537,17 +498,14 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
     LLVMSetTarget((LLVMModuleRef) m, triple);
     LLVMSetModuleDataLayout((LLVMModuleRef) m, LLVMCreateTargetDataLayout(tm));
 
-    /* P2: link the runtime as bitcode BEFORE opt, so default<O2> sees the
-     * `kaix_*` bodies and inlines them (no-op when KAI_NATIVE_RUNTIME_BC is
-     * unset — the legacy cc-links-runtime_llvm.c path). Runs after the
-     * triple/datalayout are set (they must match the bitcode's) and before
-     * the pipeline. A real link failure aborts before EmitToFile.
+    /* Link the runtime as bitcode BEFORE opt, so the passes see the `kaix_*`
+     * bodies; needs the triple and data layout set above.
      *
      * `link_runtime`: 1 = whole-program (merge the full runtime bc, internalise
-     * all-but-main); 2 = modular partition (merge the SEPARATE-COMPILATION
-     * runtime bc whose state globals are external-owned, internalise only the
-     * merged runtime FUNCTIONS so O2 inlines the `kaix_*` ops without
-     * duplicating runtime state or stripping cross-TU user linkage). */
+     * all but the entry points); 2 = modular partition (merge the
+     * SEPARATE-COMPILATION runtime bc, whose state globals are external, and
+     * internalise only the merged FUNCTIONS, so runtime state is not
+     * duplicated nor cross-TU user linkage stripped). */
     if (link_runtime == 2 ? kai_llvm_link_runtime_bc_modular(m) : kai_llvm_link_runtime_bc(m)) {
         LLVMDisposeTargetMachine(tm);
         LLVMDisposeMessage(triple);
@@ -560,10 +518,8 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
     kai_llvm_stamp_host_features((LLVMModuleRef) m);
     if (kai_llvm_wasm_target()) kai_llvm_wasm_prepare((LLVMModuleRef) m);
 
-    /* L4 (issue #498): optimise the module in-process before codegen.
-     * Default `default<O2>` for parity with the clang `-O2` the C/LLVM-
-     * text paths get; `KAI_NATIVE_OPT=0` (bin/kai --debug) drops to O0.
-     * A pass error aborts before EmitToFile (no half-optimised object). */
+    /* Optimise in process before codegen (see kai_llvm_pass_pipeline). A pass
+     * error aborts before EmitToFile: no half-optimised object. */
     if (kai_llvm_run_passes((LLVMModuleRef) m, tm)) {
         LLVMDisposeTargetMachine(tm);
         LLVMDisposeMessage(triple);

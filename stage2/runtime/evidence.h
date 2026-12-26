@@ -83,7 +83,7 @@ static KaiValue *kai_default_link_link(void *self, KaiValue *peer, KaiCont *k) {
     return kai_cont_resume(k, kai_unit());
 }
 
-/* Issue #103 — return 1 if `f` is bidirectionally linked to any
+/* Return 1 if `f` is bidirectionally linked to any
  * peer with `trap_exit=true`. Used by the Cancel-lookup hook below
  * to decide whether `Cancel.raise()` must bypass user handlers and
  * unwind the fiber directly so the trampoline tail can convert
@@ -100,24 +100,11 @@ static int kai_fiber_has_trap_exit_link(KaiFiber *f) {
     return found;
 }
 
-/* Issue #103 — bypass user-installed Cancel handlers when the
- * current fiber is linked to a trap-exit'd peer. The contract
- * documented in docs/actors.md §*Trap-exit semantics* requires
- * that a supervisor with `fiber_set_trap_exit(true)` observes a
- * linked child's termination through its mailbox, not through a
- * Cancel handler in the call chain between the spawn point and
- * the receive point. Without this hook, the child's `Cancel.raise()`
- * walks its own fiber's evidence chain and lands in any
- * `with Cancel { raise(_) -> ... }` installed inside the fiber —
- * short-circuiting the trampoline-tail link propagation that would
- * have pushed `"Crashed"` into the supervisor's mailbox.
- *
- * The check fires only when the cancel_pad is live (so we have
- * somewhere to longjmp) and the fiber actually has a trap-exit'd
- * link (so this is the linkage-relevant case the issue scopes the
- * fix to). Plain Cancel.raise() inside a fiber that holds no
- * trap-exit'd link still dispatches through user handlers as before,
- * preserving the cleanup-on-cancel idiom for non-supervised work. */
+/* Bypass user-installed Cancel handlers when the cancel_pad is live and the
+ * fiber has a trap-exit'd link: the supervisor must see the child's
+ * termination in its mailbox (docs/actors.md §*Trap-exit semantics*), and a
+ * `with Cancel` handler inside the fiber would short-circuit the link
+ * propagation that delivers it. */
 static void kai_check_trap_exit_cancel_bypass(void) {
     KaiFiber *f = kai_current_fiber();
     if (!f || !f->cancel_pad_set) return;
@@ -128,12 +115,12 @@ static void kai_check_trap_exit_cancel_bypass(void) {
     /* Unreachable. */
 }
 
-/* Tier 2 Monitor — append (observer, target_pid) onto target's
+/* Append (observer, target_pid) onto target's
  * monitor_head chain. The runtime takes one ref on target_pid via
  * kai_incref so the value can be pushed into the observer's mailbox
  * at termination time even if the user dropped their last
- * reference. v1 does not deduplicate: monitoring the same pid twice
- * produces two MonitorDown deliveries, matching the BEAM spec. */
+ * reference. Monitoring the same pid twice is not deduplicated: it produces
+ * two MonitorDown deliveries, matching the BEAM spec. */
 static void kai_monitor_add(KaiFiber *target, KaiFiber *observer, KaiValue *target_pid) {
     KaiMonitorNode *n = (KaiMonitorNode *) malloc(sizeof(KaiMonitorNode));
     if (!n) {
@@ -147,7 +134,7 @@ static void kai_monitor_add(KaiFiber *target, KaiFiber *observer, KaiValue *targ
     target->monitor_head = n;
 }
 
-/* Tier 2 Monitor — remove the *first* entry on target's chain that
+/* Remove the *first* entry on target's chain that
  * matches (observer, target_pid). A mailbox has one Pid box, so the box
  * is the pid's identity. Returns 1 on removal, 0 if no match. */
 static int kai_monitor_remove(KaiFiber *target, KaiFiber *observer, KaiValue *target_pid) {
@@ -167,16 +154,6 @@ static int kai_monitor_remove(KaiFiber *target, KaiFiber *observer, KaiValue *ta
     return 0;
 }
 
-/* Tier 2 Monitor — walk the target fiber's monitor chain at
- * termination. For each (observer, target_pid) entry, push
- * target_pid into observer->mailbox and free the node.
- * Observers without a current mailbox silently drop the
- * delivery (matching trap-exit's "no-mailbox falls back" shape;
- * monitors do not propagate faults so there is no cancel-side
- * fallback to take). The cause distinction (Normal / Crashed) is
- * not encoded in the v1 message — observers that need it can pair
- * Monitor with Link+trap_exit, which delivers the
- * "Normal"/"Crashed" string into the same mailbox. */
 /* Mark `self` ended on its exit record and detach its link and monitor
  * chains under the record's lock. kai_link_watch and kai_monitor_watch
  * place under the same lock, so each either lands on a chain detached
@@ -198,6 +175,10 @@ static void kai_fiber_detach_watchers(KaiFiber *self, KaiExitReason reason,
     kai_fiber_exit_unlock(x);
 }
 
+/* Push each monitor's target_pid into its observer's mailbox and free the
+ * node; an observer without a current mailbox silently drops it. The message
+ * carries no cause: an observer that needs it pairs Monitor with
+ * Link+trap_exit. */
 static void kai_monitor_propagate_terminate(KaiMonitorNode *mn) {
     while (mn) {
         KaiMonitorNode *next = mn->next;
@@ -260,7 +241,6 @@ static KaiValue *kai_default_monitor_demonitor(void *self, KaiValue *ref, KaiCon
     return kai_cont_resume(k, kai_unit());
 }
 
-/* (typedef forward-declared above, before KaiFiber.) */
 struct KaiEvidence {
     /* KaiValue's rc and tag, pinned: a capability is a node pointer passed
      * where a value goes, so a closure capturing one counts it like any
@@ -274,13 +254,11 @@ struct KaiEvidence {
     KaiEvidence *fl_prev;
     const char  *eff_label;     /* canonical effect name (literal or interned). */
     void        *handler;       /* *Ev<Eff> struct; opaque to the runtime. */
-    /* m7a #6e: handle's setjmp target + slot to deposit the discarded
-     * clause's return value. Set by kai_evidence_push_with_jmp; the
-     * op-call site reads them via kai_evidence_lookup_node when
-     * status stays UNRESUMED after the clause returns, then longjmps
-     * with the clause's value as the handle's body result. NULL when
-     * the handle didn't allocate a jmp_buf (the m7a #7 default
-     * handlers always resume, so they never longjmp). */
+    /* handle's setjmp target and the slot for the discarded clause's return
+     * value. Set by kai_evidence_push_with_jmp; when status stays UNRESUMED
+     * after the clause returns, the op-call site longjmps with that value as
+     * the handle's body result. NULL without a jmp_buf (default handlers
+     * always resume). */
     jmp_buf     *handle_jmp;
     KaiValue   **discard_slot;
     /* `finally { }`: run when the scope exits, however it exits. The
@@ -546,11 +524,10 @@ static void kai_evidence_init_default_l(KaiEvidence *node, const char *eff_label
     node->tag          = KAI_UNIT;
 }
 
-/* m7a #6e: like kai_evidence_push but also stamps the handle's
- * setjmp/longjmp landing pad. The op-call site uses the node's
- * `handle_jmp` to abandon the body when the clause discards
- * `resume`. Default handlers (m7a #7) always resume, so they call
- * the simpler push variant. */
+/* Like kai_evidence_push but also stamps the handle's setjmp/longjmp landing
+ * pad. The op-call site uses the node's `handle_jmp` to abandon the body when
+ * the clause discards `resume`. Default handlers always resume, so they call
+ * the simpler push. */
 static void kai_evidence_push_with_jmp_l(KaiEvidence *node, const char *eff_label,
                                           void *handler, jmp_buf *jmp,
                                           KaiValue **discard_slot) {

@@ -2,8 +2,7 @@
 /* ==================================================================
  * M:N work-stealing scheduler — cross-thread infrastructure.
  * docs/mn-scheduler-design.md §2. Off entirely at N=1 (the default):
- * kai_nthreads==1 makes every cross-thread branch below inert, so the
- * single-thread scheduler runs byte-identically to the pre-M:N runtime.
+ * kai_nthreads==1 makes every cross-thread branch below inert.
  * ================================================================== */
 
 
@@ -101,7 +100,7 @@ static _Atomic int      kai_deadlock_reported = 0;
 
 /* Park/wake trace for the deadlock banner. `kai_blocked_fiber_count` has a
  * single decrement site (the PARKED branch of kai_sched_remote_unpark) while
- * kai_reactor_parked_count has eight, so a fiber promoted off a reactor
+ * kai_reactor_parked_count has many, so a fiber promoted off a reactor
  * structure but flipped READY before the handback reaches it leaves the pair
  * skewed — parked_count 0 with blocked_fiber_count > 0, which is exactly what
  * the banner reports. The ring records the transitions the banner cannot
@@ -135,7 +134,7 @@ static KaiParkTraceEntry kai_park_trace_ring[KAI_PARK_TRACE_CAP];
 static _Atomic unsigned  kai_park_trace_seq = 0;
 #endif
 
-/* F2 — reactor park reasons stamped into KaiFiber.pending_park. Zero is
+/* Reactor park reasons stamped into KaiFiber.pending_park. Zero is
  * "not a reactor park" (calloc-cleared), so a spawned or mailbox-parked
  * fiber never looks pending. `kai_sched_commit_park` dispatches on these
  * to link the fiber into the matching reactor waiter structure. */
@@ -155,7 +154,7 @@ static _Atomic unsigned  kai_park_trace_seq = 0;
 
 
 
-/* F2 forward decls — the dedicated-reactor-thread machinery. Bodies live
+/* Forward decls for the dedicated reactor thread. Bodies live
  * alongside the reactor implementation (commit_park, mark_ready) and the
  * scheduler primitives (drain_commit_stack). */
 static void kai_sched_commit_park(KaiFiber *f);
@@ -184,16 +183,11 @@ static void kai_sched_check_deadlock(void);
  * stack. Single-slot: every switch drains before the next produce. */
 static void kai_pending_free_set(KaiFiber *f) { kai_worker_here()->pending_free = f; }
 
-/* Forward decl — defined alongside the m8.x fiber stack allocator
- * later in the file, but used here by the free path (munmap needs the
- * stack_size + page_size total). */
+/* Forward decl for the free path: munmap needs stack_size + page_size. */
 static size_t kai_page_size(void);
 static void kai_stack_unmap(void *base, size_t stack_size);
 
-/* Linux's <sys/mman.h> exposes MAP_ANONYMOUS; older BSD-style headers
- * (and the legacy macOS spelling) use MAP_ANON. Define whichever the
- * platform omits in terms of the other so the fiber stack mmap call
- * compiles on both. */
+/* Older headers spell it only MAP_ANONYMOUS; define MAP_ANON from it. */
 #if !defined(MAP_ANON) && defined(MAP_ANONYMOUS)
 #  define MAP_ANON MAP_ANONYMOUS
 #endif
@@ -228,11 +222,10 @@ static void kai_drain_pending_free(KaiWorker *w) {
     free(f);
 }
 
-/* m8 #3: wrap a heap-allocated KaiFiber in an opaque KAI_FIBER
- * value. The KaiFiber struct's lifetime is tied to the value's RC
- * (kai_free_value frees both together). The struct's `value`
- * back-pointer lets the scheduler retain its own incref on the
- * wrapper from spawn-enqueue until the trampoline tail (R4 fix). */
+/* Wrap a heap-allocated KaiFiber in an opaque KAI_FIBER value. The struct's
+ * lifetime is tied to the value's RC (kai_free_value frees both). The `value`
+ * back-pointer lets the scheduler hold its own ref on the wrapper from
+ * spawn-enqueue until the trampoline tail. */
 static KAI_RC_NOINLINE KaiValue *kai_fiber_value(KaiFiber *f) {
     KaiValue *v = kai_alloc(KAI_FIBER);
     kai_rc_make_atomic(v);
@@ -241,29 +234,21 @@ static KAI_RC_NOINLINE KaiValue *kai_fiber_value(KaiFiber *f) {
     return v;
 }
 
-/* m8 #7 + m8.x: mailbox runtime. A KaiMailbox is a singly-linked
- * list of heap-allocated KaiValue messages (head = next-to-pop,
- * tail = next-to-enqueue). Send pushes at the tail; receive pops
- * the head. Receive on an empty mailbox parks the caller on
- * recv_waiter (`kai_mailbox_pop`) and yields to the cooperative
- * scheduler; the next push wakes the head waiter (FIFO). All four
- * overflow policies (Unbounded / DropOldest / DropNewest /
- * BlockSender) reach the runtime: DropOldest / DropNewest mutate
- * the buffer in place; BlockSender parks the sender on
- * send_waiter when full and resumes when a receiver pops a slot. */
+/* Mailbox runtime. A KaiMailbox is a singly-linked list of KaiValue messages:
+ * send pushes at the tail, receive pops the head. Receive on an empty mailbox
+ * parks on recv_waiter (`kai_mailbox_pop`) and the next push wakes the head
+ * waiter (FIFO). DropOldest / DropNewest mutate the buffer in place;
+ * BlockSender parks the sender on send_waiter when full until a receiver pops
+ * a slot. */
 typedef struct KaiMboxNode KaiMboxNode;
 struct KaiMboxNode {
     KaiValue    *msg;
     KaiMboxNode *next;
 };
 
-/* m8 #8 + m8.x: mailbox overflow policy codes (matched in
- * stdlib/actor.kai by the MailboxPolicy enum). 0 = Unbounded,
- * 1 = Bounded+DropOldest, 2 = Bounded+DropNewest,
- * 3 = Bounded+BlockSender. All four policies are implemented:
- * `kai_mailbox_alloc_bounded` accepts every code; `kai_mailbox_push`
- * dispatches on the policy and parks the sender on `send_waiter`
- * for BlockSender via the cooperative scheduler. */
+/* Mailbox overflow policy codes, matched by `MailboxPolicy` in
+ * stdlib/actor.kai: 0 = Unbounded, 1 = Bounded+DropOldest,
+ * 2 = Bounded+DropNewest, 3 = Bounded+BlockSender. */
 #define KAI_OVERFLOW_UNBOUNDED    0
 #define KAI_OVERFLOW_DROP_OLDEST  1
 #define KAI_OVERFLOW_DROP_NEWEST  2
@@ -274,33 +259,25 @@ struct KaiMailbox {
     KaiMboxNode *head;
     KaiMboxNode *tail;
     int          len;
-    int          cap;       /* m8 #8: 0 = unbounded; >0 = bounded */
-    int          overflow;  /* m8 #8: KAI_OVERFLOW_* code */
-    /* Phase 4 — blocking primitives. Waiter queues for fibers
-     * parked on empty receive (head==NULL) or on full BlockSender
-     * push (len>=cap). Linked through each fiber's awaiters_next
-     * field — a fiber is in exactly one waiter chain at a time
-     * (await chain, receiver chain, or sender chain), so the
-     * single field is sufficient. */
+    int          cap;       /* 0 = unbounded; >0 = bounded */
+    int          overflow;  /* KAI_OVERFLOW_* code */
+    /* Waiter queues for fibers parked on empty receive or on a full
+     * BlockSender push. Linked through awaiters_next: a fiber is in exactly
+     * one waiter chain at a time (await, receiver or sender). */
     KaiFiber    *recv_waiter_head;
     KaiFiber    *recv_waiter_tail;
     KaiFiber    *send_waiter_head;
     KaiFiber    *send_waiter_tail;
-    /* Phase 5 — owner fiber for the Link/Monitor runtime.
-     * Set to kai_current_fiber() at allocation. Link.link(pid)
-     * resolves pid->mb->owner_fiber to find the target fiber to
-     * link to. v1 maps each mailbox to exactly one owning fiber
-     * (the one that called mailbox_alloc); spawn_actor (when it
-     * lands in m8.x #6) will set owner_fiber to the spawned
-     * fiber instead. */
+    /* The fiber Link/Monitor resolve from a Pid; each mailbox has one owner.
+     * spawn_actor stamps the spawned fiber; NULL until an unowned alloc is
+     * stamped. */
     KaiFiber    *owner_fiber;
     /* The owner's mailbox this one shadows while open. */
     KaiMailbox  *outer;
-    /* M:N — guards the node list against a cross-thread `Actor.send`.
-     * A same-thread send (owner on the sender's thread, the only case
-     * at N=1) takes the fast path and never locks. A cross-thread send
-     * deep-copies the message into the sender's heap, then appends the
-     * node under this lock and wakes the owner's scheduler thread. */
+    /* M:N — guards the node list against a cross-thread `Actor.send`; armed
+     * only when kai_nthreads > 1. A cross-thread send deep-copies the message
+     * into the sender's heap, then appends the node under this lock and wakes
+     * the owner's scheduler thread. */
     pthread_mutex_t mu;
     int             mu_inited;
     /* Set under `mu` when the owning scope ends; a push that sees it
@@ -433,15 +410,12 @@ static void kai_link_chain_free(KaiLinkNode *ln) {
     }
 }
 
-/* Phase 4 forward decls: mailbox push/pop park/wake the calling
- * fiber via the scheduler primitives, which are defined further
- * down (after the handler-stack runtime). The decls here let the
- * mailbox ops compile in their natural file location. */
+/* Mailbox push/pop park and wake fibers through scheduler primitives defined
+ * in a later fragment. */
 static void kai_sched_park(void);
 static void kai_sched_unpark(KaiFiber *target);
-/* Issue #679: park sites in the reactor call this after wake to
- * observe a sibling-triggered cancel before retrying their syscall.
- * Body lives near the op-call lookup prologue at line 8868+. */
+/* Park sites in the reactor call this after wake to observe a
+ * sibling-triggered cancel before retrying their syscall. */
 static void kai_check_cancel_yield_point(void);
 /* Dispatch a pending cancellation through the innermost user `with
  * Cancel` handler on this fiber. Does not return when one is in scope;
@@ -466,11 +440,8 @@ static void kai_fiber_request_cancel(KaiFiber *f);
  * the reactor below, needed above by the select loser-cancel walk. */
 static int kai_reactor_detach_fiber(KaiFiber *target);
 
-/* Issue #611 — Phase R1 reactor forward decls. The default Clock /
- * File / Process handlers live above the reactor implementation
- * but call into it through the small API below to park their
- * fibers. Bodies sit alongside the scheduler primitives a few
- * thousand lines further down. */
+/* Reactor forward decls: the default Clock / File / Process handlers park
+ * their fibers through this API. */
 typedef struct KaiFilepoolItem KaiFilepoolItem;
 static void     kai_reactor_init(void);
 static void     kai_reactor_park_timer(KaiFiber *f, uint64_t deadline_ns);
@@ -497,23 +468,16 @@ static int      kai_reactor_detach_fiber(KaiFiber *target);
 static inline void kai_reactor_lock(void);
 static inline void kai_reactor_unlock(void);
 
-/* Issue #620 — Phase R3 reactor forward decls. The default Stdin
- * handlers live ~1700 lines above the reactor implementation. They
- * call into the small park-stdin helper which encapsulates the
- * single-fiber slot, the parked-count bump, and the kai_sched_park
- * yield. The nonblock-once helper is also forward-declared. */
+/* The default Stdin handlers park through this helper, which holds the
+ * single-fiber slot, bumps the parked count and yields. */
 static int       kai_reactor_park_stdin(KaiFiber *f);
 static void      kai_reactor_stdin_set_nonblocking(void);
 
-/* Issue #630 — Phase R2 reactor forward decls. The six NetTcp
- * default handlers live ~1000 lines above the reactor; they call
- * these helpers to park on read/write readiness of a socket fd.
- * A fiber sits on at most one socket-direction list at a time
- * (a single op is either reading or writing, never both), so the
- * existing `reactor_next` intrusive slot is sufficient. The fd is
- * stashed in `reactor_wait_pid` (the slot is otherwise unused while
- * a fiber is parked on a socket — pids and sockets are mutually
- * exclusive park reasons). */
+/* The NetTcp default handlers park on read/write readiness of a socket fd
+ * through these. A fiber sits on at most one socket-direction list at a time
+ * (an op reads or writes, never both), so `reactor_next` suffices. The fd is
+ * stashed in `reactor_wait_pid`: pid and socket parks are mutually
+ * exclusive. */
 static void      kai_reactor_park_socket_read(KaiFiber *f, int fd);
 static void      kai_reactor_park_socket_write(KaiFiber *f, int fd);
 /* Read-readiness park with a deadline: parks on the read-waiter list
@@ -523,23 +487,17 @@ static void      kai_reactor_park_socket_write(KaiFiber *f, int fd);
 static int       kai_reactor_park_socket_read_timeout(KaiFiber *f, int fd, uint64_t deadline_ns);
 static void      kai_socket_set_nonblock(int fd);
 
-/* Issue #671 — Phase R4: park `f` on the singleton signal waiter
- * slot and yield. Returns 0 on success, -1 if a second fiber is
- * already parked (concurrent `Signal.await()` is undefined — v1
- * panics at the call site with a clear diagnostic, mirroring the
- * R3 stdin-multiplex contract). The signo arrives on resume via
- * `f->reactor_wait_status`. */
+/* Park `f` on the singleton signal waiter slot. Returns 0 on success, -1 if a
+ * second fiber is already parked (concurrent `Signal.await()` panics at the
+ * call site). The signo arrives on resume in `f->reactor_wait_status`. */
 static int       kai_reactor_park_signal(KaiFiber *f);
 
-/* Issue #671 — Phase R4: async-signal-safe handler installed for
- * every subscribed signal. Forward-declared because it is used by
- * `kai_default_signal_on` (~line 6300) but its body lives down in
- * the reactor block (~line 7030, alongside kai_reactor_sigchld_handler). */
+/* Async-signal-safe handler installed for every subscribed signal;
+ * forward-declared for `kai_default_signal_on`. */
 static void      kai_reactor_signal_handler(int sig);
 
-/* M:N — arm the per-mailbox cross-thread lock. The mailbox is created
- * on one thread (its allocating fiber), so this init never races. At
- * N=1 the lock is armed but never taken (every send is same-thread). */
+/* M:N — arm the per-mailbox cross-thread lock, only when kai_nthreads > 1.
+ * The mailbox is created on one thread, so this init never races. */
 static void kai_mailbox_init_mu(KaiMailbox *mb) {
     if (kai_nthreads > 1 && !mb->mu_inited) {
         pthread_mutex_init(&mb->mu, NULL);
@@ -596,7 +554,7 @@ static KaiMailbox *kai_mailbox_alloc_bounded_unowned(int cap, int overflow) {
     return kai_mailbox_new(cap, overflow, 0);
 }
 
-/* Phase 4 helper: link a fiber into a waiter chain at the tail. */
+/* Link a fiber into a waiter chain at the tail. */
 static void kai_mailbox_waiter_enqueue(KaiFiber **head, KaiFiber **tail, KaiFiber *f) {
     f->awaiters_next = NULL;
     if (*tail) {
@@ -607,7 +565,7 @@ static void kai_mailbox_waiter_enqueue(KaiFiber **head, KaiFiber **tail, KaiFibe
     *tail = f;
 }
 
-/* Phase 4 helper: pop the head waiter from a chain (FIFO wakeup). */
+/* Pop the head waiter from a chain (FIFO wakeup). */
 static KaiFiber *kai_mailbox_waiter_dequeue(KaiFiber **head, KaiFiber **tail) {
     KaiFiber *f = *head;
     if (!f) return NULL;
@@ -758,7 +716,7 @@ static int kai_mailbox_reserve_slot(KaiMailbox *mb, KaiValue *msg) {
 }
 
 static void kai_mailbox_push(KaiMailbox *mb, KaiValue *msg) {
-    /* m8 #8 + Phase 4: enforce policy on full. */
+    /* Enforce the overflow policy when full. */
     if (!kai_mailbox_reserve_slot(mb, msg)) return;
     KaiMboxNode *node = (KaiMboxNode *) calloc(1, sizeof(KaiMboxNode));
     if (!node) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
@@ -768,7 +726,7 @@ static void kai_mailbox_push(KaiMailbox *mb, KaiValue *msg) {
     else          { mb->head       = node; }
     mb->tail = node;
     mb->len++;
-    /* Phase 4: wake one parked receiver if any. */
+    /* Wake one parked receiver if any. */
     KaiFiber *waiter = kai_mailbox_waiter_dequeue(&mb->recv_waiter_head,
                                                     &mb->recv_waiter_tail);
     kai_mbox_unlock(mb);
@@ -837,7 +795,7 @@ static KaiValue *kai_mailbox_take(KaiMailbox *mb, KaiFiber **sender) {
 /* Returns NULL when a cancel is due instead of a message: the caller
  * releases its references and delivers it. */
 static KaiValue *kai_mailbox_pop(KaiMailbox *mb) {
-    /* Phase 4: park the calling fiber until a sender enqueues. The
+    /* Park the calling fiber until a sender enqueues. The
      * loop handles the case where another receiver took the slot
      * between our unpark and resume (rare but possible if multiple
      * fibers race on the same mailbox). Under M:N the empty-check and
@@ -1020,7 +978,7 @@ static KaiMailbox *kai_mailbox_pin(KaiValue *pid) {
     return mb;
 }
 
-/* m8 #7: wrap a borrowed mailbox pointer as a KAI_PID value. The
+/* Wrap a borrowed mailbox pointer as a KAI_PID value. The
  * mailbox itself is owned by the with_mailbox / spawn_actor scope
  * that allocated it; Pid values are non-owning handles that just
  * carry the address. */
@@ -1035,7 +993,7 @@ static KAI_RC_NOINLINE KaiValue *kai_pid_value(KaiMailbox *mb) {
 }
 
 /* The recycle-this-cell tail of kai_free_one. Runs the
- * trace/poison bookkeeping (#812 counters, #296 alloc-site credit,
+ * trace/poison bookkeeping (leak counters, alloc-site credit,
  * history log, poison stamp) and returns the chunk to the pool (or
  * libc), then bumps the free counters. Must run exactly once per
  * reclaimed cell — double invocation is a double-free + double counter.

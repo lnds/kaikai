@@ -278,7 +278,7 @@ static void *kai_worker_thread_main(void *arg) {
     return NULL;
 }
 
-/* F2 — the dedicated reactor thread. Owns the poll() loop and every shared
+/* The dedicated reactor thread. Owns the poll() loop and every shared
  * reactor structure (under kai_reactor_mu). It never dispatches fibers; it
  * only drains ready ones and hands them back to their home scheduler thread
  * via remote_unpark. `kai_reactor_wait` blocks in poll() on the self-pipes
@@ -410,10 +410,11 @@ static int kai_read_nthreads(void) {
 }
 
 
-/* Run the program. At N=1 this is exactly `kai_main()` — no threads, no
- * fibers spawned for main, byte-identical. At N>1 it starts the worker
- * pool, runs kai_main as a fiber on thread 0, drives thread 0's
- * scheduler loop until the program quiesces, then joins the workers. */
+/* Run the program. At N=1 there are no threads and no fiber is spawned for
+ * main, which runs on a mapped stack when KAI_MAIN_STACK_SIZE is defined. At
+ * N>1 it starts the worker pool, runs kai_main as a fiber on thread 0, drives
+ * thread 0's scheduler loop until the program quiesces, then joins the
+ * workers. */
 KAI_SCHED_FN KaiValue *kai_sched_bootstrap(KaiValue *(*user_main)(void))
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -449,7 +450,7 @@ KAI_SCHED_FN KaiValue *kai_sched_bootstrap(KaiValue *(*user_main)(void))
         kai_sched_slots[i].parked = 0;
         kai_sched_slots[i].permit = 0;
     }
-    /* F2 — the reactor mutex guards the wheel + waiter lists + parked_count,
+    /* The reactor mutex guards the wheel + waiter lists + parked_count,
      * and the reactor thread must have its self-pipes open before it polls
      * (kai_reactor_init is otherwise lazy, triggered by the first park). */
     pthread_mutex_init(&kai_reactor_mu, NULL);
@@ -509,13 +510,7 @@ KAI_SCHED_FN KaiValue *kai_sched_bootstrap(KaiValue *(*user_main)(void))
 }
 #endif
 
-/* m8.x: default Spawn handlers backed by the cooperative scheduler.
- * spawn(thunk)        — alloc fiber + enqueue; thunk runs later.
- * await(fiber)        — park on the fiber's awaiter chain until DONE.
- * yield()             — rotate run queue (no-op if alone).
- * select([fiber])     — race: park on every candidate, return the first
- *                       to terminate, request cancel on the losers.
- * cancel(fiber)       — set cancel_requested; delivery is Phase 3.
+/* Default Spawn handlers, backed by the cooperative scheduler.
  *
  * Op-argument ABI (all effects, not just Spawn): a call site hands each
  * op argument over as an OWNED reference, and the handler entry point
@@ -577,7 +572,7 @@ static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_sized(KaiValue *thunk, KaiValue
         f->mailbox            = stamp_mb;
         if (!stamp_pid->as.pid.owner) stamp_pid->as.pid.owner = kai_fiber_exit_ref(f);
     }
-    /* R4 fix — allocate the wrapper before enqueue so the scheduler
+    /* Allocate the wrapper before enqueue so the scheduler
      * can hold its own incref on the value. Without this second ref a
      * `let _ = fiber_spawn(…)` discard would drop the wrapper to
      * RC=0 while the struct is still in the ready queue, and the
@@ -587,7 +582,7 @@ static KAI_RC_NOINLINE KaiValue *kai_spawn_fiber_sized(KaiValue *thunk, KaiValue
      * trampoline's DONE/CANCELLED tail via `kai_decref(self->value)`). */
     KaiValue *v = kai_fiber_value(f);  /* RC=1, sets f->value */
     kai_incref(v);                     /* RC=2, scheduler's own ref */
-    /* Issue #959 — register on the spawning fiber's innermost open
+    /* Register on the spawning fiber's innermost open
      * nursery. The scope takes its own ref (RC=3 here) so a discarded
      * `Fiber[T]` handle cannot free the wrapper before `nursery_exit`
      * joins this child; the scope releases it during the join walk. */
@@ -655,10 +650,8 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_await(void *self, KaiValue *fib_v, KaiC
         kai_exit(1);
     }
     KaiFiber *f = fib_v->as.fib;
-    /* Issue #679: a fiber cancelled mid-flight (e.g. cancelled
-     * while parked in NetTcp.accept) terminates in state
-     * CANCELLED, not DONE. Treat both as "terminated" for the
-     * purposes of awaiting. */
+    /* CANCELLED counts as terminated too: a fiber cancelled mid-flight never
+     * reaches DONE. */
     /* Check-and-link under f's slot lock so the terminate walk cannot
      * snapshot the chain between our state read and our link (the lost
      * wakeup). Loop: a resume is a hint, not a proof — re-check the
@@ -810,7 +803,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, Ka
 }
 #endif
 
-/* Issue #679: detach `target` from whatever reactor waiter list it
+/* Detach `target` from whatever reactor waiter list it
  * sits on (if any). Returns 1 if the fiber was found and removed
  * from some list, 0 if it was already runnable / DONE / not parked
  * on the reactor. The caller is responsible for calling
@@ -825,7 +818,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_select(void *self, KaiValue *fibs_v, Ka
  * waiter discipline never enqueues the same fiber twice. */
 static int kai_reactor_detach_fiber(KaiFiber *target) {
     if (!target) return 0;
-    /* F2: walk + unlink under kai_reactor_mu — the reactor thread and other
+    /* Walk + unlink under kai_reactor_mu — the reactor thread and other
      * schedulers touch these same lists. A target that stamped a park but
      * has not been committed yet is not on any list here (returns 0); the
      * commit path re-checks the cancel flag under this same lock and aborts
@@ -890,12 +883,11 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_cancel(void *self, KaiValue *fib_v, Kai
 }
 #endif
 
-/* Tier 2 trap-exit: set the current fiber's trap_exit flag from a
- * Bool argument. With trap_exit=1, a linked peer's termination
- * delivers a "Normal"/"Crashed" string to the fiber's mailbox
- * instead of setting cancel_requested. The fiber must already
- * have a mailbox (typically via with_mailbox) for the delivery to
- * land; without one, the propagation falls back to cancel_requested.
+/* Set the current fiber's trap_exit flag. With it on, a linked peer's
+ * termination delivers a "Normal", "Crashed" or "Trapped" string to the
+ * fiber's mailbox instead of setting cancel_requested. The fiber must already
+ * have a mailbox (typically via with_mailbox) for the delivery to land;
+ * without one, the propagation falls back to cancel_requested.
  * Spec: docs/actors.md §*Trap-exit semantics*. */
 KAI_SCHED_FN KaiValue *kai_default_spawn_set_trap_exit(void *self, KaiValue *on, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
@@ -910,7 +902,7 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_set_trap_exit(void *self, KaiValue *on,
 }
 #endif
 
-/* Issue #959 — open a structured-concurrency scope on the current
+/* Open a structured-concurrency scope on the current
  * fiber. Subsequent `Spawn.spawn` calls register their child on this
  * scope's children list; `nursery_exit` joins them all. Scopes nest:
  * the new scope's `parent` is the fiber's previous `nursery_top`. */
@@ -1142,7 +1134,7 @@ static void kai_nursery_end_children(KaiFiber *f) {
     if (f->nursery_top) kai_root_nursery_join(f->nursery_top, KAI_JOIN_CANCEL);
 }
 
-/* Issue #959 — close the innermost scope: join every child, then on
+/* Close the innermost scope: join every child, then on
  * the first child that terminated CANCELLED cancel the remaining
  * siblings, finish the drain (waiting their unwind), release the
  * scope's refs, and re-raise via the current fiber's cancel_pad so
@@ -1195,15 +1187,10 @@ KAI_SCHED_FN KaiValue *kai_default_spawn_scope_exit(void *self, KaiCont *k)
 }
 #endif
 
-/* m8 #4 + Phase 3: default Cancel.raise handler. Doc B §`Cancel`/
- * Default handler: an unhandled Cancel.raise() unwinds the fiber
- * cleanly (the runtime delivers "no silent survivors"). For a
- * spawned fiber whose trampoline cancel_pad is live, longjmp to it
- * — same path as the yield-point hook, marks state CANCELLED and
- * resumes the scheduler. For main_fiber (no pad — main never runs
- * through the trampoline), fall back to the m8 v1 behaviour: banner
- * + exit(0). Exit code 0 because cancellation at the program root
- * is an expected termination, not a programmer error. */
+/* Default Cancel.raise handler: an unhandled raise unwinds the fiber cleanly.
+ * A fiber with a live cancel_pad longjmps to it and is marked CANCELLED.
+ * main_fiber has no pad, so it prints a banner and exits 0: cancellation at
+ * the program root is an expected termination, not a programmer error. */
 static KaiValue *kai_default_cancel_raise(void *self, KaiCont *k) {
     (void) self;
     (void) k;
@@ -1219,7 +1206,7 @@ static KaiValue *kai_default_cancel_raise(void *self, KaiCont *k) {
     kai_exit(0);
 }
 
-/* Phase 5 — Link runtime registry.
+/* Link runtime registry.
  *
  * `Link.link(peer)` registers a bidirectional link between the
  * current fiber and the fiber that owns `peer`'s mailbox. On

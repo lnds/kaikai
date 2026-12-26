@@ -1,22 +1,17 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ==================================================================
- * F2 — dedicated reactor thread. At N>1 the reactor no longer runs
- * inline on a scheduler thread (F1 drained it on thread 0 only when
- * that thread went idle, so CPU-bound fibers starved a concurrent
- * sleeper). Instead a dedicated thread owns the poll() loop and every
- * shared reactor structure — the timer wheel, the socket/pid/stdin/
- * signal/file-pool waiter lists, and `kai_reactor_parked_count` — under
- * `kai_reactor_mu`. Scheduler threads never touch those directly: they
- * stamp a park reason and hand the fiber to the root, which commits it
- * under the lock (`kai_sched_commit_park`) and pokes the reactor's
- * self-pipe so a poll() already asleep with a stale timeout re-arms.
+ * Dedicated reactor thread. At N>1 a thread of its own runs the poll() loop,
+ * and every shared reactor structure — the timer wheel, the socket/pid/stdin/
+ * signal/file-pool waiter lists, and `kai_reactor_parked_count` — is guarded by
+ * `kai_reactor_mu`. A parking fiber stamps a park reason and hands itself to
+ * the root, which commits it under the lock (`kai_sched_commit_park`) and pokes
+ * the reactor's self-pipe so a poll() already asleep with a stale timeout
+ * re-arms.
  *
- * Lock order: `kai_reactor_mu` (wheel + waiter lists + parked_count), a slot
- * lock (state + steal list + home_thread + wake_pending) and a mailbox lock
- * are disjoint — every site takes exactly one, never two nested, so there is
- * no order to get wrong. Timeout-receive is the one fiber on two structures
- * at once (recv-waiter chain plus timer wheel): it disarms the wheel after
- * releasing the mailbox lock, never under it. */
+ * Lock order: `kai_reactor_mu` before a slot lock (state + steal list +
+ * home_thread + wake_pending), never the reverse. Timeout-receive is the one
+ * fiber on two structures at once (recv-waiter chain plus timer wheel): it
+ * disarms the wheel after releasing the mailbox lock, never under it. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern pthread_mutex_t kai_reactor_mu;
 extern pthread_t       kai_reactor_thread;
@@ -29,9 +24,9 @@ static pthread_mutex_t kai_reactor_mu;
 static pthread_t       kai_reactor_thread;
 #endif
 
-/* No-op at N=1 (byte-identical) — the whole F2 machinery is gated on
- * nthreads>1 and the inline single-thread reactor keeps its lock-free
- * path. At N>1 these serialize every shared-reactor access. */
+/* No-op at N=1: the locking is gated on nthreads>1 and the inline
+ * single-thread reactor is lock-free. At N>1 these serialize every
+ * shared-reactor access. */
 static inline void kai_reactor_lock(void)   { if (kai_nthreads > 1) pthread_mutex_lock(&kai_reactor_mu); }
 static inline void kai_reactor_unlock(void) { if (kai_nthreads > 1) pthread_mutex_unlock(&kai_reactor_mu); }
 
@@ -49,11 +44,10 @@ static void kai_reactor_wake(void) {
 }
 
 /* The reactor thread collects every fiber a drain readied into this batch
- * under `kai_reactor_mu`, then unparks them after releasing the lock — so
- * a slot lock (taken by remote_unpark) is never nested under reactor_mu.
- * Single-owner (only the reactor thread touches it), so no lock of its
- * own. At N=1 the batch is unused: `kai_reactor_mark_ready` unparks inline,
- * exactly as the F1 drains did. */
+ * under `kai_reactor_mu`, then unparks them after releasing the lock, keeping
+ * the slot-lock work of remote_unpark out of that critical section.
+ * Single-owner (only the reactor thread touches it), so no lock of its own.
+ * At N=1 the batch is unused: `kai_reactor_mark_ready` unparks inline. */
 #if defined(KAI_SEPARATE_COMPILATION)
 extern KaiFiber **kai_reactor_ready_batch;
 extern int        kai_reactor_ready_n;
@@ -122,9 +116,9 @@ static void kai_park_trace_dump(void) {
     }
 }
 
-/* A drain readied `f`. At N=1 unpark inline (F1 behaviour, byte-identical
- * scheduling order). At N>1 defer into the batch — the reactor holds
- * `kai_reactor_mu` here and must not take a slot lock until it releases it. */
+/* A drain readied `f`. At N=1 unpark inline. At N>1 defer into the batch: the
+ * reactor holds `kai_reactor_mu` here, and the unpark's slot-lock work waits
+ * until it releases it. */
 static void kai_reactor_mark_ready(KaiFiber *f) {
     /* The caller just spliced `f` off a reactor structure: stamp the wake
      * as reactor-delivered so the park site can tell it from a spurious
@@ -218,12 +212,11 @@ static void kai_reactor_sigchld_handler(int sig) {
     kai_set_errno(saved);
 }
 
-/* Issue #671 — Phase R4: Signal-effect handler. Writes the signo
- * to the signal self-pipe so the reactor can promote the parked
- * `Signal.await()` fiber on the next poll wake. The signo fits in
- * the bottom byte (kai_signal_entries only ever contains values
- * ≤ SIGUSR2 == 31 on every POSIX system we target). write(2) and
- * the cast to unsigned char are async-signal-safe. */
+/* Signal-effect handler. Writes the signo to the signal self-pipe so the
+ * reactor can promote the parked `Signal.await()` fiber on the next poll wake.
+ * The signo fits in the bottom byte (kai_signal_entries only ever contains
+ * values ≤ SIGUSR2 == 31 on every POSIX system we target). write(2) and the
+ * cast to unsigned char are async-signal-safe. */
 static void kai_reactor_signal_handler(int sig) {
     int saved = kai_errno();
     if (kai_reactor_signal_pipe[1] >= 0 && sig > 0 && sig <= 255) {
@@ -508,7 +501,7 @@ static int kai_reactor_signal_try_wake(void) {
 
 /* Drain the Signal self-pipe and promote the parked `Signal.await()`
  * waiter. Concurrent deliveries collapse to the most recent signo
- * under v1's "single waiter, single fire" contract. A signo arriving
+ * under the "single waiter, single fire" contract. A signo arriving
  * while no fiber is parked is NOT discarded: it stays in
  * kai_reactor_signal_pending until the next await consumes it. The
  * drain can run on a reactor thread between a waiter's "ready"
@@ -592,12 +585,10 @@ static void kai_filepool_abandon(void *arg) {
     free(item);
 }
 
-/* Issue #620 — restore stdin's original flags on process exit. The
- * runtime flips fd 0 to O_NONBLOCK once the first stdin op runs;
- * leaving the shell's stdin in non-blocking mode after exit is a
- * subtle, hard-to-diagnose footgun (tools downstream of the kaikai
- * program would see EAGAIN on every read). atexit guarantees this
- * runs on normal termination and on `exit()` calls. */
+/* Restore stdin's original flags on process exit. The runtime flips fd 0 to
+ * O_NONBLOCK once the first stdin op runs; leaving the shell's stdin
+ * non-blocking would make tools downstream of the program see EAGAIN on every
+ * read. atexit runs this on normal termination and on `exit()`. */
 static void kai_reactor_stdin_restore(void) {
     if (kai_reactor_stdin_orig_flags >= 0) {
         fcntl(STDIN_FILENO, F_SETFL, kai_reactor_stdin_orig_flags);
@@ -605,11 +596,11 @@ static void kai_reactor_stdin_restore(void) {
     }
 }
 
-/* Issue #620 — set fd 0 to O_NONBLOCK once per process. Saves the
- * original flags into kai_reactor_stdin_orig_flags so atexit can
- * restore them. No-op on subsequent calls. If F_GETFL fails (eg. fd
- * 0 closed by the parent program), the function is a no-op and the
- * stdin parking path will surface the failure as a Fail/error. */
+/* Set fd 0 to O_NONBLOCK once per process. Saves the original flags into
+ * kai_reactor_stdin_orig_flags so atexit can restore them. No-op on subsequent
+ * calls. If F_GETFL fails (eg. fd 0 closed by the parent program), the function
+ * is a no-op and the stdin parking path will surface the failure as a
+ * Fail/error. */
 static void kai_reactor_stdin_set_nonblocking(void) {
     if (kai_reactor_stdin_orig_flags >= 0) return;
     int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -646,7 +637,7 @@ static void kai_reactor_init(void) {
     kai_reactor_inited = 1;
 
     /* Self-pipes for the three wake sources (SIGCHLD, file-pool,
-     * Signal R4). O_NONBLOCK so handlers and worker threads never
+     * Signal). O_NONBLOCK so handlers and worker threads never
      * block; O_CLOEXEC so a forked child does not inherit them. */
     if (pipe(kai_reactor_sigchld_pipe)  != 0 ||
         pipe(kai_reactor_filepool_pipe) != 0 ||
@@ -754,7 +745,7 @@ static void kai_reactor_park_timer_linked(KaiFiber *f, uint64_t deadline_ns) {
     kai_flush_stdout();
     f->reactor_deadline_ns = deadline_ns;
     if (kai_nthreads > 1) {
-        /* F2: the root links us into the wheel post-swap (commit_park). */
+        /* The root links us into the wheel post-swap (commit_park). */
         f->pending_park = KAI_PARK_TIMER;
         kai_sched_park_linked();
         return;
@@ -786,12 +777,11 @@ static void kai_reactor_park_pid(KaiFiber *f, int pid) {
     kai_sched_park();
 }
 
-/* Issue #620 — Phase R3: park `f` on the singleton stdin slot.
- * Returns 0 on success and -1 if another fiber already holds the
- * slot (the caller should treat that as "concurrent stdin readers
- * — undefined" and panic). The slot is cleared by `kai_reactor_wait`
- * when POLLIN / POLLHUP / POLLERR fires on STDIN_FILENO; on resume
- * the parking site simply retries its read(). */
+/* Park `f` on the singleton stdin slot. Returns 0 on success and -1 if another
+ * fiber already holds the slot (the caller should treat that as "concurrent
+ * stdin readers — undefined" and panic). The slot is cleared by
+ * `kai_reactor_wait` when POLLIN / POLLHUP / POLLERR fires on STDIN_FILENO; on
+ * resume the parking site retries its read(). */
 static int kai_reactor_park_stdin(KaiFiber *f) {
     kai_flush_stdout();
     if (kai_nthreads > 1) {
@@ -813,12 +803,10 @@ static int kai_reactor_park_stdin(KaiFiber *f) {
     return 0;
 }
 
-/* Issue #671 — Phase R4: park `f` on the singleton Signal waiter
- * slot. Returns 0 on success, -1 if another fiber is already
- * parked (the caller panics with a clear diagnostic, same shape
- * as the R3 stdin contract). On resume the delivered signo lives
- * in `f->reactor_wait_status`; the await handler maps it back to
- * the matching variant. */
+/* Park `f` on the singleton Signal waiter slot. Returns 0 on success, -1 if
+ * another fiber is already parked (the caller panics, as for stdin). On resume
+ * the delivered signo is in `f->reactor_wait_status`; the await handler maps it
+ * back to the matching variant. */
 static int kai_reactor_park_signal(KaiFiber *f) {
     kai_flush_stdout();
     f->reactor_wait_status = 0;
@@ -846,10 +834,9 @@ static int kai_reactor_park_signal(KaiFiber *f) {
     return 0;
 }
 
-/* Issue #630 — Phase R2: set O_NONBLOCK on a socket fd. Idempotent;
- * safe to call once per fd creation site. We do NOT save/restore the
- * original flags (unlike stdin) because the fd was just opened by us
- * — no caller cares about its pre-flag state. */
+/* Set O_NONBLOCK on a socket fd. Idempotent. The original flags are not saved
+ * (unlike stdin): the runtime just opened the fd, so no caller cares about its
+ * previous state. */
 static void kai_socket_set_nonblock(int fd) {
     if (fd < 0) return;
     int fl = fcntl(fd, F_GETFL, 0);
@@ -859,13 +846,11 @@ static void kai_socket_set_nonblock(int fd) {
     }
 }
 
-/* Issue #630 — Phase R2: park `f` waiting for read-readiness on
- * `fd` (accept on a listener, recv on a connection). Pushes the
- * fiber onto the socket_read_waiters list, stashes the fd in
- * reactor_wait_pid (slot is repurposed; pid waiters and socket
- * waiters are mutually exclusive), bumps the parked-count, and
- * yields. On resume the drain helper has spliced the fiber out;
- * the caller retries its non-blocking read(). */
+/* Park `f` waiting for read-readiness on `fd` (accept on a listener, recv on a
+ * connection). Pushes the fiber onto the socket_read_waiters list, stashes the
+ * fd in reactor_wait_pid (pid waiters and socket waiters are mutually
+ * exclusive), bumps the parked-count, and yields. On resume the drain helper
+ * has spliced the fiber out; the caller retries its non-blocking read(). */
 static void kai_reactor_park_socket_read(KaiFiber *f, int fd) {
     kai_flush_stdout();
     f->reactor_wait_pid    = fd;
@@ -881,10 +866,9 @@ static void kai_reactor_park_socket_read(KaiFiber *f, int fd) {
     kai_sched_park();
 }
 
-/* Issue #630 — Phase R2: park `f` waiting for write-readiness on
- * `fd` (connect handshake completion, send when the kernel buffer is
- * full). Symmetric with kai_reactor_park_socket_read on the
- * socket_write_waiters list. */
+/* Park `f` waiting for write-readiness on `fd` (connect handshake completion,
+ * send when the kernel buffer is full). Symmetric with
+ * kai_reactor_park_socket_read on the socket_write_waiters list. */
 static void kai_reactor_park_socket_write(KaiFiber *f, int fd) {
     kai_flush_stdout();
     f->reactor_wait_pid    = fd;
@@ -969,11 +953,7 @@ static KaiValue *kai_reactor_run_in_pool(const KaiFilepoolOp *op, KaiValue *a, K
 #endif
 }
 
-/* Issue #630 — Phase R2: count the live socket-waiter fds in each
- * direction. Two fibers parked on the same fd in the same direction
- * is impossible in v1 (every Conn / Listener belongs to a single
- * fiber under the per-fiber-arena model). Counting unique fds is
- * therefore equivalent to counting waiters. */
+/* Number of waiters on one socket-direction list; two may share an fd. */
 static int kai_reactor_count_socket_waiters(KaiFiber *head) {
     int n = 0;
     for (KaiFiber *f = head; f; f = f->reactor_next) n++;
@@ -981,12 +961,10 @@ static int kai_reactor_count_socket_waiters(KaiFiber *head) {
 }
 
 #if KAI_HOST_REACTOR
-/* Issue #630 — Phase R2: drain one socket-direction waiter list.
- * For every fiber whose fd shows up in `pfds[i].revents` with
- * POLLIN/POLLOUT/POLLHUP/POLLERR set, splice it out and unpark.
- * The handler at the park site will retry its non-blocking syscall
- * and either succeed, EOF, or re-park if the kernel buffer drained
- * between wake and retry (spurious wake — POSIX permits it). */
+/* Drain one socket-direction waiter list. Every fiber whose fd shows up in
+ * `pfds[i].revents` with POLLIN/POLLOUT/POLLHUP/POLLERR set is spliced out and
+ * unparked. The park site retries its non-blocking syscall and either succeeds,
+ * hits EOF, or re-parks on a spurious wake (POSIX permits it). */
 static int kai_reactor_socket_drain(KaiFiber **head_ptr, struct pollfd *pfds,
                                     int nfds, short ready_mask) {
     int woken = 0;

@@ -1,33 +1,17 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* =================================================================
- * Signal effect — issue #107. POSIX SIGINT/SIGTERM/SIGHUP/SIGUSR1/
- * SIGUSR2 trap for graceful shutdown.
+ * Signal effect: POSIX SIGINT/SIGTERM/SIGHUP/SIGUSR1/SIGUSR2 trap for
+ * graceful shutdown.
  *
- * Shape (v1, on/off/await):
- *   on(sig)  : Unit  -- block sig at the process level, mark subscribed
- *   off(sig) : Unit  -- unblock sig, drop from subscribed set
- *   await()  : Sig   -- sigwait on the subscribed set, return arrived
+ *   on(sig)  : Unit  -- unblock sig, install a handler, mark subscribed
+ *   off(sig) : Unit  -- restore SIG_DFL, drop from the subscribed set
+ *   await()  : Sig   -- park the fiber until a signal arrives
  *
- * Why sigwait and not an async sa_handler:
- *   The async path is restricted to async-signal-safe calls; building a
- *   KaiValue variant inside the handler is not. The handler would have
- *   to set a pending bit and let the next yield-point drain it — that
- *   matches the BEAM-faithful `on_cancel(sig)` shape sketched in the
- *   issue, which v1 cannot honour cleanly: `kai_default_cancel_raise`
- *   exits the program when main_fiber has no cancel_pad, so a runtime-
- *   triggered Cancel never runs the user's `with Cancel { raise(_) ->
- *   cleanup }`. The on/off/await shape sidesteps the async problem
- *   entirely: signals are blocked via sigprocmask, queued by the
- *   kernel, and synchronously dequeued by sigwait inside `await()`
- *   where the full runtime is available.
+ * The handler only writes the signo to the reactor's self-pipe (building a
+ * KaiValue is not async-signal-safe); await() builds the variant on resume.
  *
- * v1 limitations (mirrored in docs/effects-stdlib.md §Signal):
- *   - Posix only. Windows / WASM are out of scope.
- *   - `await()` blocks the OS thread. Other fibers cannot run while
- *     it is parked. Acceptable for the v1 use case (main parks on
- *     Signal after spawning workers).
- *   - SIGCHLD intentionally absent — Process.wait reaps children.
- *   - Real-time signals (SIGRTMIN+n) and siginfo_t are out of scope.
+ * Limits: POSIX only; one fiber in await() at a time; SIGCHLD is absent
+ * (Process.wait reaps children); no real-time signals or siginfo_t.
  */
 
 #if KAI_HOST_SIGNALS
@@ -88,13 +72,8 @@ static void _kai_signal_init_subscribed(void) {
     }
 }
 
-/* Issue #671 — Phase R4: install an async-signal-safe sa_handler
- * for `signo` that writes the signo byte into the reactor's self-
- * pipe. Replaces v1's sigprocmask-only block, which relied on
- * sigwait() inside `signal_await` to dequeue. Under R4 the kernel
- * delivers the signal asynchronously to our handler (write(2) is
- * async-signal-safe), and the scheduler's poll() loop reads the
- * byte and wakes the parked fiber. */
+/* Install a handler for `signo` that writes the signo byte into the reactor's
+ * self-pipe; the reactor's poll() reads it and wakes the parked fiber. */
 static void _kai_signal_install_handler(int signo) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -125,9 +104,8 @@ static KaiValue *kai_default_signal_on(void *self, KaiValue *sig_v, KaiCont *k) 
     int signo = _kai_signal_from_variant(sig_v);
     if (signo > 0) {
         sigaddset(&kai_signal_subscribed, signo);
-        /* Make sure the signal is NOT blocked at the process level —
-         * R4 wants the handler to fire, not for the kernel to queue
-         * the signal until sigwait() pulls it. Idempotent. */
+        /* A blocked signal never reaches the handler, so unblock it at the
+         * process level. Idempotent. */
         sigset_t one;
         sigemptyset(&one);
         sigaddset(&one, signo);
@@ -139,13 +117,9 @@ static KaiValue *kai_default_signal_on(void *self, KaiValue *sig_v, KaiCont *k) 
     return kai_cont_resume(k, kai_unit());
 }
 
-/* off(sig): restore the default disposition. A signal that arrives
- * after `off` but before the SIG_DFL takes effect is best-effort —
- * sigaction is atomic w.r.t. the calling thread but not w.r.t.
- * concurrent signal delivery, the kernel may have already queued
- * one byte to the self-pipe that the next `signal_await` (if any)
- * will consume. Documented as a sharp edge in
- * docs/effects-stdlib.md §Signal. */
+/* off(sig): restore the default disposition. A delivery racing the sigaction is
+ * best-effort: a byte already in the self-pipe is consumed by the next await,
+ * if any. */
 static KaiValue *kai_default_signal_off(void *self, KaiValue *sig_v, KaiCont *k) {
     (void) self;
     _kai_signal_init_subscribed();
@@ -157,10 +131,9 @@ static KaiValue *kai_default_signal_off(void *self, KaiValue *sig_v, KaiCont *k)
     return kai_cont_resume(k, kai_unit());
 }
 
-/* await(): empty subscribed set adds SIGINT defensively so Ctrl-C
- * still wakes the caller. R4 path: park on the singleton signal
- * waiter slot, yield to the scheduler, and resume when the reactor
- * drains the self-pipe. The signo arrives in reactor_wait_status. */
+/* await(): with nothing subscribed, SIGINT is subscribed so Ctrl-C still wakes
+ * the caller. Parks on the singleton signal waiter slot until the reactor
+ * drains the self-pipe; the signo arrives in reactor_wait_status. */
 KAI_SCHED_FN KaiValue *kai_default_signal_await(void *self, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -168,10 +141,6 @@ KAI_SCHED_FN KaiValue *kai_default_signal_await(void *self, KaiCont *k)
 {
     (void) self;
     _kai_signal_init_subscribed();
-    /* Defensive SIGINT subscription if nothing has been on()'d —
-     * mirrors the v1 behaviour so existing code that does
-     * `Signal.await()` directly without `Signal.on(SigInt)` still
-     * traps Ctrl-C. */
     int any = 0;
     for (const KaiSignalEntry *e = kai_signal_entries; e->name; ++e) {
         if (sigismember(&kai_signal_subscribed, e->signo)) { any = 1; break; }
@@ -188,11 +157,8 @@ KAI_SCHED_FN KaiValue *kai_default_signal_await(void *self, KaiCont *k)
     for (;;) {
         KaiFiber *me = kai_current_fiber();
         if (kai_reactor_park_signal(me) != 0) {
-            /* v1 contract: only one fiber may sit in Signal.await()
-             * at a time. The byte in the self-pipe carries no
-             * identity, so two concurrent waiters would race over
-             * who picks it up. Mirrors the R3 stdin-multiplex
-             * panic. */
+            /* One waiter only: the self-pipe byte carries no identity, so two
+             * would race over it. */
             kai_core_panic(kai_str(
                 "signal_await: a fiber is already awaiting a signal — "
                 "concurrent Signal.await() is undefined; "
@@ -251,27 +217,10 @@ static int _kai_process_record_pid(KaiValue *v) {
     return (int) kai_rec_slots(v)[KAI_SLOT_CHILD_PID].i64;
 }
 
-/* Mint Exited(code) / Signaled(signo) — variant *names* are the
- * runtime contract with `builtin_exit_decl`. The typer-declared
- * shape is `Exited(Int)` / `Signaled(Int)`. The emitter's slot
- * representation for a variant Int field has flipped twice; this
- * runtime constructor must track whichever convention the emitter
- * reads, because the cell it mints is matched by emitter-generated
- * code:
- *   - #440 Phase 2: raw scalar in `.i64`, slot kind KAI_VAR_SLOT_INT.
- *   - #741: re-boxed to a tagged pointer (`{.ptr = kai_int(n)}`,
- *     slot_mask 0) when `variant_slot_kind` reported Int as a pointer
- *     kind and the emitter bound every slot via `.ptr`.
- *   - i64-inline Lane B (commit 1f4f66f): back to raw int64 in `.i64`
- *     with slot kind KAI_VAR_SLOT_INT. `variant_slot_kind(Int) == 1`,
- *     so the emitter constructs `Exited` as
- *     `kai_variant_u_fast(9, 1, {{.i64 = code}})` (mask 1) and the
- *     match reads `kai_var_slots(_scr)[0].i64` raw. With the old boxed
- *     mask-0 cell the match read the pointer bits as the exit code, so
- *     every `Exited(0)` looked non-zero (process_basic #741 went red).
- * Mirror the emitter exactly: raw `.i64`, mask KAI_VAR_SLOT_INT. The
- * mask also keeps the generic drop walker from decref-ing a raw int
- * as if it were a pointer. */
+/* Mint Exited(code) / Signaled(signo). Emitter-generated code matches these
+ * cells by variant name and slot layout, so mirror the emitter exactly: raw
+ * int64 in `.i64`, mask KAI_VAR_SLOT_INT. The mask also keeps the generic drop
+ * walker from decref-ing the raw int as a pointer. */
 static KaiValue *_kai_process_make_exit_exited(int code) {
     KaiVarSlot s; s.i64 = (int64_t) code;
     return kai_variant_u(9, "Exited", 1, KAI_VAR_SLOT_INT, &s);
@@ -485,14 +434,13 @@ static ssize_t _kai_proc_write_once(int fd, const char *buf, size_t len) {
 }
 #endif
 
-/* wait(c) -> Result[Exit, String]. Issue #611 Phase R1: the wait
- * parks the calling fiber on the reactor's pid waiter map and the
- * SIGCHLD self-pipe drives the wake. WIFEXITED → Exited(status);
- * WIFSIGNALED → Signaled(signo). The reactor's waitpid drain uses
- * `-1` to harvest any pending child, so a SIGCHLD that fires while
- * the parking fiber is mid-park is handled by the drain helper at
- * the next reactor wait (or immediately if the byte was already
- * pending in the self-pipe). */
+/* wait(c) -> Result[Exit, String]. The wait parks the calling fiber on the
+ * reactor's pid waiter map and the SIGCHLD self-pipe drives the wake.
+ * WIFEXITED → Exited(status); WIFSIGNALED → Signaled(signo). The reactor's
+ * waitpid drain uses `-1` to harvest any pending child, so a SIGCHLD that fires
+ * while the parking fiber is mid-park is handled by the drain helper at the
+ * next reactor wait (or immediately if the byte was already pending in the
+ * self-pipe). */
 KAI_SCHED_FN KaiValue *kai_default_process_wait(void *self, KaiValue *child, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -549,9 +497,8 @@ KAI_SCHED_FN KaiValue *kai_default_process_wait(void *self, KaiValue *child, Kai
 }
 #endif
 
-/* kill(c, sig) -> Result[Unit, String]. Maps directly to kill(2);
- * sig is taken as a raw signo Int (full POSIX set including
- * SIGKILL — see the builtin_process_decl divergence note). */
+/* kill(c, sig) -> Result[Unit, String]. Maps directly to kill(2); sig is a raw
+ * signo Int (the full POSIX set, including SIGKILL). */
 static KaiValue *kai_default_process_kill(void *self, KaiValue *child, KaiValue *sig, KaiCont *k) {
     (void) self;
     int pid = _kai_process_record_pid(child);

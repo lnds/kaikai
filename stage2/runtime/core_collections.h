@@ -33,7 +33,7 @@ static KaiValue *kai_core_array_same(KaiValue *a, KaiValue *b) {
     return r;
 }
 
-/* Borrow variant (issue #1120): read the length without consuming `a`. */
+/* Borrow variant: read the length without consuming `a`. */
 static KaiValue *kai_core_array_length_borrow(KaiValue *a) {
     int64_t len = (kai_is_ptr(a) && a->tag == KAI_ARRAY) ? a->as.arr.len : 0;
     return kai_int(len);
@@ -61,7 +61,7 @@ static KaiValue *kai_core_array_get(KaiValue *a, KaiValue *i) {
     return r;
 }
 
-/* Borrow variant (issue #1120): the container is BORROWED, not consumed —
+/* Borrow variant: the container is BORROWED, not consumed —
    the caller kept its ref (Perceus stripped the dup), so we must NOT decref
    `a`. The element still leaves the array with +1 (it escapes to the
    caller). `i` is a tagged Int and is not rc-touched. */
@@ -191,7 +191,7 @@ static KaiValue *kai_core_vec_from_list(KaiValue *xs) {
     return kai_vec_from_list_impl(xs);        /* consumes xs */
 }
 
-/* ---------- core: refs (issue #257) ----------
+/* ---------- core: refs ----------
  *
  * `Ref[T]` is a single-cell mutable reference in the `Mutable`
  * effect (docs/effects-stdlib.md §Mutable). Surface ops:
@@ -203,7 +203,6 @@ static KaiValue *kai_core_vec_from_list(KaiValue *xs) {
  * own tag (one `KaiValue *cell` field). Distinct from KAI_ARRAY: no
  * length, no capacity, no indexing — the "a Ref is exactly one slot"
  * invariant lives in the representation, not just the surface type.
- * (The earlier length-1 KAI_ARRAY hack from #257 is replaced here.)
  * RC: a Ref owns one strong reference to its cell. All three ops obey
  * the callee-consumes convention. */
 static KaiValue *kai_ref_new(KaiValue *init) {
@@ -317,32 +316,11 @@ static KaiValue *kai_core_list_reverse(KaiValue *xs) {
 }
 
 /* ---------- core: higher order ---------- */
-/*
- * Iterative refactor (Perceus Tier 2 part 3, 2026-04-29). Pre-flip
- * these were recursive over `xs->as.cons.tail`, which forced the
- * helpers to *borrow* `xs` (the recursion holds aliased pointers
- * to every cell while the closure runs). Now they walk iteratively
- * with `KaiValue *p = xs; p = p->as.cons.tail;` so the entire
- * cons-chain stays alive under `xs`'s single reference until the
- * helper exits, and we can decref `xs` once at the end.
- *
- * Every arg slot holds an OWNED reference that the callee consumes
- * (the closure body is perceus-compiled and decrefs each arg through
- * normal use). The helpers give the closure its own reference of each
- * element while the cons cell stays alive under `xs`, and lend it `f`,
- * which they release once, post-loop.
- *
- * `_map` / `_filter` build their result reversed (each iteration
- * cons-prepends) and call `kai_core_list_reverse` once to
- * restore order. `list_reverse` consumes its arg, so the
- * intermediate reversed list is freed in the same step that
- * produces the final list — no extra retention.
- */
 
-/* The callback may exit non-locally, past this frame: what the frame
- * owns across it sits in `held`, registered on the unwind stack once per
- * call, and the callback borrows `f`. A slot whose reference has moved
- * on holds NULL. */
+/* The callback consumes its element arguments and borrows `f`. It may exit
+ * non-locally, past this frame: what the frame owns across it sits in `held`,
+ * registered on the unwind stack once per call. A slot whose reference has
+ * moved on holds NULL. */
 static inline KaiFiber *kai_unw_push(KaiValue **base, intptr_t n);
 static inline KaiFiber *kai_unw_push_call(KaiUnwCall *c);
 static void kai_unw_free_buf(void *arg);
@@ -864,13 +842,9 @@ static KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
     return result;
 }
 
-/* issue #201: runtime backing for the flat-map-pipe operator (`||`).
- * Mirrors `kai_core_map` but each `f(elem)` produces a list that
- * gets cons-prepended onto the reversed accumulator; the per-element
- * piece is decref'd in the same step. The final reverse + decref loop
- * matches `_map`'s ownership story so RC stays balanced regardless of
- * the input shape. Empty pieces are a no-op for the inner loop.
- */
+/* Backs the flat-map pipe (`||`): like `kai_core_map`, but each piece `f(elem)`
+ * returns is cons-prepended onto the reversed accumulator and decref'd in the
+ * same step. */
 static KaiValue *kai_core_flat_map(KaiValue *xs, KaiValue *f) {
     KaiValue *held[3] = { xs, f, kai_nil() };
     KaiFiber *uf = kai_unw_push(held, 3);

@@ -1,30 +1,17 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* =================================================================
- * Effects: handler-stack runtime (m7a #5)
+ * Effects: handler-stack runtime
  * =================================================================
  *
- * Per docs/effects-impl.md §*Handler-stack runtime*. Each fiber
- * owns a stack of Evidence nodes; m7a operates with a single
- * implicit fiber (the root fiber), but the layout is per-fiber so
- * m8's real scheduler can introduce fibers without refactoring
- * this part of the runtime (Doc C OQ #3, decided).
- *
- * The Evidence node itself is intentionally untyped on the
- * `handler` slot: each effect's compiled `Ev<Eff>` struct lives
- * elsewhere; the call site casts back to *Ev<Eff> at the point
- * where the effect name is statically known.
- *
- * m7a #6 will wire `handle { ... } with Eff { ... }` lowering to
- * call kai_evidence_push / kai_evidence_pop, and `Eff.op(args)` to
- * call kai_evidence_lookup.
+ * Per docs/effects-impl.md §*Handler-stack runtime*. Each fiber owns a
+ * stack of Evidence nodes. A node's `handler` slot is untyped: each
+ * effect's compiled `Ev<Eff>` struct lives elsewhere, and the call site,
+ * which knows the effect name statically, casts back to *Ev<Eff>.
  */
 
-/* m7a #6a: handler-id stamped onto each EvE struct at handle entry,
- * and copied into the continuation closure for one-shot diagnostics
- * (Doc C §*resume representation*). The id is cosmetic — the
- * status byte in the continuation is the real one-shot check.
- * Monotonic + unique-per-process is enough for v1; m8 may revisit
- * if cross-fiber id collisions become a debugging concern. */
+/* Handler id stamped on each EvE struct at handle entry and copied into the
+ * continuation closure. Cosmetic (one-shot diagnostics), unique per process;
+ * the continuation's status byte is the real one-shot check. */
 typedef unsigned long long KaiHandlerId;
 
 /* Handler ids must be unique per process: a handler installed in one TU and
@@ -80,15 +67,9 @@ static inline KaiValue *kai_cont_resume(KaiCont *k, KaiValue *v) {
     return v;
 }
 
-/* m12.8 Phase 4b: split Console into atomic Stdout (print) and
- * Stderr (eprint) default handlers. Both write the string + a
- * trailing '\n' and resume with `()`. *Self is opaque to the
- * runtime because `EvStdout` / `EvStderr` are compiler-emitted
- * types — the cast happens at the assignment in the main wrapper.
- *
- * EPIPE absorption (Doc B §`Console`/Default handler) is later
- * polish — for now any write fault propagates through fputs's
- * default behaviour. The minimal-but-useful path lands first. */
+/* Default Stdout (print) and Stderr (eprint) handlers: write the string and a
+ * trailing '\n', then resume with `()`. `self` is opaque because `EvStdout` /
+ * `EvStderr` are compiler-emitted types. */
 static KaiValue *kai_default_stdout_print(void *self, KaiValue *s, KaiCont *k) {
     (void) self;
     flockfile(stdout);
@@ -127,18 +108,10 @@ static KaiValue *kai_default_stdin_is_tty(void *self, KaiCont *k) {
     return kai_cont_resume(k, kai_bool(isatty(STDIN_FILENO) != 0));
 }
 
-/* m7a #7 + Issue #620 — Phase R3 reactor: default Stdin handler.
- * Doc B §`Stdin` declares `read_line() : Option[String] / Fail`;
- * m7a simplifies to `: Option[String]`. EOF maps to None; any byte
- * read returns Some(line) with the trailing '\n' stripped if
- * present.
- *
- * R3 wiring: fd 0 is flipped to O_NONBLOCK once per process, then
- * read() loops accumulating bytes. On EAGAIN the fiber parks on
- * `kai_reactor_stdin_waiter` and the scheduler's poll() loop wakes
- * it when POLLIN / POLLHUP arrives on STDIN_FILENO. Multiple
- * concurrent readers are a logic bug (the bytes shred between
- * fibers); the second reader panics with a clear diagnostic. */
+/* Default Stdin handler. EOF gives None; otherwise Some(line) without its
+ * trailing '\n', a partial last line included. fd 0 is flipped to O_NONBLOCK
+ * once per process, and on EAGAIN the fiber parks until POLLIN / POLLHUP. A
+ * second concurrent reader panics: the bytes would shred between fibers. */
 KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -194,14 +167,9 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
 }
 #endif
 
-/* Issue #453 + #620 — Phase R3: default Stdin.read_bytes handler.
- * Returns a String of at most `n` raw bytes; on EOF the returned
- * String is shorter than `n` — possibly empty. No Result wrapper —
- * the LSP framing use case treats a short read as end-of-stream.
- *
- * R3 wiring: same shape as read_line — non-blocking read() loop
- * with reactor parking on EAGAIN. The buffer is sized once up
- * front so partial reads accumulate without realloc. */
+/* Default Stdin.read_bytes handler: at most `n` raw bytes, shorter (possibly
+ * empty) on EOF, with no Result. Parks on EAGAIN like read_line; the buffer is
+ * sized once up front. */
 KAI_SCHED_FN KaiValue *kai_default_stdin_read_bytes(void *self, KaiValue *n, KaiCont *k)
 #if KAI_SCHED_DECL_ONLY
 ;
@@ -246,7 +214,7 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_bytes(void *self, KaiValue *n, Kai
             continue;
         } else {
             /* Real I/O error — surface as short read (matches
-             * fread's silent behaviour on the pre-R3 path). */
+             * fread's silent behaviour). */
             break;
         }
     }
@@ -257,7 +225,7 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_bytes(void *self, KaiValue *n, Kai
 }
 #endif
 
-/* m7a #7: default Env handlers. `args()` reuses kai_core_args
+/* Default Env handlers. `args()` reuses kai_core_args
  * (returns a [String] of argv[1..]); `var(name)` wraps getenv:
  * present → Some(value), absent → None. */
 static KaiValue *kai_default_env_args(void *self, KaiCont *k) {
@@ -278,7 +246,7 @@ static KaiValue *kai_default_env_get(void *self, KaiValue *name, KaiCont *k) {
     return kai_cont_resume(k, some);
 }
 
-/* Issue #127: Env write side + full block enumeration. POSIX
+/* Env write side and full block enumeration. POSIX
  * `setenv(name, value, 1)` copies its arguments into libc-owned
  * storage on both glibc and Apple libc, so the local stack buffers
  * here are safe to release on return — no buffer-ownership leak
@@ -332,10 +300,7 @@ static KaiValue *kai_default_env_unset_var(void *self, KaiValue *name, KaiCont *
 
 static KaiValue *kai_default_env_vars(void *self, KaiCont *k) {
     (void) self;
-    /* Build the list head-down via list_append so the surface order
-     * matches the libc enumeration order (first entry of `environ`
-     * appears as head). cons-then-reverse would also work; this
-     * shape mirrors how `kai_core_args` walks argv. */
+    /* Walking `environ` backwards and consing keeps environ[0] at the head. */
     KaiValue *acc = kai_nil();
     int count = 0;
     for (char **ep = environ; ep && *ep; ++ep) ++count;
@@ -520,12 +485,8 @@ KAI_SCHED_FN KaiValue *kai_default_file_close_file(void *self, KaiValue *h, KaiC
 }
 #endif
 
-/* m7b #2b: default Mutable handler — wraps the core `array_*`
- * helpers and resumes with the result. Doc B §`Mutable` *Default
- * handler* says the trivial wrapping default is installed for any
- * main row that mentions Mutable. The op signatures here mirror
- * the core's Array[T] return shape (see compiler.kai
- * builtin_mutable_decl for the divergence note from Doc B).
+/* Default Mutable handler: wraps the core `array_*` helpers and resumes with
+ * the result; installed for any main row that mentions Mutable.
  *
  * The `kai_core_*` helpers consume their arguments, so each op arg is
  * increfed into the call: the ref the call site handed over is the one
@@ -560,7 +521,7 @@ static KaiValue *kai_default_mutable_array_grow(void *self, KaiValue *a,
     return kai_cont_resume(k, kai_core_array_grow(kai_incref(a), kai_incref(n), kai_incref(init)));
 }
 
-/* Issue #257: Ref[T] ops in the default Mutable handler. Each
+/* Ref[T] ops in the default Mutable handler. Each
  * trampolines to its core helper and resumes with the result,
  * mirroring the array_* clauses above. */
 static KaiValue *kai_default_mutable_ref_make(void *self, KaiValue *init, KaiCont *k) {
@@ -664,16 +625,10 @@ static KaiValue *kai_default_random_int_range(void *self, KaiValue *lo, KaiValue
  * Spec: docs/effects-stdlib.md §`Clock`. Three ops:
  *   wall_now()       -> WallTime { secs, nanos } via CLOCK_REALTIME
  *   monotonic_now()  -> Instant  { secs, nanos } via CLOCK_MONOTONIC
- *   sleep_ns(ns)     -> Unit     via the Phase R1 reactor timer wheel
+ *   sleep_ns(ns)     -> Unit     via the reactor's timers
  *
- * Issue #611 — Phase R1: sleep_ns parks the calling fiber on the
- * reactor's timer wheel (sorted by CLOCK_MONOTONIC deadline) and
- * yields. The scheduler's poll() loop blocks until the next
- * deadline fires (or another wake source arrives) and promotes
- * the sleeper back to READY. A previous EINTR-based busy loop
- * around nanosleep(2) blocked the OS thread; the new path leaves
- * the rest of the scheduler free to run other fibers while one is
- * asleep.
+ * sleep_ns parks the calling fiber on the reactor, leaving the scheduler
+ * thread free to run other fibers.
  *
  * The field order is in record_layout.h. */
 static KaiValue *_kai_clock_make_record(int64_t secs, int64_t nanos) {
@@ -744,26 +699,3 @@ KAI_SCHED_FN KaiValue *kai_default_clock_sleep_ns(void *self, KaiValue *ns, KaiC
 #endif
 }
 #endif
-
-/* =================================================================
- * NetTcp default handler (net-tcp-v1)
- * =================================================================
- *
- * Spec: docs/effects-stdlib.md §`NetTcp`. Six ops, all blocking in
- * v1. Maps directly to POSIX sockets via libc — same FFI-to-libc
- * pattern as the File / Random defaults above. Errors return
- * `Err(strerror(errno))`; success wraps the handle in a record
- * matching the surface types declared by the compiler:
- *
- *   Conn      = { fd: Int }
- *   Listener  = { fd: Int, port: Int }
- *
- * The `port` slot on Listener carries the kernel-assigned port back
- * to the caller (the `bind(port=0)` use case). It is populated by
- * the listen op via getsockname; ordinary `bind(port=N)` callers
- * see the same N echoed back.
- *
- * v1 keeps to AF_INET (IPv4). AF_INET6 fallback waits on a separate
- * lane — calling out IPv4-only as a v1 limitation in the spec note.
- */
-

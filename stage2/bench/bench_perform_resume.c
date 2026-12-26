@@ -1,4 +1,4 @@
-/* m7a #9 régime-cost benchmark.
+/* Régime-cost benchmark.
  *
  * Workload: trivial-clause Counter.tick() in a tight loop. The
  * clause body is `resume(())` — the smallest possible
@@ -46,7 +46,7 @@ static void c_direct_tick(void) {
 
 /* Effect clause body for `tick(resume) -> resume(())`. The clause
  * shape exactly matches what stage 2's emit_clause_body produces
- * in m7a #6c (signature, kai_cont_resume tail call). */
+ * (signature, kai_cont_resume tail call). */
 static KaiValue *bench_clause_tick(EvCounter *self, KaiCont *k) {
     (void) self;
     g_count++;

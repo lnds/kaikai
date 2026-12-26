@@ -199,7 +199,6 @@ static void kai_rc_report(void) {
                     (long long) s.alloc_by_tag[i]);
         }
     }
-    /* issue #118 — Perceus reuse-in-place counter. */
     if (s.reuse_total > 0) {
         kai_eprintf("[KAI_TRACE_RC]   reuse_in_place=%lld\n",
                 (long long) s.reuse_total);
@@ -209,13 +208,11 @@ static void kai_rc_report(void) {
                 (long long) s.vec_inplace_total,
                 (long long) s.vec_cow_total);
     }
-    /* #2 parity probe — tokens captured but freed (could not donate in
-     * frame). Upper bound on interprocedural-token-pass recovery. */
+    /* Reuse tokens freed because no rebuild in the frame took them. */
     if (s.reuse_free_total > 0) {
         kai_eprintf("[KAI_TRACE_RC]   reuse_freed=%lld\n",
                 (long long) s.reuse_free_total);
     }
-    /* #2 parity probe — token-drop outcome split. */
     if (s.tok_unique > 0 || s.tok_null_shared > 0 ||
         s.tok_null_mismatch > 0) {
         kai_eprintf(
@@ -224,13 +221,13 @@ static void kai_rc_report(void) {
             (long long) s.tok_null_shared,
             (long long) s.tok_null_mismatch);
     }
-    /* Phase 1.B.1 — RC traffic (rc-touching incref/decref calls). */
+    /* RC traffic (rc-touching incref/decref calls). */
     kai_eprintf("[KAI_TRACE_RC]   incref_total=%lld decref_total=%lld\n",
             (long long) kai_rc_incref_total,
             (long long) kai_rc_decref_total);
-    /* issue #120 — region arena lifecycle. arena_live != 0 at exit
-     * flags a wrong-codegen silent leak (a non-region value mistakenly
-     * arena-allocated, which never frees and which ASAN cannot see). */
+    /* Region arena lifecycle. arena_live != 0 at exit flags a silent leak (a
+     * non-region value arena-allocated by wrong codegen, never freed and
+     * invisible to ASAN). */
     if (s.arena_alloc_total > 0 || s.arena_free_total > 0) {
         kai_eprintf(
             "[KAI_TRACE_RC]   arena_alloc=%lld arena_free=%lld arena_live=%lld\n",
@@ -254,38 +251,16 @@ static void kai_rc_register_once(void) {
     atexit(kai_rc_report);
 }
 
-/* Strict alloc tracing — Track #2 of issue #291.
+/* Strict alloc tracing, built with -DKAI_TRACE_RC=1:
  *
- * Build with `-DKAI_TRACE_RC=1` to enable diagnostics that surface RC
- * imbalances on macOS the same way glibc's tcache strict check does on
- * Linux (`malloc(): unaligned tcache chunk detected`). Without the
- * flag, the runtime keeps the cheap always-on counters above and adds
- * zero overhead.
+ * 1. Per-tag free counters (kai_rc_free_by_tag): with kai_rc_alloc_by_tag,
+ *    the exit report shows allocs/frees/live per tag.
+ * 2. Sentinel-on-free: a freed chunk is stamped with 0xDEADBEEFDEADBEEF, so
+ *    a read through a stale pointer shows recognisable poison.
+ * 3. Per-chunk history, opt-in with the env var KAI_RC_HISTORY=1: a ring of
+ *    (chunk, op, tag) tuples for alloc / incref / decref / free.
  *
- * Three facilities, layered:
- *
- * 1. Per-tag free counters (kai_rc_free_by_tag). Pairs with
- *    kai_rc_alloc_by_tag so the report can show allocs/frees/live
- *    per tag at exit. live != 0 → leak. frees > allocs → double-free.
- *
- * 2. Sentinel-on-free. Just before free(v) in kai_free_value the
- *    chunk's bytes are stamped with 0xDEADBEEFDEADBEEF. macOS's
- *    malloc happily reuses the chunk, but any read through a stale
- *    pointer that was already decref'd surfaces the recognizable
- *    poison pattern (e.g. `tag = 0xEFBE...`, `rc = 0xDEADBEEF`)
- *    instead of stale-but-plausible content.
- *
- * 3. Optional per-chunk history (KAI_RC_HISTORY=1 env var). Records
- *    a small ring buffer of (chunk, op, tag) tuples covering alloc /
- *    incref / decref / free. Heavy — opt-in only — but lets a post
- *    mortem trace which tag's RC drifted.
- *
- * Reporting:
- * - Without -DKAI_TRACE_RC=1: existing env-gated KAI_TRACE_RC=1
- *   report (allocs only).
- * - With -DKAI_TRACE_RC=1: report fires unconditionally at exit
- *   unless KAI_TRACE_RC_QUIET=1 is set; per-tag allocs, frees, and
- *   live are all printed.
+ * The report fires at exit unless KAI_TRACE_RC_QUIET is set.
  */
 #ifdef KAI_TRACE_RC
 
@@ -356,11 +331,9 @@ static void kai_rc_strict_report(void) {
             kai_rc_tag_name(i),
             (long long) a, (long long) f, (long long) live, flag);
     }
-    /* issue #120 — region arena lifecycle under strict tracing. A
-     * non-zero arena_live is the ONLY visible signal of a wrong-codegen
-     * silent leak: arena memory is reclaimed in bulk without a free
-     * walk, so ASAN sees no use-after-free and the per-tag table above
-     * never moves for arena values. */
+    /* A non-zero arena_live is the ONLY visible signal of a wrong-codegen
+     * silent leak: arena memory is reclaimed in bulk without a free walk, so
+     * ASAN sees nothing and the per-tag table never moves for arena values. */
     if (s.arena_alloc_total > 0 || s.arena_free_total > 0) {
         int64_t arena_live = s.arena_alloc_total - s.arena_free_total;
         const char *aflag = (arena_live > 0) ? " LEAK"
@@ -395,27 +368,14 @@ static void kai_rc_strict_register_once(void) {
     atexit(kai_rc_strict_report);
 }
 
-/* ---------- issue #296: per-call-site leak attribution ----------
+/* ---------- per-call-site leak attribution ----------
  *
- * Open-addressing hash table from caller return-address to per-site
- * (alloc, free) counters. Keyed by `void *` (the return address of
- * the kai_alloc invocation, captured via __builtin_return_address(0)
- * inside each wrapper that calls kai_alloc — wrappers are marked
- * KAI_RC_NOINLINE so the address is the real emit site, not an
- * inlined parent).
- *
- * Sized at 16 K buckets — empirically the kaic2 selfhost emits
- * fewer than ~3 K distinct alloc sites, so load factor stays under
- * 20 %. Linear probing; the table is never resized. Saturates if
- * full (drops the site silently — the histogram becomes lossy
- * rather than corrupt).
- *
- * Per-chunk attribution: the alloc site is stored in the chunk's
- * `alloc_site` field (added under #ifdef KAI_TRACE_RC at the top
- * of struct KaiValue). On free, kai_free_value reads it back to
- * decrement the matching site's free counter. Cost: one extra word
- * per chunk under KAI_TRACE_RC (vanilla builds keep the original
- * two-word header). */
+ * Open-addressing table from caller return address to (alloc, free) counters.
+ * The wrappers that call kai_alloc are marked KAI_RC_NOINLINE, so the address
+ * is the real emit site and not an inlined parent. Fixed at 16 K buckets with
+ * linear probing: when full, further sites are dropped and the report says
+ * TABLE SATURATED. Each chunk keeps its site in `alloc_site`, which
+ * kai_free_value reads to count the free. */
 
 #define KAI_RC_SITE_BUCKETS 16384
 

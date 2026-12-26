@@ -56,29 +56,19 @@ slow:
 }
 KAI_RT_SHARED void       kai_decref(KaiValue *v);
 
-/* m8 #1/#3: KaiFiber definitions sit here (before kai_free_value)
- * because KAI_FIBER values own their KaiFiber struct and the free
- * path needs the full layout. The handler-stack runtime
- * (KaiEvidence + push/pop/lookup) lives further down; KaiFiber only
- * holds a `KaiEvidence *`, so a forward declaration is enough. The
- * Spawn default handlers (kai_default_spawn_*) come later in the
- * file too — they reach the struct through this declaration and use
- * kai_apply (defined further down) to invoke spawned thunks. */
+/* KaiFiber is defined before kai_free_value because a KAI_FIBER value owns its
+ * struct and the free path needs the full layout. It only holds a
+ * `KaiEvidence *`, so a forward declaration is enough. */
 typedef struct KaiEvidence KaiEvidence;
 
-/* m8 #3 + m8.x: fiber lifecycle states. The pre-v0.4.0 runtime ran
- * `spawn` synchronously and only ever needed NEW/DONE; the m8.x
- * cooperative scheduler (landed v0.4.0) adds READY (enqueued in the
- * run queue), RUNNING (currently dispatched), and PARKED (blocked
- * on await / receive / send). Spec: docs/fibers-impl.md §*Fiber
- * state machine*. The numeric values are not stable across versions
- * — no ABI commitment yet (CLAUDE.md "Backward compatibility — not
- * promised until post-MVP"). */
+/* Fiber lifecycle: READY is in the run queue, RUNNING is dispatched, PARKED is
+ * blocked on await / receive / send. Spec: docs/fibers-impl.md §*Fiber state
+ * machine*. The numeric values carry no ABI promise. */
 typedef enum {
     KAI_FIBER_NEW       = 0,
-    KAI_FIBER_READY     = 1,  /* m8.x */
-    KAI_FIBER_RUNNING   = 2,  /* m8.x */
-    KAI_FIBER_PARKED    = 3,  /* m8.x */
+    KAI_FIBER_READY     = 1,
+    KAI_FIBER_RUNNING   = 2,
+    KAI_FIBER_PARKED    = 3,
     KAI_FIBER_DONE      = 4,
     KAI_FIBER_CANCELLED = 5
 } KaiFiberState;
@@ -101,7 +91,7 @@ typedef struct { KaiFn init; KaiValue *value; int ready; } KaiConstCell;
 /* What an op clause runs after a non-tail `resume`, waiting for the exit
  * of the handle whose node it names. */
 typedef struct { KaiEvidence *node; KaiValue *clo; } KaiResumeFrame;
-typedef struct KaiNursery KaiNursery;     /* issue #959 — defined below */
+typedef struct KaiNursery KaiNursery;
 
 /* One selector's membership in one candidate's select chain. A fiber in
  * Spawn.select allocates an array of these on its own stack and links one
@@ -111,8 +101,8 @@ struct KaiSelectWaiter {
     KaiFiber        *waiter;   /* the fiber parked in select      */
     KaiSelectWaiter *next;     /* next node in the candidate chain */
 };
-typedef struct KaiLinkNode KaiLinkNode;  /* Phase 5 — defined below */
-typedef struct KaiMonitorNode KaiMonitorNode;  /* Tier 2 Monitor — defined below */
+typedef struct KaiLinkNode KaiLinkNode;
+typedef struct KaiMonitorNode KaiMonitorNode;
 typedef struct KaiFiberExit KaiFiberExit;
 
 /* Fiber-local builtin effects, each with one slot per context holding its
@@ -122,29 +112,22 @@ typedef struct KaiFiberExit KaiFiberExit;
 struct KaiFiber {
     KaiEvidence    *evidence_top;
     KaiEvidence    *fl_top[KAI_FL_COUNT];
-    /* M:N — the ONE per-fiber field that goes atomic. A cross-thread
-     * Spawn.cancel writes it (relaxed) while the target reads it at its
-     * own yield points (acquire); making it _Atomic keeps that the sole
-     * synchronized field and leaves the object-RC hot path atomic-free.
-     * At N=1 an _Atomic int on this platform is a plain aligned int. */
-    _Atomic int     cancel_requested;  /* Spawn.cancel(target) sets this (#4) */
-    int             cancel_delivered;  /* Cancel.raise() injected once (#4)   */
+    /* Set by Spawn.cancel from any thread and read by the target at its yield
+     * points; atomic here so the object-RC hot path stays atomic-free. */
+    _Atomic int     cancel_requested;  /* Spawn.cancel(target) sets this */
+    int             cancel_delivered;  /* Cancel.raise() injected once */
     KaiFiber       *sched_next;        /* intrusive ready-queue link          */
     KaiFiber       *parent;            /* spawning fiber, NULL for the root   */
-    /* M:N — the fiber's lifecycle state transitions under several different
-     * locks depending on the path (the parker's slot in kai_sched_park, the
-     * target's slot in remote_unpark, kai_reactor_mu in commit_park, the
-     * child's slot in the await/terminate handshake) and is read locklessly
-     * by peers, so it is _Atomic: that is the single field with no one
-     * covering lock, and making it atomic keeps every transition race-free
-     * without forcing one global scheduler lock. A plain aligned int at N=1. */
+    /* M:N — the lifecycle state changes under different locks depending on the
+     * path (the parker's slot, the target's slot, kai_reactor_mu, the child's
+     * slot) and peers read it locklessly, so it is _Atomic rather than forcing
+     * one global scheduler lock. A plain aligned int at N=1. */
     _Atomic KaiFiberState   state;
     KaiValue       *thunk;             /* held alive while the fiber runs     */
     KaiValue       *result;            /* set on DONE; what await returns     */
-    /* m8.x cooperative scheduler additions. Spec: docs/fibers-impl.md
-     * §*Scheduler*. main_fiber leaves ctx zero-initialised (filled in
-     * by getcontext on first dispatch); spawned fibers fill ctx via
-     * makecontext + a heap-allocated stack. */
+    /* main_fiber leaves ctx zero-initialised (getcontext fills it on first
+     * dispatch); spawned fibers fill it via makecontext on their own stack.
+     * Spec: docs/fibers-impl.md §*Scheduler*. */
 #if KAI_HOST_FIBERS
     ucontext_t      ctx;               /* swapcontext target              */
 #else
@@ -161,15 +144,11 @@ struct KaiFiber {
      * and lives only while it is parked. Guarded by the candidate's
      * slot lock, exactly like `awaiters_head`. */
     KaiSelectWaiter *select_waiters_head;
-    /* m8.x Phase 3 — Cancel delivery at yield points. The trampoline
-     * sets up cancel_pad with setjmp before running the body; the
-     * yield-point hook in kai_evidence_lookup* longjmps here when the
-     * fiber's cancel_requested flag fires, unwinding the body to the
-     * trampoline's cancel branch (state=CANCELLED). cancel_pad_set
-     * gates the longjmp so it's only attempted while the pad is live
-     * — main_fiber never runs through the trampoline, so its
-     * cancel_pad stays unset and Cancel.raise() in main falls back to
-     * exit(0) (the m8 v1 behaviour for unhandled root cancellation). */
+    /* Cancel delivery at yield points. The trampoline arms cancel_pad before
+     * running the body; a yield point that sees cancel_requested longjmps
+     * there. cancel_pad_set gates the jump to while the pad is live:
+     * main_fiber never runs through the trampoline, so an unhandled
+     * Cancel.raise() there exits 0. */
     jmp_buf         cancel_pad;
     int             cancel_pad_set;
     /* Fiber-level trap isolation. A recoverable trap (index out of
@@ -196,14 +175,10 @@ struct KaiFiber {
      * on the chain with a valid handler. A non-local exit out of a clause
      * (a longjmp past the restore) leaves exactly that state. */
     KaiEvidence    *in_dispatch_node;
-    /* R4 fix — back-pointer to the KaiValue wrapper that owns this
-     * fiber struct. Set in kai_fiber_value when the wrapper is
-     * allocated; the scheduler holds an incref on the wrapper from
-     * spawn-enqueue until the trampoline's DONE/CANCELLED tail, which
-     * `kai_decref`s `value`. Pairing the scheduler-side ref with the
-     * caller-side ref makes `let _ = fiber_spawn(…)` (discarding the
-     * Fiber value) safe: the wrapper stays alive while the struct is
-     * still referenced from the run queue. NULL on a worker's root fiber,
+    /* Back-pointer to the KaiValue wrapper that owns this struct. The
+     * scheduler holds a ref on the wrapper from spawn-enqueue until the
+     * trampoline's DONE/CANCELLED tail, so discarding the Fiber value is safe
+     * while the struct is still in a run queue. NULL on a worker's root fiber,
      * which has no wrapper (it represents the OS thread). */
     KaiValue       *value;
     /* Innermost open mailbox this fiber owns; each one links to the
@@ -212,21 +187,13 @@ struct KaiFiber {
     struct KaiMailbox *mailbox;
     /* Fibers monitoring this one, guarded by the exit record's lock. */
     KaiMonitorNode *monitor_head;
-    /* Issue #611 — Phase R1 reactor metadata. A parked fiber lives
-     * on exactly one reactor list at a time (timer wheel, pid waiter
-     * map, or file-pool waiter list), so a single intrusive link slot
-     * is sufficient. The companion data members carry the wakeup
-     * payload that the parking op needs to read on resume:
-     *   reactor_deadline_ns — monotonic deadline for timer-wheel parks.
-     *   reactor_wait_pid    — pid the fiber is waiting on (Process.wait).
-     *   reactor_wait_status — waitpid status filled by the SIGCHLD drain.
-     *   reactor_data        — generic pointer slot used by the file
-     *                         thread-pool offload to publish the
-     *                         completed `KaiValue *` result before
-     *                         waking the parked fiber.
-     * The slots are read once on resume; nothing else in the runtime
-     * touches them. Zero is a valid "not parked here" sentinel for
-     * all four. */
+    /* Reactor metadata. A parked fiber is on at most one reactor waiter list
+     * (pid, socket, file pool), so one intrusive link suffices; timers are a
+     * separate heap (reactor_timer_ix). Payload, read on resume:
+     *   reactor_deadline_ns — monotonic deadline of a timed park.
+     *   reactor_wait_pid    — pid (Process.wait) or socket fd waited on.
+     *   reactor_wait_status — wait status, signal number or timed-out flag.
+     *   reactor_data        — the file-pool work item. */
     KaiFiber       *reactor_next;
     uint64_t        reactor_deadline_ns;
     /* Timer parks: 1-based slot in the timer heap (0: not on it) and the
@@ -236,15 +203,12 @@ struct KaiFiber {
     int             reactor_wait_pid;
     int             reactor_wait_status;
     void           *reactor_data;
-    /* Issue #959 — structured-concurrency scope. `nursery_top` is the
-     * innermost open nursery on THIS fiber (a per-fiber stack so a
-     * spawned child opening its own nursery does not collide with the
-     * parent's; nesting composes Trio-style). `Spawn.spawn` registers
-     * the new child on the spawner's `nursery_top` children list
-     * via `scope_sibling_next`. `nursery_exit` joins every child on
-     * that list before returning, cancelling the rest and re-raising
-     * on the first child that terminated CANCELLED. NULL when no
-     * nursery is open (bare spawns then have no scope to join). */
+    /* Innermost open nursery on THIS fiber (per fiber, so a child's nursery
+     * does not collide with its parent's). `Spawn.spawn` links the new child
+     * into it via `scope_sibling_next`; `nursery_exit` joins every child on
+     * that list before returning, cancelling the rest and re-raising on the
+     * first child that terminated CANCELLED. NULL when none is open (bare
+     * spawns then have no scope to join). */
     struct KaiNursery *nursery_top;
     KaiFiber          *scope_sibling_next;
     /* The nursery this fiber was spawned into (NULL for bare spawns).
@@ -281,16 +245,14 @@ struct KaiFiber {
      * the enqueue-waiter / park lost-wakeup window. Touched only under
      * the owner slot lock. */
     int wake_pending;
-    /* F2 — dedicated reactor thread. A reactor park (sleep, socket, pid,
-     * stdin, signal, file-pool) stamps the reason here on the fiber's own
-     * stack, then yields to the scheduler root WITHOUT touching any shared
-     * reactor structure. The root, running on the worker's root fiber (never the
-     * parked fiber's stack), links the fiber into the wheel/waiter list
-     * from `kai_sched_commit_park` — so no thief or reactor drain can
-     * observe the fiber on a reactor list until its exit swap has finished
-     * writing its ctx. Zero (KAI_PARK_NONE, calloc-cleared) means "not a
-     * reactor park"; the mailbox/await park path leaves it zero and takes
-     * the wake_pending discipline instead. Reactor-only; unused at N=1. */
+    /* A reactor park (sleep, socket, pid, stdin, signal, file-pool) stamps its
+     * reason here and yields to the scheduler root WITHOUT touching any shared
+     * reactor structure. The root, on the worker's root fiber (never the
+     * parked fiber's stack), links the fiber in from `kai_sched_commit_park`,
+     * so no thief or reactor drain can observe it on a reactor list until its
+     * exit swap has finished writing its ctx. Zero (KAI_PARK_NONE) means "not
+     * a reactor park": mailbox/await parks use wake_pending instead. Unused at
+     * N=1. */
     int pending_park;
     /* Set (under kai_reactor_mu) by whichever reactor drain or detach
      * actually spliced this fiber out of a reactor structure; cleared by
@@ -306,18 +268,13 @@ struct KaiFiber {
      * and then reads it. One of the two always sees the other, so the
      * cancel is never slept through. */
     _Atomic int cancel_wake;
-    /* F2 — per-thread pending-commit stack link. `kai_sched_park` pushes a
-     * reactor-parking fiber here before swapping to the root; the root
-     * drains the stack post-swap and commits each. A stack (not a single
-     * slot) because two parks can interpose before the root drains. */
+    /* Per-thread pending-commit stack link. `kai_sched_park` pushes a
+     * reactor-parking fiber here before swapping to the root; the root drains
+     * the stack post-swap and commits each. A stack (not a single slot)
+     * because two parks can interpose before the root drains. */
     KaiFiber *commit_next;
-    /* ThreadSanitizer's per-fiber bookkeeping handle, or NULL outside a TSAN
-     * build. TSAN tracks a shadow stack and a sync clock per OS thread and
-     * cannot see a ucontext switch, so without this every fiber's function
-     * entries and exits land on whichever thread happens to run it; a fiber
-     * that migrates pushes on one thread and pops on another, and the
-     * imbalance eventually walks a shadow stack off its fixed-size mapping.
-     * See KAI_TSAN_SWITCH_TO. */
+    /* ThreadSanitizer's per-fiber handle, NULL outside a TSAN build; see
+     * KAI_TSAN_SWITCH_TO. */
     void *tsan_fiber;
     /* Created when a mailbox is first stamped with this fiber as owner;
      * see KaiFiberExit. */
@@ -412,7 +369,7 @@ KAI_SCHED_FN void kai_seg_cont_drop(KaiValue *box);
 /* Unmap this thread's pooled segments; a worker runs it before it exits. */
 KAI_SCHED_FN __attribute__((noinline)) void kai_seg_pool_drain(void);
 
-/* Issue #959 — one open structured-concurrency scope. Children spawned
+/* One open structured-concurrency scope. Children spawned
  * while this scope is the active fiber's `nursery_top` are pushed on
  * `children_head` (intrusive via the child's `scope_sibling_next`).
  * `parent` chains to the enclosing nursery so a nested `nursery { }`
