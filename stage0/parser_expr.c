@@ -300,6 +300,28 @@ static Node *parse_paren_expr(P *p, const Token *t) {
     return e;
 }
 
+/* A char literal `'\u{...}'` must hold 1..6 hex digits and a code point. */
+static int char_escape_malformed(const char *s, size_t len) {
+    if (len < 3 || s[1] != '\\' || s[2] != 'u') return 0;
+    size_t j = 3;
+    if (j >= len || s[j] != '{') return 1;
+    j++;
+    uint32_t cp = 0;
+    size_t digits = 0;
+    while (j < len) {
+        char c = s[j];
+        int d = (c >= '0' && c <= '9') ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) break;
+        cp = cp * 16 + (uint32_t) d;
+        digits++;
+        j++;
+    }
+    if (digits == 0 || digits > 6 || j >= len || s[j] != '}') return 1;
+    return cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF);
+}
+
 Node *parse_primary(P *p) {
     const Token *t = peek_tok(p);
 
@@ -319,6 +341,10 @@ Node *parse_primary(P *p) {
             return n;
         }
         case TK_CHAR: {
+            if (char_escape_malformed(p->src + t->start, t->length)) {
+                error_at(p, t, "malformed \\u{...} escape in a char literal");
+                return NULL;
+            }
             p->i++;
             Node *n = kai_new_node(N_CHAR, t->line, t->col);
             n->v.c = decode_char(p->src + t->start, t->length);
