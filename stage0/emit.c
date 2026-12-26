@@ -515,7 +515,7 @@ static const struct {
     { "real_to_string", "kai_core_real_to_string", 1 },
     { "int_to_real",    "kai_core_int_to_real",    1 },
     { "real_to_int",    "kai_core_real_to_int",    1 },
-    /* libm bindings (issue #343) — pass-through NaN/Inf semantics. */
+    /* libm bindings — pass-through NaN/Inf semantics. */
     { "real_sqrt",      "kai_core_real_sqrt",      1 },
     { "real_cbrt",      "kai_core_real_cbrt",      1 },
     { "real_exp",       "kai_core_real_exp",       1 },
@@ -939,7 +939,7 @@ static void emit_variant_construction(E *e, const char *name, size_t name_len,
      * 0..10, users 11.., see docs/variant-tags.md) and <slot array>
      * is a KaiVarSlot[] with each slot's .ptr filled. Stage 0 only
      * emits boxed args, so the mask is always 0; the typed payload
-     * path (Phase 2 #440) lives in stage 2's emitter. */
+     * path lives in stage 2's emitter. */
     size_t n_args = call_or_null ? (call_or_null->n_children - 1) : 0;
     int vtag = 0;
     find_variant(e, name, name_len, NULL, &vtag);
@@ -975,7 +975,7 @@ static void emit_call(E *e, Node *n) {
             emit_args_with_prepend(e, n, NULL);
             return;
         }
-        /* Variable holding a closure. Issue #298: kai_apply consumes
+        /* Variable holding a closure. kai_apply consumes
          * its closure argument; route the callee identifier through
          * emit_ident_value so multi-use bindings get the eager-dup
          * wrapper and single-use bindings transfer their original ref. */
@@ -1048,6 +1048,12 @@ static void emit_pipe(E *e, Node *n) {
         return;
     }
     if (rhs && rhs->kind == N_IDENT) {
+        int arity = 0, vtag = 0;
+        if (find_variant(e, rhs->name, rhs->name_len, &arity, &vtag)) {
+            bug(e, rhs, "constructor cannot be piped into; call it as Ctor(...)");
+            fputs("kai_unit()", e->out);
+            return;
+        }
         int handled = emit_ident_callee(e, rhs->name, rhs->name_len);
         if (handled) {
             fputc('(', e->out);
@@ -1164,12 +1170,18 @@ static void emit_pat_test(E *e, Node *pat, const char *scr) {
                 fprintf(e->out, "(%s && %s->tag == KAI_NIL)", scr, scr);
                 return;
             }
+            if (n_fixed == 0) { fputs("1", e->out); return; }
 
             fputs("(", e->out);
             char cur[512];
             snprintf(cur, sizeof(cur), "%s", scr);
             int first = 1;
             for (size_t i = 0; i < n_fixed; ++i) {
+                if (strlen(cur) + sizeof("->as.cons.tail") >= sizeof(cur)) {
+                    bug(e, pat, "list pattern nests too deeply");
+                    fputs("0)", e->out);
+                    return;
+                }
                 if (!first) fputs(" && ", e->out);
                 first = 0;
                 fprintf(e->out, "%s && %s->tag == KAI_CONS && ", cur, cur);
@@ -1272,7 +1284,7 @@ static void emit_pat_binds(E *e, Node *pat, const char *scr, int is_alias) {
             if (is_record_type_pat(e, pat)) { emit_pat_binds(e, pat->children[0], scr, is_alias); return; }
             for (size_t i = 0; i < pat->n_children; ++i) {
                 char sub[512];
-                /* Issue #440 — variant slot. Phase 1: pointer-only,
+                /* variant slot. Phase 1: pointer-only,
                  * mask=0, so `.ptr` is the boxed child as before. */
                 snprintf(sub, sizeof(sub), "kai_var_slots(%s)[%zu].ptr", scr, i);
                 /* variant arg slot is alias of scr's storage. */
@@ -1350,20 +1362,77 @@ static void emit_match(E *e, Node *m) {
 
 /* ---------- string literal (with interpolation) ---------- */
 
+static int hex_digit_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Writes code point `cp` as UTF-8 octal escapes, which cannot run into the
+   bytes that follow them. */
+static void write_utf8_octal(FILE *out, uint32_t cp) {
+    unsigned char b[4];
+    int n = 0;
+    if (cp < 0x80) { b[n++] = (unsigned char) cp; }
+    else if (cp < 0x800) {
+        b[n++] = (unsigned char) (0xC0 | (cp >> 6));
+        b[n++] = (unsigned char) (0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        b[n++] = (unsigned char) (0xE0 | (cp >> 12));
+        b[n++] = (unsigned char) (0x80 | ((cp >> 6) & 0x3F));
+        b[n++] = (unsigned char) (0x80 | (cp & 0x3F));
+    } else {
+        b[n++] = (unsigned char) (0xF0 | (cp >> 18));
+        b[n++] = (unsigned char) (0x80 | ((cp >> 12) & 0x3F));
+        b[n++] = (unsigned char) (0x80 | ((cp >> 6) & 0x3F));
+        b[n++] = (unsigned char) (0x80 | (cp & 0x3F));
+    }
+    for (int i = 0; i < n; ++i) fprintf(out, "\\%03o", b[i]);
+}
+
+/* A `\u{H...}` escape at `i` (the backslash) with 1..6 hex digits and a
+   closing brace: returns the index of the brace, or -1 when malformed. */
+static long uesc_end(const char *src, size_t i, size_t end) {
+    if (i + 2 >= end || src[i + 1] != 'u' || src[i + 2] != '{') return -1;
+    size_t j = i + 3;
+    size_t digits = 0;
+    while (j < end && hex_digit_value(src[j]) >= 0) { j++; digits++; }
+    if (digits == 0 || digits > 6 || j >= end || src[j] != '}') return -1;
+    return (long) j;
+}
+
+static uint32_t uesc_value(const char *src, size_t i, size_t brace) {
+    uint32_t cp = 0;
+    for (size_t j = i + 3; j < brace; ++j) cp = cp * 16 + (uint32_t) hex_digit_value(src[j]);
+    return cp;
+}
+
 /* Copies a literal's source bytes into a C string. Escape pairs pass
-   through; a raw quote or newline, which triple-quoted strings allow, is
-   escaped. */
-static void write_c_string_slice(FILE *out, const char *src, size_t start, size_t end) {
-    fputc('"', out);
+   through, `\u{...}` becomes its UTF-8 bytes, and a raw quote or newline,
+   which triple-quoted strings allow, is escaped. */
+static void write_c_string_slice(E *e, Node *s, const char *src, size_t start, size_t end) {
+    fputc('"', e->out);
     for (size_t i = start; i < end; ++i) {
         unsigned char c = (unsigned char) src[i];
-        if (c == '\\' && i + 1 < end) { fputc(c, out); fputc(src[++i], out); continue; }
-        if      (c == '"')  fputs("\\\"", out);
-        else if (c == '\n') fputs("\\n", out);
-        else if (c == '\r') fputs("\\r", out);
-        else                fputc(c, out);
+        if (c == '\\' && i + 1 < end && src[i + 1] == 'u') {
+            long brace = uesc_end(src, i, end);
+            uint32_t cp = brace < 0 ? 0 : uesc_value(src, i, (size_t) brace);
+            if (brace < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                bug(e, s, "malformed \\u{...} escape");
+                break;
+            }
+            write_utf8_octal(e->out, cp);
+            i = (size_t) brace;
+            continue;
+        }
+        if (c == '\\' && i + 1 < end) { fputc(c, e->out); fputc(src[++i], e->out); continue; }
+        if      (c == '"')  fputs("\\\"", e->out);
+        else if (c == '\n') fputs("\\n", e->out);
+        else if (c == '\r') fputs("\\r", e->out);
+        else                fputc(c, e->out);
     }
-    fputc('"', out);
+    fputc('"', e->out);
 }
 
 static void emit_string_expr(E *e, Node *s) {
@@ -1437,7 +1506,7 @@ static void emit_string_expr(E *e, Node *s) {
             }
         } else {
             fputs("kai_str(", e->out);
-            write_c_string_slice(e->out, src, parts[k].lit_start, parts[k].lit_end);
+            write_c_string_slice(e, s, src, parts[k].lit_start, parts[k].lit_end);
             fputc(')', e->out);
         }
         if (k > 0) fputc(')', e->out);
@@ -1627,7 +1696,7 @@ static void emit_stmt(E *e, Node *n) {
 
 /* ---------- declarations ---------- */
 
-/* ---------- m37 / TCO — self-tail-call rewrite (issue #42) --------
+/* ---------- m37 / TCO — self-tail-call rewrite --------
  *
  * Stage-0 mirror of the rewrite implemented in stage 1 / stage 2's
  * compiler.kai. Goal: kaic1's binary (which kaic0 emits) uses

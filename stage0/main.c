@@ -16,20 +16,26 @@
 #include "lexer.h"
 #include "parser.h"
 
+static char *read_failed(const char *path) {
+    fprintf(stderr, "error: cannot read '%s'\n", path);
+    return NULL;
+}
+
 static char *read_file(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         fprintf(stderr, "error: cannot open '%s'\n", path);
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return read_failed(path); }
     long n = ftell(fp);
-    if (n < 0) { fclose(fp); return NULL; }
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    if (n < 0) { fclose(fp); return read_failed(path); }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return read_failed(path); }
     char *buf = (char *) malloc((size_t) n + 1);
-    if (!buf) { fclose(fp); return NULL; }
+    if (!buf) { fclose(fp); return read_failed(path); }
     size_t got = fread(buf, 1, (size_t) n, fp);
     fclose(fp);
+    if (got != (size_t) n) { free(buf); return read_failed(path); }
     buf[got] = '\0';
     if (out_len) *out_len = got;
     return buf;
@@ -111,6 +117,10 @@ int main(int argc, char **argv) {
 
     /* Emit C to stdout. */
     rc = kai_emit(prog, stdout, test_mode);
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "error: cannot write the generated C to stdout\n");
+        rc = 1;
+    }
 
     kai_free_node(prog);
     free(src);
