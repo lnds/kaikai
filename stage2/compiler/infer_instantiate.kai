@@ -50,7 +50,7 @@ pub fn resolve_ty_with_tparams(t: TypeExpr, binds: [TPBind], hv: TyHomeView) : T
           tsh_tycon_at(hv, th, resolve_tas_with(tas, binds, hv))
         }
     }
-    TyList(inner) -> list_ty(resolve_ty_with_tparams(inner, binds, hv))
+    TyList(inner) -> TyListT(resolve_ty_with_tparams(inner, binds, hv))
     TyFn(ps, ret, rexpr) -> TyFnT(
       map(ps, p => resolve_ty_with_tparams(p, binds, hv)),
       resolve_ty_with_tparams(ret, binds, hv),
@@ -386,7 +386,7 @@ pub(pkg) fn st_propagate_capability_labels(
 ) : InferState / Mutable {
   match callee_ty {
     TyFnT(_, _, row) -> st_add_row_tail(
-      st_add_labels(st, capability_labels_only(row.labels), line, col),
+      st_add_labels(st, row.labels, line, col),
       row.tail,
       line,
       col
@@ -684,15 +684,9 @@ pub(pkg) fn dot_identity_help(
 # `TyFnT(params, ret, row)` after `apply_ty`). When the callee is
 # polymorphic and not yet resolved to a `TyFnT`, we fall through to
 # the generic path.
-fn arity_mismatch_of(sub: Subst, callee_ty: Ty, arg_tys: [Ty]) : Option[Int] {
-  match apply_ty(sub, callee_ty) {
-    TyFnT(params, _ret, _row) -> {
-      let np = list_length(params)
-      let na = list_length(arg_tys)
-      if np == na { None } else { Some(np) }
-    }
-    _ -> None
-  }
+fn arity_mismatch(callee_ty: Ty, arg_tys: [Ty]) : Bool = match callee_ty {
+  TyFnT(params, _, _) -> list_length(params) != list_length(arg_tys)
+  _ -> false
 }
 
 # Template 1 — wrapper around `st_unify_callee` for call sites that
@@ -783,8 +777,8 @@ fn unify_widened_call(
   # error count still bumps and the rest of the pass keeps
   # progressing on the synthesised stub.
   let resolved_callee = apply_ty(st.sub, callee_ty)
-  match arity_mismatch_of(st.sub, callee_ty, arg_tys) {
-    Some(_np) -> {
+  match arity_mismatch(resolved_callee, arg_tys) {
+    true -> {
       let d = build_wrong_arity_diag(
         ty_show_ow(st.env, st.sub),
         st.file,
@@ -796,7 +790,7 @@ fn unify_widened_call(
       )
       st_bump_err(st_push_diag(st, d))
     }
-    None ->
+    false ->
       match rigid_row_call(st, who, callee_ty, arg_tys, arg_exprs, expected_fn_ty, line, col) {
         Some(st_row) -> st_row
         None -> {
@@ -1019,24 +1013,13 @@ fn rec_field_tys(
       FD(_, nm, te, _, _, _) -> match only {
         Some(want) if want != nm -> rec_field_tys(rest, only, binds, rbinds, rk, hv)
         _ -> [
-          FT(nm, rec_field_ty(te, binds, rbinds, rk, hv)),
+          FT(nm, resolve_ty_with_binds(te, binds, rbinds, rk, hv)),
           ...rec_field_tys(rest, only, binds, rbinds, rk, hv)
         ]
       }
     }
   }
 }
-
-# A record without a row-kind tparam keeps every field row closed on its
-# declared labels.
-fn rec_field_ty(
-  te: TypeExpr,
-  binds: [TPBind],
-  rbinds: [RVBind],
-  rk: [RowKindEntry],
-  hv: TyHomeView
-) : Ty =
-  resolve_ty_with_binds(te, binds, rbinds, rk, hv)
 
 type RecUnitBinds = { binds: [TPBind], sub: Subst }
 
@@ -1360,7 +1343,7 @@ pub(pkg) fn synth_variants_of(
           )
         }
         VCHasPayload(bad) -> {
-          let bad_list = inf_join_with(map(bad, c => written_text(decl_name(st.env.tab, c))), ", ")
+          let bad_list = string_join(map(bad, c => written_text(decl_name(st.env.tab, c))), ", ")
           let perr = mk_diag(
             SevError,
             st.file,

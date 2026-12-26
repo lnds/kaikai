@@ -1,32 +1,12 @@
 # compiler/evidence_inject.kai — evidence-param injection (L2).
 #
-# Consumes the L1 obligation model (`evidence.kai`) and turns it into
-# two products the capability-passing transport needs, plus the
-# soundness diagnostic:
+# Consumes the obligation model (`evidence.kai`) for:
 #
-#   1. The op-name COLLISION diagnostic. L1 detects, per op resolution,
-#      whether the by-name walk mis-binds the evidence (`obl_is_collision`).
-#      Here that detection becomes a real compile error at the call site,
-# closing the soundness hole the by-name dispatch left open.
+#   1. The op-name COLLISION diagnostic: an op resolution whose by-name
+#      walk mis-binds the evidence (`obl_is_collision`) is a compile error
+#      at the call site.
 #
-#   2. Evidence-param METADATA (design §3 / lane-plan §A.1). Per function,
-#      one hidden param per distinct effect-instance its row demands, typed
-#      as the opaque non-RC `TyHandle` scalar — a raw evidence-node
-#      pointer Perceus must never dup/drop. This is LATERAL: it injects
-#      nothing into the emitted AST, so codegen still ignores it (the L3
-#      flip materialises it as real params + call-site rewrites). The
-#      metadata SURVIVES monomorphisation re-keyed by specialisation, so
-#      L3 finds each spec's obligations after the type fan-out.
-#
-#   3. The `--dump=evidence-arity` histogram (lane-plan §A.3) — feeds the
-#      L3 individual-params-vs-packed-tuple decision.
-#
-# Why metadata and not real params here: a row-polymorphic `fn f() : T / e`
-# does not yet know, at any call site, which evidence the caller passes —
-# that is the L3 call-site rewrite. The specialisation key (`MonoTuple`)
-# stays untouched; the only honest threading L2 can do is preserve the
-# per-function obligations across mono's symbol fan-out. byte-id green
-# proves codegen consumes none of this.
+#   2. The `--dump=evidence-arity` histogram.
 
 import compiler.util
 import compiler.ast
@@ -44,15 +24,6 @@ import compiler.infer_head_dispatch
 import compiler.diag_type_text
 import compiler.infer_program
 import compiler.evidence
-
-# One injected hidden param: the demanded effect instance, the op
-# that raised the demand, and the supplier that discharges it. Its runtime
-# type is always the opaque `TyHandle` evidence scalar (A.1), so the tag is
-# implicit and never stored — materialising it is L3's job.
-pub type FnEvidenceParam = FEP(OblFrame, Written, Supplier)
-
-# A function's evidence params, keyed by its declaration identity.
-pub type FnEvidenceParams = FEPs(FnId, [FnEvidenceParam])
 
 # ----------------------------------------------------------------------
 # 1. The op-name collision diagnostic.
@@ -100,7 +71,7 @@ fn report_op_collision(
       "ambiguous op-name collision: `",
       op,
       "` is shared by ",
-      obl_join(obl_display(tab, owners, cands), ", ")
+      join_with(obl_display(tab, owners, cands), ", ")
     ])
     let note = concat_all([
       "by-name handler dispatch cannot tell these effects apart, ",
@@ -160,54 +131,7 @@ fn alias_names(decls: [Decl], owner: FnId, ns: LocalNames) : LocalNames = match 
 }
 
 # ----------------------------------------------------------------------
-# 2. Evidence-param metadata + survival across monomorphisation.
-# ----------------------------------------------------------------------
-
-#[doc("evidence: per function, its injected evidence params (one per discharge-backed effect-instance the row demands).")]
-pub fn inject_evidence_params(decls: [Decl], entry: SymId) : [FnEvidenceParams] =
-  inject_loop(decls, decls, entry, [])
-
-fn inject_loop(
-  all: [Decl],
-  ds: [Decl],
-  entry: SymId,
-  acc: [FnEvidenceParams]
-) : [FnEvidenceParams] = match ds {
-  [] -> list_reverse(acc)
-  [d, ...rest] -> match d {
-    # Every function the program will emit needs its obligations, root or
-    # imported — L3 materialises a hidden param on each that demands an
-    # effect, so the scan is whole-program, not root-only like the dump.
-    DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> {
-      let obls = obl_walk(all, is_entry(entry, fid), body, [], [])
-      inject_loop(all, rest, entry, [FEPs(fid, list_reverse(obls_to_params(obls))), ...acc])
-    }
-    _ -> inject_loop(all, rest, entry, acc)
-  }
-}
-
-# One injected param per DISTINCT effect instance (A.1), not per op call:
-# a body that performs `State.get` and `State.set` on one instance gets a
-# single `State` evidence param threaded to both. A collision has no honest
-# evidence — it is a compile error, not a param.
-fn obls_to_params(obls: [Obligation]) : [FnEvidenceParam] = obls_to_params_acc(obls, [])
-
-fn obls_to_params_acc(obls: [Obligation], seen: [OblFrame]) : [FnEvidenceParam] = match obls {
-  [] -> []
-  [o, ...rest] -> match o {
-    Obl(inst, op, _, sup) -> match sup {
-      SupCollision(_) -> obls_to_params_acc(rest, seen)
-      _ -> if any(seen, s => obl_frame_same(s, inst)) {
-        obls_to_params_acc(rest, seen)
-      } else {
-        [FEP(inst, op, sup), ...obls_to_params_acc(rest, [inst, ...seen])]
-      }
-    }
-  }
-}
-
-# ----------------------------------------------------------------------
-# 3. `--dump=evidence-arity` — injected-param count histogram (§A.3).
+# 2. `--dump=evidence-arity` — injected-param count histogram (§A.3).
 # ----------------------------------------------------------------------
 
 #[doc("evidence-arity: histogram the evidence-param arity per function for the §A.3 ABI decision — primary metric is the row cardinality (the hidden-param count a signature carries, forwarders included).")]
@@ -225,7 +149,7 @@ pub fn dump_evidence_arity(
   let row_counts = evi_row_counts(r.decls)
   # Secondary metric: distinct instances PERFORMED locally (op-call
   # obligations) — how much evidence is consumed in-body vs forwarded.
-  let local_counts = evi_arity_counts(inject_evidence_params(r.decls, entry))
+  let local_counts = evi_arity_counts(r.decls, r.decls, entry)
   print("# evidence-arity")
   evi_report("row-cardinality (ABI arity)", row_counts)
   evi_report("local op-calls (consumed in-body)", local_counts)
@@ -276,11 +200,28 @@ fn evi_distinct_labels(ls: [RowLabel], seen: [SymId]) : Int = match ls {
   }
 }
 
-fn evi_arity_counts(meta: [FnEvidenceParams]) : [Int] = match meta {
+# Per function, root or imported, the count of distinct effect instances its
+# body performs on: a body that performs `State.get` and `State.set` on one
+# instance counts it once. A collision is a compile error, not evidence.
+fn evi_arity_counts(all: [Decl], ds: [Decl], entry: SymId) : [Int] = match ds {
   [] -> []
-  [m, ...rest] -> match m {
-    FEPs(_, ps) -> [list_length(ps), ...evi_arity_counts(rest)]
-  }
+  [DFn(_, fid, _, _, _, _, body, _, _, _, _, _), ...rest] ->
+    [
+      evi_distinct_instances(obl_walk(all, is_entry(entry, fid), body, [], []), []),
+      ...evi_arity_counts(all, rest, entry)
+    ]
+  [_, ...rest] -> evi_arity_counts(all, rest, entry)
+}
+
+fn evi_distinct_instances(obls: [Obligation], seen: [OblFrame]) : Int = match obls {
+  [] -> list_length(seen)
+  [Obl(_, _, _, SupCollision(_)), ...rest] -> evi_distinct_instances(rest, seen)
+  [Obl(inst, _, _, _), ...rest] ->
+    if any(seen, s => obl_frame_same(s, inst)) {
+      evi_distinct_instances(rest, seen)
+    } else {
+      evi_distinct_instances(rest, [inst, ...seen])
+    }
 }
 
 fn evi_arity_max(sorted: [Int]) : Int = match list_reverse(sorted) {

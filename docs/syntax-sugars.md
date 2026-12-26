@@ -856,7 +856,7 @@ forms`.
 ### Desugar shape
 
 The parser tags each positional value with a `__pos_<i>__` field-name
-sentinel. A pre-typer pass (`desugar_pos_records_decls`) consults the
+sentinel. A pre-typer pass (`desugar_pos_records_with`) consults the
 record-decl table and rewrites the sentinels into the real field
 names in declaration order:
 
@@ -1056,7 +1056,7 @@ every untouched field.
 The parser tags the spread's source with the `__spread__` field-name
 sentinel, leaving the rest of the named overrides untouched. A
 pre-typer pass (`dpr_record_spread` inside
-`desugar_pos_records_decls`) detects the sentinel, looks up `T`'s
+`desugar_pos_records_with`) detects the sentinel, looks up `T`'s
 declared field list, and rewrites the literal into a let-block:
 
 ```

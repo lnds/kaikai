@@ -30,8 +30,6 @@ import compiler.written
 #[doc("Rewrite every self-tail-call into the goto sentinel the C and native emitters lower to a loop.")]
 pub fn tcrec_rewrite_decls(
   decls: [Decl],
-  allow_trmc: Bool,
-  cons_ok: Bool,
   root: String,
   tab: SymTab,
   specs: SpecNames
@@ -41,7 +39,7 @@ pub fn tcrec_rewrite_decls(
   # callee never took ownership. The borrow map is what separates that
   # from an owned pass, which releases through the callee.
   let bmap = pcs_planned_borrow_map(decls)
-  map(decls, d => tcrec_rewrite_decl(d, allow_trmc, cons_ok, bmap, tab))
+  map(decls, d => tcrec_rewrite_decl(d, bmap, tab))
 }
 
 # The body may arrive wrapped by perceus as `EBlock([entry..., SLet(__pcs_ret,
@@ -50,8 +48,6 @@ pub fn tcrec_rewrite_decls(
 # need no unwrap: the walker descends through `EBlock(_, Some(tail))`.
 fn tcrec_rewrite_decl(
   d: Decl,
-  allow_trmc: Bool,
-  cons_ok: Bool,
   bmap: BorrowMap,
   tab: SymTab
 ) : Decl / Console + Mutable {
@@ -77,15 +73,13 @@ fn tcrec_rewrite_decl(
               nc,
               mo,
               arity,
-              allow_trmc,
-              cons_ok,
               bmap,
               tab
             )
           _ -> d
         }
       } else {
-        if not tcrec_has_tail_self_call(body, SelfRef(fid), arity, cons_ok, tab) {
+        if not tcrec_has_tail_self_call(body, SelfRef(fid), arity, tab) {
           d
         } else {
           site_renumber_decl({
@@ -121,8 +115,6 @@ fn tcrec_rewrite_decl(
                 SelfRef(fid),
                 arity,
                 params,
-                pnames,
-                uses,
                 [],
                 [],
                 bmap,
@@ -135,16 +127,9 @@ fn tcrec_rewrite_decl(
               # constructor-context path instead of the plain goto. The
               # ordinary tcrec rewrite handles fns whose tail is a direct
               # self-call; TRMC handles fns whose tail is `Ctor(.., self,..)`.
-              # `allow_trmc` is false on the LLVM backend: it lowers the
-              # `__kai_tcrec|` sentinel but not the `__kai_trmc|`
-              # cctx sentinel, so a TRMC-rewritten body would emit the raw
-              # sentinel as a function name with illegal `|` chars. On LLVM
-              # the fn falls back to ordinary recursion (correct, just
-              # without the modulo-cons reuse-in-place the C backend gets).
               let new_body =
-                if allow_trmc
-                  and trmc_row_is_affine(row)
-                  and trmc_body_has_modcons(body, SelfRef(fid), arity, cons_ok, tab) {
+                if trmc_row_is_affine(row)
+                  and trmc_body_has_modcons(body, SelfRef(fid), arity, tab) {
                   trmc_check_steps_in_tail(
                     trmc_rewrite_body(
                       body,
@@ -156,7 +141,6 @@ fn tcrec_rewrite_decl(
                       uses,
                       dm_table,
                       skip_set,
-                      cons_ok,
                       tab,
                       ln_of_decl(d)
                     )
@@ -217,8 +201,6 @@ fn tcrec_rewrite_pcs_ret_wrap(
   nc: Int,
   mo: Option[String],
   arity: Int,
-  allow_trmc: Bool,
-  cons_ok: Bool,
   bmap: BorrowMap,
   tab: SymTab
 ) : Decl / Console + Mutable {
@@ -228,13 +210,9 @@ fn tcrec_rewrite_pcs_ret_wrap(
       TcrecPcsTriple(before, inner, after) -> {
         # TRMC eligibility (modulo-cons through arm-wraps) OR an ordinary
         # direct tail self-call qualifies the inner for rewrite.
-        # `allow_trmc` is false on the LLVM backend (it cannot lower the
-        # `__kai_trmc|` cctx sentinel — see the direct-branch note); a
-        # TRMC-only inner then falls back to ordinary recursion.
-        let is_trmc_inner = allow_trmc
-          and trmc_row_is_affine(row)
-          and trmc_body_has_modcons(inner, SelfRef(fid), arity, cons_ok, tab)
-        let has_direct = tcrec_has_tail_self_call(inner, SelfRef(fid), arity, cons_ok, tab)
+        let is_trmc_inner = trmc_row_is_affine(row)
+          and trmc_body_has_modcons(inner, SelfRef(fid), arity, tab)
+        let has_direct = tcrec_has_tail_self_call(inner, SelfRef(fid), arity, tab)
         if (not has_direct) and (not is_trmc_inner) {
           d
         } else {
@@ -263,8 +241,6 @@ fn tcrec_rewrite_pcs_ret_wrap(
                 SelfRef(fid),
                 arity,
                 params,
-                pnames,
-                uses,
                 [],
                 [],
                 bmap,
@@ -289,7 +265,6 @@ fn tcrec_rewrite_pcs_ret_wrap(
                         uses,
                         dm_table,
                         skip_set,
-                        cons_ok,
                         tab,
                         ns
                       )
@@ -409,7 +384,6 @@ fn trmc_rewrite_body(
   uses: UseIx,
   dm_table: [TcrDm],
   skip_set: [Binder],
-  cons_ok: Bool,
   tab: SymTab,
   ns: LocalNames
 ) : Expr {
@@ -427,7 +401,6 @@ fn trmc_rewrite_body(
       uses,
       dm_table,
       skip_set,
-      cons_ok,
       tab,
       ns
     ),
@@ -482,7 +455,6 @@ fn trmc_rewrite_kind(
   uses: UseIx,
   dm_table: [TcrDm],
   skip_set: [Binder],
-  cons_ok: Bool,
   tab: SymTab,
   ns: LocalNames
 ) : ExprKind {
@@ -498,7 +470,6 @@ fn trmc_rewrite_kind(
         uses,
         dm_table,
         skip_set,
-        cons_ok,
         tab,
         ns
       )
@@ -513,7 +484,6 @@ fn trmc_rewrite_kind(
           uses,
           dm_table,
           skip_set,
-          cons_ok,
           tab,
           ns
         ))
@@ -533,7 +503,6 @@ fn trmc_rewrite_kind(
           dm_table,
           skip_set,
           [],
-          cons_ok,
           tab,
           ns
         )
@@ -554,7 +523,6 @@ fn trmc_rewrite_kind(
               uses,
               dm_table,
               skip_set,
-              cons_ok,
               tab,
               ns
             )
@@ -574,8 +542,7 @@ fn trmc_rewrite_kind(
       pnames,
       uses,
       dm_table,
-      skip_set,
-      cons_ok
+      skip_set
     )
     ECall(f, xs) -> trmc_rewrite_call(
       k,
@@ -591,7 +558,6 @@ fn trmc_rewrite_kind(
       uses,
       dm_table,
       skip_set,
-      cons_ok,
       tab,
       ns
     )
@@ -614,11 +580,9 @@ fn trmc_rewrite_list(
   pnames: [String],
   uses: UseIx,
   dm_table: [TcrDm],
-  skip_set: [Binder],
-  cons_ok: Bool
+  skip_set: [Binder]
 ) : ExprKind {
-  let modcons = if cons_ok { trmc_list_cons_modcons(els, me, arity) } else { None }
-  match modcons {
+  match trmc_list_cons_modcons(els, me, arity) {
     Some(cargs) -> trmc_make_step_call(
       TsCons,
       cargs,
@@ -650,7 +614,6 @@ fn trmc_rewrite_call(
   uses: UseIx,
   dm_table: [TcrDm],
   skip_set: [Binder],
-  cons_ok: Bool,
   tab: SymTab,
   ns: LocalNames
 ) : ExprKind =
@@ -673,7 +636,6 @@ fn trmc_rewrite_call(
           uses,
           dm_table,
           skip_set,
-          cons_ok,
           tab,
           ns
         )
@@ -690,8 +652,7 @@ fn trmc_rewrite_call(
           pnames,
           uses,
           dm_table,
-          skip_set,
-          cons_ok
+          skip_set
         )
       }
     }
@@ -745,11 +706,10 @@ fn trmc_rewrite_reuse_cons(
   pnames: [String],
   uses: UseIx,
   dm_table: [TcrDm],
-  skip_set: [Binder],
-  cons_ok: Bool
+  skip_set: [Binder]
 ) : ExprKind {
   let reuse = match f.kind {
-    EMark(MkReuseCons) -> if cons_ok { trmc_reuse_cons_modcons(xs, me, arity) } else { None }
+    EMark(MkReuseCons) -> trmc_reuse_cons_modcons(xs, me, arity)
     _ -> None
   }
   match reuse {
@@ -823,7 +783,6 @@ fn trmc_rewrite_arms(
   dm_table: [TcrDm],
   skip_set: [Binder],
   acc: [Arm],
-  cons_ok: Bool,
   tab: SymTab,
   ns: LocalNames
 ) : [Arm] {
@@ -841,7 +800,6 @@ fn trmc_rewrite_arms(
           uses,
           dm_table,
           skip_set,
-          cons_ok,
           tab,
           ns
         )
@@ -856,7 +814,6 @@ fn trmc_rewrite_arms(
           dm_table,
           skip_set,
           [Arm(pat, opt_g, new_body), ...acc],
-          cons_ok,
           tab,
           ns
         )

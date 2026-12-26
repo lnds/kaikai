@@ -1375,8 +1375,7 @@ __int128 kaix_int128_field(KaiValue *v) { return kai_i128_load(v); }
 
 /* FFI v1 (issue #260) box→raw borrows for the native `extern "C" fn`
    shim. A shim unboxes each boxed param to its raw C scalar, calls the
-   extern symbol, then decref's the boxed inputs — mirror of emit_c's
-   `ffi_emit_arg_setup` + `ffi_emit_arg_decrefs`. These are BORROWS (no
+   extern symbol, then decref's the boxed inputs. These are BORROWS (no
    decref here): the shim's trailing `kaix_decref` releases the input.
    `kaix_int_field` reads the (possibly tagged/bignum) Int payload via the
    canonical `kai_intf`; `kaix_str_bytes` borrows the NUL-terminated byte
@@ -2732,7 +2731,7 @@ void kaix_panic_no_impl(const char *proto, const char *op, int32_t head) {
  * the matching `kaix_proto_dispatch<N>`: the head tag derives from the
  * receiver `a0`, the impl resolves through the runtime table populated at
  * startup by `_kai_proto_init_llvm`, and a NULL lookup panics with the
- * SAME message the C-direct oracle emits (`emit_proto_dispatch_shim_c`).
+ * SAME message the C backend emits.
  * `pid` / `op` arrive raw and `pname` / `opname` as C string constants the
  * native lowering emits once per dispatcher: a dispatch allocates nothing,
  * and the names are read only by the panic. The impl table keys on (proto_id, op_id, head_tag):

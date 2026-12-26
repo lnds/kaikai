@@ -5,8 +5,6 @@ Protocol keys, ranking and orphan detection over the resolved program.
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.ast_decl
-import compiler.ast_ids
 import compiler.modules_paths
 import compiler.symtab
 import compiler.scope_view
@@ -50,9 +48,6 @@ pub(pkg) type PkRes
   | PkUnknown
   | PkAmbiguous([Option[String]])
 
-fn pk_resolve(t: SymTab, v: ScopeView, name: String, root: String) : PkRes =
-  pk_res(t, pk_sv(t, v, name), root)
-
 fn pk_sv(t: SymTab, v: ScopeView, name: String) : SvRes =
   match split_dotted_qualifier(name) {
     Some(QSplit(m, bare)) -> sv_qualified(t, NCProtocol, m, bare)
@@ -86,7 +81,7 @@ fn pk_home_name(home: Option[String], root: String) : String = home ?? root
 
 #[doc("Resolve the protocol `name` as seen from the file homed at `from` (`None` = root file).")]
 pub(pkg) fn ps_resolve(p: PScope, name: String, from: Option[String]) : PkRes =
-  pk_resolve(ps_tab(p), ps_view(p, from), name, ps_root(p))
+  pk_res(ps_tab(p), pk_sv(ps_tab(p), ps_view(p, from), name), ps_root(p))
 
 #[doc("The protocol `name` (bare, or `m.P`) denotes as seen from the file homed at `from` (`None` = root file); `sym_none()` when it resolves to no single reachable protocol.")]
 pub(pkg) fn ps_proto_sym(p: PScope, name: String, from: Option[String]) : SymId =
@@ -214,22 +209,19 @@ pub(pkg) type OrphanImpl = {
   impl_mod: String
 }
 
-#[doc("What the rule resolves type names against: the scope chain.")]
-pub(pkg) type OrphanScope = OrphanScope(PScope)
-
-#[doc("The orphan-rule diagnostic for `o`, or `None` when the impl is legal.")]
-pub(pkg) fn orphan_error(os: OrphanScope, o: OrphanImpl) : Option[String] =
+#[doc("The orphan-rule diagnostic for `o`, or `None` when the impl is legal; `ps` resolves its type names.")]
+pub(pkg) fn orphan_error(ps: PScope, o: OrphanImpl) : Option[String] =
   o.proto_home
-    || (ph => if ph == o.impl_mod or orphan_any_local(os, [o.target, ...o.args], o) {
+    || (ph => if ph == o.impl_mod or orphan_any_local(ps, [o.target, ...o.args], o) {
       None
     } else {
-      Some(orphan_text(os, o, ph))
+      Some(orphan_text(ps, o, ph))
     })
 
-fn orphan_any_local(os: OrphanScope, ts: [TypeExpr], o: OrphanImpl) : Bool = match ts {
+fn orphan_any_local(ps: PScope, ts: [TypeExpr], o: OrphanImpl) : Bool = match ts {
   [] -> false
-  [t, ...rest] -> orphan_local(orphan_owner(os, orphan_head(t), o.from), o)
-    or orphan_any_local(os, rest, o)
+  [t, ...rest] -> orphan_local(orphan_owner(ps, orphan_head(t), o.from), o)
+    or orphan_any_local(ps, rest, o)
 }
 
 fn orphan_local(owner: SymId, o: OrphanImpl) : Bool =
@@ -247,35 +239,29 @@ fn orphan_head(t: TypeExpr) : Option[DeclRef] = match t.tkind {
   _ -> None
 }
 
-fn orphan_owner(os: OrphanScope, h: Option[DeclRef], from: Option[String]) : SymId = match h {
-  Some(r) -> match os {
-    OrphanScope(ps) -> ps_type_owner(ps, r, from)
-  }
+fn orphan_owner(ps: PScope, h: Option[DeclRef], from: Option[String]) : SymId = match h {
+  Some(r) -> ps_type_owner(ps, r, from)
   None -> sym_none()
 }
 
-fn orphan_tab(os: OrphanScope) : SymTab = match os {
-  OrphanScope(ps) -> ps_tab(ps)
-}
-
-fn orphan_text(os: OrphanScope, o: OrphanImpl, ph: String) : String {
+fn orphan_text(ps: PScope, o: OrphanImpl, ph: String) : String {
   let head = orphan_head(o.target)
-  let owner = orphan_owner(os, head, o.from)
+  let owner = orphan_owner(ps, head, o.from)
   let thome =
     if sym_raw(owner) >= 0 {
-      concat_all([" in `", mt_spell_home([], written_text(sym_name(orphan_tab(os), owner))), "`"])
+      concat_all([" in `", mt_spell_home([], written_text(sym_name(ps_tab(ps), owner))), "`"])
     } else {
       " is builtin"
     }
   let pshown = match o.args {
     [] -> o.pspell
-    _ -> concat_all([o.pspell, "[", orphan_list(os, o.args), "]"])
+    _ -> concat_all([o.pspell, "[", orphan_list(ps, o.args), "]"])
   }
   concat_all([
     "orphan rule: `impl ",
     pshown,
     " for ",
-    orphan_shown(os, o.target),
+    orphan_shown(ps, o.target),
     "` is in module `",
     mt_spell_home([], o.impl_mod),
     "`, but `",
@@ -283,7 +269,7 @@ fn orphan_text(os: OrphanScope, o: OrphanImpl, ph: String) : String {
     "` is declared in `",
     mt_spell_home([], ph),
     "` and `",
-    orphan_head_name(os, head),
+    orphan_head_name(ps, head),
     "`",
     thome,
     "; an impl must live in the module of its protocol, its type, or a protocol argument's type"
@@ -291,24 +277,24 @@ fn orphan_text(os: OrphanScope, o: OrphanImpl, ph: String) : String {
 }
 
 # A type as its source wrote it.
-fn orphan_shown(os: OrphanScope, t: TypeExpr) : String = match t.tkind {
-  TyName(r, []) -> orphan_name(os, r)
-  TyName(r, args) -> concat_all([orphan_name(os, r), "[", orphan_list(os, args), "]"])
-  TyRefine(_, _, Some(a)) -> orphan_name(os, DrSym(a))
-  _ -> type_text(orphan_tab(os), t)
+fn orphan_shown(ps: PScope, t: TypeExpr) : String = match t.tkind {
+  TyName(r, []) -> orphan_name(ps, r)
+  TyName(r, args) -> concat_all([orphan_name(ps, r), "[", orphan_list(ps, args), "]"])
+  TyRefine(_, _, Some(a)) -> orphan_name(ps, DrSym(a))
+  _ -> type_text(ps_tab(ps), t)
 }
 
-fn orphan_list(os: OrphanScope, ts: [TypeExpr]) : String =
-  join_with(map(ts, t => orphan_shown(os, t)), ", ")
+fn orphan_list(ps: PScope, ts: [TypeExpr]) : String =
+  join_with(map(ts, t => orphan_shown(ps, t)), ", ")
 
-fn orphan_head_name(os: OrphanScope, h: Option[DeclRef]) : String = match h {
-  Some(r) -> orphan_name(os, r)
+fn orphan_head_name(ps: PScope, h: Option[DeclRef]) : String = match h {
+  Some(r) -> orphan_name(ps, r)
   None -> ""
 }
 
-fn orphan_name(os: OrphanScope, r: DeclRef) : String = match r {
+fn orphan_name(ps: PScope, r: DeclRef) : String = match r {
   DrWritten(_, n) -> written_text(n)
-  DrSym(s) -> written_text(decl_name(orphan_tab(os), s))
+  DrSym(s) -> written_text(decl_name(ps_tab(ps), s))
 }
 
 #[doc("One protocol able to serve a bare op call: `PMatch(home, tier, impl)`. Tier 0 = the caller's own module, 1 = imported or root, 2 = core.")]
