@@ -210,6 +210,29 @@ def parity_ratchet_keeps_exit_codes(tmp):
     fails(t.run(*gate, **env), "a broken native backend", "FAIL")
 
 
+# A `kai` whose binaries print a checksum, and whose native build reports `violation`.
+PROGEN_KAI = """for a in "$@"; do last=$a; done
+printf '#!/bin/sh\\necho checksum=1\\n' > "$last"
+chmod +x "$last"
+[ -z "$KAI_KIR_VERIFY" ] || [ -e no-report ] || cat violation > "$KAI_KIR_VERIFY"
+"""
+
+
+@case
+def progen_diff_reads_the_ownership_check(tmp):
+    t = Tree(tmp, "tools/progen-diff.sh", "tools/lib/timeout.sh", "tools/kaic2-native-capable.sh")
+    t.stub("bin/kai", PROGEN_KAI)
+    t.stub("stage2/kaic2", "echo some-tag\n")
+    t.write("tools/progen-diff-skips.txt", "# empty\n")
+    t.write("violation", "")
+    gate = ("bash", "tools/progen-diff.sh", "1", "1")
+    passes(t.run(*gate), "generated programs")
+    t.write("violation", "f\tconsume-unowned:drop\tv\n")
+    fails(t.run(*gate), "a parameter freed under its owner", "NEW over-release")
+    t.write("no-report", "")
+    fails(t.run(*gate), "a native build that wrote no report", "NEW over-release")
+
+
 @case
 def native_capability_is_not_health(tmp):
     t = Tree(tmp, "tools/kaic2-native-capable.sh")
