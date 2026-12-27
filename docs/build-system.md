@@ -307,9 +307,13 @@ tools/cost-ab.sh --cache warm --base origin/main prog.kai  # per-project cache o
 
 `--base <ref>` builds the ref, and the branch's HEAD, in worktrees of the run's own temp dir (`$TMPDIR/cost-ab.XXXXXX`, removed on exit; concurrent runs do not share it) with two `make kaic2-fast` hops, each seeded by the stored build (`tools/prebuilt-kaic2.sh`) of its merge-base with `origin/main`, so the base source is compiled by a compiler of the base's own code. Run on a quiet machine (load < 3).
 
-The cost is instructions retired (`/usr/bin/time -l` on macOS, `perf stat` on Linux), reported in millions (M); where a host exposes no counters (a virtualised runner) it falls back to CPU milliseconds and the header says so. Per probe it prints min/mean for both sides, the delta in units and %, and a verdict from the stated band: `up` when every branch round is above every base round, `down` when every one is below, else `noise`.
+`--exact` counts instructions with valgrind: the count is the same on every run, whatever the machine does. The self-compile would take half an hour that way, so it compiles the `kai` command of the base tree (`tools/kai`) and the empty program, once.
+
+Otherwise the cost is instructions retired (`/usr/bin/time -l` on macOS, `perf stat` on Linux), reported in millions (M); where a host exposes no counters (a virtualised runner) it falls back to CPU milliseconds and the header says so. Per probe it prints min/mean for both sides, the delta in units and %, and a verdict from the stated band: `up` when every branch round is above every base round, `down` when every one is below, else `noise`.
 
 CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1.yml`) as the required `cost-ab` job: the PR's `kaic2-c` artifact against the base commit's bootstrap-cache `kaic2`, posted as one PR comment that later pushes update in place. The job fails when self-compile or the empty program rises by more than 1 %.
+
+Its base is the previous commit, so losses under 1 % would add up unseen. The `cost-ab-release` job closes that: `--exact --fail-above 1` against the compiler of the release `benchmarks/BASE` names, built from its tag by the same recipe (`cost-ab-release-base`, cached per tag). It is required through the `tier1` aggregator.
 
 `tools/pkg-cost-ab.py <base-tree> <branch-tree>` covers what `cost-ab` cannot: the wall time of `kai build` on a generated 41-module package (native, `KAI_BIN_MEMO=0`, each side with its own warm cache, alternating rounds, medians), which exercises the wrapper's per-module work (cache lookups, object holds, link). The `pkg-cost-ab` job of `tier1-native.yml` runs it on PRs that reach the native build and fails above +3 % on the median; it is not in the aggregator's `needs`.
 
@@ -320,6 +324,33 @@ CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1
 Inference types bodies on `KAI_THREADS` threads (default: every core); every other pass before native emission uses one. The output does not depend on the count: `make -C stage2 test-check-threads` compares the compiler's own C, and the diagnostics and holes of `examples/check_threads`, at 1, 4 and 16. Why the threads share frozen tables: [`docs/decisions/function-bodies-typed-in-parallel-2026-12-25.md`](decisions/function-bodies-typed-in-parallel-2026-12-25.md).
 
 What a native build spends after the front end (lowering, the runtime bitcode, O2, codegen) is broken down in [`docs/native-cold-build-cost.md`](native-cold-build-cost.md).
+
+## `tools/bench-ab.py` — the cost of the programs
+
+`cost-ab` measures what the compiler costs; this measures what the programs it builds cost. Every program of `benchmarks/` with a `main` is built by this tree's `kai` and by a fixed release, on both backends, default and `--release`, and compared:
+
+| Metric | From | Limit | Floor |
+|---|---|---:|---:|
+| instructions | valgrind (macOS: `time -l`) | 1 % | 5 000 (macOS: 3 M) |
+| allocations | `alloc_total` of the `KAI_TRACE_RC=1` ledger | 1 % | 100 |
+| peak live cells | `live_peak` of the ledger | 1 % | 100 |
+| peak memory | maximum resident set, highest of 5 runs | 3 % | 512 KiB |
+| size of the binary | the file | 2 % | 4 KiB (macOS: 16 KiB) |
+
+A metric fails when it passes both its limit and its floor. CPU time is in the table and decides nothing. Programs run with `KAI_THREADS=1`, which makes those with fibers deterministic too.
+
+```sh
+tools/bench-ab.py bin/kai                       # against the base release, fetched once
+tools/bench-ab.py --only rbtree bin/kai         # one program
+tools/bench-ab.py <other>/bin/kai bin/kai       # against another build of the base version
+```
+
+The `bench-ab` job of `tier1-native.yml` runs it, one runner per backend, when a pull request reaches the compiler, the runtime, the standard library or `benchmarks/`, and in the scheduled runs of `main`. It is required through the `tier1-native` aggregator, and its tables are in the run's summary.
+
+- **The base is fixed**, so small losses do not add up unseen. `benchmarks/BASE` holds the version and, below it, the reason for that one. Moving it is a change of its own: the `changes` job fails when the same pull request touches the compiler, the runtime or the standard library, or keeps the old reason.
+- **A loss that is worth it** raises the limit in the change that causes it, with the reason: `limit: <metric> <percent> <reason>` in `<program>.bench`, or in `benchmarks/LIMITS` when it reaches every program. Those lines go when the base moves past the change.
+- **A program that cannot be compared** says so in its `.bench`: `skip: <reason>`. `args: ...` gives a program its arguments.
+- On macOS the base release and a local build may link different LLVM versions, which alone moves the native columns: build with the version `mk/llvm.mk` names before reading them.
 
 ## The compile-slot budget
 

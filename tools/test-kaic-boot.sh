@@ -221,6 +221,12 @@ is_stale release "a release following VERSION"
 echo 9.9.9 > "$root/VERSION"
 ok "a boot of a release up to VERSION is reused, of a later release never"
 
+dir="$(boot release fetch 9.9.9 2>/dev/null)" || fail "fetch failed for a published version"
+[ -x "$dir/libexec/kaikai/kaic2" ] || fail "fetch printed [$dir], which holds no release"
+[ "$(offline release fetch 9.9.9 2>/dev/null)" = "$dir" ] || fail "a fetched release is not reused offline"
+if boot release fetch 9.9.7 2>/dev/null; then fail "fetch of an unpublished version succeeded"; fi
+ok "fetch gives the directory of the version asked for, whatever VERSION says"
+
 # ---- release: VERSION not published yet ---------------------------------
 echo 9.9.10 > "$root/VERSION"
 echo 'fn a() = 3' > "$root/stage2/compiler/a.kai"

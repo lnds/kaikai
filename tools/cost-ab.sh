@@ -31,13 +31,19 @@
 #                     (--user-cache-dir, shared with --core-cache-dir), one
 #                     directory per side and probe. cold empties it before every
 #                     run; warm primes it in the warm-up and reuses it.
+#   --exact           Count instructions with valgrind, whose count does not
+#                     depend on the machine or its load, in one round. The
+#                     self-compile would take it half an hour, so the base
+#                     tree's kai command (tools/kai) is compiled instead. For
+#                     a base far from the branch, where losses under the noise
+#                     of the clock would add up unseen.
 #   --markdown        Print the table as GitHub markdown.
 #   --fail-above <pct>
-#                     Exit 1 when self-compile or the empty program is "up" by
-#                     more than <pct> percent.
+#                     Exit 1 when self-compile or the empty program (with
+#                     --exact, any probe) is "up" by more than <pct> percent.
 #
-# Unit: millions of instructions retired (macOS, Linux with perf), else CPU
-# milliseconds.
+# Unit: millions of instructions retired (macOS, Linux with perf, --exact),
+# else CPU milliseconds.
 #
 # Verdict: "up" when every branch round is above every base round, "down" when
 # every branch round is below every base round, else "noise"; a separation under 0.1% is
@@ -47,6 +53,7 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ROUNDS=3
+EXACT=0
 BASE_REF=""
 BASE_TREE=""
 BRANCH_TREE=""
@@ -62,6 +69,7 @@ while [ $# -gt 0 ]; do
     --branch-tree) BRANCH_TREE="${2:?--branch-tree needs a dir}"; shift 2 ;;
     --rounds) ROUNDS="${2:?--rounds needs a number}"; shift 2 ;;
     --cache) CACHE_MODE="${2:?--cache needs cold or warm}"; shift 2 ;;
+    --exact) EXACT=1; shift ;;
     --markdown) MARKDOWN=1; shift ;;
     --fail-above) FAIL_ABOVE="${2:?--fail-above needs a percentage}"; shift 2 ;;
     -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -72,6 +80,10 @@ done
 case "$CACHE_MODE" in ""|cold|warm) ;; *) echo "cost-ab: --cache takes cold or warm" >&2; exit 2 ;; esac
 
 die() { echo "cost-ab: $*" >&2; exit 2; }
+if [ "$EXACT" = 1 ]; then
+  ROUNDS=1
+  command -v valgrind >/dev/null || die "--exact needs valgrind"
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cost-ab.XXXXXX")"
 echo $$ > "$WORK/pid"
@@ -141,48 +153,62 @@ BRANCH_STDLIB="$BRANCH_TREE/stdlib"
 
 # Instructions retired where the host exposes them, else CPU milliseconds
 # (virtualised Linux runners have no hardware counters). Each writes the
-# count to $WORK/count and the compiler's stderr to $WORK/err, and returns the
+# count to $out/count and the compiler's stderr to $out/err, and returns the
 # compiler's exit status: a compile that fails measures nothing.
 UNIT=M
-case "$(uname -s)" in
+out="$WORK"
+measure="$(uname -s)"
+[ "$EXACT" = 0 ] || measure=exact
+case "$measure" in
+  exact) DIV=1000000
+    measure_cmd() {
+      local rc=0
+      valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null --log-file="$out/valgrind" \
+        "$@" >/dev/null 2>"$out/err" || rc=$?
+      sed -n 's/,//g;s/.*I *refs: *//p' "$out/valgrind" > "$out/count"
+      return $rc
+    } ;;
   Darwin) DIV=1000000
     measure_cmd() {
       local rc=0
-      /usr/bin/time -l "$@" >/dev/null 2>"$WORK/err" || rc=$?
-      awk '/instructions retired/ {print $1}' "$WORK/err" > "$WORK/count"
+      /usr/bin/time -l "$@" >/dev/null 2>"$out/err" || rc=$?
+      awk '/instructions retired/ {print $1}' "$out/err" > "$out/count"
       return $rc
     } ;;
   Linux)
     perf_count() {
       local rc=0
-      perf stat -x, -o "$WORK/perf" -e instructions:u "$@" >/dev/null 2>"$WORK/err" || rc=$?
-      awk -F, '/instructions/ && $1 ~ /^[0-9]+$/ {print $1}' "$WORK/perf" > "$WORK/count"
+      perf stat -x, -o "$out/perf" -e instructions:u "$@" >/dev/null 2>"$out/err" || rc=$?
+      awk -F, '/instructions/ && $1 ~ /^[0-9]+$/ {print $1}' "$out/perf" > "$out/count"
       return $rc
     }
-    if command -v perf >/dev/null && perf_count true && [ -s "$WORK/count" ]; then
+    if command -v perf >/dev/null && perf_count true && [ -s "$out/count" ]; then
       DIV=1000000; measure_cmd() { perf_count "$@"; }
     else
       UNIT=ms; DIV=1
       measure_cmd() {
         local rc=0
-        /usr/bin/time -f '%U %S' -o "$WORK/time" "$@" >/dev/null 2>"$WORK/err" || rc=$?
-        awk 'END {printf "%d", ($1 + $2) * 1000}' "$WORK/time" > "$WORK/count"
+        /usr/bin/time -f '%U %S' -o "$out/time" "$@" >/dev/null 2>"$out/err" || rc=$?
+        awk 'END {printf "%d", ($1 + $2) * 1000}' "$out/time" > "$out/count"
         return $rc
       }
     fi ;;
   *) die "unsupported platform" ;;
 esac
 
-# The self-compile input must be a tree both compilers accept: a change that
-# rejects old source (a naming or syntax rule) cannot compile the base tree.
+# The self-compile input (with --exact, the kai command's) must be a tree both
+# compilers accept: a change that rejects old source (a naming or syntax rule)
+# cannot compile the base tree.
 # The base tree is preferred; the head tree stands in when the branch compiler
 # rejects it; when both compilers reject both, there is nothing to measure.
 # Each compiler is asked with the stdlib and the edition it is measured with.
+INPUT_DIR=stage2
+[ "$EXACT" = 0 ] || INPUT_DIR=tools/kai
 accepts() {
   local tree="$1" bin stdlib
   for side in base branch; do
     if [ "$side" = base ]; then bin="$BASE_BIN"; stdlib="$BASE_STDLIB"; else bin="$BRANCH_BIN"; stdlib="$BRANCH_STDLIB"; fi
-    (cd "$tree/stage2" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" "$bin" --edition "$(cat "$tree/EDITION")" --path . --path "$stdlib" main.kai >/dev/null 2>"$WORK/accept-$side.err") \
+    (cd "$tree/$INPUT_DIR" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" "$bin" --edition "$(cat "$tree/EDITION")" --path . --path "$stdlib" main.kai >/dev/null 2>"$WORK/accept-$side.err") \
       || { REJECTED_BY="$side"; REJECT_ERR="$WORK/accept-$side.err"; return 1; }
   done
 }
@@ -195,31 +221,33 @@ if ! accepts "$BASE_TREE"; then
 fi
 EDITION="$(cat "$INPUT_TREE/EDITION")"
 
-# $1=binary $2=probe (selfhost or a .kai path) $3=stdlib $4=side -> cost in $UNIT
+# $1=binary $2=probe (input: the tree's own source; or a .kai path) $3=stdlib $4=side
+# -> cost in $UNIT
 run_probe() {
-  local bin="$1" file="$2" stdlib="$3" side="$4" dir n cflags=()
+  local bin="$1" file="$2" stdlib="$3" side="$4" dir n cflags=() out="$WORK/$4"
+  mkdir -p "$out"
   if [ -n "$CACHE_MODE" ]; then
     local cdir="$WORK/cache-$side-$(printf '%s' "$file" | cksum | cut -d' ' -f1)"
     [ "$CACHE_MODE" = cold ] && rm -rf "$cdir"
     mkdir -p "$cdir"
     cflags=(--user-cache --user-cache-dir "$cdir" --core-cache-dir "$cdir")
   fi
-  if [ "$file" = selfhost ]; then dir="$INPUT_TREE/stage2"; file=main.kai
+  if [ "$file" = input ]; then dir="$INPUT_TREE/$INPUT_DIR"; file=main.kai
   else dir="$(dirname "$file")"; file="$(basename "$file")"; fi
   # A kaic2 reads the core from the stdlib path baked at its build; a binary
   # built elsewhere (a CI artifact) must be pointed at this side's tree.
   (cd "$dir" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" measure_cmd "$bin" --edition "$EDITION" --path . --path "$stdlib" ${cflags[@]+"${cflags[@]}"} "$file") \
-    || { head -30 "$WORK/err" >&2; die "$bin failed on $file"; }
-  n="$(cat "$WORK/count")"
+    || { head -30 "$out/err" >&2; die "$bin failed on $file"; }
+  n="$(cat "$out/count")"
   [ -n "$n" ] || die "no measurement from $bin on $file"
   echo $((n / DIV))
 }
 
 over=0
-probes=(selfhost "$WORK/empty.kai")
+probes=(input "$WORK/empty.kai")
 for p in "${progs[@]+"${progs[@]}"}"; do probes+=("$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"); done
 
-label() { case "$1" in selfhost) echo "self-compile";; "$WORK/empty.kai") echo "empty";; *) basename "$1";; esac; }
+label() { case "$1" in input) if [ "$EXACT" = 1 ]; then echo "kai command"; else echo "self-compile"; fi;; "$WORK/empty.kai") echo "empty";; *) basename "$1";; esac; }
 stats() { # min mean of args
   printf '%s\n' "$@" | awk 'NR==1{m=$1} $1<m{m=$1} {s+=$1} END{printf "%d %d", m, s/NR}'
 }
@@ -234,16 +262,23 @@ else
 fi
 
 for p in "${probes[@]}"; do
-  run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base >/dev/null
-  run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch >/dev/null
   b=(); r=()
-  for i in $(seq 1 "$ROUNDS"); do
-    if [ $((i % 2)) -eq 1 ]; then
-      b+=("$(run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base)"); r+=("$(run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch)")
-    else
-      r+=("$(run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch)"); b+=("$(run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base)")
-    fi
-  done
+  if [ "$EXACT" = 1 ]; then
+    run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base > "$WORK/base-cost" & base_pid=$!
+    r+=("$(run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch)")
+    wait "$base_pid"
+    b+=("$(cat "$WORK/base-cost")")
+  else
+    run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base >/dev/null
+    run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch >/dev/null
+    for i in $(seq 1 "$ROUNDS"); do
+      if [ $((i % 2)) -eq 1 ]; then
+        b+=("$(run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base)"); r+=("$(run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch)")
+      else
+        r+=("$(run_probe "$BRANCH_BIN" "$p" "$BRANCH_STDLIB" branch)"); b+=("$(run_probe "$BASE_BIN" "$p" "$BASE_STDLIB" base)")
+      fi
+    done
+  fi
   read -r bmin bmean <<<"$(stats "${b[@]}")"
   read -r rmin rmean <<<"$(stats "${r[@]}")"
   bmax="$(printf '%s\n' "${b[@]}" | sort -n | tail -1)"
@@ -255,7 +290,7 @@ for p in "${probes[@]}"; do
   pct="$(awk -v d="$delta" -v b="$bmean" 'BEGIN{printf "%+.2f", b ? 100*d/b : 0}')"
   [ "$verdict" != noise ] && awk -v p="$pct" -v f="$FLOOR_PCT" 'BEGIN{exit !((p < 0 ? -p : p) < f)}' && verdict=noise
   band="base ${bmin}..${bmax}, branch ${rmin}..${rmax}"
-  if [ -n "$FAIL_ABOVE" ] && [ "$verdict" = up ] && { [ "$p" = selfhost ] || [ "$p" = "$WORK/empty.kai" ]; } \
+  if [ -n "$FAIL_ABOVE" ] && [ "$verdict" = up ] && { [ "$EXACT" = 1 ] || [ "$p" = input ] || [ "$p" = "$WORK/empty.kai" ]; } \
      && awk -v p="$pct" -v f="$FAIL_ABOVE" 'BEGIN{exit !(p > f)}'; then
     verdict="up, over the ${FAIL_ABOVE}% budget"; over=1
   fi
