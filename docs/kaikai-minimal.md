@@ -20,7 +20,8 @@ Stage 0 and stage 1 keep the bootstrap chain (`cc` → `kaic0` → `kaic1`) and 
 - A defect that miscompiles, crashes, or emits invalid C on a construct this document specifies is fixed in place. Each fix has a pinned program in `examples/frozen-stages`, which `make test-frozen-stages` builds with both compilers.
 - A construct a stage does not lower is rejected with a diagnostic. No stand-in value is emitted.
 - No syntax is added. New language surface goes to stage 2.
-- A function of `stage0/runtime.h` is removed when neither generated code nor the native runtime (`stage0/runtime_llvm.c` includes the header) calls it.
+- A function of `stage0/runtime.h` is removed when no C that `kaic0` or `kaic1` emits calls it. No other C reaches that header: a seed builds against its own `runtime.h`, and what a stage 2 compiler emits binds `stage2/runtime.h`, as `stage0/runtime_llvm.c` does.
+- A function of `stage0/runtime_llvm.c` is removed when neither this tree's compiler nor a boot compiler (`docs/build-system.md` §*KAIC_BOOT*) emits a call to it.
 
 ## Known limits of the frozen stages
 
