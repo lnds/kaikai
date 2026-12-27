@@ -12,6 +12,7 @@ decides nothing.
 
 Options:
   --only TEXT     Measure only the programs whose path contains TEXT (repeatable).
+  --backend NAME  Measure only this backend, c or native.
   --jobs N        Programs built and measured at once (default: one per CPU).
   --markdown FILE Also append the table to FILE.
 
@@ -52,7 +53,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "benchmarks")
 MACOS = sys.platform == "darwin"
-CONFIGS = [(backend, mode) for backend in ("c", "native") for mode in ("default", "release")]
+BACKENDS = ("c", "native")
+MODES = ("default", "release")
 ROUNDS = 5
 
 METRICS = ("instructions", "allocations", "live", "memory", "size")
@@ -296,6 +298,7 @@ def report(rows, markdown):
 def arguments():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", action="append", default=[])
+    ap.add_argument("--backend", choices=BACKENDS)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--markdown")
     ap.add_argument("--list", action="store_true")
@@ -318,7 +321,8 @@ def main():
     base = a.compilers[0] if len(a.compilers) == 2 else fetch_base()
     kais = {"base": os.path.abspath(base), "branch": os.path.abspath(a.compilers[-1])}
     check_compilers(kais)
-    cases = [(p, backend, mode) for p in selected if not p["skip"] for backend, mode in CONFIGS]
+    backends = [a.backend] if a.backend else BACKENDS
+    cases = [(p, backend, mode) for p in selected if not p["skip"] for backend in backends for mode in MODES]
     if not cases:
         die("no program to measure")
     return report(measure_all(cases, kais, a.jobs), a.markdown)

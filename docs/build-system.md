@@ -345,7 +345,7 @@ tools/bench-ab.py --only rbtree bin/kai         # one program
 tools/bench-ab.py <other>/bin/kai bin/kai       # against another build of the base version
 ```
 
-The `bench-ab` job of `tier1-native.yml` runs it when a pull request reaches the compiler, the runtime, the standard library or `benchmarks/`, and in the scheduled runs of `main`. It is required through the `tier1-native` aggregator, and its table is in the run's summary.
+The `bench-ab` job of `tier1-native.yml` runs it, one runner per backend, when a pull request reaches the compiler, the runtime, the standard library or `benchmarks/`, and in the scheduled runs of `main`. It is required through the `tier1-native` aggregator, and its tables are in the run's summary.
 
 - **The base is fixed**, so small losses do not add up unseen. `benchmarks/BASE` holds the version and, below it, the reason for that one. Moving it is a change of its own: the `changes` job fails when the same pull request touches the compiler, the runtime or the standard library, or keeps the old reason.
 - **A loss that is worth it** raises the limit in the change that causes it, with the reason: `limit: <metric> <percent> <reason>` in `<program>.bench`, or in `benchmarks/LIMITS` when it reaches every program. Those lines go when the base moves past the change.
