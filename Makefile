@@ -196,6 +196,12 @@ test-pkg-cost: kaic2
 
 .PHONY: test-pkg-cost
 
+# After an edit the incremental cache never costs time, on packages of three sizes.
+test-edit-cost: kaic2
+	@python3 -I tools/edit-cost.py --sizes small,medium,large --fail-above 3 .
+
+.PHONY: test-edit-cost
+
 # A derived BinSerialize encode must grow linearly with the payload.
 test-binserialize-linearity: kaic2
 	@./tools/binserialize-linearity-gate.sh
@@ -876,6 +882,7 @@ test-kai-cli: kaic2
 	@tests/own_lint.sh
 	@tests/bin_memo.sh
 	@tests/cache_trim.sh
+	@tests/cache_limit.sh
 	@tests/header_digest.sh
 	@tests/sha_nested.sh
 	@tests/src_entry.sh
@@ -1626,10 +1633,10 @@ tier1-backend-parity: bin/kai
 # tier1 shards, `tier1-unsharded`, and `daily-tail`. A phase added here or to
 # `tier1` needs an owner among them.
 daily: tier1 daily-tail
-	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost"
+	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost"
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost
-	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost"
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost test-edit-cost
+	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.
 tier1-unsharded: demos-no-regression test-stage0 test-stage1 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-migrate test-mn-determinism test-runtime-global-audit rc-leak-gate

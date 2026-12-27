@@ -7255,11 +7255,11 @@ test-perceus-pipe-borrowed-slot-alignment: $(TARGET) build
 # an order of magnitude more than the others.
 test-compiler-units: $(TARGET) bin-kai build
 	@set -e; \
-	for t in chars diag util ffi_abi cache_canon; do \
+	for t in chars diag util ffi_abi; do \
 	  ../bin/kai test tests/test_$$t.kai > build/s2-unit-$$t.out 2>&1 \
 	    || { echo "compiler-units FAIL ($$t)"; cat build/s2-unit-$$t.out; exit 1; }; \
 	done; \
-	echo "compiler-units OK (chars, diag, util, ffi_abi, cache_canon)"
+	echo "compiler-units OK (chars, diag, util, ffi_abi)"
 
 test-compiler-intervals: $(TARGET) bin-kai build
 	@set -e; \
@@ -10702,8 +10702,7 @@ CMODULAR_SELFHOST_CACHE := $(CURDIR)/build/cmodular-selfhost-cache
 # in the single-TU build; replicated into every TU they would overflow the
 # small-code-model link reach, so the shared-pool guard
 # (KAI_SEPARATE_COMPILATION / KAI_RUNTIME_OWNER) emits one copy, and a regression
-# of it fails this link. KAI_CACHE=0: publishing typed blobs for every compiler
-# module roughly doubles the build for nothing the checks assert.
+# of it fails this link.
 MODULAR_SELFHOST_BACKEND := $(if $(filter 1,$(KAI_LLVM)),default,c)
 .PHONY: modular-selfhost-bin-c modular-selfhost-bin-default
 modular-selfhost-bin-c modular-selfhost-bin-default: modular-selfhost-bin-%: $(TARGET) bin-kai build
@@ -10711,7 +10710,7 @@ modular-selfhost-bin-c modular-selfhost-bin-default: modular-selfhost-bin-%: $(T
 	out=$$(pwd)/build/modular-selfhost-$*.bin; \
 	rm -f $$out; \
 	echo "== modular-selfhost-bin-$*: the full compiler links modularly =="; \
-	( cd .. && $(if $(filter c,$*),KAI_BACKEND=c) KAI_CACHE=0 KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
+	( cd .. && $(if $(filter c,$*),KAI_BACKEND=c) KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
 	  2> build/modular-selfhost-$*.log \
 	  || { echo "modular-selfhost FAIL (build/link, $* backend)"; cat build/modular-selfhost-$*.log; exit 1; }; \
 	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced, $* backend)"; exit 1; }
@@ -11056,12 +11055,12 @@ test-prune-differential: $(TARGET) bin-kai
 # script is self-contained under /tmp and exits 0/1.
 # The kaic2 binary must be built first because the fixtures invoke
 # bin/kai (which uses it) and kaic2 directly.
-USER_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,userb_*.sh typedc_*.sh))))
+USER_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,userb_*.sh ids_*.sh))))
 test-user-cache: $(TARGET) bin-kai
 	@$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(addprefix test-cache-fixture-,$(USER_CACHE_FIXTURES))
-	@echo "user-cache OK (Phase B invalidation + typed interface-hash fixtures passed)"
+	@echo "user-cache OK (invalidation and id fixtures passed)"
 
-# The compiler's own source built with the per-module typed cache, cold and
+# The compiler's own source built with the cache of parsed modules, cold and
 # warm, matches the plain build in C and KIR. It rides the shard that already
 # self-compiles, not `test-user-cache`, so it is not repeated on every job
 # that runs the cache fixtures.

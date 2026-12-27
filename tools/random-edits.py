@@ -3,9 +3,9 @@
 
 Each seed makes a small package and applies a run of edits to it: a body, a signature, a type,
 an alias, an impl, a declaration added, removed or moved, a renamed import, a blank line. After
-every edit the package is built with the typed cache the previous builds left and without any,
-and the two must agree on exit code, diagnostics and emitted C. `--core-cache-stats` lists the
-groups the incremental build typed again, which pins what each kind of edit may reach.
+every edit the package is built with the cache the previous builds left and without any, and the
+two must agree on exit code, diagnostics and emitted C. The incremental build may store the modules
+the edit wrote and nothing else.
 
   tools/random-edits.py [--first N] [--count N] [--steps N] [--budget SECONDS] [--jobs N]
   tools/random-edits.py --seed N [--steps N] [-v]    one seed, one line per step
@@ -13,15 +13,13 @@ groups the incremental build typed again, which pins what each kind of edit may 
 
 A failure prints its seed, the edits up to it and the command that repeats it, and exits 1. The
 package before and after the last edit is left in `before/` and `after/`: cut it down and keep it
-as `tests/random_edits/<name>/` with the fix, where a new generator cannot change it. A case's
-`ran` file lists the groups the second build may type, one `module: names` per line. An exhausted
-budget stops the run and says how many edits it compared.
+as `tests/random_edits/<name>/` with the fix, where a new generator cannot change it. An
+exhausted budget stops the run and says how many edits it compared.
 """
 import argparse
 import concurrent.futures as cf
 import os
 import random
-import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +29,6 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KAIC2 = os.environ.get("KAIC2", os.path.join(ROOT, "stage2", "kaic2"))
 CASES = os.path.join(ROOT, "tests", "random_edits")
-RAN = re.compile(r"^kaic2: typed-cut: ran ([^:]*): (.*)$")
 
 
 class Mod:
@@ -281,14 +278,7 @@ def build(src, flags, threads):
            "--package-root", src, *flags, os.path.join(src, "main.kai")]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
                        env=dict(os.environ, KAI_THREADS=str(threads)))
-    ran, err = {}, []
-    for line in r.stderr.splitlines():
-        hit = RAN.match(line)
-        if hit:
-            ran.setdefault(hit[1], []).extend(hit[2].split(", "))
-        elif not line.startswith("kaic2: "):
-            err.append(line)
-    return r.returncode, "\n".join(err), r.stdout, ran
+    return r.returncode, r.stderr, r.stdout
 
 
 def write(src, p):
@@ -299,47 +289,45 @@ def write(src, p):
             f.write(text)
 
 
-def reach_error(edit, built, ran, seen):
-    """What an edit typed again that it cannot have reached, or left untyped that it changed."""
-    kind, mod, name = edit
-    # A build that failed left no result for the module that failed, and may stop short of typing.
-    if not built or kind not in REACH:
-        return None
-    # A function typed on demand is the library's: a body may ask for one no build typed yet.
-    got = {(m, g) for m, gs in ran.items() for g in gs if m != "on demand"}
-    changed = {(mod, name)} if REACH[kind] else set()
-    # A refinement's predicate carries its position into the type of whatever reads it.
-    got = {(m, g) for m, g in got if REACH[kind] or not g.startswith("narrow")}
-    if got - changed:
-        return f"a {kind} edit of {mod}.{name} also typed {sorted(got - changed)}"
-    # A module back at a text the cache has seen is restored, not typed.
-    if changed - got and not seen:
-        return f"a {kind} edit of {mod}.{name} did not type it"
-    return None
-
-
-# The edits that reach nothing beyond what they touch, and whether that has a body to type.
-REACH = {"body": True, "gap": False, "move": False}
-OUTPUT_ONLY = False
 # Packages wide enough for the typer to share their bodies among threads.
 WIDE = False
 # The threads of an incremental build; a clean one has a single thread.
 THREADS = 8
 
 
-def compare(src, work, flags):
-    """Build `src` clean and over the cache in `work`; say what differs and what was typed."""
+def blobs(work):
+    """The parsed modules in the cache of `work`, each with the time it was written."""
+    cache = os.path.join(work, "cache")
+    return {(n, os.stat(os.path.join(cache, n)).st_mtime_ns) for n in os.listdir(cache) if n.endswith(".kab")}
+
+
+def sources(d):
+    texts = {}
+    for n in os.listdir(d) if os.path.isdir(d) else []:
+        with open(os.path.join(d, n)) as f:
+            texts[n] = f.read()
+    return texts
+
+
+def compare(src, before, work, flags):
+    """Build `src` clean and over the cache in `work`; say what differs, or what was stored again."""
+    held = blobs(work)
     base = ["--core-cache-dir", os.path.join(work, "core"), "--toolchain-id", "random-edits"]
     clean = build(src, flags + base, 1)
-    inc = build(src, flags + base + ["--core-cache-stats", "--user-cache", "--user-cache-dir",
+    inc = build(src, flags + base + ["--user-cache", "--user-cache-dir",
                                      os.path.join(work, "cache")], THREADS)
     for i, what in enumerate(("exit code", "diagnostics", "emitted C")):
         if clean[i] != inc[i]:
             for name, got in (("clean.out", clean[i]), ("incremental.out", inc[i])):
                 with open(os.path.join(work, name), "w") as f:
                     f.write(str(got))
-            return f"{what} differ", clean, inc
-    return None, clean, inc
+            return f"{what} differ", clean
+    was = sources(before)
+    wrote = [n for n, text in sources(src).items() if was.get(n) != text]
+    stored = blobs(work) - held
+    if len(stored) > len(wrote):
+        return f"{len(stored)} modules stored, {len(wrote)} written ({', '.join(sorted(wrote))})", clean
+    return None, clean
 
 
 def workdir(tag):
@@ -353,18 +341,13 @@ def run_case(name):
     """A package before and after one edit, both built in one place over one cache."""
     case, work = os.path.join(CASES, name), workdir(name)
     src = os.path.join(work, "src")
-    for step in ("before", "after"):
+    for step, was in (("before", "none"), ("after", "before")):
         shutil.rmtree(src, ignore_errors=True)
         shutil.copytree(os.path.join(case, step), src)
-        why, clean, inc = compare(src, work, [])
+        why, clean = compare(src, os.path.join(case, was), work, [])
         why = why or (clean[0] and "does not build:\n" + clean[1])
         if why:
             return name, f"{step}: {why}", [], work, 0
-    with open(os.path.join(case, "ran")) as f:
-        want = f.read().split("\n")[:-1]
-    got = [f"{m}: {', '.join(gs)}" for m, gs in inc[3].items() if m != "on demand"]
-    if want != got:
-        return name, f"typed {got}, expected {want}", [], work, 0
     shutil.rmtree(work, ignore_errors=True)
     return name, None, [], None, 1
 
@@ -374,7 +357,7 @@ def run_seed(seed, steps, verbose=False, deadline=None):
     work = workdir(seed)
     src, before = os.path.join(work, "after"), os.path.join(work, "before")
     os.makedirs(src)
-    log, texts, ok_before, done = [], set(), False, 0
+    log, done = [], 0
     try:
         if WIDE:
             p = [Mod(i, rng, (6, 10)) for i in range(rng.randint(12, 18))]
@@ -391,16 +374,13 @@ def run_seed(seed, steps, verbose=False, deadline=None):
             shutil.rmtree(before, ignore_errors=True)
             shutil.copytree(src, before)
             write(src, p)
-            back = bool(edit) and mod_text(p, p[int(edit[1][1:])]) in texts
-            texts.update(mod_text(p, m) for m in p)
-            why, clean, inc = compare(src, work, mode)
-            why = why or (edit and not OUTPUT_ONLY and reach_error(edit, ok_before and clean[0] == 0, inc[3], back))
+            why, clean = compare(src, before, work, mode)
             if verbose:
                 state = "ok" if clean[0] == 0 else "rejected: " + clean[1].splitlines()[0]
-                print(f"{step:3} {log[-1]:28} {state}; ran {inc[3]}")
+                print(f"{step:3} {log[-1]:28} {state}")
             if why:
                 return seed, why, log, work, step
-            ok_before, done = clean[0] == 0, step
+            done = step
         shutil.rmtree(work, ignore_errors=True)
         return seed, None, log, None, done
     except subprocess.TimeoutExpired:
@@ -416,12 +396,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--seed", type=int)
     ap.add_argument("--cases", action="store_true")
-    ap.add_argument("--output-only", action="store_true", help="do not check what ran again")
     ap.add_argument("--wide", action="store_true", help="packages whose bodies are typed on several threads")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
-    global OUTPUT_ONLY, WIDE
-    OUTPUT_ONLY = a.output_only
+    global WIDE
     WIDE = a.wide
     seeds = range(a.first, a.first + a.count) if a.seed is None else [a.seed]
     deadline = time.monotonic() + a.budget if a.budget else None

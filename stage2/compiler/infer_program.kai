@@ -13,7 +13,6 @@ import compiler.diag_file
 import compiler.spawn_row
 import compiler.decl_bodies
 import compiler.spawn_cross
-import compiler.spawn_param
 import compiler.kind_theory
 import compiler.resolve_names
 import compiler.symtab
@@ -42,7 +41,6 @@ import compiler.infer_env_schemes
 import compiler.infer_decl_check
 import compiler.infer_union_dispatch
 import compiler.infer_waves
-import compiler.group_memo
 
 fn check_default_coverage(
   df: DiagFiles,
@@ -552,7 +550,7 @@ pub fn typecheck_module(
 ) : TypecheckedModule / Console + File + Mutable {
   let fr = module_front(file, mod, inherited, head_owners, tab, sh)
   let job = body_job(df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, verbose)
-  match type_bodies([job], [memo_none()]) {
+  match type_bodies([job]) {
     [tm, ..._] -> tm
     [] -> panic("a module's bodies were not typed")
   }
@@ -690,32 +688,15 @@ pub fn body_job(
   }
 }
 
-#[doc("infer: the modules of `jobs` typed, in order, each through its own memo. Their bodies share the threads, so pass every module whose front is known at once.")]
-pub fn type_bodies(
-  jobs: [BodyJob],
-  memos: [BodyMemo]
-) : [TypecheckedModule] / Console + File + Mutable {
+#[doc("infer: the modules of `jobs` typed, in order. Their bodies share the threads, so pass every module whose front is known at once.")]
+pub fn type_bodies(jobs: [BodyJob]) : [TypecheckedModule] / Console + File + Mutable {
   let bodies = foldl(jobs, 0, (n, j) => n + list_length(j.front.data.decls_a))
-  let todo = map(
-    zip(zip(jobs, type_waves(map(jobs, body_waves), memos)), memos),
-    p => {
-      let (job, wave) = p.fst
-      FinishJob { job: job, wave: wave, fresh: p.snd.fresh(map(wave.typed, .decl)) }
-    }
-  )
-  let ends = map_bodies(bodies, todo, finish_module)
-  foreach(zip(memos, ends), p => p.fst.soil(p.snd.soiled))
-  map(ends, .done)
+  let todo =
+    map(zip(jobs, type_waves(map(jobs, body_waves))), p => FinishJob { job: p.fst, wave: p.snd })
+  map_bodies(bodies, todo, finish_module)
 }
 
-# A module's typed bodies, and those of them no earlier build checked.
-type FinishJob = { job: BodyJob, wave: WaveOut, fresh: [FreshBody] }
-
-# The module, and the groups of the bodies its checks found something in.
-type Finished = { done: TypecheckedModule, soiled: [Int] }
-
-# What the checks over one typed body found.
-type BodyChecks = { ord: Int, cover: [Diagnostic], priv_reads: [Diagnostic] }
+type FinishJob = { job: BodyJob, wave: WaveOut }
 
 fn body_waves(j: BodyJob) : WaveIn {
   let data = j.front.data
@@ -746,7 +727,7 @@ fn body_waves(j: BodyJob) : WaveIn {
 }
 
 # The checks that read a module's typed bodies whole.
-fn finish_module(fj: FinishJob) : Finished / Console + File + Mutable {
+fn finish_module(fj: FinishJob) : TypecheckedModule / Console + File + Mutable {
   let j = fj.job
   let w = fj.wave
   let data = j.front.data
@@ -757,22 +738,9 @@ fn finish_module(fj: FinishJob) : Finished / Console + File + Mutable {
     TEP(_, _, _, n) -> n
   }
   let tp = typed_program_of(data.built.core_len, w.typed)
-  let checks = map(
-    fj.fresh,
-    b => BodyChecks {
-      ord: b.ord,
-      cover: check_default_coverage(df, tab, [b.decl], j.decls_all, sh.effs, sh.homes),
-      priv_reads: check_field_privacy(
-        df,
-        tab,
-        tsh_view(sh.homes, j.mod.name),
-        [b.decl],
-        sh.field_recs
-      )
-    }
-  )
-  let cov_diags = flat_map(checks, .cover)
-  let priv_diags = flat_map(checks, .priv_reads)
+  let cov_diags = check_default_coverage(df, tab, tp.decls, j.decls_all, sh.effs, sh.homes)
+  let priv_diags =
+    check_field_privacy(df, tab, tsh_view(sh.homes, j.mod.name), tp.decls, sh.field_recs)
   let union_diags = union_impl_diags(df, data.built.env, j.protos, data.decls_a)
   let root_diags = default_root_diags(df, tab, w.env.entries, j.decls_all, data.decls_a)
   let typed = TypedProgram {
@@ -802,11 +770,7 @@ fn finish_module(fj: FinishJob) : Finished / Console + File + Mutable {
   } else {
     j.front.delta
   }
-  let dirty = filter(checks, c => not (list_is_empty(c.cover) and list_is_empty(c.priv_reads)))
-  Finished {
-    done: TypecheckedModule { typed: typed, delta: delta },
-    soiled: map(dirty, .ord)
-  }
+  TypecheckedModule { typed: typed, delta: delta }
 }
 
 # Fold `typecheck_module` left-to-right across the per-module decl

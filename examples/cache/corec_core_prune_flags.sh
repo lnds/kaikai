@@ -3,8 +3,7 @@
 # the core functions its program cannot reach only when it writes no core
 # artifact keyed by the core sources and toolchain alone; under every cache
 # flag and backend it must either prune or keep the whole core, and never
-# trip the internal check that a pruned compile reached such a write. The
-# typed cut keys each blob by the decls typed, so it prunes.
+# trip the internal check that a pruned compile reached such a write.
 
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

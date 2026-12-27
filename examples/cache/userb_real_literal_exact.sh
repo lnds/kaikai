@@ -2,8 +2,8 @@
 # A Real literal is the same number on a package's first build and on every
 # build after it, in the entry and in a module it imports, on each backend.
 #
-# The first build types the modules from source; a later one restores them
-# from the typed blobs the first left. A blob that writes a literal's value
+# The first build parses the modules from source; a later one restores them
+# from the blobs the first left. A blob that writes a literal's value
 # shorter than it is hands the second build another number, so the gate runs
 # the package, then tests it, then runs it again, and tests a fresh copy
 # alone. It then edits one literal past its sixth digit: the build after the
@@ -18,7 +18,7 @@ EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 PROJ="$(mktemp -d)"
 trap 'rm -rf "$PROJ"' EXIT INT TERM
 
-fail() { echo "typedc_real_literal_exact FAIL — $1"; exit 1; }
+fail() { echo "userb_real_literal_exact FAIL — $1"; exit 1; }
 
 native_capable=0
 if [ -x "$KAIC2" ]; then
@@ -86,7 +86,7 @@ for spec in "c:KAI_BACKEND=c KAI_MODULAR=0" "c-modular:KAI_BACKEND=c KAI_MODULAR
   NAME="${spec%%:*}"; ENVS="${spec#*:}"
   case "$NAME" in native*)
     if [ "$native_capable" != "1" ]; then
-      echo "typedc_real_literal_exact SKIP ($NAME: kaic2 has no libLLVM native backend)"
+      echo "userb_real_literal_exact SKIP ($NAME: kaic2 has no libLLVM native backend)"
       continue
     fi ;;
   esac
@@ -107,4 +107,4 @@ for spec in "c:KAI_BACKEND=c KAI_MODULAR=0" "c-modular:KAI_BACKEND=c KAI_MODULAR
   run "$PROJ/$NAME-a" "the run after the literal's edit" "true false false 1992"
 done
 
-echo "typedc_real_literal_exact: OK"
+echo "userb_real_literal_exact: OK"
