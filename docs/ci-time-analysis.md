@@ -5,11 +5,12 @@
 A PR that touches the compiler builds it twice: `tier1.yml` builds the C
 `kaic2` and runs against it tier0, the tier1 shards, `tier1-tsan`,
 `tier1-gcc15`, `doc-blocks`, `cost-ab` (against the base commit's compiler,
-from `cost-ab-base`) and the path-gated `tier1-asan`, `tier1-wasm` and
+from `cost-ab-base`), `cost-ab-release` (against a fixed release's, from
+`cost-ab-release-base`) and the path-gated `tier1-asan`, `tier1-wasm` and
 `tier1-web`, with `fast-gates` riding the `selfhost-fixed-point` job;
 `tier1-native.yml` builds the native `kaic2` and runs its shards, the parity
 corpus, the native self-host gate, `native-fixtures`, `native-rc-leak-gate`,
-`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab` and
+`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab`, `bench-ab` and
 `native-wasm`. The critical path is the slower of the two workflows.
 
 A PR that fires every path gate runs about 65 jobs and the account runs 40 at

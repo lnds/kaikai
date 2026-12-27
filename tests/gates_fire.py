@@ -363,6 +363,69 @@ def cost_ab_refuses_trees_it_would_ignore(_tmp):
     fails(Tree(ROOT).run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent"), "--base with --base-tree", "do not apply")
 
 
+def bench_tree(tmp, allocated):
+    """A tree whose compilers build a program that reports `allocated` cells."""
+    t = Tree(tmp, "tools/bench-ab.py", "benchmarks/BASE")
+    t.write("benchmarks/group/work.kai", "fn main() : Int = 0\n")
+    t.stub("shim/valgrind", 'echo "I refs: 1,000,000" >&2\n')
+    version = read("benchmarks/BASE").split("\n")[0]
+    for side, cells in (("base", 100000), ("branch", allocated)):
+        t.stub(f"{side}/kai", f"""[ "$1" = --version ] && {{ echo "kaikai {version} - stub"; exit 0; }}
+for out; do :; done
+printf '#!/bin/sh\\necho alloc_total={cells} live_peak=1 >&2\\n' > "$out"
+chmod +x "$out"
+""")
+    return t
+
+
+@case
+def bench_ab_stops_a_five_percent_loss(tmp):
+    bench = ("python3", "tools/bench-ab.py", "base/kai", "branch/kai")
+    passes(bench_tree(f"{tmp}/same", 100000).run(*bench), "a program that costs the same")
+    worse = bench_tree(f"{tmp}/worse", 105000)
+    fails(worse.run(*bench), "a program 5% worse", "allocations up by more than 1%")
+    worse.write("benchmarks/group/work.bench", "limit: allocations 6\n")
+    fails(worse.run(*bench), "a limit raised without a reason", "cannot read")
+    worse.write("benchmarks/group/work.bench", "limit: allocations 6 each cell carries its owner\n")
+    passes(worse.run(*bench), "a limit raised with its reason")
+
+
+@case
+def bench_base_moves_alone(tmp):
+    t = Tree(tmp, "tools/bench-ab.py", "benchmarks/BASE")
+
+    def commit(name):
+        for cmd in (("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", name)):
+            passes(t.run("git", *cmd), "git")
+
+    def check():
+        return t.run("python3", "tools/bench-ab.py", "--check-base-move", "HEAD^", "HEAD")
+
+    passes(t.run("git", "init", "-q"), "git")
+    commit("start")
+    t.write("benchmarks/BASE", "99.0.0\nPrograms got faster and the gain is to be kept.\n")
+    commit("move")
+    passes(check(), "a base moved alone, with its reason")
+    t.write("benchmarks/BASE", "99.1.0\nPrograms got faster and the gain is to be kept.\n")
+    commit("same reason")
+    fails(check(), "a base moved with the old reason", "without saying why")
+    t.write("benchmarks/BASE", "99.2.0\nAnother reason.\n")
+    t.write("stdlib/core/list.kai", "\n")
+    commit("with the stdlib")
+    fails(check(), "a base moved along with the stdlib", "a change of its own")
+
+
+@case
+def bench_jobs_block_the_merge(_tmp):
+    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("tier1.yml", "tier1", "cost-ab-release")):
+        text = job(workflow, aggregator)
+        assert measured in re.search(r"needs: \[(.*)\]", text).group(1).split(", "), f"{aggregator} does not wait for {measured}"
+        assert f"needs.{measured}.result" in text, f"{aggregator} does not read the result of {measured}"
+    rx = step_regex("tier1-native.yml", "bench")
+    for f in ("stage2/compiler/emit_c.kai", "stage2/runtime.h", "stage2/runtime/alloc.h", "stage0/runtime_llvm.c", "stdlib/core/list.kai", "benchmarks/BASE"):
+        assert rx.search(f), f"bench-ab does not run for {f}"
+
+
 @case
 def global_audit_reads_attributes(tmp):
     t = Tree(tmp, "tools/runtime-global-audit.sh", "tools/lib", "tools/baselines/runtime-globals", "stage0/runtime.h", "stage0/runtime_llvm.c", "stage2/runtime.h", "stage2/runtime", "stage2/llvm")

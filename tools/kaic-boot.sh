@@ -7,6 +7,7 @@
 #   kaic-boot.sh seal  <out.c> <bin>   record the kaic2 linked from <out.c>
 #   kaic-boot.sh release-id            print the release boot's name and sha256
 #   kaic-boot.sh compat-flags <out.c>  print the extra cc flags <out.c> needs
+#   kaic-boot.sh fetch <version>       fetch that release, print its directory
 #
 # The boot comes from $KAIC_BOOT (docs/build-system.md §KAIC_BOOT):
 #   release (or unset)  the kaic2 of the newest published release up to VERSION
@@ -185,14 +186,17 @@ release_version() {
   echo "$latest"
 }
 
+# release_here <name> <version>: that release is in build/boot/, verified.
+release_here() {
+  release_cached "$BOOT_DIR/$1" || release_fetch "$1" "$RELEASE_URL/v$2/$1.tar.gz" "$BOOT_DIR/$1"
+}
+
 boot_release() {
   plat="$(boot_platform)" || { say "no release tarball for $(uname -s)-$(uname -m)"; return 1; }
   ver="$(release_version "$plat")" || return 1
   name="kaikai-v$ver-$plat"
   dir="$BOOT_DIR/$name"
-  release_cached "$dir" \
-    || release_fetch "$name" "$RELEASE_URL/v$ver/$name.tar.gz" "$dir" \
-    || return 1
+  release_here "$name" "$ver" || return 1
   BOOT_BIN="$dir/libexec/kaikai/kaic2"
   BOOT_CLASS=kaic2
   BOOT_ID="release $name $(field tarball "$dir/boot.id")"
@@ -416,11 +420,18 @@ cmd_release_id() {
   echo "$name $sha"
 }
 
+cmd_fetch() {
+  plat="$(boot_platform)" || die "no release tarball for $(uname -s)-$(uname -m)"
+  release_here "kaikai-v$1-$plat" "$1" || die "cannot fetch release v$1"
+  echo "$BOOT_DIR/kaikai-v$1-$plat"
+}
+
 case "${1:-}" in
   emit)  [ $# -eq 2 ] || die "usage: kaic-boot.sh emit <out.c>";        cmd_emit "$2" ;;
   fresh) [ $# -eq 2 ] || die "usage: kaic-boot.sh fresh <out.c>";       cmd_fresh "$2" ;;
   seal)  [ $# -eq 3 ] || die "usage: kaic-boot.sh seal <out.c> <bin>";  cmd_seal "$2" "$3" ;;
   compat-flags) [ $# -eq 2 ] || die "usage: kaic-boot.sh compat-flags <out.c>"; cmd_compat_flags "$2" ;;
   release-id) [ $# -eq 1 ] || die "usage: kaic-boot.sh release-id";     cmd_release_id ;;
-  *)     die "usage: kaic-boot.sh emit|fresh|seal|compat-flags|release-id ..." ;;
+  fetch) [ $# -eq 2 ] || die "usage: kaic-boot.sh fetch <version>";     cmd_fetch "$2" ;;
+  *)     die "usage: kaic-boot.sh emit|fresh|seal|compat-flags|release-id|fetch ..." ;;
 esac
