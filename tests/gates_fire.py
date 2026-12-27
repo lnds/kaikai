@@ -116,14 +116,18 @@ def path_filters_reach_the_split_files(_tmp):
         ("tier1-native.yml", "rcdet"): ("stage2/runtime.h", "stage2/runtime/ctors.h", "stage2/compiler/kir_lower.kai", "stage2/compiler/kir_c_ops.kai"),
         ("tier1-native.yml", "nscol"): ("stage2/compiler/monomorph_names.kai", "stage2/compiler/driver_emit.kai", "stage2/runtime/ctors.h", "stage2/compiler/kir_c_ops.kai"),
         ("tier1-native.yml", "wasm"): ("examples/web/hello.kai", "examples/wasi/run/exit_status.kai", "tools/lib/corpus.sh"),
-        ("tier1.yml", "wasm"): ("stage2/compiler/kir_lower.kai",),
-        ("tier1.yml", "web"): ("stage2/compiler/kir_lower.kai",),
+        ("tier1.yml", "wasm"): ("stage2/wasi/switch.wat", "examples/web/web_frames.kai", "tools/kai/cli_wasi.kai", "tools/lib/corpus.sh"),
+        ("tier1.yml", "web"): ("stage2/web/kai_host.mjs", "examples/web_js_pkg/main.kai", "tools/kai/cli_wasm.kai"),
     }
+    scheduled = {("tier1-native.yml", "wasm"), ("tier1.yml", "wasm"), ("tier1.yml", "web")}
     for (workflow, step), files in reached.items():
         rx = step_regex(workflow, step)
         for f in files:
             assert rx.search(f), f"{workflow} step {step} does not run for {f}"
         assert not rx.search("docs/design.md"), f"{workflow} step {step} runs for any file"
+        if (workflow, step) in scheduled:
+            for f in ("stage2/runtime.h", "stage2/runtime/ctors.h", "stage2/compiler/kir_lower.kai", "stage2/llvm/llvm_emit.h", "stdlib/core/list.kai"):
+                assert not rx.search(f), f"{workflow} step {step} runs on a pull request for {f}"
 
 
 @case
