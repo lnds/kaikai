@@ -15,11 +15,12 @@ records are counted: a run that reports other blocks than it was asked for fails
   tools/pkg-test-cost.py [--dirs N] [--tests N] [--max-file X] [--max-only X] <tree>
 
 A tree is a directory whose `bin/kai` runs on its own. The limits are ratios of
-two runs on one machine, far above what is measured, so a loaded runner does
-not reach them and work that grows with the package does.
+the CPU time of two runs on one machine, which other load on it hardly moves and
+work that grows with the package does; the elapsed time is only printed.
 """
 import argparse
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -106,10 +107,15 @@ def generate(root, dirs, tests):
             write(f"{root}/d{d:02d}/d{d:02d}m{m:02d}_test.kai", test_file(d, m))
 
 
+def children_cpu():
+    u = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return u.ru_utime + u.ru_stime
+
+
 def run(kai, pkg, cache, want, *args):
-    """The seconds of one `kai test`, which must report `want` passing blocks."""
+    """The CPU and elapsed seconds of one `kai test`, which must report `want` passing blocks."""
     env = dict(os.environ, XDG_CACHE_HOME=cache)
-    t = time.perf_counter()
+    t, c = time.perf_counter(), children_cpu()
     r = subprocess.run(
         [kai, "test", "--json", "--coverage", *args],
         cwd=pkg,
@@ -117,18 +123,18 @@ def run(kai, pkg, cache, want, *args):
         capture_output=True,
         text=True,
     )
-    d = time.perf_counter() - t
+    spent = (children_cpu() - c, time.perf_counter() - t)
     ran = sum(l.startswith('{"type":"test"') for l in r.stdout.splitlines())
     if r.returncode != 0 or ran != want:
         sys.exit(
             f"pkg-test-cost: kai test {' '.join(args)}: exit {r.returncode}, "
             f"{ran} blocks, want {want}\n{r.stderr[-2000:]}"
         )
-    return d
+    return spent
 
 
 def one_file(kai, pkg, cache):
-    """The fastest of three files not built before, once the caches every build shares are warm."""
+    """The cheapest of three files not built before, once the caches every build shares are warm."""
     run(kai, pkg, cache, 2, "d00/d00m04_test.kai")
     return min(run(kai, pkg, cache, 2, f"d00/d00m{m:02d}_test.kai") for m in (5, 6, 7))
 
@@ -159,13 +165,17 @@ def main():
         whole = run(kai, big, f"{work}/c-whole", 2 * a.tests, ".")
         print(f"package: {a.dirs * PER_DIR + BASE} modules, {a.tests} test files")
         rows = [
-            ("file", file_big / file_small, a.max_file, f"{file_big:.2f} s, {file_small:.2f} s in its directory alone"),
-            ("only", only / whole, a.max_only, f"{only:.1f} s for 3 blocks, {whole:.1f} s for the whole run"),
+            ("file", file_big, file_small, a.max_file, "in its directory alone"),
+            ("only", only, whole, a.max_only, "for the whole run"),
         ]
         over = False
-        for name, ratio, limit, text in rows:
+        for name, part, all_, limit, text in rows:
+            ratio = part[0] / all_[0]
             over |= ratio > limit
-            print(f"  {'FAIL' if ratio > limit else 'ok  '} {name}: {ratio:.2f} (limit {limit}): {text}")
+            print(
+                f"  {'FAIL' if ratio > limit else 'ok  '} {name}: {ratio:.2f} (limit {limit}): "
+                f"{part[0]:.2f} s CPU, {all_[0]:.2f} s {text} (elapsed {part[1]:.2f} s, {all_[1]:.2f} s)"
+            )
         return 1 if over else 0
     finally:
         shutil.rmtree(work, ignore_errors=True)
