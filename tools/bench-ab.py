@@ -17,9 +17,10 @@ Options:
   --markdown FILE Also append the table to FILE.
 
 benchmarks/BASE names the release: the version on its first line, below it why
-that one. Without <base-kai> it is fetched, once, by tools/kaic-boot.sh. Moving it is a change of its own: --check-base-move fails when the
-commits of <to> that <from> lacks move it along with the compiler, the runtime
-or the standard library, or keep the old reason.
+that one. Without <base-kai> it is fetched, once, by tools/kaic-boot.sh. Moving
+it is a change of its own: --check-base-move fails when the commits of <to> that
+<from> lacks move it along with the compiler, the runtime or the standard
+library, or keep the old reason.
 
 Every benchmarks/**/*.kai with a `main` is measured; nothing has to be listed.
 A <program>.bench beside one holds what is particular to it, one per line:
