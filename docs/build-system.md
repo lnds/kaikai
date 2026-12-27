@@ -411,6 +411,8 @@ Each runs in seconds with a built kaic2. Run the ones a change can touch; a red 
 - `make tier0` — fast pre-commit sanity: `selfhost` + `tier0-gates` (the no-compiler audits, plus the gates that need a built `kaic2`: demos baseline, arena, heap ceiling, …). Run before committing compiler changes.
 - `make tier1` — full suite, the CI merge gate (sharded as the `tier1-shard-N` targets in CI; `make test` + demos + fmt + negatives + stdlib-modules + audits + …).
 - `make selfhost` — the byte-identity fixed point: `kaic2` compiles its own source to `kaic2b.c`, that compiles to `kaic2b`, which recompiles the source to `kaic2c.c`; asserts `kaic2b.c == kaic2c.c`. The definitive "did I break the compiler" check.
+- `make test-pkg-cost` — `tools/pkg-test-cost.py` on a generated package of 700 modules and 400 test files: `kai test <file>` costs what the file reaches, and `--only` of three blocks a small part of a whole run. Runs in `daily-tail`; `--dirs` and `--tests` shrink the package.
+- `make test-derive-linearity` — checking a program's derives allocates in proportion to its types.
 - **Trust CI for the full battery.** Locally run the minimum gate (`make selfhost` + the smoke of your change); leave `tier1`/`tier1-native` to CI.
 
 ## Adding a test target or a pin — files that do not conflict
