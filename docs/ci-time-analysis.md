@@ -461,6 +461,20 @@ time.
 > and, on Linux, `CC=clang-22` and `-fuse-ld=lld` in `LDLIBS`. The binaries were
 > then run as `tools/cost-ab.sh` runs them.
 
+> **Addendum (2026-12-27, M:N corpus).** A PR runs the M:N corpus on the
+> native backend only; the nightly run keeps both. In four green PR runs of 27
+> December, both backends on four shards took 29.7 to 35.5 runner-minutes:
+> 1517 to 1758 s of building and measuring, and 64 to 92 s of setup per job.
+>
+> Two shards replace the four. The slowest `tier1` shard of the same four
+> commits took 732 to 1254 s. One shard would stay under 732 s only if native
+> were at most 36 to 44 % of the work. The logs do not split the backends, but
+> the C-only run on `linux-aarch64` built 1015 fixtures at 0.23 s each, against
+> 0.81 to 0.95 s for both backends of a fixture on x86_64, so native looks like
+> most of it. At three quarters of the work, two even shards take 630 to 750 s,
+> a **projection** that rests on two kinds of runner. The nightly run uses the
+> same two shards; on four, its longest took 12.5 min against a deadline of 110.
+
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits
 come from `/usr/bin/time -p` on a 14-core / 24 GB macOS host with no
