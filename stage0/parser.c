@@ -196,6 +196,12 @@ Node *kai_parse_expr_standalone(const char *file, const char *src,
     skip_newlines(&p);
     Node *e = parse_expr(&p);
     if (p.had_error) { kai_free_node(e); return NULL; }
+    skip_newlines(&p);
+    if (!at(&p, TK_EOF)) {
+        error_here(&p, "expected end of interpolation");
+        kai_free_node(e);
+        return NULL;
+    }
     return e;
 }
 

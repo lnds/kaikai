@@ -233,7 +233,7 @@ FAST_GATES := test-arena test-asan-switch-gate test-runtime-global-audit test-wi
 # before the slow demos and cache gates.
 KAIC2_GATES_SYMID := test-symid-pipeline test-selfhost-warnings
 KAIC2_GATES_DEMOS := demos-no-regression test-demos-behaviour
-KAIC2_GATES_REST := test-fmt-tree test-compiler-lint-ratchet test-symid-names-compiled test-builtin-table test-kai-builtins test-symtab test-resolve-sym test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-kai-namespace test-native-namespace test-module-name-ident test-rboxed-prim-scope test-evidence-frame test-tls-hoist-gate test-stdlib-naming test-core-full test-core-cache-tid
+KAIC2_GATES_REST := test-fmt-tree test-compiler-lint-ratchet test-symid-names-compiled test-builtin-table test-kai-builtins test-symtab test-resolve-sym test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-frozen-stages test-kai-namespace test-native-namespace test-module-name-ident test-rboxed-prim-scope test-evidence-frame test-tls-hoist-gate test-stdlib-naming test-core-full test-core-cache-tid
 KAIC2_GATES_SUBJECT := test-compile-alloc test-nest-alloc test-block-reuse test-heap-limit test-rc-budget
 KAIC2_GATES := $(KAIC2_GATES_REST) $(KAIC2_GATES_SUBJECT) $(KAIC2_GATES_SYMID) $(KAIC2_GATES_DEMOS)
 
@@ -331,6 +331,12 @@ test-stage1-homonyms: kaic1
 # Bootstrap-only (kaic1, no kaic2).
 test-stage1-shadow-capture: kaic1
 	@./tools/test-stage1-shadow-capture.sh
+
+# Regression programs for the frozen bootstrap compilers: kaic0 and kaic1 must
+# each build and run them, or reject them with the pinned diagnostic.
+.PHONY: test-frozen-stages
+test-frozen-stages: kaic0 kaic1
+	@./tools/test-frozen-stages.sh
 
 # The import graph decides stage 2's compilation order, so an unreachable
 # module is silently absent from the compiler rather than a build error.

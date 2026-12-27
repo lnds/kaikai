@@ -1,6 +1,6 @@
 CC      ?= cc
 CFLAGS  ?= -std=c99 -Wall -Wextra -Wpedantic -g -O0
-# issue #343 — math/real libm bindings live in stage0/runtime.h.
+# libm bindings (math and real) live in stage0/runtime.h.
 # Linux glibc requires explicit `-lm` after the .c inputs; macOS
 # libSystem already exposes those symbols. Trailed at the end of
 # every $(CC) compile-and-link line that consumes runtime.h.
@@ -14,6 +14,7 @@ TARGET  := kaic0
 # runtime.h is absent on purpose: it is emitted into generated programs,
 # never compiled into kaic0.
 HDRS    := ast.h check.h emit.h lexer.h parser.h parser_internal.h
+
 
 .PHONY: all clean test test-run test-blocks
 

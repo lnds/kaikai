@@ -13,6 +13,30 @@ Goal: be just expressive enough to write a compiler in itself, and no more. Simp
 > protocols, UoM, and more. Where the two diverge, this doc names the
 > divergence inline.
 
+## Frozen stages: what they keep
+
+Stage 0 and stage 1 keep the bootstrap chain (`cc` → `kaic0` → `kaic1`) and nothing else:
+
+- A defect that miscompiles, crashes, or emits invalid C on a construct this document specifies is fixed in place. Each fix has a pinned program in `examples/frozen-stages`, which `make test-frozen-stages` builds with both compilers.
+- A construct a stage does not lower is rejected with a diagnostic. No stand-in value is emitted.
+- No syntax is added. New language surface goes to stage 2.
+- A function of `stage0/runtime.h` is removed when no C that `kaic0` or `kaic1` emits calls it. No other C reaches that header: a seed builds against its own `runtime.h`, and what a stage 2 compiler emits binds `stage2/runtime.h`, as `stage0/runtime_llvm.c` does.
+- A function of `stage0/runtime_llvm.c` is removed when neither this tree's compiler nor a boot compiler (`docs/build-system.md` §*KAIC_BOOT*) emits a call to it.
+
+## Known limits of the frozen stages
+
+These are rejected or unsupported by both `kaic0` and `kaic1` unless marked otherwise.
+
+- **Indexed access** `xs[i]`, in code and in string interpolation, is rejected: `unsupported construct: index`.
+- **Constructors with fields as values.** `map(Some)` and `x |> Some` are rejected, and so is piping into any constructor. Call the constructor: `map(xs, (x) => Some(x))`.
+- **A constructor name directly before a block brace** is read as a record literal, so `if c == Red { ... }` is a parse error in both stages.
+- **A local named like a runtime function** shadows it in the emitted C. `let closure = 1` followed by a lambda makes the C fail to compile.
+- **Lexer messages.** `kaic0` reports a bad token as `lex error in <slice>`, without the specific message the lexer computed.
+- **`assert` outside a test body** panics, in both plain builds and `--test` builds. Only a `test` block turns a failed assertion into a test failure.
+- **Interpolated expressions** must be a single expression. `"#{a b}"` is a parse error, and a `\u{...}` escape must have 1 to 6 hex digits and a valid code point.
+- **Nullary constructors past the cache.** `kaic0` and `kaic1` output caches one cell per distinct nullary constructor, up to 256 per binary. A constructor past that is allocated again on every use, and its cell is marked immortal so it is never reclaimed. A program with 300 nullary constructors cycled through 1000 calls reports 388 variant allocations under `KAI_TRACE_RC=1`; the same program with 200 reports 200.
+- **Runtime accounting.** Variant allocations made by `kai_alloc_var` skip the per-site and history traces that `kai_alloc` records, so `KAI_TRACE_RC` reports under-count them. A record's field and name arrays are allocated outside the `KAI_MAX_HEAP` ceiling, and a failed `malloc` there is not checked. Growing the variable-name and slot-mask tables is not checked for out-of-memory either.
+
 ## What is **not** in kaikai-minimal
 
 To make the scope explicit:
@@ -364,6 +388,8 @@ match xs {
 # Indexed access
 let first = xs[0]
 ```
+
+Stage 0 and stage 1 reject indexed access with `unsupported construct: index`; see [Known limits of the frozen stages](#known-limits-of-the-frozen-stages).
 
 Lists are immutable. Cons is spelled with spread (`[h, ...t]`), never with `|`.
 

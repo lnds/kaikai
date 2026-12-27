@@ -205,7 +205,7 @@ KaiValue *kaix_or(KaiValue *a, KaiValue *b) {
 /* ---------- control helpers ---------- */
 int kaix_truthy(KaiValue *v)                   { return kai_op_truthy(v); }
 
-/* ---------- issue #87 — Phase 2 unbox boundary readers ----------
+/* ---------- Phase 2 unbox boundary readers ----------
  * Mirror of the C backend's `(boxed)->as.i` / `->as.b` / `->as.r` /
  * `->as.c` field reads used by `emit_expr_raw`'s MBoxed boundary
  * tactic (docs/unboxing-phase2-design.md §3). Borrowing readers —
@@ -246,7 +246,7 @@ KaiValue *kaix_to_string(KaiValue *v)                           { return kai_to_
    arm used to be a no-op (cond evaluated for effects, bool discarded),
    so contracts never fired under LLVM. These forwarders wire the same
    runtime entry points, with `kaix_assert_check_with_value` carrying
-   the offending binding's runtime value (issue #86 piece 2).
+   the offending binding's runtime value (piece 2).
 
    KAI_HOT_ONLY: owner-only. A failed assert consults the test-runner's
    fiber-local state (kai_test_current / kai_test_jmp) to longjmp back into
@@ -297,7 +297,7 @@ KaiValue *kaix_apply(KaiValue *clo, int32_t n, KaiValue **args) {
     return kai_apply(clo, n, args);
 }
 
-/* Borrowing indirect call (issue #1130). The native backend emits this
+/* Borrowing indirect call. The native backend emits this
    for a `^`-borrowed function-typed parameter: the closure is invoked
    WITHOUT being consumed, so the caller keeps the ref and drops it after
    its last use. Args keep the owned convention. */
@@ -574,7 +574,7 @@ KaiValue *kaix_variant_fresh(int32_t tag, const char *name, int32_t n, KaiValue 
     return kaix_variant_interned(tag, name, n, args);
 }
 
-/* i64-inline parity (#747) — typed-slot variant construction.
+/* i64-inline parity — typed-slot variant construction.
  *
  * The LLVM backend's all-boxed `kaix_variant` (above) round-trips every
  * `Int` field through `kaix_int` (box) at construction and `kaix_to_int`
@@ -650,7 +650,7 @@ int kaix_is_variant(KaiValue *v, const char *name) {
 }
 
 /* 1 iff `v` is a KAI_VARIANT whose variant_tag equals `tag`. The
-   primary match discriminator under issue #688 — the LLVM backend
+   primary match discriminator under the LLVM backend
    emits this when the constructor name resolves through the
    atom-style global table in docs/variant-tags.md. Constant-folds to
    a single i32 compare under -O2, eliminating the strcmp call that
@@ -670,7 +670,7 @@ int32_t kaix_variant_tag_of(KaiValue *v) {
     return v ? v->variant_tag : -1;
 }
 
-/* Read the i-th argument of a variant. #747 — return a BORROWED
+/* Read the i-th argument of a variant. return a BORROWED
    reference for pointer slots, matching the C backend's
    `_scr->slot[i].ptr` read (emit_c `sub_scr_expr`). The LLVM emitter
    now owns the full Perceus RC discipline: it increfs a survivor binder
@@ -708,7 +708,7 @@ __attribute__((always_inline)) KaiValue *kaix_variant_arg(KaiValue *v, int i) {
     return kaix_variant_arg_scalar(v, i);
 }
 
-/* i64-inline parity (#747) — read a kind-1 Int (or kind-3 enum) slot as a
+/* i64-inline parity — read a kind-1 Int (or kind-3 enum) slot as a
  * RAW `int64_t` word, with NO box round-trip. Mirrors the C backend's
  * `int64_t kair_<nm> = kai_var_slots(_scr)[i].i64;` field read. Used by the
  * LLVM match-arm bind walk for kind-1 slots now that the construction path
@@ -723,7 +723,7 @@ int64_t kaix_variant_arg_i64(KaiValue *v, int i) {
     return kai_var_slots(v)[i].i64;
 }
 
-/* i64-inline parity (#747) — read a kind-2 Real slot as a raw `double`.
+/* i64-inline parity — read a kind-2 Real slot as a raw `double`.
  * Same rationale as `kaix_variant_arg_i64` for the `.r` word. */
 double kaix_variant_arg_f64(KaiValue *v, int i) {
     return kai_var_slots(v)[i].r;
@@ -890,37 +890,7 @@ KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVa
   return kai_reuse_or_alloc_record_site(scr, n, (uint32_t) mask, slots, names, kept_mask, site);
 }
 
-/* native-reuse-token lane — the MOVE-semantics variant reuse, mirroring
- * the C backend's `kai_variant_reuse_at` (the helper emit_c emits for a
- * `__perceus_reuse_variant`). Releasing each old
- * slot 1:1 would DOUBLE-FREE on a non-bijective rb-tree rotation (a child
- * migrating cross-slot stays live in the rebuilt node), so this writes the
- * new slot words WITHOUT decref'ing the donor's old children. Perceus already
- * balanced the RC assuming move semantics (the deconstructing arm extracted
- * /owns the children; the reuse constructor consumes the donor shell), so
- * the eager decref is a double count. The uniqueness gate is INTACT: a
- * shared donor falls through to a fresh `kai_variant_u`, leaving the cell
- * for the match exit to reclaim — only the spurious child-decref is dropped.
- * Same boxed-args bridge as the wrapper above (mask==0, the native backend
- * lays every variant slot as a boxed `.ptr`; tagged-Int immediates ride a
- * `.ptr` slot untouched by move semantics). */
-KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t tag,
-                                const char *name, int n, KaiValue **args) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_variant_reuse_at(scr, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
-}
-
-/* native variant reuse leak (#872) — incref a kept child only when the reuse
+/* Native variant reuse — incref a kept child only when the reuse
  * donor is SHARED. The native reuse lowering fresh-allocs on a shared donor and
  * keeps borrowed references to the donor's kept children; the match-exit decref
  * would cascade-free them, so each embedded child needs its own ref. Unique
@@ -972,7 +942,7 @@ __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValue *v) {
   return kai_reuse_null;
 }
 
-/* Arm-top reuse token capture (#872). When `kaix_drop_reuse_token` returned
+/* Arm-top reuse token capture. When `kaix_drop_reuse_token` returned
  * NULL the donor was SHARED — `kai_drop_reuse_token` already did the non-
  * recursive rc-- and the kept children did NOT move, so each kept pointer
  * child the rebuild embeds needs its own ref (the shell stays live for its
@@ -1035,7 +1005,7 @@ KaiValue *kaix_variant_at_argv(int32_t tag, const char *name, int n,
   return kaix_variant_at((KaiReuse) args[0], tag, name, n - 1, args + 1);
 }
 
-/* i64-inline parity (#747) — reuse-in-place rebuild with a `slot_mask`.
+/* i64-inline parity — reuse-in-place rebuild with a `slot_mask`.
  * The TRMC step (`llvm_emit_trmc_goto`) rebuilds a ctor INTO the donated
  * unique cell. It must write the SAME word kinds the typed construction
  * path (`kaix_variant_masked`) wrote, else a kind-1 Int slot the read side
@@ -1258,7 +1228,7 @@ int64_t kaix_uint64_field(KaiValue *v) { return (int64_t) v->as.u64; }
    `->as.i128`, whose 16-byte alignment the 8-byte KaiValue does not meet. */
 __int128 kaix_int128_field(KaiValue *v) { return kai_i128_load(v); }
 
-/* FFI v1 (issue #260) box→raw borrows for the native `extern "C" fn`
+/* FFI v1 box→raw borrows for the native `extern "C" fn`
    shim. A shim unboxes each boxed param to its raw C scalar, calls the
    extern symbol, then decref's the boxed inputs. These are BORROWS (no
    decref here): the shim's trailing `kaix_decref` releases the input.
@@ -1506,7 +1476,7 @@ KaiValue *kaix_core_mailbox_recv(KaiValue *pid)                       { return k
 KaiValue *kaix_core_mailbox_recv_timeout(KaiValue *pid, KaiValue *ns) { return kai_core_mailbox_recv_timeout(pid, ns); }
 KaiValue *kaix_core_mailbox_free(KaiValue *pid)                       { return kai_core_mailbox_free(pid); }
 #endif /* !KAI_HOT_ONLY */
-/* Lane 4 (#473) Byte primitive ops. Mirrors the C-side core
+/* Lane 4 Byte primitive ops. Mirrors the C-side core
  * table; needed at link time when the LLVM emit references
  * @kaix_core_byte_* (e.g. via stdlib/protocols.kai's
  * BinSerialize impls calling byte_to_int / int_to_byte). */
@@ -2023,7 +1993,7 @@ KaiValue *kaix_default_nettcp_close(void *self, KaiValue *c, KaiCont *k) {
     return _op_r;
 }
 
-/* Issue #352 — LLVM-visible forwarder for the NetDns default handler
+/* LLVM-visible forwarder for the NetDns default handler
  * (getaddrinfo shim in runtime.h). Installed by name from
  * `kai_main_install_defaults` when `NetDns` appears in main's row. */
 KaiValue *kaix_default_netdns_resolve(void *self, KaiValue *host, KaiCont *k) {
@@ -2032,7 +2002,7 @@ KaiValue *kaix_default_netdns_resolve(void *self, KaiValue *host, KaiCont *k) {
     return _op_r;
 }
 
-/* issue #354 — LLVM-visible wrappers around the static NetUdp
+/* LLVM-visible wrappers around the static NetUdp
  * default handlers in runtime.h. The LLVM emitter installs these by
  * name from `kai_main_install_defaults` when `NetUdp` appears in
  * main's row. */
@@ -2084,7 +2054,7 @@ KaiValue *kaix_default_netunix_close_listener(void *self, KaiValue *l, KaiCont *
     return _op_r;
 }
 
-/* Issue #141 — LLVM-visible wrappers around the static Log default
+/* LLVM-visible wrappers around the static Log default
  * handlers in runtime.h. The LLVM emitter installs these by name
  * from `kai_main_install_defaults` when `Log` appears in main's
  * row. */
@@ -2109,7 +2079,7 @@ KaiValue *kaix_default_log_error(void *self, KaiValue *msg, KaiCont *k) {
     return _op_r;
 }
 
-/* issue #140 — LLVM-visible wrappers around the static SecureRandom
+/* LLVM-visible wrappers around the static SecureRandom
  * default handlers in runtime.h. */
 KaiValue *kaix_default_securerandom_int_range(void *self, KaiValue *min_v, KaiValue *max_v, KaiCont *k) {
     KaiValue *_op_r = kai_default_securerandom_int_range(self, min_v, max_v, k);
@@ -2186,11 +2156,11 @@ KaiValue *kaix_default_monitor_demonitor(void *self, KaiValue *ref, KaiCont *k) 
     return _op_r;
 }
 
-/* Parity lane B (#622) — LLVM-visible wrappers around the static
+/* Parity lane B — LLVM-visible wrappers around the static
  * File / Stdin / Process / Env / Signal default handlers in runtime.h.
  * The LLVM install path used to drive off a hardcoded effect-name
  * table that omitted these effects entirely; the user-effect default
- * path (issue #558) was also absent. The install is AST-driven now
+ * path was also absent. The install is AST-driven now
  * (emit_llvm.kai), so any effect with an all-`$extern_handler` default
  * block — these builtins included — installs its handler at main entry
  * and references the `kaix_*` forwarder below. Without the forwarder
@@ -2209,7 +2179,7 @@ KaiValue *kaix_default_file_write_file(void *self, KaiValue *path, KaiValue *con
     kai_decref(contents);
     return _op_r;
 }
-/* Issue #771 Phase 1: chunked File ops — same forwarder shape. */
+/* Phase 1: chunked File ops — same forwarder shape. */
 KaiValue *kaix_default_file_open_read(void *self, KaiValue *path, KaiCont *k) {
     KaiValue *_op_r = kai_default_file_open_read(self, path, k);
     kai_decref(path);
@@ -2548,7 +2518,7 @@ void kaix_register_one_variant_head(int32_t variant_tag, int32_t head_tag) {
     kai_register_variant_heads(_kaix_v2h_heap, _kaix_v2h_capacity);
 }
 
-/* issue #118 layer 3 — reusable-tag registration shim. The LLVM IR
+/* layer 3 — reusable-tag registration shim. The LLVM IR
  * calls this once per tag that the Perceus recogniser marked as a
  * reuse target; it stamps the runtime bitset so kai_variant_u stops
  * immortalising those cells (which would saturate rc and block

@@ -86,7 +86,9 @@ fn lex_new(src: String) : Lexer = lex_new_at(src, 1)
 # sentinels are keyed on (line, col); without disjoint ranges two
 # lambdas at the same position in different files collide and the
 # first one's captures win.
-fn lex_new_at(src: String, line0: Int) : Lexer = Lexer { src: src, pos: 0, line: line0, col: 1 }
+fn lex_new_at(src: String, line0: Int) : Lexer = lex_new_at_pos(src, line0, 1)
+
+fn lex_new_at_pos(src: String, line0: Int, col0: Int) : Lexer = Lexer { src: src, pos: 0, line: line0, col: col0 }
 
 fn lex_at_end(l: Lexer) : Bool = l.pos >= string_length(l.src)
 
@@ -425,7 +427,7 @@ fn lex_char_skip_u_escape(l: Lexer) : Lexer {
   }
 }
 
-# Issue #744: skip UTF-8 continuation bytes (value in [128, 191]) after
+# skip UTF-8 continuation bytes (value in [128, 191]) after
 # a multi-byte lead byte, so 'á' scans as one codepoint.
 fn lex_skip_utf8_continuation(l: Lexer) : Lexer {
   match lex_peek(l) {
@@ -462,7 +464,7 @@ fn lex_char(l: Lexer) : LexStep {
           }
         } else {
           # Lead byte of a (possibly multi-byte) UTF-8 codepoint; consume
-          # it plus any continuation bytes (issue #744).
+          # it plus any continuation bytes.
           lex_skip_utf8_continuation(lex_advance(l1))
         }
       if lex_peek_is(l2, '\'') {
@@ -509,7 +511,7 @@ fn lex_punct(l: Lexer) : LexStep {
       }
       else if c == '/' {
         if lex_peek_is(l1, '/') {
-          # Issue #315 — `//` integer division operator is removed.
+          # `//` integer division operator is removed.
           let l2 = lex_advance(l1)
           Step(l2, tok(TkError("`//` operator is removed (issue #315) — use `/` instead (Int / Int truncates)"),
                        sl, sc, start, l2.pos))
@@ -625,9 +627,103 @@ fn tokenize_at(src: String, line0: Int) : [Token] {
   lex_loop(lex_new_at(src, line0), [])
 }
 
+fn tokenize_at_pos(src: String, line0: Int, col0: Int) : [Token] {
+  lex_loop(lex_new_at_pos(src, line0, col0), [])
+}
+
 # ====================================================================
 # token dump (for --tokens)
 # ====================================================================
+
+fn hex_digit_val(b: Int) : Int =
+  if b >= 48 and b <= 57 { b - 48 }
+  else if b >= 97 and b <= 102 { b - 87 }
+  else if b >= 65 and b <= 70 { b - 55 }
+  else { 0 - 1 }
+
+# Index of the `}` closing the `\u{...}` escape whose backslash is at `i`,
+# or -1 when the escape is malformed (no hex digits, too many, or unclosed).
+fn uesc_end(s: String, i: Int, n: Int) : Int {
+  if i + 2 >= n or string_byte_at_int(s, i + 1) != 117 or string_byte_at_int(s, i + 2) != 123 { 0 - 1 }
+  else { uesc_digits(s, i + 3, n, 0) }
+}
+
+fn uesc_digits(s: String, j: Int, n: Int, digits: Int) : Int {
+  if j >= n { 0 - 1 }
+  else if string_byte_at_int(s, j) == 125 {
+    if digits > 0 and digits <= 6 { j } else { 0 - 1 }
+  }
+  else if digits < 6 and hex_digit_val(string_byte_at_int(s, j)) >= 0 { uesc_digits(s, j + 1, n, digits + 1) }
+  else { 0 - 1 }
+}
+
+fn uesc_value(s: String, j: Int, brace: Int, acc: Int) : Int {
+  if j >= brace { acc }
+  else { uesc_value(s, j + 1, brace, acc * 16 + hex_digit_val(string_byte_at_int(s, j))) }
+}
+
+# A char literal `'\u{...}'` whose escape is malformed.
+fn char_escape_bad(span: String) : Bool {
+  let n = string_length(span)
+  if n > 2 and string_byte_at_int(span, 1) == 92 and string_byte_at_int(span, 2) == 117 {
+    not uesc_valid(span, 1, n - 1)
+  } else {
+    false
+  }
+}
+
+fn uesc_valid(s: String, i: Int, n: Int) : Bool {
+  let brace = uesc_end(s, i, n)
+  if brace < 0 { false }
+  else {
+    let cp = uesc_value(s, i + 3, brace, 0)
+    cp <= 1114111 and not (cp >= 55296 and cp <= 57343)
+  }
+}
+
+# A code point as the UTF-8 bytes of a C literal, in octal escapes.
+fn oct_escape(b: Int) : String =
+  concat_all(["\\", int_to_string(b / 64), int_to_string((b / 8) % 8), int_to_string(b % 8)])
+
+fn utf8_octal(cp: Int) : String {
+  if cp < 128 { oct_escape(cp) }
+  else if cp < 2048 { concat_all([oct_escape(192 + cp / 64), oct_escape(128 + cp % 64)]) }
+  else if cp < 65536 {
+    concat_all([oct_escape(224 + cp / 4096), oct_escape(128 + (cp / 64) % 64), oct_escape(128 + cp % 64)])
+  }
+  else {
+    concat_all([oct_escape(240 + cp / 262144), oct_escape(128 + (cp / 4096) % 64),
+                oct_escape(128 + (cp / 64) % 64), oct_escape(128 + cp % 64)])
+  }
+}
+
+fn c_escape_loop(s: String, i: Int, n: Int, run: Int, acc: String) : String {
+  if i >= n {
+    concat_all([acc, string_slice(s, run, n - run)])
+  } else {
+    let b = string_byte_at_int(s, i)
+    if b == 92 and uesc_valid(s, i, n) {
+      let brace = uesc_end(s, i, n)
+      let cp = uesc_value(s, i + 3, brace, 0)
+      c_escape_loop(s, brace + 1, n, brace + 1,
+                    concat_all([acc, string_slice(s, run, i - run), utf8_octal(cp)]))
+    } else if b == 92 and i + 1 < n {
+      c_escape_loop(s, i + 2, n, run, acc)
+    } else if b == 34 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\\""]))
+    } else if b == 10 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\n"]))
+    } else if b == 13 {
+      c_escape_loop(s, i + 1, n, i + 1, concat_all([acc, string_slice(s, run, i - run), "\\r"]))
+    } else {
+      c_escape_loop(s, i + 1, n, run, acc)
+    }
+  }
+}
+
+# The body of a string literal (quotes excluded) as a C string literal.
+fn c_string_literal(body: String) : String =
+  cat3("\"", c_escape_loop(body, 0, string_length(body), 0, ""), "\"")
 
 fn tok_text(src: String, t: Token) : String = string_slice(src, t.start, t.length)
 
@@ -1100,7 +1196,7 @@ fn decode_char(span: String) : Char {
             }
           }
         } else {
-          # Issue #744: decode the full UTF-8 codepoint starting at byte
+          # decode the full UTF-8 codepoint starting at byte
           # 1, not just the lead byte (`c1`), so 'á'/'▸' lex to their
           # scalar value. ASCII decodes to itself.
           int_to_char(string_cp_at(span, 1))
@@ -1403,7 +1499,11 @@ fn parse_primary(p: Parser) : PExpr {
     TkFalse -> ok_e(p_advance(p), mk_expr(EBool(false), t.line, t.col))
     TkChar  -> {
       let span = tok_source(p.src, t)
-      ok_e(p_advance(p), mk_expr(EChar(decode_char(span)), t.line, t.col))
+      if char_escape_bad(span) {
+        err_e(p_error_here(p, "malformed \\u{...} escape in a char literal"))
+      } else {
+        ok_e(p_advance(p), mk_expr(EChar(decode_char(span)), t.line, t.col))
+      }
     }
     TkString -> {
       let span = tok_source(p.src, t)
@@ -1812,8 +1912,7 @@ fn parse_if(p: Parser, t: Token) : PExpr {
                 err_e(p_error_here(p4, "expected `if` or `{` after `else`"))
               }
             } else {
-              ok_e(rc.p, mk_expr(EIf(cond, then_e, None), t.line, t.col))
-              # Note: we return with p3's state (unchanged) since there is no else.
+              ok_e(rt.p, mk_expr(EIf(cond, then_e, None), t.line, t.col))
             }
           }
         }
@@ -1948,7 +2047,7 @@ fn parse_list_pattern(p: Parser, t: Token) : PPat {
 
 fn parse_list_pattern_loop(p: Parser, acc: [Pattern], rest: Option[String], t: Token) : PPat {
   if p_at(p, TkEllipsis) {
-    # Spread binder. Issue #328: `...` may stand alone (preferred form
+    # Spread binder. `...` may stand alone (preferred form
     # `[h, ...]`) or be followed by `_` (uniform-with-`_` form
     # `[h, ..._]`); both discard the tail with no binding. The named
     # form `[h, ...rest]` keeps the existing semantics. Bare/`_` spread
@@ -2928,16 +3027,17 @@ fn dump_program(decls: [Decl]) : Unit {
 # enters and leaves. Errors accumulate into `had_error`; the driver
 # returns 1 when that flag is set.
 
-type Env = { scopes: [[String]], had_error: Bool, file: String, spans: [Span] }
+type Env = { scopes: [[String]], had_error: Bool, file: String, spans: [Span], ctors: [EVar] }
 
-fn env_new(file: String, spans: [Span]) : Env = Env { scopes: [[]], had_error: false, file: file, spans: spans }
+fn env_new(file: String, spans: [Span]) : Env =
+  Env { scopes: [[]], had_error: false, file: file, spans: spans, ctors: builtin_variants() }
 
 fn env_push(e: Env) : Env =
-  Env { scopes: [[], ...e.scopes], had_error: e.had_error, file: e.file, spans: e.spans }
+  Env { scopes: [[], ...e.scopes], had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
 
 fn env_pop(e: Env) : Env {
   match e.scopes {
-    [_, ...rest] -> Env { scopes: rest, had_error: e.had_error, file: e.file, spans: e.spans }
+    [_, ...rest] -> Env { scopes: rest, had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
     _ -> e
   }
 }
@@ -2945,7 +3045,7 @@ fn env_pop(e: Env) : Env {
 fn env_add(e: Env, name: String) : Env {
   match e.scopes {
     [top, ...rest] ->
-      Env { scopes: [[name, ...top], ...rest], had_error: e.had_error, file: e.file, spans: e.spans }
+      Env { scopes: [[name, ...top], ...rest], had_error: e.had_error, file: e.file, spans: e.spans, ctors: e.ctors }
     _ -> e
   }
 }
@@ -2967,7 +3067,7 @@ fn scopes_has(scopes: [[String]], target: String) : Bool {
 fn env_has(e: Env, name: String) : Bool = scopes_has(e.scopes, name)
 
 fn env_mark_err(e: Env) : Env =
-  Env { scopes: e.scopes, had_error: true, file: e.file, spans: e.spans }
+  Env { scopes: e.scopes, had_error: true, file: e.file, spans: e.spans, ctors: e.ctors }
 
 fn chk_error(e: Env, line: Int, col: Int, msg: String) : Env {
   eprint("#{span_pos(e.spans, e.file, line, col)}: error: #{msg}")
@@ -2983,7 +3083,7 @@ fn prelude_names() : [String] {
     "exit", "panic",
     "int_to_string", "real_to_string", "string_to_int", "string_to_real",
     "int_to_real", "real_to_int",
-    # libm bindings (issue #343)
+    # libm bindings
     "real_sqrt", "real_cbrt", "real_exp", "real_log", "real_log2", "real_log10",
     "real_sin", "real_cos", "real_tan",
     "real_asin", "real_acos", "real_atan",
@@ -2993,7 +3093,7 @@ fn prelude_names() : [String] {
     "string_length", "string_concat", "string_concat_all", "string_join",
     "string_split", "string_contains", "char_at",
     "string_slice", "char_to_int", "int_to_char", "int_to_byte_string",
-    "string_byte_at_int", "string_cp_at", "string_cp_len", "string_hash", "real_bits", "int_to_le4", "int_to_le8",
+    "string_byte_at_int", "string_cp_at", "string_cp_len", "string_hash", "real_bits",
     "list_length", "list_append", "list_reverse",
     "map", "filter", "reduce", "each",
     "array_make", "array_length", "array_get", "array_set", "array_grow",
@@ -3120,26 +3220,95 @@ fn pfield_bindings_loop(fs: [PField], acc: [String]) : [String] {
 
 # ---- expression walker ----
 
+fn ctor_arity(ctors: [EVar], name: String) : Int {
+  match ctors {
+    [] -> 0
+    [EV(n, ar, _), ...rest] -> if n == name { ar } else { ctor_arity(rest, name) }
+  }
+}
+
+fn chk_var(e: Env, x: Expr, name: String, called: Bool) : Env {
+  if not env_has(e, name) {
+    chk_error(e, x.line, x.col, "undefined name `#{name}`")
+  } else if not called and ctor_arity(e.ctors, name) > 0 {
+    chk_error(e, x.line, x.col, "constructor `#{name}` used as a value; apply it to its fields")
+  } else {
+    e
+  }
+}
+
+# Interpolated expressions are re-parsed at emit time; checking them here
+# reports the same errors before any code is produced.
+fn chk_interp(e: Env, x: Expr, span: String, is_triple: Bool) : Env {
+  let n = string_length(span)
+  let body_start = if is_triple { 3 } else { 1 }
+  let body_end = if is_triple { n - 3 } else { n - 1 }
+  let e0 = chk_escapes(e, x, span, body_start, body_end)
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: x.line, col0: x.col })
+  chk_interp_parts(e0, x, parts)
+}
+
+fn chk_escapes(e: Env, x: Expr, s: String, i: Int, n: Int) : Env {
+  if i >= n { e }
+  else if string_byte_at_int(s, i) == 92 and i + 1 < n {
+    if string_byte_at_int(s, i + 1) == 117 and not uesc_valid(s, i, n) {
+      chk_error(e, x.line, x.col, "malformed \\u{...} escape")
+    } else {
+      chk_escapes(e, x, s, i + 2, n)
+    }
+  }
+  else { chk_escapes(e, x, s, i + 1, n) }
+}
+
+# The expression must span the whole `#{...}` body.
+fn interp_ends(rest: [Token]) : Bool {
+  match rest {
+    [] -> true
+    [tk, ...more] -> match tk.kind {
+      TkEof -> true
+      _ -> false
+    }
+  }
+}
+
+fn chk_interp_parts(e: Env, x: Expr, parts: [IPart]) : Env {
+  match parts {
+    [] -> e
+    [p, ...rest] -> match p {
+      IpLit(_, _) -> chk_interp_parts(e, x, rest)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
+        let e1 = match r.r {
+          Some(sub) -> if interp_ends(r.p.rest) { chk_expr(e, sub) }
+                       else { chk_error(e, x.line, x.col, "expected end of interpolation") }
+          None -> chk_error(e, x.line, x.col, "failed to parse interpolation")
+        }
+        chk_interp_parts(e1, x, rest)
+      }
+    }
+  }
+}
+
 fn chk_expr(e: Env, x: Expr) : Env {
   match x.kind {
     EInt(_)    -> e
     EReal(_)   -> e
     EBool(_)   -> e
     EChar(_)   -> e
-    EStr(_, _) -> e
+    EStr(span, is_triple) -> chk_interp(e, x, span, is_triple)
     EUnit      -> e
     EUnder     -> e
     EPlaceholder -> e
-    EVar(name) -> {
-      if env_has(e, name) { e }
-      else { chk_error(e, x.line, x.col, "undefined name `#{name}`") }
-    }
+    EVar(name) -> chk_var(e, x, name, false)
     ECall(f, xs) -> {
-      let e1 = chk_expr(e, f)
+      let e1 = match f.kind {
+        EVar(name) -> chk_var(e, f, name, true)
+        _ -> chk_expr(e, f)
+      }
       chk_exprs(e1, xs)
     }
     EField(base, _) -> chk_expr(e, base)
-    EIndex(base, idx) -> chk_expr(chk_expr(e, base), idx)
+    EIndex(_, _) -> chk_error(e, x.line, x.col, "unsupported construct: index")
     EBinop(_, a, b) -> chk_expr(chk_expr(e, a), b)
     EUnop(_, inner) -> chk_expr(e, inner)
     EIf(c, a, opt_b) -> {
@@ -3171,7 +3340,15 @@ fn chk_expr(e: Env, x: Expr) : Env {
       let e3 = match opt_final { Some(f) -> chk_expr(e2, f) None -> e2 }
       env_pop(e3)
     }
-    EPipe(a, b) -> chk_expr(chk_expr(e, a), b)
+    EPipe(a, b) -> {
+      let e1 = chk_expr(e, a)
+      match b.kind {
+        EVar(name) -> if variant_declared(e1.ctors, name) {
+          chk_error(e1, b.line, b.col, "constructor `#{name}` cannot be piped into; call it as `#{name}(...)`")
+        } else { chk_expr(e1, b) }
+        _ -> chk_expr(e1, b)
+      }
+    }
   }
 }
 
@@ -3304,11 +3481,15 @@ fn register_one(e: Env, d: Decl) : Env {
   }
 }
 
+fn env_add_ctor(e: Env, name: String, arity: Int) : Env =
+  Env { scopes: e.scopes, had_error: e.had_error, file: e.file, spans: e.spans,
+        ctors: [EV(name, arity, 0), ...e.ctors] }
+
 fn register_variants_env(e: Env, vs: [Variant]) : Env {
   match vs {
     [] -> e
     [v, ...rest] -> match v {
-      Var(name, _) -> register_variants_env(env_add(e, name), rest)
+      Var(name, fields) -> register_variants_env(env_add_ctor(env_add(e, name), name, list_length(fields)), rest)
     }
   }
 }
@@ -3532,7 +3713,7 @@ fn prelude_table() : [EPrelude] {
     EP("real_to_string",   "kai_core_real_to_string",   1),
     EP("int_to_real",      "kai_core_int_to_real",      1),
     EP("real_to_int",      "kai_core_real_to_int",      1),
-    # libm bindings (issue #343)
+    # libm bindings
     EP("real_sqrt",        "kai_core_real_sqrt",        1),
     EP("real_cbrt",        "kai_core_real_cbrt",        1),
     EP("real_exp",         "kai_core_real_exp",         1),
@@ -3586,8 +3767,6 @@ fn prelude_table() : [EPrelude] {
     EP("string_cp_at",      "kai_core_string_cp_at",      2),
     EP("string_cp_len",     "kai_core_string_cp_len",     2),
     EP("string_hash",       "kai_core_string_hash",       1),
-    EP("int_to_le4",        "kai_core_int_to_le4",        1),
-    EP("int_to_le8",        "kai_core_int_to_le8",        1),
     EP("real_bits",         "kai_core_real_bits",         1),
     EP("array_make",       "kai_core_array_make",       2),
     EP("array_length",     "kai_core_array_length",     1),
@@ -3779,7 +3958,7 @@ fn rprelude_table() : [RPrelude] {
     RP("llvm_build_icmp_ne_zero", "kai_llvm_build_icmp_ne_zero", [AHandle, AHandle, AHandle], RHandle),
     RP("llvm_emit_object",  "kai_llvm_emit_object",  [AHandle, ABoxed], RInt),
     RP("llvm_emit_object_raw",  "kai_llvm_emit_object_raw",  [AHandle, ABoxed], RInt),
-    # DWARF debug info (#500). `native_di_enabled` returns a 0/1 status
+    # DWARF debug info. `native_di_enabled` returns a 0/1 status
     # (RInt, like emit_object); the rest return kai_unit() (RHandle). The
     # filename/dir args are Strings (ABoxed); lines/cols are Ints (AInt).
     RP("native_di_enable",     "kai_native_di_enable",     [AHandle, ABoxed, ABoxed], RHandle),
@@ -4049,7 +4228,7 @@ fn emit_call_expr(src: String, f: Expr, args_e: [Expr], fns: [EFn], variants: [E
   match f.kind {
     EVar(callee) -> {
       if tcrec_is_sentinel(callee) {
-        # Issue #42: self-tail-call site planted by `tcrec_rewrite_decl`.
+        # self-tail-call site planted by `tcrec_rewrite_decl`.
         # The callee carries `__kai_tcrec|<name>|<dropmask>|<p0>|<p1>|...`;
         # split, parse, and emit the rebind+goto block. The label
         # `_kai_<name>_entry` is planted by `emit_fn_body`.
@@ -4057,7 +4236,7 @@ fn emit_call_expr(src: String, f: Expr, args_e: [Expr], fns: [EFn], variants: [E
         match parts {
           [_, sym, dropmask_str, ...pnames] -> {
             let dropmask = tcrec_parse_decimal(dropmask_str)
-            tcrec_emit_goto(src, sym, dropmask, pnames, args_e,
+            tcrec_emit_goto(src, sym, dropmask, tcrec_nonempty(pnames), args_e,
                             fns, variants, lams, locals)
           }
           _ -> "kai_unit() /* tcrec: malformed sentinel */"
@@ -4246,7 +4425,7 @@ fn emit_pat_test_variant_subs(src: String, subs: [Pattern], scr: String, i: Int,
   match subs {
     [] -> ""
     [sp, ...rest] -> {
-      # Issue #440 — variant slot. Phase 1: pointer-only, mask=0,
+      # variant slot. Phase 1: pointer-only, mask=0,
       # so `.ptr` is the boxed child as before.
       let sub_scr = concat_all(["kai_var_slots(", scr, ")[", int_to_string(i), "].ptr"])
       let t = emit_pat_test(src, sp, sub_scr, fns, variants, lams, locals)
@@ -4278,16 +4457,27 @@ fn emit_pat_test_record_fields(src: String, fields: [PField], scr: String,
   }
 }
 
+fn variant_declared(variants: [EVar], name: String) : Bool {
+  match variants {
+    [] -> false
+    [EV(n, _, _), ...rest] -> if n == name { true } else { variant_declared(rest, name) }
+  }
+}
+
 fn emit_pat_test_variant_record(src: String, name: String, fields: [PField], scr: String,
                                  fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
-  # Variant with record destructuring: first check variant tag, then
-  # record fields are accessed via kai_op_field on the scrutinee itself
-  # because the emit side stores records directly in variants.
-  let base = concat_all([
-    "(", scr, " && ", scr, "->tag == KAI_VARIANT && strcmp(kai_variant_name_of(",
-    scr, "->variant_tag), \"", name, "\") == 0"
-  ])
-  cat3(base, emit_pat_test_record_fields(src, fields, scr, fns, variants, lams, locals), ")")
+  # Not a constructor: the name is a record type, whose values are KAI_RECORD.
+  if not variant_declared(variants, name) {
+    emit_pat_test_record(src, fields, scr, fns, variants, lams, locals)
+  } else {
+    # Variant with record destructuring: check the variant tag, then read the
+    # fields with kai_op_field on the scrutinee, which holds them directly.
+    let base = concat_all([
+      "(", scr, " && ", scr, "->tag == KAI_VARIANT && strcmp(kai_variant_name_of(",
+      scr, "->variant_tag), \"", name, "\") == 0"
+    ])
+    cat3(base, emit_pat_test_record_fields(src, fields, scr, fns, variants, lams, locals), ")")
+  }
 }
 
 # `is_alias` = the scrutinee shares storage with its producer (variant args,
@@ -4308,13 +4498,7 @@ fn emit_pat_binds(src: String, pat: Pattern, scr: String, is_alias: Bool,
       else { concat_all(["kai_decref(", scr, "); "]) }
     PLit(_) -> ""
     PBind(name) ->
-      # #293 Phase 2.3/2.4: `_`-prefixed names are unused-by-convention.
-      # Treat them as wildcards so they do not take ownership (alias
-      # path) or leak the owned value (non-alias path).
-      if name_is_unused(name) {
-        if is_alias { "" }
-        else { concat_all(["kai_decref(", scr, "); "]) }
-      } else if is_alias {
+      if is_alias {
         concat_all(["KaiValue *kai_", name, " = kai_incref(", scr, "); "])
       } else {
         concat_all(["KaiValue *kai_", name, " = ", scr, "; "])
@@ -4348,7 +4532,7 @@ fn emit_pat_binds_variant(src: String, subs: [Pattern], scr: String, i: Int,
   match subs {
     [] -> ""
     [sp, ...rest] -> {
-      # Issue #440 — variant slot, Phase 1 pointer-only.
+      # variant slot, Phase 1 pointer-only.
       let sub_scr = concat_all(["kai_var_slots(", scr, ")[", int_to_string(i), "].ptr"])
       # variant arg slot is alias of scr's storage.
       cat2(emit_pat_binds(src, sp, sub_scr, true, fns, variants, lams, locals),
@@ -4392,20 +4576,6 @@ fn emit_pat_binds_record(src: String, fields: [PField], scr: String,
         }
       }
     }
-  }
-}
-
-fn name_is_unused(name: String) : Bool {
-  # `_`-prefixed user-facing names signal "unused" by convention.
-  # Excludes `__`-prefixed compiler-internal names (e.g. `__cv_*` from
-  # m12.6 const-pattern desugar, `__pcs_ret` / `__perceus_*` from
-  # perceus_pass) which the body still references.
-  match char_at(name, 0) {
-    Some(c0) -> c0 == '_' and match char_at(name, 1) {
-      Some(c1) -> c1 != '_'
-      None -> true
-    }
-    None -> false
   }
 }
 
@@ -4474,7 +4644,7 @@ fn emit_match_expr(src: String, scrut: Expr, arms: [Arm], fns: [EFn], variants: 
 # chain them via kai_string_concat wrapping each expression in
 # kai_to_string.
 
-type IPart = IpLit(String, String) | IpExp(String)   # lit: body_slice, raw_literal; exp: body_slice
+type IPart = IpLit(String, String) | IpExp(String, Int, Int)   # lit: body_slice, raw_literal; exp: source, line, col
 
 fn interp_is_triple(span: String) : Bool {
   let n = string_length(span)
@@ -4496,7 +4666,7 @@ fn interp_is_triple(span: String) : Bool {
 # Walk the inner body of a string span between (start, end), accumulating
 # parts. At `#{`, open a new IpExp until the balanced `}`; otherwise
 # grow the current literal span.
-type IScan = { parts: [IPart], lit_start: Int, i: Int }
+type IScan = { parts: [IPart], lit_start: Int, i: Int, line0: Int, col0: Int }
 
 # `st.parts` accumulates in REVERSE order here for O(1) prepend; the
 # public iscan_collect entry point reverses once at the end.
@@ -4511,16 +4681,17 @@ fn iscan_collect_rev(span: String, end: Int, st: IScan) : [IPart] {
           let with_lit =
             if st.i > st.lit_start {
               let piece = string_slice(span, st.lit_start, st.i - st.lit_start)
-              [IpLit(piece, cat3("\"", piece, "\"")), ...st.parts]
+              [IpLit(piece, c_string_literal(piece)), ...st.parts]
             } else { st.parts }
           let expr_start = st.i + 2
           let expr_end = iscan_expr_end(span, expr_start, end, 1)
           let expr_src = string_slice(span, expr_start, expr_end - expr_start)
-          let new_parts = [IpExp(expr_src), ...with_lit]
+          let new_parts = [IpExp(expr_src, snippet_line(span, st.line0, expr_start),
+                                 snippet_col(span, st.col0, expr_start)), ...with_lit]
           let next_i = if expr_end < end { expr_end + 1 } else { expr_end }
-          iscan_collect_rev(span, end, IScan { parts: new_parts, lit_start: next_i, i: next_i })
+          iscan_collect_rev(span, end, IScan { parts: new_parts, lit_start: next_i, i: next_i, line0: st.line0, col0: st.col0 })
         } else {
-          iscan_collect_rev(span, end, IScan { parts: st.parts, lit_start: st.lit_start, i: st.i + 1 })
+          iscan_collect_rev(span, end, IScan { parts: st.parts, lit_start: st.lit_start, i: st.i + 1, line0: st.line0, col0: st.col0 })
         }
       }
     }
@@ -4529,6 +4700,31 @@ fn iscan_collect_rev(span: String, end: Int, st: IScan) : [IPart] {
 
 fn iscan_collect(span: String, end: Int, st: IScan) : [IPart] =
   list_reverse(iscan_collect_rev(span, end, st))
+
+fn span_newlines_before(span: String, i: Int, off: Int, acc: Int) : Int {
+  if i >= off { acc }
+  else if string_byte_at_int(span, i) == 10 { span_newlines_before(span, i + 1, off, acc + 1) }
+  else { span_newlines_before(span, i + 1, off, acc) }
+}
+
+fn span_last_newline(span: String, i: Int, off: Int, last: Int) : Int {
+  if i >= off { last }
+  else if string_byte_at_int(span, i) == 10 { span_last_newline(span, i + 1, off, i) }
+  else { span_last_newline(span, i + 1, off, last) }
+}
+
+# Source position of `span[off]`, where `span[0]` sits at (line0, col0).
+fn snippet_line(span: String, line0: Int, off: Int) : Int = line0 + span_newlines_before(span, 0, off, 0)
+
+fn snippet_col(span: String, col0: Int, off: Int) : Int {
+  let nl = span_last_newline(span, 0, off, 0 - 1)
+  if nl < 0 { col0 + off } else { off - nl }
+}
+
+# Parses an interpolated expression at its source position, so every lambda
+# and token inside it has the same identity in every pass.
+fn snippet_expr(esrc: String, line: Int, col: Int) : PExpr =
+  parse_expr(parser_new("<interp>", esrc, tokenize_at_pos(esrc, line, col), line))
 
 fn iscan_expr_end(span: String, i: Int, end: Int, depth: Int) : Int {
   if depth == 0 or i >= end { i }
@@ -4541,16 +4737,43 @@ fn iscan_expr_end(span: String, i: Int, end: Int, depth: Int) : Int {
           if depth == 1 { i }
           else { iscan_expr_end(span, i + 1, end, depth - 1) }
         }
+        else if c == '"' { iscan_expr_end(span, iscan_string_end(span, i + 1, end), end, depth) }
         else { iscan_expr_end(span, i + 1, end, depth) }
       }
     }
   }
 }
 
+# Index just past the string literal whose body starts at `i`: a `}` or `{`
+# inside it does not count toward the interpolation's braces.
+fn iscan_string_end(span: String, i: Int, end: Int) : Int {
+  if i >= end { end }
+  else {
+    match char_at(span, i) {
+      None -> end
+      Some(c) -> {
+        if c == '\\' { iscan_string_end(span, i + 2, end) }
+        else if c == '"' { i + 1 }
+        else if c == '#' and span_char_is(span, i + 1, '{') {
+          iscan_string_end(span, iscan_expr_end(span, i + 2, end, 1) + 1, end)
+        }
+        else { iscan_string_end(span, i + 1, end) }
+      }
+    }
+  }
+}
+
+fn span_char_is(span: String, i: Int, want: Char) : Bool {
+  match char_at(span, i) {
+    Some(c) -> c == want
+    None -> false
+  }
+}
+
 fn finish_iscan_rev(span: String, end: Int, st: IScan) : [IPart] {
   if st.lit_start < end {
     let piece = string_slice(span, st.lit_start, end - st.lit_start)
-    [IpLit(piece, cat3("\"", piece, "\"")), ...st.parts]
+    [IpLit(piece, c_string_literal(piece)), ...st.parts]
   } else {
     st.parts
   }
@@ -4573,10 +4796,8 @@ fn emit_interp_parts(src: String, parts: [IPart], fns: [EFn], variants: [EVar], 
 fn emit_interp_part(src: String, p: IPart, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   match p {
     IpLit(_, raw) -> cat3("kai_str(", raw, ")")
-    IpExp(expr_src) -> {
-      let toks = tokenize(expr_src)
-      let prs = parser_new("<interp>", expr_src, toks, 1)
-      let r = parse_expr(prs)
+    IpExp(expr_src, line, col) -> {
+      let r = snippet_expr(expr_src, line, col)
       match r.r {
         Some(e) -> cat3("kai_to_string(", emit_expr(src,e, fns, variants, lams, locals), ")")
         None -> "kai_str(\"\")"
@@ -4585,15 +4806,15 @@ fn emit_interp_part(src: String, p: IPart, fns: [EFn], variants: [EVar], lams: [
   }
 }
 
-fn emit_string_expr(src: String, span: String, is_triple: Bool, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
+fn emit_string_expr(src: String, lit: Expr, span: String, is_triple: Bool, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
   # Fast path: if no `#{` appears, emit as a plain C literal.
   if not has_interp(span, body_start, body_end) {
-    cat3("kai_str(", span, ")")
+    cat3("kai_str(", c_string_literal(string_slice(span, body_start, body_end - body_start)), ")")
   } else {
-    let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+    let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
     emit_interp_parts(src, parts, fns, variants, lams, locals)
   }
 }
@@ -4648,7 +4869,7 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
     EReal(_) -> acc
     EBool(_) -> acc
     EChar(_) -> acc
-    EStr(span, is_triple) -> fv_interp(span, is_triple, own, globals, acc)
+    EStr(span, is_triple) -> fv_interp(x, span, is_triple, own, globals, acc)
     EUnit -> acc
     EVar(name) -> {
       if list_has(own, name) { acc }
@@ -4668,7 +4889,7 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
       match opt_b { Some(b) -> fv_expr(b, own, globals, acc1) None -> acc1 }
     }
     EMatch(scr, arms) -> fv_arms(arms, own, globals, fv_expr(scr, own, globals, acc))
-    ELambda(_, _) -> acc                      # nested lambdas collect their own
+    ELambda(ps, body) -> fv_expr(body, lambda_params_own(ps, own), globals, acc)
     ERecordLit(_, fields) -> fv_field_inits(fields, own, globals, acc)
     EList(elems) -> fv_list_elems(elems, own, globals, acc)
     ERange(a, b, opt_step) -> {
@@ -4683,6 +4904,13 @@ fn fv_expr(x: Expr, own: [String], globals: [String], acc: [String]) : [String] 
       match opt_final { Some(f) -> fv_expr(f, r.own, globals, r.acc) None -> r.acc }
     }
     EPipe(a, b) -> fv_expr(b, own, globals, fv_expr(a, own, globals, acc))
+  }
+}
+
+fn lambda_params_own(ps: [Param], own: [String]) : [String] {
+  match ps {
+    [] -> own
+    [p, ...rest] -> lambda_params_own(rest, [p.pname, ...own])
   }
 }
 
@@ -4769,11 +4997,11 @@ fn fv_stmt_scoped(s: Stmt, own: [String], globals: [String], acc: [String]) : Fv
 fn fv_stmt(s: Stmt, own: [String], globals: [String], acc: [String]) : [String] =
   fv_stmt_scoped(s, own, globals, acc).acc
 
-fn fv_interp(span: String, is_triple: Bool, own: [String], globals: [String], acc: [String]) : [String] {
+fn fv_interp(lit: Expr, span: String, is_triple: Bool, own: [String], globals: [String], acc: [String]) : [String] {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
-  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
   fv_interp_parts(parts, own, globals, acc)
 }
 
@@ -4782,10 +5010,8 @@ fn fv_interp_parts(parts: [IPart], own: [String], globals: [String], acc: [Strin
     [] -> acc
     [p, ...rest] -> match p {
       IpLit(_, _) -> fv_interp_parts(rest, own, globals, acc)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let acc1 = match r.r {
           Some(e) -> fv_expr(e, own, globals, acc)
           None -> acc
@@ -4823,7 +5049,7 @@ fn collect_expr(x: Expr, st: LamCollect) : LamCollect {
     EReal(_) -> st
     EBool(_) -> st
     EChar(_) -> st
-    EStr(span, is_triple) -> collect_interp(span, is_triple, st)
+    EStr(span, is_triple) -> collect_interp(x, span, is_triple, st)
     EUnit -> st
     EVar(_) -> st
     EUnder -> st
@@ -4920,11 +5146,11 @@ fn collect_stmt(s: Stmt, st: LamCollect) : LamCollect {
   }
 }
 
-fn collect_interp(span: String, is_triple: Bool, st: LamCollect) : LamCollect {
+fn collect_interp(lit: Expr, span: String, is_triple: Bool, st: LamCollect) : LamCollect {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
-  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start })
+  let parts = iscan_collect(span, body_end, IScan { parts: [], lit_start: body_start, i: body_start, line0: lit.line, col0: lit.col })
   collect_interp_parts(parts, st)
 }
 
@@ -4933,10 +5159,8 @@ fn collect_interp_parts(parts: [IPart], st: LamCollect) : LamCollect {
     [] -> st
     [p, ...rest] -> match p {
       IpLit(_, _) -> collect_interp_parts(rest, st)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let st1 = match r.r { Some(e) -> collect_expr(e, st) None -> st }
         collect_interp_parts(rest, st1)
       }
@@ -5064,7 +5288,7 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
     EReal(r)     -> cat3("kai_real(", real_to_string(r), ")")
     EBool(b)     -> if b { "kai_bool(1)" } else { "kai_bool(0)" }
     EChar(c)     -> cat3("kai_char(", int_to_string(char_to_int(c)), ")")
-    EStr(span, is_triple) -> emit_string_expr(src, span, is_triple, fns, variants, lams, locals)
+    EStr(span, is_triple) -> emit_string_expr(src, x, span, is_triple, fns, variants, lams, locals)
     EUnit        -> "kai_unit()"
     EVar(name)   -> emit_ident_value(name, fns, variants, locals)
     EUnder       -> "kai_unit() /* _ */"
@@ -5083,10 +5307,10 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
         "; KaiValue *_f = kai_op_field(_b, \"", fname, "\"); kai_decref(_b); _f; })"
       ])
     }
-    EIndex(_, _) -> "kai_unit() /* index: not used by bootstrap examples */"
+    EIndex(_, _) -> "kai_unit() /* rejected by check_program */"
     EBinop(op, a, b) -> {
       if op == "and" {
-        # Issue #82: capture lhs in `_a`, ternary into a fresh `_r`,
+        # capture lhs in `_a`, ternary into a fresh `_r`,
         # then drop `_a` before returning. The C ternary never returns
         # `_a` itself (truthy path → fresh RHS, falsy path → fresh
         # `kai_bool(0)`), so the decref is safe and balances the fresh
@@ -5097,7 +5321,7 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
           " : kai_bool(0); kai_decref(_a); _r; })"
         ])
       } else if op == "or" {
-        # Issue #82: same shape as `and`. Truthy path returns a fresh
+        # same shape as `and`. Truthy path returns a fresh
         # `kai_bool(1)`, falsy path returns the fresh RHS — `_a` is
         # never aliased into the result, so dropping it is safe.
         concat_all([
@@ -5122,7 +5346,7 @@ fn emit_expr(src: String, x: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo]
       }
     }
     EIf(c, a, opt_b) -> {
-      # Issue #82: capture cond in `_c`, decref after the ternary.
+      # capture cond in `_c`, decref after the ternary.
       # `kai_op_truthy` is non-consuming (intentional, see
       # docs/perceus-honesty-targets.md), so without this drop the
       # fresh cond expression leaked one ref per `if`. The branches
@@ -5242,17 +5466,16 @@ fn pat_extends_locals_pfields(fs: [PField], locals: [String]) : [String] {
 
 fn emit_let_stmt(src: String, pat: Pattern, rhs: Expr, fns: [EFn], variants: [EVar], lams: [LamInfo], locals: [String]) : String {
   let rhs_c = emit_expr(src, rhs, fns, variants, lams, locals)
+  let tmp = concat_all(["_letv_", int_to_string(rhs.line), "_", int_to_string(rhs.col)])
   match pat.pkind {
-    PBind(name) -> concat_all(["KaiValue *kai_", name, " = ", rhs_c, "; "])
+    PBind(name) -> concat_all(["KaiValue *", tmp, " = ", rhs_c, "; KaiValue *kai_", name, " = ", tmp, "; "])
     PWild -> cat3("{ KaiValue *_w = ", rhs_c, "; kai_decref(_w); } ")
     _ -> {
-      # Destructuring let: bind a temp, then run pattern binds.
-      # `_letv` holds the RHS's owned ref. With is_alias=false, PBind
-      # transfers raw and `kai_op_field` increfs each child, so each
-      # binder owns its own ref. The composite `_letv` is no longer
-      # reachable — drop it (#293 Phase 1.3) so its alloc balances.
-      let binds = emit_pat_binds(src, pat, "_letv", true, fns, variants, lams, locals)
-      concat_all(["{ KaiValue *_letv = ", rhs_c, "; ", binds, "kai_decref(_letv); } "])
+      # Destructuring let: the temporary holds the RHS's owned ref. With
+      # is_alias=true each binder takes its own ref, so the temporary is
+      # dropped at the end of the let.
+      let binds = emit_pat_binds(src, pat, tmp, true, fns, variants, lams, locals)
+      concat_all(["KaiValue *", tmp, " = ", rhs_c, "; ", binds, "kai_decref(", tmp, "); "])
     }
   }
 }
@@ -5308,13 +5531,13 @@ fn emit_fn_body(src: String, d: Decl, fns: [EFn], variants: [EVar], lams: [LamIn
       # in C scope rather than re-emitting a closure thunk.
       let init_locals = map(params, (p) => p.pname)
       let body_c = emit_expr(src, body, fns, variants, lams, init_locals)
-      # Issue #42: when `tcrec_rewrite_decl` planted at least one
+      # when `tcrec_rewrite_decl` planted at least one
       # `__kai_tcrec|...` self-tail-call sentinel inside `body`,
       # plant the matching `_kai_<name>_entry:;` label *before*
       # `return ({ ... });` so the goto inside the statement-
       # expression has a target.
       let label = if tcrec_body_has_sentinel(body) {
-        concat_all(["_kai_", cname, "_entry:;\n    "])
+        concat_all(["_kai_", name, "_entry:;\n    "])
       } else { "" }
       # Scope the body for leak attribution: chunks allocated here are
       # credited to this fn. The guard restores the caller's scope on
@@ -5346,18 +5569,24 @@ fn emit_param_reads(params: [Param], start: Int) : String {
   }
 }
 
+fn thunk_arg_list(params: [Param], i: Int) : String {
+  match params {
+    [] -> ""
+    [_] -> concat_all(["args[", int_to_string(i), "]"])
+    [_, ...rest] -> concat_all(["args[", int_to_string(i), "], ", thunk_arg_list(rest, i + 1)])
+  }
+}
+
 fn emit_fn_thunk(d: Decl, contested: [String]) : String {
   match d {
     DFn(_, name, params, _, _, _, _, mo) -> {
       let cname = fn_cname(name, mo, contested)
-      let param_reads = emit_param_reads(params, 0)
-      let named_args = emit_param_args(params)
       let hdr = concat_all([
         "static KaiValue *_kai_", cname,
         "_thunk(KaiValue *self, KaiValue **args, int n) {\n    (void) self; (void) n;\n"
       ])
-      let call = concat_all(["    return kai_", cname, "(", named_args, ");\n}\n\n"])
-      concat_all([hdr, param_reads, call])
+      let call = concat_all(["    return kai_", cname, "(", thunk_arg_list(params, 0), ");\n}\n\n"])
+      concat_all([hdr, call])
     }
     _ -> ""
   }
@@ -5522,7 +5751,7 @@ fn emit_main_wrapper(decls: [Decl], test_mode: Bool) : String {
 }
 
 # ====================================================================
-# perceus pass (m5.x #1)
+# perceus pass
 # ====================================================================
 #
 # Mirror of `perceus_pass` in stage 2 (`stage2/compiler.kai`).
@@ -5583,7 +5812,7 @@ fn native_handle_fns() : [String] = [
   # Effects subset 2a: every walk fn returning a `Handle` (an LLVM
   # `Value*`/`Function*`) MUST be listed or kaic1's type-blind Perceus
   # `kai_decref`s its result, clobbering the LLVM object's type-id
-  # (SOUNDNESS RISK #1). `nemit_declare_for_abi` is the load-bearing one:
+  #. `nemit_declare_for_abi` is the load-bearing one:
   # its discarded `Function*` clobbered EVERY fn body to an empty decl
   # (344 fns processed, 0 bodies emitted — the module verified clean
   # because a body-less declaration is valid IR).
@@ -5600,23 +5829,23 @@ fn native_handle_fns() : [String] = [
   # Effects subset 2b (stateful + alias dispatch): `nemit_perform_node`
   # returns the looked-up evidence `node` Value* (by-id for aliased ops);
   # unlisted, kaic1 decref'd it → the call instruction corrupted to
-  # `<Invalid operator>` (SOUNDNESS RISK #1, same class as the 2a fns).
+  # `<Invalid operator>`.
   "nemit_perform_node",
   # The frame-slot load returns the `__evf[slot]` node Value*; list it or
-  # kaic1 drops the raw handle (SOUNDNESS RISK #1, same class as the 2a fns).
+  # kaic1 drops the raw handle.
   "nemit_evf_load_slot",
   # The call-site slot node (default global or walk result) is a Value* too.
   "nemit_evf_slot_node",
   # The frameless-perform node (walk-or-default) returns a Value* too.
   "nemit_perform_walk_node",
   # TRMC native lowering: `ntrmc_head_val` materialises the cons head and
-  # returns its `Value*` — list it (SOUNDNESS RISK #1) or kaic1 drops the
+  # returns its `Value*` — list it or kaic1 drops the
   # raw handle. The step/apply emitters return Unit, so only this one.
   "ntrmc_head_val",
-  # Struct-by-value FFI (#1030): every classifier / marshalling helper that
+  # Struct-by-value FFI: every classifier / marshalling helper that
   # returns an LLVM Type*/Value* Handle. A `let t = <one of these>(…)` binds
   # a raw non-RC handle; unlisted, kaic1's type-blind Perceus drops it and
-  # clobbers the LLVM object (SOUNDNESS RISK #1, the #923 hazard).
+  # clobbers the LLVM object.
   "nstruct_llvm_type", "nstruct_field_llvm_type", "nabi_slot_type",
   "nabi_coerce_type", "nabi_slot_type_first", "nabi_slot_struct_type",
   "nstruct_fill_arg", "nstruct_unbox_field", "nstruct_load_coerced",
@@ -5665,7 +5894,7 @@ fn param_is_handle(p: Param) : Bool = match p.ptype {
 # Perceus (see `perceus_decl`). The walk (`pcs_block_loop` /
 # `pcs_rewrite_block`) consults this at each `SLet` so the bound name
 # never enters scope. Tracking user fns (not just prims) closes the
-# dangerous edge the Parte A retro flagged (asu "risk #1").
+# dangerous edge the Parte A retro flagged.
 #
 # Recognises a handle-producing RHS through control flow, not just a bare
 # call: `let fnval = if c { decl_thunk() } else { get_or_declare() }` (an
@@ -5744,7 +5973,7 @@ fn pcs_collect_uses_kind(k: ExprKind, line: Int, col: Int, scope: [String],
                          in_lam: Bool, acc: [Use]) : [Use] {
   match k {
     EVar(nm) -> if list_has(scope, nm) { [U(nm, line, col, in_lam), ...acc] } else { acc }
-    EStr(span, is_triple) -> pcs_collect_uses_in_interp(span, is_triple, scope, in_lam, acc)
+    EStr(span, is_triple) -> pcs_collect_uses_in_interp(line, col, span, is_triple, scope, in_lam, acc)
     ECall(f, xs) -> pcs_collect_uses_in_exprs(xs, scope, in_lam,
                        pcs_collect_uses_expr(f, scope, in_lam, acc))
     EField(x, _) -> pcs_collect_uses_expr(x, scope, in_lam, acc)
@@ -5872,13 +6101,13 @@ fn pcs_block_loop(stmts: [Stmt], scope: [String], in_lam: Bool,
   }
 }
 
-fn pcs_collect_uses_in_interp(span: String, is_triple: Bool, scope: [String],
+fn pcs_collect_uses_in_interp(line: Int, col: Int, span: String, is_triple: Bool, scope: [String],
                                in_lam: Bool, acc: [Use]) : [Use] {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
   let body_end = if is_triple { n - 3 } else { n - 1 }
   let parts = iscan_collect(span, body_end,
-                            IScan { parts: [], lit_start: body_start, i: body_start })
+                            IScan { parts: [], lit_start: body_start, i: body_start, line0: line, col0: col })
   pcs_collect_uses_interp_parts(parts, scope, in_lam, acc)
 }
 
@@ -5888,10 +6117,8 @@ fn pcs_collect_uses_interp_parts(parts: [IPart], scope: [String], in_lam: Bool,
     [] -> acc
     [p, ...rest] -> match p {
       IpLit(_, _) -> pcs_collect_uses_interp_parts(rest, scope, in_lam, acc)
-      IpExp(esrc) -> {
-        let toks = tokenize(esrc)
-        let prs = parser_new("<interp>", esrc, toks, 1)
-        let r = parse_expr(prs)
+      IpExp(esrc, line, col) -> {
+        let r = snippet_expr(esrc, line, col)
         let acc1 = match r.r {
           Some(e) -> pcs_collect_uses_expr(e, scope, in_lam, acc)
           None -> acc
@@ -5922,7 +6149,7 @@ fn pcs_rewrite_kind(k: ExprKind, line: Int, col: Int, scope: [String],
     # §4b — interp bodies hide their EVar reads inside an opaque source
     # span; mirror stage 2's surgical token rewrite so the inner reads
     # also get `__perceus_dup` wraps.
-    EStr(span, is_triple) -> EStr(pcs_rewrite_estr_span(span, is_triple, scope, uses, in_lam), is_triple)
+    EStr(span, is_triple) -> EStr(pcs_rewrite_estr_span(span, is_triple, line, col, scope, uses, in_lam), is_triple)
     ECall(f, xs) -> ECall(pcs_rewrite_expr(f, scope, uses, in_lam),
                           pcs_rewrite_exprs(xs, scope, uses, in_lam))
     EField(x, fname) -> EField(pcs_rewrite_expr(x, scope, uses, in_lam), fname)
@@ -6112,7 +6339,7 @@ fn pcs_count_non_lam_uses(nm: String, uses: [Use], acc: Int) : Int {
 
 type DupMark = DM(Int, Int)   # line, col of an EVar that needs wrapping
 
-fn pcs_rewrite_estr_span(span: String, is_triple: Bool, scope: [String],
+fn pcs_rewrite_estr_span(span: String, is_triple: Bool, line: Int, col: Int, scope: [String],
                           uses: [Use], in_lam: Bool) : String {
   let n = string_length(span)
   let body_start = if is_triple { 3 } else { 1 }
@@ -6120,7 +6347,7 @@ fn pcs_rewrite_estr_span(span: String, is_triple: Bool, scope: [String],
   if not has_interp(span, body_start, body_end) { span }
   else {
     let parts = iscan_collect(span, body_end,
-                  IScan { parts: [], lit_start: body_start, i: body_start })
+                  IScan { parts: [], lit_start: body_start, i: body_start, line0: line, col0: col })
     let new_parts = pcs_rewrite_iparts(parts, scope, uses, in_lam, [])
     let body = pcs_concat_iparts(new_parts, "")
     let prefix = if is_triple { "\"\"\"" } else { "\"" }
@@ -6135,7 +6362,7 @@ fn pcs_rewrite_iparts(parts: [IPart], scope: [String], uses: [Use],
     [p, ...rest] -> {
       let p1 = match p {
         IpLit(_, _) -> p
-        IpExp(esrc) -> IpExp(pcs_rewrite_interp_src(esrc, scope, uses, in_lam))
+        IpExp(esrc, line, col) -> IpExp(pcs_rewrite_interp_src(esrc, line, col, scope, uses, in_lam), line, col)
       }
       pcs_rewrite_iparts(rest, scope, uses, in_lam, [p1, ...acc])
     }
@@ -6150,15 +6377,15 @@ fn pcs_concat_iparts(parts: [IPart], acc: String) : String {
       # Build the `#{` opener from `"#"` + `"{"` — kaikai has no escape
       # for `#{` in literals so a single `"#{"` would lex as the start
       # of an unterminated interpolation.
-      IpExp(esrc) -> pcs_concat_iparts(rest, concat_all([acc, "#", "{", esrc, "}"]))
+      IpExp(esrc, _, _) -> pcs_concat_iparts(rest, concat_all([acc, "#", "{", esrc, "}"]))
     }
   }
 }
 
-fn pcs_rewrite_interp_src(esrc: String, scope: [String], uses: [Use],
+fn pcs_rewrite_interp_src(esrc: String, line: Int, col: Int, scope: [String], uses: [Use],
                            in_lam: Bool) : String {
-  let toks = tokenize(esrc)
-  let prs = parser_new("<interp>", esrc, toks, 1)
+  let toks = tokenize_at_pos(esrc, line, col)
+  let prs = parser_new("<interp>", esrc, toks, line)
   let r = parse_expr(prs)
   match r.r {
     None -> esrc
@@ -6513,7 +6740,7 @@ fn pcs_make_drop_stmt(nm: String, ln: Int, cl: Int) : Stmt =
   })
 
 # ====================================================================
-# m37 / TCO — self-tail-call rewrite (issue #42 — stage 1 mirror)
+# m37 / TCO — self-tail-call rewrite
 # ====================================================================
 #
 # Stage-1 port of the rewrite pinned in `stage2/compiler.kai`'s
@@ -6542,8 +6769,8 @@ fn pcs_make_drop_stmt(nm: String, ln: Int, cl: Int) : Stmt =
 
 # ---- M1 — tail-position walker ------------------------------------
 
-fn tcrec_has_tail_self_call(body: Expr, nm: String, arity: Int) : Bool =
-  tcrec_walk_tail(body.kind, nm, arity, [])
+fn tcrec_has_tail_self_call(body: Expr, nm: String, arity: Int, pnames: [String]) : Bool =
+  tcrec_walk_tail(body.kind, nm, arity, pnames)
 
 fn tcrec_walk_tail(k: ExprKind, nm: String, arity: Int, scope: [String]) : Bool {
   match k {
@@ -6611,6 +6838,14 @@ fn tcrec_make_sentinel(sym: String, dropmask: Int, pnames: [String]) : String =
         string_concat(int_to_string(dropmask),
           string_concat("|", string_join(pnames, "|"))))))
 
+# A zero-parameter sentinel ends in an empty field, which is no parameter.
+fn tcrec_nonempty(xs: [String]) : [String] {
+  match xs {
+    [] -> []
+    [h, ...rest] -> if h == "" { tcrec_nonempty(rest) } else { [h, ...tcrec_nonempty(rest)] }
+  }
+}
+
 fn tcrec_is_sentinel(callee: String) : Bool =
   tcrec_starts_with(callee, "__kai_tcrec|")
 
@@ -6672,14 +6907,14 @@ fn tcrec_rewrite_decl(d: Decl) : Decl {
   match d {
     DFn(is_pub, name, params, opt_ret, body, ln, cl, mo) -> {
       let arity = list_length(params)
-      if not tcrec_has_tail_self_call(body, name, arity) { d }
+      if not tcrec_has_tail_self_call(body, name, arity, map(params, (p) => p.pname)) { d }
       else {
         let pnames = map(params, (p) => p.pname)
         let uses = pcs_collect_uses_expr(body, pnames, false, [])
         if tcrec_any_unused(params, uses) { d }
         else {
           let new_body = tcrec_rewrite_body(body, name, arity, name,
-                                            params, pnames, uses, [])
+                                            params, pnames, uses, pnames)
           DFn(is_pub, name, params, opt_ret, new_body, ln, cl, mo)
         }
       }
@@ -6707,7 +6942,7 @@ fn tcrec_compute_site_dropmask(params: [Param], uses: [Use],
   match params {
     [] -> acc
     [p, ...rest] -> {
-      # KIR Lane 1.2 Parte B (asu "risk #1" extended to the TCO back-edge):
+      # KIR Lane 1.2 Parte B:
       # a `: Handle` param is a raw non-RC LLVM pointer. The tail-rec
       # rewrite's exit-drop would `kai_internal_drop` it on every loop
       # iteration — `kai_decref` dereferencing an LLVM pointer as a
@@ -6858,6 +7093,12 @@ fn tcrec_scan_stmts(stmts: [Stmt]) : Bool {
       let here = match s {
         SLet(_, _, e) -> tcrec_body_has_sentinel(e)
         SExprStmt(e) -> tcrec_body_has_sentinel(e)
+        SAssert(c, opt_m) -> if tcrec_body_has_sentinel(c) { true } else {
+          match opt_m {
+            Some(m) -> tcrec_body_has_sentinel(m)
+            None -> false
+          }
+        }
       }
       if here { true } else { tcrec_scan_stmts(rest) }
     }
@@ -6994,7 +7235,7 @@ fn parse_cli_loop(rest: [String], opts: CliOptions) : CliOptions {
       } else if a == "--test" {
         parse_cli_loop(more, cli_with_mode(opts, MTest))
       } else if a == "--include-prelude-tests" {
-        # Issue #318: keep test blocks defined in `--prelude` files.
+        # keep test blocks defined in `--prelude` files.
         # Without this flag the prelude's tests are dropped at load
         # time so `kai test <file>` runs only the file's own tests.
         parse_cli_loop(more, cli_with_include_prelude_tests(opts))
@@ -7033,7 +7274,7 @@ fn usage() : Unit {
 # Parse a prelude file and return its decl list. On any error report
 # to stderr and return None.
 #
-# Issue #318: when `include_tests` is false (the default), strip
+# when `include_tests` is false (the default), strip
 # every `DTest` block from the prelude before returning it. This
 # matches stage 2's behaviour: `kai test <user.kai>` should run
 # only the user file's own tests, not the stdlib's.
@@ -7062,7 +7303,7 @@ fn load_prelude(path: String, include_tests: Bool) : Option[Prelude] {
   }
 }
 
-# Issue #318: drop every `test` block from a prelude file's decls.
+# drop every `test` block from a prelude file's decls.
 # Stage 1 does not parse `bench`/`check`, so DTest is the only case.
 fn strip_prelude_tests(ds: [Decl], acc: [Decl]) : [Decl] = match ds {
   [] -> list_reverse(acc)
@@ -7297,7 +7538,7 @@ fn compile_source(path: String, mode: Mode, src: String, prelude_decls: [Decl], 
                 if chk != 0 { chk }
                 else {
                   let test_mode = match mode { MTest -> true _ -> false }
-                  # Issue #42: TCO rewrite runs BEFORE perceus_pass, mirroring
+                  # TCO rewrite runs BEFORE perceus_pass, mirroring
                   # stage 2's pipeline. Rationale: perceus wraps fns whose
                   # params need exit drops in
                   # `EBlock([SLet("__pcs_ret", body), ...drops], Some(EVar("__pcs_ret")))`,

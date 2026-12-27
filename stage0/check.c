@@ -98,7 +98,11 @@ static const char *PRELUDE[] = {
     "string_byte_at_int", "string_cp_at", "string_cp_len",
     /* lists */
     "list_length", "list_append", "list_reverse",
-    "map", "filter", "reduce", "each",
+    "map", "filter", "reduce", "each", "flat_map",
+    /* real math, stdout */
+    "write_stdout", "real_sqrt", "real_cbrt", "real_exp", "real_log", "real_log2", "real_log10",
+    "real_sin", "real_cos", "real_tan", "real_asin", "real_acos", "real_atan", "real_sinh",
+    "real_cosh", "real_tanh", "real_signum", "real_is_nan", "real_is_inf", "real_pow", "real_atan2",
     /* opaque mutable arrays (used by the stage 2 inferencer) */
     "array_make", "array_length", "array_get", "array_set", "array_grow",
     /* Option / Result constructors */
