@@ -634,7 +634,7 @@ Runs once a day on `main` HEAD, not on each PR. Its shards run with
 ```
 make tier1
 make daily-tail           # C selfhost + stress fixtures + coverage probe
-                          # + BinSerialize budget
+                          # + BinSerialize budget + large-package test cost
 ```
 
 `make daily` runs both in series, locally. In CI
