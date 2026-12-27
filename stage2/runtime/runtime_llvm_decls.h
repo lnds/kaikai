@@ -648,7 +648,6 @@ static inline KaiValue *kaix_variant_fresh(int32_t tag, const char *name, int32_
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t tag, int32_t n, KaiVarSlot *slots);
 static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t tag, const char *name, int32_t n, KaiValue **args);
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots);
-static inline KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t tag, const char *name, int n, KaiValue **args);
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at_i64(KaiValue *scr, int32_t tag, const char *name, int n, KaiVarSlot *slots);
 static inline KaiValue *kaix_variant_reuse_at_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
 static inline KaiValue *kaix_variant_reuse_move_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
@@ -1139,20 +1138,6 @@ static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t tag, co
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots) {
     if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
     return kai_variant_u_fast(tag, n, slots);
-}
-static inline KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t tag, const char *name, int n, KaiValue **args) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_variant_reuse_at(scr, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
 }
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at_i64(KaiValue *scr, int32_t tag, const char *name, int n, KaiVarSlot *slots) {
   if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
