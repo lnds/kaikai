@@ -51,7 +51,8 @@ Gone` reaches `Beta.Gone` even where the file picks another `Gone`.
 
 Imports are per file; declarations are per unit. `import m` opens `m`'s
 public names in the file that writes it, `import m.{x}` brings `x` alone
-(a picked sum type brings its constructors), and `import m as mm` binds
+(a picked sum type brings its constructors, save one the file picks by
+name from another module: the name written is the one meant), and `import m as mm` binds
 the qualifier and opens nothing. Loading stays unit-wide, but a name some
 other file's import loaded is not in scope here: a bare use of it is
 reported as not imported, never resolved.
