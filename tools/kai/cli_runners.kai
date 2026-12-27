@@ -2,62 +2,56 @@
 
 import os.env
 import cli_blocks
+import cli_caches
 import cli_compile
 import cli_err
 import cli_fs
+import cli_group
 import cli_spec
+import cli_suite
 import cli_test_help
 import cli_tool_help
 import cli_toolchain
 
-type RunnerOpts = { iters: Option[String], backend: String, help: Bool }
+type RunnerOpts = { iters: Option[String], backend: String, ask: Ask, help: Bool }
 
-const NO_OPTS : RunnerOpts = RunnerOpts { iters: None, backend: "", help: false }
+const NO_OPTS : RunnerOpts = RunnerOpts {
+  iters: None,
+  backend: "",
+  ask: cli_suite.Ask { json: false, only: [], jobs: 0 },
+  help: false
+}
 
-fn with_backend(
-  o: RunnerOpts,
-  v: String,
-  rest: [String]
-) : Result[(RunnerOpts, [String]), Int] / Stderr =
-  cli_compile.backend_name(v) | (b => (RunnerOpts { ...o, backend: b }, rest))
+# What `kai bench` and `kai check` accept beside `--backend` and `--jobs`: the
+# flags with a value, the flags without one, and the noun of an unknown one.
+type Accepts = { verb: String, valued: [String], plain: [String], noun: String }
 
-fn backend_flag(
-  args: [String],
-  o: RunnerOpts
-) : Option[Result[(RunnerOpts, [String]), Int]] / Stderr =
-  match args {
-    ["--backend"] -> Some(cli_err.die("--backend needs an argument (c|native)"))
-    ["--backend", v, ...rest] -> Some(with_backend(o, v, rest))
-    [a, ...rest] if string.starts_with(a, "--backend=") ->
-      Some(with_backend(o, string.drop_prefix(a, "--backend=") ?? "", rest))
-    _ -> None
+const BENCH : Accepts = Accepts {
+  verb: "bench",
+  valued: ["--backend", "-j", "--jobs", "--iters"],
+  plain: [],
+  noun: "option"
+}
+
+const CHECK : Accepts = Accepts {
+  verb: "check",
+  valued: ["--backend", "-j", "--jobs", "--only"],
+  plain: ["--json"],
+  noun: "flag"
+}
+
+fn valued(o: RunnerOpts, flag: String, v: String) : Result[RunnerOpts, Int] / Stderr =
+  match flag {
+    "--iters" -> Ok(RunnerOpts { ...o, iters: Some(v) })
+    "--backend" -> cli_compile.backend_name(v) | (b => RunnerOpts { ...o, backend: b })
+    "--only" -> Ok(RunnerOpts { ...o, ask: cli_suite.Ask { ...o.ask, only: o.ask.only ++ [v] } })
+    _ ->
+      cli_suite.job_count(v) | (n => RunnerOpts { ...o, ask: cli_suite.Ask { ...o.ask, jobs: n } })
   }
 
 # Options may sit on either side of the spec; what follows `--` is all specs.
-fn parse_bench(
-  args: [String],
-  o: RunnerOpts,
-  specs: [String]
-) : Result[(RunnerOpts, [String]), Int] / Stderr =
-  match args {
-    [] -> Ok((o, specs))
-    [a, ..._] if a == "-h" or a == "--help" -> Ok((RunnerOpts { ...o, help: true }, []))
-    ["--iters"] -> cli_err.die("--iters requires a value (see 'kai bench --help')")
-    ["--iters", v, ...rest] -> parse_bench(rest, RunnerOpts { ...o, iters: Some(v) }, specs)
-    [a, ...rest] if string.starts_with(a, "--iters=") ->
-      parse_bench(rest, RunnerOpts { ...o, iters: string.drop_prefix(a, "--iters=") }, specs)
-    ["--", ...rest] -> Ok((o, specs ++ rest))
-    [a, ..._] if string.starts_with(a, "-") -> match backend_flag(args, o) {
-      Some(r) -> {
-        let next = r!
-        parse_bench(next.snd, next.fst, specs)
-      }
-      None -> cli_err.die("unknown option: #{a} (see 'kai bench --help')")
-    }
-    [a, ...rest] -> parse_bench(rest, o, specs ++ [a])
-  }
-
-fn parse_check(
+fn parse(
+  k: Accepts,
   args: [String],
   o: RunnerOpts,
   specs: [String]
@@ -66,14 +60,15 @@ fn parse_check(
     [] -> Ok((o, specs))
     [a, ..._] if a == "-h" or a == "--help" -> Ok((RunnerOpts { ...o, help: true }, []))
     ["--", ...rest] -> Ok((o, specs ++ rest))
-    [a, ..._] if string.starts_with(a, "-") -> match backend_flag(args, o) {
-      Some(r) -> {
-        let next = r!
-        parse_check(next.snd, next.fst, specs)
-      }
-      None -> cli_err.die("unknown flag: #{a} (see 'kai check --help')")
-    }
-    [a, ...rest] -> parse_check(rest, o, specs ++ [a])
+    [a] if k.valued |> contains(a) -> cli_err.die(cli_suite.missing(k.verb, a))
+    [a, v, ...rest] if k.valued |> contains(a) -> parse(k, rest, valued(o, a, v)!, specs)
+    [a, ...rest] if cli_suite.split_valued(k.valued, a) != [a] ->
+      parse(k, cli_suite.split_valued(k.valued, a) ++ rest, o, specs)
+    ["--json", ...rest] if k.plain |> contains("--json") ->
+      parse(k, rest, RunnerOpts { ...o, ask: cli_suite.Ask { ...o.ask, json: true } }, specs)
+    [a, ..._] if string.starts_with(a, "-") ->
+      cli_err.die("unknown #{k.noun}: #{a} (see 'kai #{k.verb} --help')")
+    [a, ...rest] -> parse(k, rest, o, specs ++ [a])
   }
 
 # `[1-9]` somewhere among nothing but digits: `test "$n" -gt 0` on a digit string.
@@ -83,62 +78,74 @@ pub fn positive(n: String) : Bool {
   (not list.is_empty(cs)) and list.all(cs, c => char.is_digit(c)) and list.any(cs, c => c != '0')
 }
 
-fn bench_suite(t: Toolchain, o: RunnerOpts, target: (String, String), tmp: String) : Result[
-  Int,
-  Int
-] / Stderr + Env + File + Ffi {
+# Every `kind` block of the target: its entry's, then those of the package's other files.
+fn block_suite(
+  t: Toolchain,
+  kind: String,
+  o: RunnerOpts,
+  specs: [String],
+  tmp: String
+) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
   let b = cli_compile.resolve_backend(o.backend)!
-  match o.iters {
-    Some(n) -> {
-      let _ = env.set("KAI_BENCH_ITERS", n)
-    }
-    None -> ()
+  let target = cli_blocks.target(specs, kind)!
+  let logs = cli_suite.open(o.ask, tmp)
+  let pass = cli_blocks.pass_of(kind, [])
+  let src = target.fst
+  let steps = if target.snd == "" {
+    []
+  } else {
+    let found = src != "" and cli_blocks.declares(src, kind)
+    cli_blocks.package_steps(target.snd, src, pass, found, tmp)
   }
-  cli_blocks.run_entry(
-    t,
-    b,
-    target,
-    cli_blocks.Pass { kind: "bench", flag: "--bench", extra: [] },
-    "b",
-    tmp
-  )
+  let status = cli_suite.run(t, b, pass, o.ask, src, steps, tmp)!
+  Ok(cli_suite.verdict(kind, o.ask, logs, status))
 }
 
-#[doc("`kai bench [--iters N] [--backend c|native] [<spec>]`: the aggregate exit status.")]
+fn block_verb(
+  t: Toolchain,
+  kind: String,
+  o: RunnerOpts,
+  specs: [String]
+) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi =
+  match cli_caches.env_or(cli_group.BUILD_ONLY, "") {
+    "" -> cli_fs.with_scratch(tmp => block_suite(t, kind, o, specs, tmp))
+    out -> cli_group.build_only(t, o.backend, cli_blocks.pass_of(kind, []), specs, out)
+  }
+
+#[doc("`kai bench [--iters N] [-j N] [--backend c|native] [<spec>]`: the aggregate exit status.")]
 pub fn bench_verb(
   t: Toolchain,
   args: [String]
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
-  let parsed = parse_bench(args, NO_OPTS, [])!
+  let parsed = parse(BENCH, args, NO_OPTS, [])!
   let o = parsed.fst
   if o.help {
     Stdout.print(cli_test_help.bench_text())
     Ok(0)
   } else {
-    let target = cli_blocks.target(parsed.snd, "bench")!
     match o.iters {
       Some(n) if not positive(n) ->
-        cli_err.die("--iters value must be a positive integer (got: #{n})")
-      _ -> cli_fs.with_scratch(tmp => bench_suite(t, o, target, tmp))
+        cli_err.die("--iters value must be a positive integer (got: #{n})")!
+      Some(n) -> {
+        let _ = env.set("KAI_BENCH_ITERS", n)
+      }
+      None -> ()
     }
+    block_verb(t, "bench", o, parsed.snd)
   }
 }
 
-#[doc("`kai check [--backend c|native] [<spec>]`: the aggregate exit status.")]
+#[doc("`kai check [--json] [--only <id>] [-j N] [--backend c|native] [<spec>]`: the aggregate exit status.")]
 pub fn check_verb(
   t: Toolchain,
   args: [String]
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
-  let parsed = parse_check(args, NO_OPTS, [])!
-  let o = parsed.fst
-  if o.help {
+  let parsed = parse(CHECK, args, NO_OPTS, [])!
+  if parsed.fst.help {
     Stdout.print(cli_test_help.check_text())
     Ok(0)
   } else {
-    let b = cli_compile.resolve_backend(o.backend)!
-    let target = cli_blocks.target(parsed.snd, "check")!
-    let pass = cli_blocks.Pass { kind: "check", flag: "--prop-check", extra: [] }
-    cli_fs.with_scratch(tmp => cli_blocks.run_entry(t, b, target, pass, "c", tmp))
+    block_verb(t, "check", parsed.fst, parsed.snd)
   }
 }
 

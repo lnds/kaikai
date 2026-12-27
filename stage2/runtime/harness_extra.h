@@ -146,7 +146,8 @@ static int kai_bench_summary(void) {
    result. No setjmp pad: an assertion inside a bench should panic, since
    timing aborted code is meaningless (`kai_assert_check` outside a test
    panics). */
-static void kai_bench_run_one(const char *desc, KaiValue *(*body)(void)) {
+static void kai_bench_run_block(const KaiBlockEntry *e) {
+    KaiValue *(*body)(void) = e->body.plain;
     int iters  = kai_bench_iters();
     int warmup = kai_bench_warmup();
     int i;
@@ -159,7 +160,7 @@ static void kai_bench_run_one(const char *desc, KaiValue *(*body)(void)) {
         kai_decref(r);
         kai_bench_record(i, b - a);
     }
-    kai_bench_finalize(desc, iters);
+    kai_bench_finalize(e->desc, iters);
 }
 
 /* ---------- check harness hooks (used by --check runs) ----------
@@ -230,24 +231,29 @@ static void kai_check_record_param(const char *name, KaiValue *v) {
 static void kai_check_begin(const char *desc) {
     kai_check_count_total++;
     kai_check_current_desc = desc;
+    kai_test_current = desc;
+    kai_test_started_ns = kai_test_now_ns();
+}
+
+static void kai_check_end(void) {
+    kai_test_suite_ns += kai_test_now_ns() - kai_test_started_ns;
 }
 
 static void kai_check_pass(int iters) {
     kai_check_count_passed++;
+    if (kai_test_json_mode()) { kai_block_json_record("check", "pass", NULL); return; }
     kai_eprintf("  %s: %d iter, OK\n",
             kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
             iters);
 }
 
-static void kai_check_fail(int iter_at) {
-    kai_eprintf("  %s: counterexample at iter %d: %s\n",
-            kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
-            iter_at, kai_check_cx_buf);
-}
-
 static int kai_check_summary(void) {
-    kai_eprintf("\n%d/%d checks passed\n",
-            kai_check_count_passed, kai_check_count_total);
+    if (kai_test_json_mode()) {
+        kai_block_json_summary(kai_check_count_passed, kai_check_count_total);
+    } else {
+        kai_eprintf("\n%d/%d checks passed\n",
+                kai_check_count_passed, kai_check_count_total);
+    }
     return (kai_check_count_passed == kai_check_count_total) ? 0 : 1;
 }
 
@@ -439,18 +445,13 @@ static void kai_check_cx_save_orig(void) {
     kai_check_orig_cx_buf[kai_check_cx_len] = '\0';
 }
 
-/* Reports a shrunk counterexample. If the shrink loop produced a
-   strictly smaller value, prints both forms; otherwise (no progress)
-   degrades to the single-form output so noise stays low. */
+/* Reports a counterexample: the original and the shrunk form, or the one
+   form when shrinking made no progress. */
 static void kai_check_fail_shrunk(int iter_at) {
-    if (strcmp(kai_check_orig_cx_buf, kai_check_cx_buf) != 0) {
-        kai_eprintf(
-                "  %s: counterexample at iter %d: %s, shrunk to %s\n",
-                kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
-                iter_at, kai_check_orig_cx_buf, kai_check_cx_buf);
-    } else {
-        kai_eprintf("  %s: counterexample at iter %d: %s\n",
-                kai_check_current_desc ? kai_check_current_desc : "(unnamed)",
-                iter_at, kai_check_cx_buf);
-    }
+    char msg[2 * KAI_CHECK_CX_BUF + 64];
+    int shrunk = strcmp(kai_check_orig_cx_buf, kai_check_cx_buf) != 0;
+    snprintf(msg, sizeof msg, "counterexample at iter %d: %s%s%s", iter_at,
+             kai_check_orig_cx_buf, shrunk ? ", shrunk to " : "", shrunk ? kai_check_cx_buf : "");
+    if (kai_test_json_mode()) { kai_block_json_record("check", "fail", msg); return; }
+    kai_eprintf("  %s: %s\n", kai_check_current_desc ? kai_check_current_desc : "(unnamed)", msg);
 }

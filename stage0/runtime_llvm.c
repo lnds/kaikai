@@ -2344,29 +2344,28 @@ KaiValue *kaix_default_signal_await(void *self, KaiCont *k) {
 extern void kai_main_install_defaults(void);
 extern void kai_main_teardown_defaults(void);
 
-/* Test/bench runner forwarders. The native `kai test`/`bench` driver
- * (the synthetic `kai_main` the emitter builds in test/bench mode)
- * registers each test block's body fn (which returns the block's final
- * boxed value) and drives them, or calls one `kaix_bench_run_one` per
- * bench block, then ends with the matching `*_summary_exit`. The setjmp landing pad + accounting live
- * in runtime.h's `kai_test_run_one` / `kai_bench_run_one`; these are
+/* Block runner forwarders. The synthetic `kai_main` the emitters build in
+ * test, bench and check mode registers each block of that kind, drives them
+ * with `kaix_blocks_drive`, then ends with the matching `*_summary_exit`.
+ * The landing pad + accounting live in runtime.h's harness; these are
  * the `kaix_` names the LLVM call sites reference. `*_summary_exit`
  * prints the summary and `exit()`s with its code, so the process exit
  * status matches the C-direct `int main`'s `return kai_*_summary()`
  * without the shim's `int main` needing to know the build mode. */
 void kaix_test_register(const char *desc, KaiValue *(*body)(void), int line, const char *home) {
-    kai_test_register(desc, body, line, home);
+    KaiBlockEntry e = { .run = kai_test_run_block, .desc = desc, .body.plain = body, .line = line, .home = home };
+    kai_block_register(e);
 }
-void kaix_test_drive(void) { kai_test_drive(); }
-void kaix_bench_run_one(const char *desc, KaiValue *(*body)(void)) { kai_bench_run_one(desc, body); }
+void kaix_bench_register(const char *desc, KaiValue *(*body)(void), int line, const char *home) {
+    KaiBlockEntry e = { .run = kai_bench_run_block, .desc = desc, .body.plain = body, .line = line, .home = home };
+    kai_block_register(e);
+}
+void kaix_blocks_drive(void) { kai_block_drive(); }
 void kaix_test_summary_exit(void)  { exit(kai_test_summary()); }
 void kaix_bench_summary_exit(void) { exit(kai_bench_summary()); }
 void kaix_check_summary_exit(void) { exit(kai_check_summary()); }
 
-/* Check runner. Must stay step-for-step with the C-direct `_kai_check_<id>`
- * (emit_c's `emit_check_fn`): the PRNG draws happen in the same order, so a
- * counterexample reports the same iteration and value on both backends.
- * The body borrows `args`; this loop owns and drops them. */
+/* Check runner, shared by both backends. The body borrows `args`; this loop owns and drops them. */
 typedef KaiValue *(*KaixShrink)(KaiValue *);
 typedef struct { const char *name; const char *type; } KaixCheckParam;
 
@@ -2444,14 +2443,17 @@ static int kaix_check_parse_spec(char *spec, KaixCheckParam *ps) {
     return n;
 }
 
-void kaix_check_run_one(const char *desc, const char *spec, KaiFn body) {
+static void kaix_check_run_block(const KaiBlockEntry *e) {
+    const char *spec = e->spec;
+    KaiFn body = e->body.check;
+    if (!kai_test_selected(kai_test_file(), e->desc)) return;
     int cap = 1;
     for (const char *s = spec; *s; s++) if (*s == ';') cap++;
     char *buf = strdup(spec);
     KaixCheckParam *ps = calloc((size_t) cap, sizeof *ps);
     KaiValue **args = calloc((size_t) cap, sizeof *args);
     int n = kaix_check_parse_spec(buf, ps);
-    kai_check_begin(desc);
+    kai_check_begin(e->desc);
     int failed_at = -1;
     for (int i = 0; i < KAI_CHECK_ITERS; i++) {
         kai_check_cx_reset();
@@ -2475,9 +2477,15 @@ void kaix_check_run_one(const char *desc, const char *spec, KaiFn body) {
     } else {
         kai_check_pass(KAI_CHECK_ITERS);
     }
+    kai_check_end();
     free(args);
     free(ps);
     free(buf);
+}
+
+void kaix_check_register(const char *desc, const char *spec, KaiFn body, int line, const char *home) {
+    KaiBlockEntry e = { .run = kaix_check_run_block, .desc = desc, .body.check = body, .spec = spec, .line = line, .home = home };
+    kai_block_register(e);
 }
 
 /* Option C — protocol dispatch tables. The LLVM emitter generates the

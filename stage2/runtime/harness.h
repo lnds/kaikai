@@ -1,8 +1,12 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* ---------- test harness hooks (used by --test runs) ----------
+/* ---------- block harness hooks (--test, --bench and --prop-check runs) ----------
+ *
+ * Every kind of block registers here and is driven from here; the test
+ * runner's own hooks follow, the bench and check runners' are in
+ * harness_extra.h.
  *
  * Two report formats share one set of counters: human by default, NDJSON
- * opt-in through KAI_TEST_JSON.
+ * opt-in through KAI_TEST_JSON for test and check blocks.
  *
  * Records go to fd 3 when the caller opens it, and only otherwise to
  * stdout: a test body's own `Stdout.print` shares stdout with the report,
@@ -246,10 +250,11 @@ static int kai_test_coverage_mode(void) {
     return cached;
 }
 
-static void kai_test_json_record(const char *status, const char *msg) {
+/* The record of the block that just ran; `type` is its kind, `test` or `check`. */
+static void kai_block_json_record(const char *type, const char *status, const char *msg) {
     long long ms = (kai_test_now_ns() - kai_test_started_ns) / 1000000LL;
     FILE *o = kai_test_json_out();
-    fputs("{\"type\":\"test\",\"id\":", o);
+    fprintf(o, "{\"type\":\"%s\",\"id\":", type);
     kai_test_json_id(o);
     fputs(",\"file\":", o);
     kai_test_json_str(o, kai_test_file());
@@ -292,6 +297,17 @@ static int kai_test_selected(const char *file, const char *desc) {
         p = nl + 1;
     }
     return 0;
+}
+
+static void kai_test_json_record(const char *status, const char *msg) {
+    kai_block_json_record("test", status, msg);
+}
+
+static void kai_block_json_summary(int passed, int total) {
+    FILE *o = kai_test_json_out();
+    fprintf(o, "{\"type\":\"summary\",\"passed\":%d,\"failed\":%d,\"duration_ms\":%lld}\n",
+            passed, total - passed, kai_test_suite_ns / 1000000LL);
+    fflush(o);
 }
 
 static void kai_test_cancel_escape_here(void);
@@ -353,10 +369,7 @@ static void kai_test_unwind(void) {
 static int kai_test_summary(void) {
     int failed = kai_test_count_total - kai_test_count_passed;
     if (kai_test_json_mode()) {
-        FILE *o = kai_test_json_out();
-        fprintf(o, "{\"type\":\"summary\",\"passed\":%d,\"failed\":%d,\"duration_ms\":%lld}\n",
-                kai_test_count_passed, failed, kai_test_suite_ns / 1000000LL);
-        fflush(o);
+        kai_block_json_summary(kai_test_count_passed, kai_test_count_total);
     } else {
         kai_eprintf("\n%d/%d tests passed\n",
                 kai_test_count_passed, kai_test_count_total);
@@ -387,49 +400,53 @@ static void kai_test_run_one(const char *desc, KaiValue *(*body)(void)) {
     kai_test_suite_ns += kai_test_now_ns() - t0;
 }
 
-/* Test blocks register before any runs. A grouped build links several test
-   files into one binary and runs it once per file: KAI_TEST_HOMES then names,
-   in run order, the modules whose blocks that file's own build would run.
-   Unset, every block runs in declaration order. */
-typedef struct {
+/* Blocks register before any runs. A grouped build links several files into
+   one binary and runs it once per file: KAI_TEST_HOMES then names, in run
+   order, the modules whose blocks that file's own build would run. Unset,
+   every block runs in declaration order. `run` is the runner of the block's
+   kind; a check's body takes the params `spec` lists. */
+typedef struct KaiBlockEntry {
+    void (*run)(const struct KaiBlockEntry *e);
     const char *desc;
-    KaiValue *(*body)(void);
+    union { KaiValue *(*plain)(void); KaiFn check; } body;
+    const char *spec;
     int line;
     const char *home;
-} KaiTestEntry;
+} KaiBlockEntry;
 
-static KAI_TLS KaiTestEntry *kai_test_entries = NULL;
+static KAI_TLS KaiBlockEntry *kai_test_entries = NULL;
 static KAI_TLS int kai_test_nentries = 0;
 
-static void kai_test_register(const char *desc, KaiValue *(*body)(void), int line,
-                              const char *home) {
+static void kai_block_register(KaiBlockEntry e) {
     if ((kai_test_nentries & (kai_test_nentries - 1)) == 0) {
         int cap = kai_test_nentries == 0 ? 16 : kai_test_nentries * 2;
-        KaiTestEntry *grown = (KaiTestEntry *)realloc(kai_test_entries, (size_t)cap * sizeof(KaiTestEntry));
-        if (!grown) { kai_eprintf("kai: out of memory registering tests\n"); kai_exit(2); }
+        KaiBlockEntry *grown = (KaiBlockEntry *)realloc(kai_test_entries, (size_t)cap * sizeof(KaiBlockEntry));
+        if (!grown) { kai_eprintf("kai: out of memory registering blocks\n"); kai_exit(2); }
         kai_test_entries = grown;
     }
-    KaiTestEntry e = { desc, body, line, home ? home : "" };
+    if (!e.home) e.home = "";
     kai_test_entries[kai_test_nentries++] = e;
 }
 
-static void kai_test_run_entry(const KaiTestEntry *e) {
+static void kai_test_run_block(const KaiBlockEntry *e) { kai_test_run_one(e->desc, e->body.plain); }
+
+static void kai_block_run_entry(const KaiBlockEntry *e) {
     kai_test_line(e->line);
-    kai_test_run_one(e->desc, e->body);
+    e->run(e);
 }
 
-static void kai_test_run_home(const char *home, size_t len) {
+static void kai_block_run_home(const char *home, size_t len) {
     for (int i = 0; i < kai_test_nentries; i++) {
         const char *h = kai_test_entries[i].home;
-        if (strlen(h) == len && strncmp(h, home, len) == 0) kai_test_run_entry(&kai_test_entries[i]);
+        if (strlen(h) == len && strncmp(h, home, len) == 0) kai_block_run_entry(&kai_test_entries[i]);
     }
 }
 
-/* The list is read once and removed, so a program the tests start does not inherit it. */
-static void kai_test_drive(void) {
+/* The list is read once and removed, so a program the blocks start does not inherit it. */
+static void kai_block_drive(void) {
     const char *env = getenv("KAI_TEST_HOMES");
     if (!env || !*env) {
-        for (int i = 0; i < kai_test_nentries; i++) kai_test_run_entry(&kai_test_entries[i]);
+        for (int i = 0; i < kai_test_nentries; i++) kai_block_run_entry(&kai_test_entries[i]);
         return;
     }
     char *homes = strdup(env);
@@ -438,7 +455,7 @@ static void kai_test_drive(void) {
         while (*p == ' ') p++;
         const char *end = p;
         while (*end && *end != ' ') end++;
-        if (end > p) kai_test_run_home(p, (size_t)(end - p));
+        if (end > p) kai_block_run_home(p, (size_t)(end - p));
         p = end;
     }
     free(homes);

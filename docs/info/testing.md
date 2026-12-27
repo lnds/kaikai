@@ -24,8 +24,11 @@ kai test --json --coverage [<spec>]  # + the lines each block ran, and could run
 kai test --json --list [<spec>]    # the blocks a run holds, nothing runs
 kai test --json --deps [<spec>]    # + the files each test file is built from
 kai test -j <n> [<spec>|./...]     # up to n builds at once
-kai bench [<spec>] [--iters N]     # run benchmarks
+kai bench [<spec>] [--iters N] [-j <n>]  # run benchmarks
 kai check [<spec>]                 # run property blocks
+kai check --json [<spec>]          # machine-readable results
+kai check --only <id> [<spec>]     # run named blocks (repeatable)
+kai check -j <n> [<spec>]          # up to n builds at once
 ```
 
 ## Whose blocks run
@@ -161,6 +164,13 @@ time, in order. Each file's check output prints right before its
 results, so the output and the exit status are the same at any job
 count.
 
+`kai check` builds and runs the same way: files grouped by directory,
+builds in parallel under `-j`, binaries one at a time, since a property
+may touch a file or a port as a test may. `kai bench` also builds in
+parallel, but each file is a binary of its own and the benches start
+only when no build is in flight, so nothing else of the run takes the
+CPU from them.
+
 A file outside the import graph that declares blocks, is not named
 `*_test.kai` and that no file of the package imports has nothing to run
 it, so the driver warns, naming the file. A package with no blocks of the kind being run also
@@ -221,6 +231,18 @@ kai test --json .
 kai test --only 'tests/planner_test.kai:orders sites' .
 kai test --json --only 'planner/tests/planner_test.kai:orders sites' ./...
 ```
+
+`kai check` takes `--json` and `--only` too, with ids spelled the same
+way. Its records have type `check`, and a failed one carries the
+counterexample as its message:
+
+```text
+{"type":"check","id":"ops_test.kai:n is small","file":"ops_test.kai","line":3,"status":"fail","duration_ms":0,"message":"counterexample at iter 0: n=46, shrunk to n=23"}
+```
+
+A file's checks draw their values from one sequence, so a check selected
+by `--only` without the ones before it is tried on other values than in
+the whole run.
 
 ## Listing a suite and its sources
 
@@ -293,7 +315,7 @@ status is 1, and `--json` records the block as `fail`.
 ## Exit codes
 
 ```text
-0   all tests passed (or no tests defined)
+0   all blocks passed (or none defined)
 1   one or more failures, a compile error, or --only matched no block
 ```
 

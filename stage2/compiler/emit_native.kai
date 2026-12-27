@@ -50,19 +50,14 @@ pub fn nemit_is_runner_mode(bmode: BuildMode) : Bool = match bmode {
 
 # Emit the synthetic `kai_main` driver for the active runner mode. Opens
 # `kai_main` with the shim's `ptr ()` signature, registers and drives the
-# test blocks or runs each bench block, then calls the matching
-# `*_summary_exit` (which prints the summary and `exit()`s with its code). The block ends `unreachable`: `*_summary_exit` never
-# returns, but a basic block still needs a terminator.
+# mode's blocks, then calls the matching `*_summary_exit` (which prints the
+# summary and `exit()`s with its code). The block ends `unreachable`:
+# `*_summary_exit` never returns, but a basic block still needs a terminator.
 fn nemit_build_runner_driver(ctx: Handle, runners: [KRunner], bmode: BuildMode) : Unit / Console =
   if nemit_is_runner_mode(bmode) {
     ndriver_open_kai_main(ctx)
     nemit_runner_calls(ctx, runners, bmode)
-    match bmode {
-      BMTest -> {
-        let _d = ncall_sig0(ctx, "kaix_test_drive", native_ctx_voidt(ctx))
-      }
-      _ -> ()
-    }
+    let _d = ncall_sig0(ctx, "kaix_blocks_drive", native_ctx_voidt(ctx))
     let _e = ncall_sig0(ctx, ndriver_exit_sym(bmode), native_ctx_voidt(ctx))
     llvm_build_unreachable(native_ctx_b(ctx))
   } else {
@@ -115,57 +110,57 @@ fn nemit_runner_calls(ctx: Handle, runners: [KRunner], bmode: BuildMode) : Unit 
   }
 
 fn nemit_runner_call(ctx: Handle, r: KRunner) : Unit / Console = match r.kind {
-  KRCheck(specs) -> nemit_check_runner_call(ctx, r, specs)
-  _ -> nemit_one_runner_call(ctx, r)
+  KRTest -> nemit_plain_register(ctx, "kaix_test_register", r)
+  KRBench -> nemit_plain_register(ctx, "kaix_bench_register", r)
+  KRCheck(specs) -> nemit_check_register(ctx, r, specs)
 }
 
-# `kaix_check_run_one(i8* desc, i8* spec, ptr thunk) -> void`. The body is
-# reached through its thunk-ABI forwarder, so the runtime passes the
-# generated params as `args[]` whatever the body's own signature is; `spec`
-# is the `;`-joined `name:Type` list the runtime generates and shrinks from.
-fn nemit_check_runner_call(ctx: Handle, r: KRunner, specs: [String]) : Unit / Console {
+# `kaix_check_register(i8* desc, i8* spec, ptr thunk, i32 line, i8* home) -> void`.
+# The body is reached through its thunk-ABI forwarder, so the runtime passes
+# the generated params as `args[]` whatever the body's own signature is;
+# `spec` is the `;`-joined `name:Type` list the runtime generates and shrinks
+# from.
+fn nemit_check_register(ctx: Handle, r: KRunner, specs: [String]) : Unit / Console {
   let p = native_ctx_ptrt(ctx)
+  let i32t = native_ctx_i32t(ctx)
   let b = native_ctx_b(ctx)
-  let desc = llvm_build_string_span(b, nemit_decode_span(r.desc))
-  let spec = llvm_build_string_span(b, string_join(specs, ";"))
-  let thunk = nemit_declare_thunk(ctx, c_user_thunk_sym(r.sym))
-  let _c = ncall_sig3(ctx, "kaix_check_run_one", native_ctx_voidt(ctx), p, p, p, desc, spec, thunk)
+  let ptb = llvm_buf_new()
+  foreach([p, p, p, i32t, p], t => llvm_buf_push(ptb, t))
+  let ab = llvm_buf_new()
+  llvm_buf_push(ab, llvm_build_string_span(b, nemit_decode_span(r.desc)))
+  llvm_buf_push(ab, llvm_build_string_span(b, string_join(specs, ";")))
+  llvm_buf_push(ab, nemit_declare_thunk(ctx, c_user_thunk_sym(r.sym)))
+  llvm_buf_push(ab, llvm_const_i32(i32t, r.line))
+  llvm_buf_push(ab, llvm_build_string_span(b, r.home))
+  let _c = ncall_finish(ctx, "kaix_check_register", native_ctx_voidt(ctx), ptb, ab)
   ()
 }
 
-# A test block registers `(desc, body, line, home)` for `kaix_test_drive`; a
-# bench block runs in place through `kaix_bench_run_one(desc, body)`. `desc`
-# is the block's source span decoded to its literal bytes; `body` is the
-# runner fn's `Function*` handle, which under opaque pointers IS the `ptr`.
-fn nemit_one_runner_call(ctx: Handle, r: KRunner) : Unit / Console {
+# `<sym>(i8* desc, ptr body, i32 line, i8* home) -> void`, for a test or bench
+# block. `desc` is the block's source span decoded to its literal bytes; `body`
+# is the runner fn's `Function*` handle, which under opaque pointers IS the
+# `ptr`.
+fn nemit_plain_register(ctx: Handle, sym: String, r: KRunner) : Unit / Console {
   let p = native_ctx_ptrt(ctx)
+  let i32t = native_ctx_i32t(ctx)
   let b = native_ctx_b(ctx)
   let desc = llvm_build_string_span(b, nemit_decode_span(r.desc))
   let bodyfn = llvm_get_or_declare_fn(native_ctx_m(ctx), r.sym, llvm_fn_type_0(p))
-  match r.kind {
-    KRTest -> {
-      let i32t = native_ctx_i32t(ctx)
-      let home = llvm_build_string_span(b, r.home)
-      let _c = ncall_sig4(
-        ctx,
-        "kaix_test_register",
-        native_ctx_voidt(ctx),
-        p,
-        p,
-        i32t,
-        p,
-        desc,
-        bodyfn,
-        llvm_const_i32(i32t, r.line),
-        home
-      )
-      ()
-    }
-    _ -> {
-      let _c = ncall_sig2(ctx, "kaix_bench_run_one", native_ctx_voidt(ctx), p, p, desc, bodyfn)
-      ()
-    }
-  }
+  let home = llvm_build_string_span(b, r.home)
+  let _c = ncall_sig4(
+    ctx,
+    sym,
+    native_ctx_voidt(ctx),
+    p,
+    p,
+    i32t,
+    p,
+    desc,
+    bodyfn,
+    llvm_const_i32(i32t, r.line),
+    home
+  )
+  ()
 }
 
 # The defaults `kai_main_install_defaults` stamps: a runner driver calls
