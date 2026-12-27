@@ -7,18 +7,15 @@ import cli_compile
 import cli_err
 import cli_fs
 import cli_group
-import cli_guard_memo
 import cli_manifest
-import cli_memo_place
-import cli_prebuild
 import cli_proc
+import cli_suite
 import cli_sys
 import cli_test_coverage
 import cli_test_help
 import cli_test_query
 import cli_plan
 import cli_toolchain
-import fs.file
 
 # `--json` and `--only` shape how the runners report and what they run, not how they compile; `jobs` 0 is one per CPU, capped by memory.
 type TestOpts = {
@@ -33,45 +30,24 @@ type TestOpts = {
   help: Bool
 }
 
-fn add_only(o: TestOpts, v: String) : TestOpts = TestOpts { ...o, only: o.only ++ [v] }
+fn ask(o: TestOpts) : Ask = cli_suite.Ask { json: o.json, only: o.only, jobs: o.jobs }
 
-fn with_jobs(o: TestOpts, v: String) : Result[TestOpts, Int] / Stderr =
-  match string.to_int(v) {
-    Some(n) if n > 0 -> Ok(TestOpts { ...o, jobs: n })
-    _ -> cli_err.die("--jobs must be a positive integer (got: #{v})")
-  }
+fn add_only(o: TestOpts, v: String) : TestOpts = TestOpts { ...o, only: o.only ++ [v] }
 
 fn with_backend(o: TestOpts, v: String) : Result[TestOpts, Int] / Stderr =
   cli_compile.backend_name(v) | (b => TestOpts { ...o, backend: b })
 
 const LIST_ENV : String = "KAI_TEST_LIST"
 
-const ONLY_ENV : String = "KAI_TEST_ONLY"
-
 const DEPS_ENV : String = "KAI_TEST_DEPS"
 
 const VALUED : [String] = ["--only", "--backend", "-j", "--jobs"]
-
-fn missing(a: String) : String =
-  match a {
-    "--only" -> "--only needs an argument (see 'kai test --help')"
-    "--backend" -> "--backend needs an argument (c|native)"
-    _ -> "#{a} needs an argument (a job count)"
-  }
-
-# `--key=value` reads as `--key value` for the flags that take one.
-fn split_valued(a: String) : [String] =
-  match string.index_of(a, "=") {
-    Some(i) if VALUED |> contains(string_slice(a, 0, i)) ->
-      [string_slice(a, 0, i), string_slice(a, i + 1, string_length(a) - i - 1)]
-    _ -> [a]
-  }
 
 fn valued(o: TestOpts, flag: String, v: String) : Result[TestOpts, Int] / Stderr =
   match flag {
     "--only" -> Ok(add_only(o, v))
     "--backend" -> with_backend(o, v)
-    _ -> with_jobs(o, v)
+    _ -> cli_suite.job_count(v) | (n => TestOpts { ...o, jobs: n })
   }
 
 # The options, wherever they sit, and the specs; what follows `--` is all specs.
@@ -87,12 +63,11 @@ fn parse(
     ["--coverage", ...rest] -> parse(rest, TestOpts { ...o, coverage: true }, specs)
     ["--list", ...rest] -> parse(rest, TestOpts { ...o, list: true }, specs)
     ["--deps", ...rest] -> parse(rest, TestOpts { ...o, deps: true }, specs)
-    [a] if VALUED |> contains(a) -> cli_err.die(missing(a))
+    [a] if VALUED |> contains(a) -> cli_err.die(cli_suite.missing("test", a))
     [a, v, ...rest] if VALUED |> contains(a) -> parse(rest, valued(o, a, v)!, specs)
     ["--", ...rest] -> Ok((o, specs ++ rest))
-    [a, ...rest] if split_valued(a) != [a] -> parse(split_valued(a) ++ rest, o, specs)
-    [a, ...rest] if string.starts_with(a, "-j") and string_length(a) > 2 ->
-      parse(["-j", string_slice(a, 2, string_length(a) - 2), ...rest], o, specs)
+    [a, ...rest] if cli_suite.split_valued(VALUED, a) != [a] ->
+      parse(cli_suite.split_valued(VALUED, a) ++ rest, o, specs)
     [a, ...rest] if string.starts_with(a, "-") ->
       parse(rest, TestOpts { ...o, extra: o.extra ++ [a] }, specs)
     [a, ...rest] -> parse(rest, o, specs ++ [a])
@@ -182,24 +157,6 @@ fn walked(
     status
   }
 
-fn log_file(tmp: String, name: String) : String / File {
-  let f = "#{tmp}/#{name}"
-  let _ = file.write(f, "")
-  f
-}
-
-fn jobs_of(o: TestOpts) : Int / Ffi =
-  if o.jobs > 0 { o.jobs } else { default_jobs(cli_sys.ncpu(), cli_sys.phys_mem()) }
-
-# Each job is a compiler process; a large package's front end needs a few
-# GiB, so the CPU count alone can overcommit memory.
-const JOB_BYTES : Int = 3 * 1024 * 1024 * 1024
-
-fn default_jobs(cpus: Int, mem: Int) : Int {
-  let fit = mem / JOB_BYTES
-  if mem <= 0 or fit >= cpus { cpus } else if fit < 1 { 1 } else { fit }
-}
-
 fn jobs_flag(o: TestOpts) : [String] =
   if o.jobs > 0 { ["--jobs", int_to_string(o.jobs)] } else { [] }
 
@@ -256,12 +213,12 @@ fn list_all(
   root: String,
   tmp: String
 ) : Result[Int, Int] / Stderr + Env + File + Ffi {
-  let pass = cli_blocks.Pass { kind: "test", flag: "--test", extra: o.extra }
+  let pass = cli_blocks.pass_of("test", o.extra)
   let steps = runner_steps(o, pass, src, root, tmp)
   warn_steps(steps)
   cli_toolchain.ensure_built(t)!
   # A walk hands its packages the selection through the environment.
-  let only = string.split(cli_caches.env_or(ONLY_ENV, ""), "\n") |? (id => id != "")
+  let only = string.split(cli_caches.env_or(cli_suite.ONLY_ENV, ""), "\n") |? (id => id != "")
   cli_test_query.append(t, runner_srcs(src, steps), o.list, o.deps, only, tmp) | (u => 0)
 }
 
@@ -270,75 +227,21 @@ fn run_all(t: Toolchain, b: Backend, o: TestOpts, src: String, root: String, tmp
   Int,
   Int
 ] / Stderr + Env + File + Ffi {
-  let pass = cli_blocks.Pass { kind: "test", flag: "--test", extra: o.extra }
-  if env.get(cli_guard_memo.TOOLCHAIN_ENV) |> is_none() {
-    let dir = cli_memo_place.dir(t.core_cache)
-    let tool = if dir == "" {
-      cli_guard_memo.toolchain_digest(t.layout.kaic2)
-    } else {
-      cli_memo_place.toolchain_digest(dir, t.layout.kaic2)
-    }
-    let kept = dir != "" and (env.get("KAI_STDLIB") |> is_none())
-    let core = if kept {
-      cli_memo_place.core_digest(dir, t.layout.kaic2, tmp)
-    } else {
-      cli_guard_memo.core_digest(t.layout.kaic2, tmp)
-    }
-    let _ = env.set(cli_guard_memo.TOOLCHAIN_ENV, tool)
-    let _ = env.set(cli_guard_memo.CORE_ENV, core)
-  }
+  let pass = cli_blocks.pass_of("test", o.extra)
   let steps = runner_steps(o, pass, src, root, tmp)
   if o.deps { cli_test_query.append(t, runner_srcs(src, steps), false, true, [], tmp)! }
-  let entry_status = if src == "" {
-    0
-  } else {
-    let entry = cli_blocks.Runner { src, out: cli_blocks.runner_out(tmp, src), header: "" }
-    cli_compile.compile(t, b, cli_blocks.runner_job(pass, entry, tmp))!
-    cli_blocks.run_binary(src, entry.out, tmp, "")
-  }
-  cli_prebuild.run(t, b, pass, jobs_of(o), steps, entry_status, tmp, src != "")
+  cli_suite.run(t, b, pass, ask(o), src, steps, tmp)
+}
+
+fn verdict(o: TestOpts, logs: (String, String), status: Int) : Int / Stdout + Stderr + File + Ffi {
+  if logs.fst != "" and o.coverage { cli_test_coverage.relative_coverage(logs.fst) }
+  cli_suite.verdict("test", ask(o), logs, status)
 }
 
 # What a build of each runner probes, when no package root names the sources.
 fn probed_files(o: TestOpts, src: String, root: String, tmp: String) : [String] / Env + File + Ffi {
-  let pass = cli_blocks.Pass { kind: "test", flag: "--test", extra: o.extra }
+  let pass = cli_blocks.pass_of("test", o.extra)
   cli_test_coverage.probed_files(root, runner_srcs(src, runner_steps(o, pass, src, root, tmp)))
-}
-
-# A selection that matched nothing is a caller error, whatever the output format.
-fn verdict(o: TestOpts, logs: (String, String), status: Int) : Int / Stdout + Stderr + File + Ffi {
-  let only = string.join(o.only, "\n") != ""
-  if logs.fst != "" and o.coverage { cli_test_coverage.relative_coverage(logs.fst) }
-  if logs.fst != "" and o.json { cli_sys.copy_to_stdout(logs.fst) }
-  let json_miss = logs.fst != ""
-    and only
-    and (not (string.split(cli_fs.read_or_empty(logs.fst), "\n")
-      |> list.any(l => string.starts_with(l, "{\"type\":\"test\""))))
-  let ran_miss = logs.snd != ""
-    and (not (string.split(cli_fs.read_or_empty(logs.snd), "\n") |> list.any(l => ran_line(l))))
-  if json_miss or ran_miss {
-    Stderr.eprint("kai: no test matched --only")
-    1
-  } else {
-    status
-  }
-}
-
-# `^ +(ok|FAIL) `: a per-block line of the runner.
-fn ran_line(l: String) : Bool {
-  let t = string.from_chars(string.chars(l) |> list.drop_while(c => c == ' '))
-  string.starts_with(l, " ") and (string.starts_with(t, "ok ") or string.starts_with(t, "FAIL "))
-}
-
-# The record log under `--json`, the ran log under a text `--only`; both exported so every runner — nested `kai test` runs included — reports into them.
-fn open_logs(o: TestOpts, tmp: String) : (String, String) / Env + File {
-  let json_log = if o.json { log_file(tmp, "json.log") } else { "" }
-  let ran_log =
-    if string.join(o.only, "\n") != "" and (not o.json) { log_file(tmp, "ran.log") } else { "" }
-  if json_log != "" { let _ = env.set("KAI_TEST_JSON_LOG", json_log) }
-  if ran_log != "" { let _ = env.set("KAI_TEST_RAN_LOG", ran_log) }
-  let logs = (json_log, ran_log)
-  logs
 }
 
 fn run_suite(
@@ -347,9 +250,8 @@ fn run_suite(
   rest: [String],
   tmp: String
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
-  let logs = open_logs(o, tmp)
+  let logs = cli_suite.open(ask(o), tmp)
   let b = cli_compile.resolve_backend(o.backend)!
-  cli_caches.default_native_jobs(jobs_of(o))
   let rec = (if o.backend == "" { [] } else { ["--backend", o.backend] }) ++ jobs_flag(o)
   match rest {
     [_, extra, ..._] -> cli_blocks.one_spec("test", extra)
@@ -382,11 +284,6 @@ fn suite(
     Stdout.print(cli_test_help.test_text())
     Ok(0)
   } else {
-    # A package run inside a `./...` walk keeps the walk's selection.
-    if cli_caches.env_or("KAI_TEST_PACKAGE", "") == "" {
-      let _ = env.set(ONLY_ENV, string.join(o.only, "\n"))
-    }
-    if o.json { let _ = env.set("KAI_TEST_JSON", "1") }
     if o.list { let _ = env.set(LIST_ENV, "1") }
     if o.deps { let _ = env.set(DEPS_ENV, "1") }
     if o.coverage { let _ = env.set(cli_blocks.COVERAGE_ENV, "1") }
@@ -427,6 +324,6 @@ pub fn test_verb(
       },
       parsed.snd
     )
-    out -> cli_group.build_only(t, o.backend, o.extra, parsed.snd, out)
+    out -> cli_group.build_only(t, o.backend, cli_blocks.pass_of("test", o.extra), parsed.snd, out)
   }
 }

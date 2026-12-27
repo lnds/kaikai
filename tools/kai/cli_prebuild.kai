@@ -1,10 +1,11 @@
 #[doc("""
-A package's test runs with their builds started ahead: up to `jobs`
-child `kai test` builds in flight, each in its own scratch with its
-output captured. Test files sharing a directory build as one binary
-(`cli_group`), each checked alone first. The runs stay serial and in
-order, each after its own build or check output, so a run reads as if
-every file were built in its turn.
+A package's block runs with their builds started ahead: up to `jobs`
+child `kai` builds in flight, each in its own scratch with its output
+captured. Files sharing a directory build as one binary (`cli_group`),
+each checked alone first. The runs stay serial and in order, each after
+its own build or check output, so a run reads as if every file were
+built in its turn. A timed pass builds each file as its own binary and
+runs one only once no build is in flight.
 """)]
 
 import cli_blocks
@@ -26,8 +27,14 @@ type St = { pool: Pool, built: [(String, String)], status: Int, warmed: Bool }
 # objects), which concurrent first builds would race on.
 fn backend(c: Ctx) : String / Ffi = if cli_sys.no_llvm() { "c" } else { c.b.name }
 
-fn fill(c: Ctx, st: St) : St / Ffi =
-  if st.warmed { St { ...st, pool: cli_pool.fill(st.pool, backend(c)) } } else { st }
+fn ahead(c: Ctx, st: St) : St / Ffi =
+  if not st.warmed {
+    st
+  } else if c.pass.timed {
+    St { ...st, pool: cli_pool.finish(st.pool, backend(c)) }
+  } else {
+    St { ...st, pool: cli_pool.fill(st.pool, backend(c)) }
+  }
 
 fn await(c: Ctx, st: St, key: String) : (Done, St) / Ffi {
   let r = cli_pool.await(st.pool, backend(c), key)
@@ -110,10 +117,9 @@ fn grouped(c: Ctx, st: St, g: Group, r: Runner) : Result[St, Int] / Stderr + Env
 
 fn turn(c: Ctx, st: St, r: Runner) : Result[St, Int] / Stderr + Env + File + Ffi {
   if r.header != "" { Stderr.eprint(r.header) }
-  let ready = fill(c, st)
   match cli_group.group_of(c.groups, r) {
-    Some(g) -> grouped(c, ready, g, r)
-    None -> alone(c, ready, r)
+    Some(g) -> grouped(c, st, g, r)
+    None -> alone(c, st, r)
   }
 }
 
@@ -124,11 +130,14 @@ fn steps_loop(c: Ctx, steps: [Step], st: St) : Result[Int, Int] / Stderr + Env +
       Stderr.eprint(msg)
       steps_loop(c, rest, st)
     }
-    [Build(r), ...rest] -> if cli_sys.pending_signal() != 0 {
-      cli_pool.drain(st.pool)
-      Ok(st.status)
-    } else {
-      steps_loop(c, rest, turn(c, st, r)!)
+    [Build(r), ...rest] -> {
+      let ready = if cli_sys.pending_signal() != 0 { st } else { ahead(c, st) }
+      if cli_sys.pending_signal() != 0 {
+        cli_pool.drain(ready.pool)
+        Ok(st.status)
+      } else {
+        steps_loop(c, rest, turn(c, ready, r)!)
+      }
     }
   }
 
@@ -172,7 +181,8 @@ pub fn run(
   cli_toolchain.ensure_built(t)!
   let rs = runners(steps)
   let shared = if warmed { rs } else { list.drop(rs, 1) }
-  let c = Ctx { t, b, pass, tmp, groups: cli_group.groups(shared, tmp) }
-  let pool = cli_pool.new("#{t.layout.root}/bin/kai", jobs, queue(c, shared))
+  let groups = if pass.timed { [] } else { cli_group.groups(shared, tmp) }
+  let c = Ctx { t, b, pass, tmp, groups }
+  let pool = cli_pool.new("#{t.layout.root}/bin/kai", pass.kind, jobs, queue(c, shared))
   steps_loop(c, steps, St { pool, built: [], status, warmed })
 }

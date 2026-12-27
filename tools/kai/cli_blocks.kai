@@ -10,7 +10,6 @@ imported from the stdlib or from a dependency never adds its blocks to a run.
 
 import os.env
 import cli_caches
-import cli_compile
 import cli_err
 import cli_fs
 import cli_hash
@@ -19,7 +18,6 @@ import cli_plan
 import cli_proc
 import cli_spec
 import cli_sys
-import cli_toolchain
 import fs.file as fio
 
 fn is_hidden(rel: String) : Bool =
@@ -193,8 +191,16 @@ pub fn run_binary(
   }
 }
 
-#[doc("One discovery pass: what kind of block, the flag that compiles it, and the kaic2 flags forwarded after it.")]
-pub type Pass = { kind: String, flag: String, extra: [String] }
+#[doc("One discovery pass: what kind of block, the flag that compiles it, the kaic2 flags forwarded after it, and whether its runs are timed: a timed file is its own binary and runs with no build in flight.")]
+pub type Pass = { kind: String, flag: String, extra: [String], timed: Bool }
+
+#[doc("The pass over the blocks of `kind` (`test`, `check` or `bench`), forwarding `extra` to kaic2.")]
+pub fn pass_of(kind: String, extra: [String]) : Pass =
+  match kind {
+    "check" -> Pass { kind, flag: "--prop-check", extra, timed: false }
+    "bench" -> Pass { kind, flag: "--bench", extra, timed: true }
+    _ -> Pass { kind, flag: "--test", extra, timed: false }
+  }
 
 #[doc("A runner binary to build from `src` into `out` and run, announced by `header` (empty: silently).")]
 pub type Runner = { src: String, out: String, header: String }
@@ -296,33 +302,6 @@ pub fn ran(
   if rc != 0 { rc } else { status }
 }
 
-fn take_step(t: Toolchain, b: Backend, pass: Pass, tmp: String, s: Step, status: Int) : Result[
-  Int,
-  Int
-] / Stderr + Env + File + Ffi =
-  match s {
-    Warn(msg) -> {
-      Stderr.eprint(msg)
-      Ok(status)
-    }
-    Build(r) -> {
-      if r.header != "" { Stderr.eprint(r.header) }
-      cli_compile.compile(t, b, runner_job(pass, r, tmp))!
-      Ok(ran(r.src, r.out, tmp, "", status))
-    }
-  }
-
-#[doc("Take `steps` in order, building each runner in place: the last failing status, else `status`.")]
-pub fn run_steps(
-  t: Toolchain,
-  b: Backend,
-  pass: Pass,
-  steps: [Step],
-  status: Int,
-  tmp: String
-) : Result[Int, Int] / Stderr + Env + File + Ffi =
-  fold_files(steps, status, (s, st) => take_step(t, b, pass, tmp, s, st))
-
 fn announce(pass: Pass, rel: String) : String / Env =
   if cli_caches.env_or("KAI_TEST_JSON", "") == "" { "== kai #{pass.kind} #{rel}" } else { "" }
 
@@ -393,22 +372,6 @@ pub fn package_steps(
   }
 }
 
-#[doc("Run the `package_steps` of package `root`: the last failing status, else `status`.")]
-pub fn run_package(
-  t: Toolchain,
-  b: Backend,
-  root: String,
-  src: String,
-  pass: Pass,
-  status: Int,
-  found: Bool
-) : Result[Int, Int] / Stderr + Env + File + Ffi {
-  let tmp = cli_fs.scratch_dir()
-  let r = run_steps(t, b, pass, package_steps(root, src, pass, found, tmp), status, tmp)
-  let _ = cli_sys.remove_tree(tmp)
-  r
-}
-
 fn entry_of(spec: String, verb: String) : Result[(String, String), Int] / Stderr + File + Ffi {
   let src = cli_spec.resolve(spec, "building", true)!
   let root = package_root(spec)
@@ -430,27 +393,3 @@ pub fn target(rest: [String], verb: String) : Result[(String, String), Int] / St
     [s] if not cli_spec.is_package(s) -> Ok((s, ""))
     _ -> entry_of(list.head(rest) ?? "", verb)
   }
-
-#[doc("Build the entry, if any, with `pass.flag` into `<tmp>/<stem>-<tag>` and run it as is, then the package's runners: the aggregate status.")]
-pub fn run_entry(
-  t: Toolchain,
-  b: Backend,
-  target: (String, String),
-  pass: Pass,
-  tag: String,
-  tmp: String
-) : Result[Int, Int] / Stderr + Env + File + Ffi {
-  let src = target.fst
-  let entry = if src == "" {
-    (0, false)
-  } else {
-    let bin = "#{tmp}/#{cli_fs.stem(src)}-#{tag}"
-    cli_compile.compile(t, b, runner_job(pass, Runner { src, out: bin, header: "" }, tmp))!
-    (cli_proc.run([bin], cli_proc.inherit()), declares(src, pass.kind))
-  }
-  if target.snd == "" {
-    Ok(entry.fst)
-  } else {
-    run_package(t, b, target.snd, src, pass, entry.fst, entry.snd)
-  }
-}
