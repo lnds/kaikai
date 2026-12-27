@@ -10,50 +10,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
-
-/* Pinned files: an open descriptor keeps the inode readable after its name is
-   unlinked, and /dev/fd/N names it. Opened without O_CLOEXEC on purpose: every
-   child, down to the linker run by the cc driver, inherits it, and on macOS opening /dev/fd/N shares the file offset, so each
-   child starts from a rewound one. */
-#define KAICLI_MAX_PINS 512
-#define PIN_REFRESH_AFTER 3600
-static int pins[KAICLI_MAX_PINS];
-static int npins;
-
-/* At most half the descriptor limit, so the build's own pipes and files
-   always have room; past it the caller falls back to another hold. */
-static int pin_capacity(void) {
-    struct rlimit rl;
-    int cap = KAICLI_MAX_PINS;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur / 2 < (rlim_t) cap)
-        cap = (int) (rl.rlim_cur / 2);
-    return cap;
-}
-
-int64_t kaicli_pin(const char *path) {
-    if (npins >= pin_capacity()) return -1;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) == 0 && time(NULL) - st.st_mtime >= PIN_REFRESH_AFTER) futimens(fd, NULL);
-    pins[npins++] = fd;
-    return fd;
-}
-
-void kaicli_unpin_all(void) {
-    while (npins > 0) close(pins[--npins]);
-}
-
-static void rewind_pins(void) {
-    for (int i = 0; i < npins; i++) lseek(pins[i], 0, SEEK_SET);
-}
 
 int64_t kaicli_mtime(const char *path) {
     struct stat st;
@@ -155,8 +117,11 @@ int kaicli_copy_file(const char *from, const char *to) {
     return ok;
 }
 
-/* `ln -f from to`. */
+/* `ln -f from to`. A free `to` takes the link directly; one that exists is
+   replaced through a sibling renamed into place. */
 int kaicli_link_file(const char *from, const char *to) {
+    if (link(from, to) == 0) return 1;
+    if (errno != EEXIST) return 0;
     char part[4096];
     if (snprintf(part, sizeof(part), "%s.%ld.part", to, (long) getpid()) >= (int) sizeof(part)) return 0;
     unlink(part);
@@ -274,7 +239,6 @@ static void run_child(const char *dir, const char *out, const char *err) {
         int f = open(child_fd3, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (f < 0 || (f != 3 && (dup2(f, 3) < 0 || close(f) != 0))) _exit(126);
     }
-    rewind_pins();
     execvp(exec_argv.items[0], exec_argv.items);
     dprintf(2, "kai: %s: %s\n", exec_argv.items[0], strerror(errno));
     _exit(127);
