@@ -84,6 +84,17 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.211.0 (2026-12-27)
+
+### Added
+
+- **cli**: build kai check and kai bench as kai test does
+
+### Changed
+
+- **typer**: scan handlers once, index groups as they are met, read contested type names on demand
+- **test**: build only what a run asks for, and check a package's files in linear time
+
 ## v0.210.8 (2026-12-27)
 
 ### Fixed
