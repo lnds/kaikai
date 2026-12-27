@@ -215,13 +215,14 @@ that's not a backend-parity concern.
 
 In CI the harness runs on every PR in the three `native-parity` jobs of
 `tier1-native` (with `NATIVE_PARITY_RATCHET=1`), and
-for the wasm/WASI targets in path-gated jobs. Each workflow builds the C
+for the wasm/WASI targets in the scheduled runs of `main` (§Jobs that a pull
+request does not run). Each workflow builds the C
 oracle of a fixture once for its parity walks: `native-parity` stores the
 results `native-wasm` reads, and in `tier1-wasm` the wasm walk stores those
 of the WASI walk (`tools/lib/parity-reference.sh`). An `.out.expected` golden
 is not used as the reference: it pins stdout alone, and reading it instead
 would stop comparing the target with what this tree's C backend does. The
-M:N corpus gate keeps its own C build, because it compares one binary with
+nightly M:N corpus run keeps its own C build, because it compares one binary with
 itself across thread counts and builds with the default `cc`, where
 `native-parity` builds with clang. Locally it runs as
 `tools/test-backend-parity.sh` from the repo root after `make all`.
@@ -426,8 +427,8 @@ radius was never confined to scheduler code either — at
 scheduler paths change for **every** program.
 
 `tools/run-mn-corpus-determinism.sh` walks the same entry-point corpus
-as backend parity (shared walk: `tools/lib/corpus.sh`) on both
-backends. Per fixture it takes the `KAI_THREADS=1` run as the
+as backend parity (shared walk: `tools/lib/corpus.sh`), on the native
+backend in a PR and on both in the nightly run. Per fixture it takes the `KAI_THREADS=1` run as the
 reference, then runs at each higher thread count and requires the
 stdout **and** the exit code to reproduce it.
 
@@ -503,9 +504,13 @@ required `tier1-mn-corpus` check; always-on
 is local), sharded per `tools/mn-corpus-shards.txt`. The shard split is
 asserted to partition the corpus before any fixture runs — a shard list
 that quietly stopped naming a directory would leave the gate green over
-a smaller corpus. PR path: N=4, 2 repeats. Nightly cron and manual
-dispatch: N in {2,4,8}, 3 repeats. Locally: `make test-mn-corpus`,
-scoped with `MN_CORPUS_DIRS` while iterating.
+a smaller corpus. PR path, and the 4-hourly run on `main`: native
+backend, N=4, 2 repeats. Nightly cron and manual dispatch: both
+backends, N in {2,4,8}, 3 repeats. A divergence only the C backend shows
+is therefore found after the merge, by the nightly run, which opens or
+updates a `daily-failure` issue when it fails (`main-full-notify.yml`).
+Locally: `make test-mn-corpus` runs both backends; scope it with
+`MN_CORPUS_DIRS` and `MN_CORPUS_BACKENDS` while iterating.
 
 ## Formatter meaning-preservation discipline (issue #1605)
 
@@ -625,6 +630,25 @@ both workflows to check one at once, such as before a release.
 The c-modular self-host cache PRs restore from `main` is saved by the full
 runs, not by pushes.
 
+### Jobs that a pull request does not run
+
+These do not block a merge, so they run on `main`. A pull request that touches
+the compiler, the runtime or the stdlib does not start them; one that changes a
+job's own files does.
+
+| Job | Runs on `main` | A pull request runs it when it changes |
+|---|---|---|
+| `tier1-wasm` (`tier1.yml`) | every 4 hours | `stage2/wasi/`, `stage2/web/`, `examples/wasi/`, `examples/web*`, `tools/kai/cli_{wasi,wasm}.kai`, its harness and baselines, the workflow |
+| `tier1-web` (`tier1.yml`) | every 4 hours | `stage2/web/`, `examples/web*`, `tools/kai/cli_wasm.kai`, its harness, the workflow |
+| `native-wasm` (`tier1-native.yml`) | every 4 hours | as `tier1-wasm`, with its own baselines and `tools/gen-runtime-bc.sh` |
+| `linux-aarch64`, `tarball`, `install` (`linux-aarch64.yml`) | daily | `scripts/build-release.sh`, `install.sh`, `tools/ci-install-toolchain.sh`, the workflow |
+| `prune-differential` (`prune-differential.yml`) | daily | its scripts and skip list, the workflow |
+| `cost-ab-release`, `cost-ab-release-base` (`daily.yml`) | daily | never |
+
+A red scheduled run opens or updates a `daily-failure` issue, and any commit
+since the last green one may be the cause. To check a branch before it merges,
+dispatch the workflow on it: `gh workflow run linux-aarch64.yml --ref <branch>`.
+
 ## Tier 2 — `make daily` (end of day / cron)
 
 Runs once a day on `main` HEAD, not on each PR. Its shards run with
@@ -642,9 +666,10 @@ make daily-tail           # C selfhost + stress fixtures + coverage probe
 then parallel jobs split the work: the `tier1-shard-N` targets,
 `tier1-unsharded` (the `tier1` phases no shard runs, among them the
 Perceus RC leak ledger, which on a PR rides the tier0 job) and
-`daily-tail`. The union is `make daily`. A closing `daily`
-job fails unless every part succeeded and opens the `daily-failure`
-issue.
+`daily-tail`. The union is `make daily`. `cost-ab-release` compares the
+compile cost with the release `benchmarks/BASE` names. A closing `daily`
+job fails unless every part and that comparison succeeded, and opens the
+`daily-failure` issue.
 
 If Tier 2 fails, **`main` is not broken** — Tier 1 already gated every
 PR. Tier 2 produces a diagnostic that opens a lane the next morning.
@@ -703,10 +728,21 @@ stays balanced.
 | 1 | Every PR, in CI | The lane that owns the PR | Merge blocked |
 | 1 on `main` | Every 4 hours when `main` moved, in CI | The maintainer | Issue opened |
 | 2 | Daily cron on `main` | The maintainer | Diagnostic opens a lane next AM |
-| (Pre-release) | Before tag bump to a *.0 | Release captain | Release blocked |
+| (Pre-release) | Before every version tag | Release captain | Release blocked |
 
-Pre-release adds nothing new yet — Tier 2 is the de-facto pre-release
-gate until 1.0 puts a stricter floor in place.
+**Before a release**, the last scheduled run of each workflow in §Jobs that a
+pull request does not run must be green, on a commit with the same compiler,
+runtime and stdlib as the one to tag. A green run dispatched on `main` counts as
+a scheduled one. For each of `tier1.yml`, `tier1-native.yml`,
+`linux-aarch64.yml`, `prune-differential.yml` and `daily.yml`:
+
+```sh
+gh run list --workflow <file> --branch main --limit 5 --json event,conclusion,headSha
+git diff --stat <headSha> HEAD -- stage0 stage1 stage2 stdlib   # must print nothing
+```
+
+Skip the `push` runs in the list: they only build caches. When the diff is not
+empty, dispatch the workflow on `main` and wait for it.
 
 ## What this document is NOT
 

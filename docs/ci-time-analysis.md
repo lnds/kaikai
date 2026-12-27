@@ -5,21 +5,22 @@
 A PR that touches the compiler builds it twice: `tier1.yml` builds the C
 `kaic2` and runs against it tier0, the tier1 shards, `tier1-tsan`,
 `tier1-gcc15`, `doc-blocks`, `cost-ab` (against the base commit's compiler,
-from `cost-ab-base`), `cost-ab-release` (against a fixed release's, from
-`cost-ab-release-base`) and the path-gated `tier1-asan`, `tier1-wasm` and
-`tier1-web`, with `fast-gates` riding the `selfhost-fixed-point` job;
+from `cost-ab-base`) and the path-gated `tier1-asan`, with `fast-gates` riding
+the `selfhost-fixed-point` job;
 `tier1-native.yml` builds the native `kaic2` and runs its shards, the parity
 corpus, the native self-host gate, `native-fixtures`, `native-rc-leak-gate`,
-`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab`, `bench-ab` and
-`native-wasm`. The critical path is the slower of the two workflows.
+`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab` and
+`bench-ab`. The critical path is the slower of the two workflows. The wasm, web,
+aarch64, tarball and pruning jobs and `cost-ab-release` run on `main`
+(`docs/testing-tiers.md` §Jobs that a pull request does not run).
 
-A PR that fires every path gate runs about 65 jobs and the account runs 40 at
-once, so what a PR waits for depends on whether another one is running. The
-target is the last required check at 20 min (median) and 25 (p75). Measured
+Before those jobs left, a PR that fired every path gate ran about 65 jobs, and
+the account runs 40 at once, so what a PR waits for depends on whether another
+one is running. The target is the last required check at 20 min (median) and 25 (p75). Measured
 from run creation, queueing included: 22.5 and 27.9 over 20 green
 first-attempt PRs since 2 December. On 22 December, with warm caches, a
 PR alone took 15.2 min, and two that started 2 min apart took 24.2 and 27.1.
-The last addendum has what was changed for that case. The addenda record how
+The addendum on overlapping PRs has what was changed for that case. The addenda record how
 the layout got here; their per-phase numbers describe the layout of their
 time.
 
@@ -340,6 +341,34 @@ time.
 > fixtures as serial, so the planner underfills shard 1 until the table is
 > refreshed from a green run of this layout.
 
+> **Addendum (2026-12-27).** The jobs that do not block a merge left the pull
+> requests. Before, over the last 12 merged PRs that touch `stage2/` (#3715 to
+> #3745, all their jobs added up): a median of 532 runner-minutes, and 24.0 min
+> from run creation to the last required check. Median minutes of the jobs that
+> left, over the PRs that ran them:
+>
+> | Job | PRs | Minutes |
+> |---|---:|---:|
+> | `tier1-wasm` | 10 | 67.8 |
+> | `native-wasm` | 11 | 41.5 |
+> | `linux-aarch64` | 8 | 33.7 |
+> | `tarball` | 8 | 24.4 |
+> | `tier1-web` | 10 | 6.9 |
+> | `install` | 8 | 3.6 |
+>
+> *Overlap still on every PR.* `tier1` shards (116.5 min), the M:N corpus
+> (29.9) and `native-parity` (29.8) walk much of the same corpus. What could go,
+> measured on #3745; none of it is done:
+>
+> | Candidate | Minutes | What a PR would lose |
+> |---|---|---|
+> | The C arm of the M:N corpus, left to its nightly run | part of 25.6: 21.8 building both backends, 3.8 running; the log does not split them by backend | a race that shows only in the C build |
+> | `test-effects-goldens`, if `native-parity` checked the goldens on the C output it already has | about 4.0 | nothing, once `native-parity` reads the status, sorted and driver sidecars |
+> | `test-stdlib` and `test-dir-sugars`, the same way | about 2.5 and 1.6 | the checks on the emitted C, which would have to stay |
+>
+> The shard rows are CPU seconds of the target over the 3.9 that a runner gets
+> through per second.
+
 > **Addendum (2026-12-22).** What the shipped `kaic2` would cost and gain if
 > the release built it from one translation unit per module (435 units) instead
 > of one, with and without ThinLTO. The release has not changed. The source is
@@ -460,6 +489,20 @@ time.
 > prints and an empty `KAIC_OBJ_CACHE`. ThinLTO adds `-flto=thin` to the flags
 > and, on Linux, `CC=clang-22` and `-fuse-ld=lld` in `LDLIBS`. The binaries were
 > then run as `tools/cost-ab.sh` runs them.
+
+> **Addendum (2026-12-27, M:N corpus).** A PR runs the M:N corpus on the
+> native backend only; the nightly run keeps both. In four green PR runs of 27
+> December, both backends on four shards took 29.7 to 35.5 runner-minutes:
+> 1517 to 1758 s of building and measuring, and 64 to 92 s of setup per job.
+>
+> Two shards replace the four. The slowest `tier1` shard of the same four
+> commits took 732 to 1254 s. One shard would stay under 732 s only if native
+> were at most 36 to 44 % of the work. The logs do not split the backends, but
+> the C-only run on `linux-aarch64` built 1015 fixtures at 0.23 s each, against
+> 0.81 to 0.95 s for both backends of a fixture on x86_64, so native looks like
+> most of it. At three quarters of the work, two even shards take 630 to 750 s,
+> a **projection** that rests on two kinds of runner. The nightly run uses the
+> same two shards; on four, its longest took 12.5 min against a deadline of 110.
 
 All numbers below are **measured**, never dry-run. CI durations come from the
 GitHub Actions REST API for real `main` runs on `ubuntu-latest`; local splits

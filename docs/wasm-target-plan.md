@@ -776,7 +776,7 @@ so they are stated once.
   C backend and a cross compiler; the five required checks (`tier1`,
   `tier1-native`, `tier1-tsan`, `tier1-mn-corpus`, `tier1-macos-mn`) run
   unchanged on every PR that touches code. A PR that edits `runtime.h` also
-  triggers `tier1-asan` and `linux-aarch64` by their path gates. Selfhost
+  triggers `tier1-asan` by its path gate. Selfhost
   byte-identity is the proof that a PR which is not supposed to change
   emitted C did not.
 - **The compiler does not get slower.** A PR that touches `stage2/compiler`
@@ -787,8 +787,9 @@ so they are stated once.
   PRs 1 to 3, 6, 7 and 9 do not touch `stage2/compiler`.
 
 The WebAssembly gates are new jobs inside `tier1.yml`, behind `needs: build`
-so they consume the `kaic2-c` artifact, path-gated the way `tier1-asan` is,
-and **not required** until the owner says so — the shape `linux-aarch64` has.
+so they consume the `kaic2-c` artifact, and **not required** until the owner
+says so: they run on `main`, and on a PR only when it changes the target's own
+files (`docs/testing-tiers.md` §Jobs that a pull request does not run).
 The hosted Ubuntu image already carries Chrome 154 with ChromeDriver and
 Firefox 157 with geckodriver (R), so a real browser costs no install; the C
 toolchain for the target is fetched by pinned URL and checksum.
@@ -860,8 +861,8 @@ What each kind of runner is honest for:
   All seven were identical on an arm64 Mac under Apple clang and GCC 15, on
   Linux x86_64 under GCC and clang, and on Linux aarch64 under GCC (M1; the
   two Linux results are from the PR's CI). A PR carrying the label
-  `runtime-text-identical` is held to the comparison by the two workflow
-  steps; the label is read when the step runs. PR 2 carries it.
+  `runtime-text-identical` is held to the comparison by the workflow
+  step; the label is read when the step runs. PR 2 carries it.
 - *Not covered*: the native backend. See phase 4.
 
 **PR 2 — `feat(runtime): the runtime compiles for wasm32 and a host module runs it`**

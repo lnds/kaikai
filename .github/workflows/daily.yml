@@ -108,19 +108,91 @@ jobs:
       - name: make ${{ matrix.part }}
         run: make CC=clang ${{ matrix.part }} TIER1_LIGHT_OPT=-O2
 
+  # The compiler of the release benchmarks/BASE names, built by the recipe of
+  # `daily-build` so the two differ by source alone. A tag never changes: its
+  # cache is keyed by the tag and the C compiler.
+  cost-ab-release-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      KAIC_BOOT: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the base release
+        id: base
+        run: echo "tag=v$(head -n 1 benchmarks/BASE)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.tag }}
+      - name: Install toolchain
+        run: ./tools/ci-install-toolchain.sh
+      - name: Fingerprint toolchain for cache key
+        id: cc-fp
+        run: echo "id=$(clang --version | head -1 | tr -c 'A-Za-z0-9' '-')" >> "$GITHUB_OUTPUT"
+      - name: Restore the release's compiler
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: stage2/kaic2
+          key: cost-ab-release-daily-${{ steps.base.outputs.tag }}-${{ steps.cc-fp.outputs.id }}
+      - name: Build the release's compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make CC=clang kaic1 kaic2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cost-ab-release-base
+          path: stage2/kaic2
+          retention-days: 3
+          if-no-files-found: error
+
+  # Compile cost against a fixed release: a pull request's `cost-ab` compares
+  # with the previous commit, so losses under its limit would add up unseen.
+  # Counted exactly, by valgrind.
+  cost-ab-release:
+    needs: [daily-build, cost-ab-release-base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the base release
+        id: base
+        run: echo "tag=v$(head -n 1 benchmarks/BASE)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.tag }}
+          path: base
+      - name: Install valgrind
+        run: ./tools/ci-install-toolchain.sh packages valgrind
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily-kaic2-c
+      - uses: actions/download-artifact@v4
+        with:
+          name: cost-ab-release-base
+          path: base/stage2
+      - name: Measure
+        run: |
+          chmod +x stage2/kaic2 base/stage2/kaic2
+          rc=0
+          tools/cost-ab.sh --exact --markdown --fail-above 1 base/stage2/kaic2 stage2/kaic2 > cost-ab.md || rc=$?
+          { echo "### Compile cost vs ${{ steps.base.outputs.tag }}"; echo; cat cost-ab.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
   daily:
-    needs: [daily-build, daily-part]
+    needs: [daily-build, daily-part, cost-ab-release]
     # `always()`: a part killed at its timeout reports `cancelled`, and that
     # must still reach the gate and the issue below.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Require the build and every part
+      - name: Require the build, every part and the compile cost
         run: |
-          echo "build=${{ needs.daily-build.result }} parts=${{ needs.daily-part.result }}"
+          echo "build=${{ needs.daily-build.result }} parts=${{ needs.daily-part.result }} cost-ab-release=${{ needs.cost-ab-release.result }}"
           [ "${{ needs.daily-build.result }}" = success ] && [ "${{ needs.daily-part.result }}" = success ] \
             || { echo "::error::daily FAIL — the build or a part did not succeed"; exit 1; }
+          [ "${{ needs.cost-ab-release.result }}" = success ] \
+            || { echo "::error::daily FAIL — cost-ab-release did not succeed: the compiler costs over 1% more than the base release, or was not measured"; exit 1; }
           echo "daily OK — every part green"
 
       - name: Open issue on daily failure
@@ -156,7 +228,7 @@ jobs:
 
           1. Inspect the run: ${run_url}
           2. Reproduce locally: \`make CC=clang daily\` (baseline from demos/baseline.txt).
-          3. Identify whether the failure is in \`tier1\`, stress fixtures, the coverage probe, the BinSerialize budget, or the large-package test cost.
+          3. Identify whether the failure is in \`tier1\`, stress fixtures, the coverage probe, the BinSerialize budget, the large-package test cost, or \`cost-ab-release\`.
           4. Open a focused PR fixing the specific gate; close this issue once the next daily run is green.
           EOF
           )"
