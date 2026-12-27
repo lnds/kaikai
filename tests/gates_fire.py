@@ -420,8 +420,8 @@ def bench_base_moves_alone(tmp):
 
 
 @case
-def bench_jobs_block_the_merge(_tmp):
-    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("tier1.yml", "tier1", "cost-ab-release")):
+def cost_jobs_reach_their_aggregator(_tmp):
+    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release")):
         text = job(workflow, aggregator)
         assert measured in re.search(r"needs: \[(.*)\]", text).group(1).split(", "), f"{aggregator} does not wait for {measured}"
         assert f"needs.{measured}.result" in text, f"{aggregator} does not read the result of {measured}"

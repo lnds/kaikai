@@ -639,6 +639,7 @@ job's own files does.
 | `native-wasm` (`tier1-native.yml`) | every 4 hours | as `tier1-wasm`, with its own baselines and `tools/gen-runtime-bc.sh` |
 | `linux-aarch64`, `tarball`, `install` (`linux-aarch64.yml`) | daily | `scripts/build-release.sh`, `install.sh`, `tools/ci-install-toolchain.sh`, the workflow |
 | `prune-differential` (`prune-differential.yml`) | daily | its scripts and skip list, the workflow |
+| `cost-ab-release`, `cost-ab-release-base` (`daily.yml`) | daily | never |
 
 A red scheduled run opens or updates a `daily-failure` issue, and any commit
 since the last green one may be the cause. To check a branch before it merges,
@@ -661,9 +662,10 @@ make daily-tail           # C selfhost + stress fixtures + coverage probe
 then parallel jobs split the work: the `tier1-shard-N` targets,
 `tier1-unsharded` (the `tier1` phases no shard runs, among them the
 Perceus RC leak ledger, which on a PR rides the tier0 job) and
-`daily-tail`. The union is `make daily`. A closing `daily`
-job fails unless every part succeeded and opens the `daily-failure`
-issue.
+`daily-tail`. The union is `make daily`. `cost-ab-release` compares the
+compile cost with the release `benchmarks/BASE` names. A closing `daily`
+job fails unless every part and that comparison succeeded, and opens the
+`daily-failure` issue.
 
 If Tier 2 fails, **`main` is not broken** — Tier 1 already gated every
 PR. Tier 2 produces a diagnostic that opens a lane the next morning.

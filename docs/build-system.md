@@ -313,7 +313,7 @@ Otherwise the cost is instructions retired (`/usr/bin/time -l` on macOS, `perf s
 
 CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1.yml`) as the required `cost-ab` job: the PR's `kaic2-c` artifact against the base commit's bootstrap-cache `kaic2`, posted as one PR comment that later pushes update in place. The job fails when self-compile or the empty program rises by more than 1 %.
 
-Its base is the previous commit, so losses under 1 % would add up unseen. The `cost-ab-release` job closes that: `--exact --fail-above 1` against the compiler of the release `benchmarks/BASE` names, built from its tag by the same recipe (`cost-ab-release-base`, cached per tag). It is required through the `tier1` aggregator.
+Its base is the previous commit, so losses under 1 % would add up unseen. The `cost-ab-release` job closes that: `--exact --fail-above 1` against the compiler of the release `benchmarks/BASE` names, built from its tag by the same recipe (`cost-ab-release-base`, cached per tag). It runs once a day in `daily.yml`, not on pull requests; a red one opens the `daily-failure` issue.
 
 `tools/pkg-cost-ab.py <base-tree> <branch-tree>` covers what `cost-ab` cannot: the wall time of `kai build` on a generated 41-module package (native, `KAI_BIN_MEMO=0`, each side with its own warm cache, alternating rounds, medians), which exercises the wrapper's per-module work (cache lookups, object holds, link). The `pkg-cost-ab` job of `tier1-native.yml` runs it on PRs that reach the native build and fails above +3 % on the median; it is not in the aggregator's `needs`.
 
