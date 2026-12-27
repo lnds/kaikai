@@ -20,8 +20,7 @@ import compiler.resolve_program
 import compiler.cache_delta_test
 import compiler.symtab_test
 import compiler.builtins_test
-import compiler.modules_segments
-import compiler.module_table
+import compiler.verdicts
 import compiler.user_cache
 import compiler.driver_cli
 import compiler.cover
@@ -71,11 +70,19 @@ fn report_symbol_clashes(clashes: [String]) : Int / Console + File {
   1
 }
 
-fn compile_front(req: Req, accessed: Accessed) : Int / Console + File + Mutable + PassClock + Env =
-  match pass_tick("alias", stage_alias(req, pass_tick("kinds", stage_kinds(req, accessed)))) {
-    Halt(code) -> code
-    Go(aliased) -> compile_lower(req, aliased)
+fn compile_front(req: Req, accessed: Accessed) : Int / Console + File + Mutable + PassClock + Env {
+  let kinded = pass_tick("kinds", stage_kinds(req, accessed))
+  match req.mode {
+    MListChecks(label) -> {
+      print_lines(tlist_records("check", label, kinded.kinded.merged))
+      if vd_failed([kinded.tablesrun.import_resolve_vd]) { 1 } else { 0 }
+    }
+    _ -> match pass_tick("alias", stage_alias(req, kinded)) {
+      Halt(code) -> code
+      Go(aliased) -> compile_lower(req, aliased)
+    }
   }
+}
 
 fn compile_lower(req: Req, aliased: Aliased) : Int / Console + File + Mutable + PassClock + Env =
   match pass_tick("region", stage_region(req, aliased)) {
@@ -172,8 +179,7 @@ fn run_batch_list(listfile: String, opts: CliOptions) : Int / Console + File + P
       Ok([]) -> 0
       Ok(entries) -> match load_core(opts.core_cache.dir, opts.core_cache.stats, "") {
         None -> 1
-        Some(PLS(pds, pmods, psegs, prows)) ->
-          batch_compile_loop(entries, pds, pmods, psegs, prows, opts, 0)
+        Some(cores) -> batch_compile_loop(entries, cores, opts, 0)
       }
     }
   }
@@ -183,10 +189,7 @@ fn run_batch_list(listfile: String, opts: CliOptions) : Int / Console + File + P
 # batch, so the harness sees every result in one pass.
 fn batch_compile_loop(
   entries: [BatchEntry],
-  pds: [Decl],
-  pmods: [ModuleEntry],
-  psegs: [CoreSegment],
-  prows: [NEnt],
+  cores: CoresLoaded,
   opts: CliOptions,
   nfail: Int
 ) : Int / Console + File + PassClock + Env = match entries {
@@ -197,38 +200,79 @@ fn batch_compile_loop(
         eprint("kaic2: #{inp}: #{msg}")
         1
       }
-      Ok(src) -> compile_req(Req {
-        path: inp,
-        mode: opts.mode,
-        backend: opts.backend,
-        strict_holes: opts.strict_holes,
-        search_paths: opts.search_paths,
-        pkg_roots: opts.pkg_roots,
-        src: src,
-        core_decls: pds,
-        core_mods: pmods,
-        core_segs: psegs,
-        core_rows: prows,
-        package_name: opts.package_name,
-        unstable_optins: opts.unstable_optins,
-        edition: opts.edition,
-        target: opts.target,
-        user_cache: opts.user_cache,
-        batch_out: Some(outp),
-        core_cache: opts.core_cache,
-        test_roots: [],
-        test_own: [],
-        cover: cover_none(),
-        test_plan: "",
-        law_checks: opts.law_checks,
-        kir_verify: "",
-        inputs_out: "",
-        ffi_out: "",
-        quiet: false
-      })
+      Ok(src) -> compile_req(batch_req(opts, cores, inp, src, Some(outp)))
     }
     let nfail1 = if rc == 0 { nfail } else { nfail + 1 }
-    batch_compile_loop(rest, pds, pmods, psegs, prows, opts, nfail1)
+    batch_compile_loop(rest, cores, opts, nfail1)
+  }
+}
+
+# One input of a list compiled against `cores`, with none of the flags that belong to a single root.
+fn batch_req(
+  opts: CliOptions,
+  cores: CoresLoaded,
+  path: String,
+  src: String,
+  out: Option[String]
+) : Req = match cores {
+  PLS(pds, pmods, psegs, prows) -> Req {
+    path: path,
+    mode: opts.mode,
+    backend: opts.backend,
+    strict_holes: opts.strict_holes,
+    search_paths: opts.search_paths,
+    pkg_roots: opts.pkg_roots,
+    src: src,
+    core_decls: pds,
+    core_mods: pmods,
+    core_segs: psegs,
+    core_rows: prows,
+    package_name: opts.package_name,
+    unstable_optins: opts.unstable_optins,
+    edition: opts.edition,
+    target: opts.target,
+    user_cache: opts.user_cache,
+    batch_out: out,
+    core_cache: opts.core_cache,
+    test_roots: [],
+    test_own: [],
+    cover: cover_none(),
+    test_plan: "",
+    law_checks: opts.law_checks,
+    kir_verify: "",
+    inputs_out: "",
+    ffi_out: "",
+    quiet: false
+  }
+}
+
+# `--list-coverable` stops at the parse, which reads no core module. The
+# first file that does not parse ends the listing.
+fn run_list_coverable(
+  listfile: String,
+  opts: CliOptions
+) : Int / Console + File + PassClock + Env = match __file_read(listfile) {
+  Err(msg) -> {
+    eprint("kaic2: #{listfile}: #{msg}")
+    1
+  }
+  Ok(content) -> list_coverable_loop(filter(string_split(content, "\n"), f => f != ""), opts)
+}
+
+fn list_coverable_loop(
+  files: [String],
+  opts: CliOptions
+) : Int / Console + File + PassClock + Env = match files {
+  [] -> 0
+  [f, ...rest] -> match __file_read(f) {
+    Err(msg) -> {
+      eprint("kaic2: #{f}: #{msg}")
+      1
+    }
+    Ok(src) -> match compile_req(batch_req(opts, PLS([], [], [], []), f, src, None)) {
+      0 -> list_coverable_loop(rest, opts)
+      rc -> rc
+    }
   }
 }
 
@@ -282,6 +326,12 @@ fn run_mode(opts: CliOptions) : Int / Console + File + PassClock + Env {
     }
     MBatchList ->
       with_source_path(opts, "--batch-list", "a list-file argument", lf => run_batch_list(lf, opts))
+    MListCoverable -> with_source_path(
+      opts,
+      "--list-coverable",
+      "a list-file argument",
+      lf => run_list_coverable(lf, opts)
+    )
     _ -> match opts.path {
       None -> {
         usage()

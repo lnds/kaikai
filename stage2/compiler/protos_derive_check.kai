@@ -24,6 +24,7 @@ import compiler.json_shape
 import compiler.protos_derive_binser
 import compiler.expr_positions
 import compiler.operators
+import compiler.spec_names
 
 #[doc("""
 Validate, before expansion, that every `#[derive(P)]` of Eq, Hash or
@@ -37,10 +38,30 @@ pub(pkg) fn validate_derives(
   sg: ShapedGens,
   ds: [Decl],
   df: DiagFiles
-) : [Diagnostic] / Console =
-  list_reverse(
-    validate_derives_loop(ps, sg, ds, df, collect_impl_reach(ps, sg, ds, []), eq_types(ds), [])
+) : [Diagnostic] / Console {
+  let tab = ps_tab(ps)
+  let ix = foldl(
+    list_reverse(collect_impl_reach(ps, sg, ds, [])),
+    idx_empty(),
+    (acc, ir) => match ir {
+      IR(_, h, _) -> idx_prepend(acc, rt_ref_name(tab, h), ir)
+    }
   )
+  let impls = ProgramImpls {
+    named: h => idx_chain(ix, rt_ref_name(tab, h)),
+    eq: eq_env_of(
+      ps,
+      s => any(idx_chain(ix, rt_name(tab, s)), ir => impl_reach_is_eq(tab, ir, s)),
+      s => false,
+      ds
+    )
+  }
+  list_reverse(validate_derives_loop(ps, sg, ds, df, impls, []))
+}
+
+# The program's impls, written or derived: those whose head may be a given
+# one (heads that are one type spell one name), and what `Eq` holds of with them.
+type ProgramImpls = { named: (DeclRef) -> [ImplReach], eq: EqEnv }
 
 # Every impl, written or derived, of a protocol whose generator's fields
 # are checked here.
@@ -140,27 +161,12 @@ pub(pkg) fn derive_builtin_impl(p: CoreProto, tname: String) : Bool = match p {
 }
 
 # An `Eq` field of a data type with no parameters is covered when the type's own fields are.
-fn head_plain_data_eq(
-  rd: ReachRead,
-  impls: [ImplReach],
-  serves: (SymId) -> Bool,
-  h: DeclRef
-) : Bool =
-  ref_resolved(h)
-    and plain_data_eq(
-      eq_env_of(
-        rd.ps,
-        s => any(impls, ir => impl_reach_serves(rd.ps, serves, ir, s)),
-        s => false,
-        rd.types
-      ),
-      ref_sym(h)
-    )
+fn head_plain_data_eq(eq: EqEnv, h: DeclRef) : Bool =
+  ref_resolved(h) and plain_data_eq(eq, ref_sym(h))
 
-fn impl_reach_serves(ps: PScope, serves: (SymId) -> Bool, ir: ImplReach, s: SymId) : Bool =
-  match ir {
-    IR(p, ih, _) -> serves(p) and refs_same(ps_tab(ps), ih, DrSym(s))
-  }
+fn impl_reach_is_eq(tab: SymTab, ir: ImplReach, s: SymId) : Bool = match ir {
+  IR(p, h, _) -> proto_is(p, CpEq) and refs_same(tab, h, DrSym(s))
+}
 
 # Only a scalar has a builtin impl, and a scalar head stays as written.
 fn head_builtin_impl(g: CoreProto, h: DeclRef) : Bool = match h {
@@ -222,8 +228,7 @@ fn validate_derives_loop(
   sg: ShapedGens,
   ds: [Decl],
   df: DiagFiles,
-  reach: [ImplReach],
-  types: [Decl],
+  impls: ProgramImpls,
   errs: [Diagnostic]
 ) : [Diagnostic] / Console {
   match ds {
@@ -231,18 +236,18 @@ fn validate_derives_loop(
     [d, ...rest] -> match d {
       DDerive(names, inner, line, col) -> {
         let site = DS(decl_diag_file(d, df), line, col)
-        let errs1 = validate_derive_decl(ps, sg, names, inner, site, reach, types, errs)
-        validate_derives_loop(ps, sg, rest, df, reach, types, errs1)
+        let errs1 = validate_derive_decl(ps, sg, names, inner, site, impls, errs)
+        validate_derives_loop(ps, sg, rest, df, impls, errs1)
       }
       DUnstable(inner, _, _) ->
-        validate_derives_loop(ps, sg, [inner, ...rest], df, reach, types, errs)
+        validate_derives_loop(ps, sg, [inner, ...rest], df, impls, errs)
       DProtoLaws(_, inner, _, _, _) ->
-        validate_derives_loop(ps, sg, [inner, ...rest], df, reach, types, errs)
+        validate_derives_loop(ps, sg, [inner, ...rest], df, impls, errs)
       DImplAxiom(_, inner, _, _, _) ->
-        validate_derives_loop(ps, sg, [inner, ...rest], df, reach, types, errs)
+        validate_derives_loop(ps, sg, [inner, ...rest], df, impls, errs)
       DConstructor(inner, _, _) ->
-        validate_derives_loop(ps, sg, [inner, ...rest], df, reach, types, errs)
-      _ -> validate_derives_loop(ps, sg, rest, df, reach, types, errs)
+        validate_derives_loop(ps, sg, [inner, ...rest], df, impls, errs)
+      _ -> validate_derives_loop(ps, sg, rest, df, impls, errs)
     }
   }
 }
@@ -257,8 +262,7 @@ type ReachRead = {
   from: Option[String],
   params: [TBinder],
   tname: String,
-  site: DeriveSite,
-  types: [Decl]
+  site: DeriveSite
 }
 
 fn validate_derive_decl(
@@ -267,8 +271,7 @@ fn validate_derive_decl(
   names: [String],
   inner: Decl,
   site: DeriveSite,
-  reach: [ImplReach],
-  types: [Decl],
+  impls: ProgramImpls,
   errs: [Diagnostic]
 ) : [Diagnostic] / Console = match inner {
   DType(_, tsym, tps, body, _, _, _, _, _, _) -> {
@@ -282,15 +285,15 @@ fn validate_derive_decl(
       from: from,
       params: tps,
       tname: ref_text(tab, DrSym(tsym)),
-      site: site,
-      types: types
+      site: site
     }
     validate_derive_protos(
       rd,
       sg,
       gens,
       derive_field_types(tab, body),
-      list_append(own, reach),
+      own,
+      impls,
       errs
     )
   }
@@ -353,7 +356,8 @@ fn validate_derive_protos(
   sg: ShapedGens,
   gens: [DeriveGen],
   fields: [DeriveField],
-  impls: [ImplReach],
+  own: [ImplReach],
+  impls: ProgramImpls,
   errs: [Diagnostic]
 ) : [Diagnostic] / Console = match gens {
   [] -> errs
@@ -363,8 +367,9 @@ fn validate_derive_protos(
       sg,
       rest,
       fields,
+      own,
       impls,
-      validate_derive_fields(rd, d, derive_reach_of(rd, sg, d, impls), fields, errs)
+      validate_derive_fields(rd, d, derive_reach_of(rd, sg, d, own, impls), fields, errs)
     )
 }
 
@@ -372,20 +377,25 @@ fn validate_derive_protos(
 # derived body names its operation through the core home, so nothing else
 # does; any other protocol's names it bare, so an impl of every protocol
 # that picks the same generator answers too.
-fn derive_reach_of(rd: ReachRead, sg: ShapedGens, d: DeriveGen, impls: [ImplReach]) : ReachCx =
+fn derive_reach_of(
+  rd: ReachRead,
+  sg: ShapedGens,
+  d: DeriveGen,
+  own: [ImplReach],
+  impls: ProgramImpls
+) : ReachCx =
   match d {
     DeriveGen(p, g) -> {
-      let ps = rd.ps
-      let tab = ps_tab(ps)
-      let serves = q => psc_same(q, p) or ((not proto_is(p, g)) and gen_is(proto_gen(sg, q), g))
+      let tab = ps_tab(rd.ps)
+      let named = impls.named
       ReachCx {
-        impls: impls,
-        serves: serves,
+        candidates: h => list_append(own, named(h)),
+        serves: q => psc_same(q, p) or ((not proto_is(p, g)) and gen_is(proto_gen(sg, q), g)),
         same: (a, b) => refs_same(tab, a, b),
         builtin: h => head_builtin_impl(g, h)
           or (proto_is(p, g)
             and core_proto_same(g, CpEq)
-            and head_plain_data_eq(rd, impls, serves, h))
+            and head_plain_data_eq(impls.eq, h))
       }
     }
   }
@@ -985,12 +995,12 @@ fn validate_derive_json_one(
 
 # ---- Eq without an impl ----
 
-#[doc("What `Eq` is read against: the scope, which types have an `Eq` and an `Ord` impl, the type declarations of the program, and the types that are not `Eq` (a function among their fields, directly or through another such type) and carry no impl.")]
+#[doc("What `Eq` is read against: the scope, which types have an `Eq` and an `Ord` impl, the type declarations of the program by id, and the types that are not `Eq` (a function among their fields, directly or through another such type) and carry no impl.")]
 pub(pkg) type EqEnv = {
   ps: PScope,
   has_eq: (SymId) -> Bool,
   has_ord: (SymId) -> Bool,
-  types: [Decl],
+  types: NameIndex[Decl],
   bad: NameIndex[SymId]
 }
 
@@ -1006,22 +1016,23 @@ pub(pkg) fn eq_env_of(
     ps: ps,
     has_eq: has_eq,
     has_ord: has_ord,
-    types: types,
+    types: foldl(
+      list_reverse(types),
+      idx_empty(),
+      (ix, d) => match d {
+        DType(_, s, _, _, _, _, _, _, _, _) -> idx_prepend_sym(ix, s, d)
+        _ -> ix
+      }
+    ),
     bad: bad_fixpoint(type_uses(ps, has_eq, types), idx_empty())
   }
 }
 
 #[doc("True when `s` is a data type with no type parameters whose fields are all `Eq`.")]
-pub(pkg) fn plain_data_eq(env: EqEnv, s: SymId) : Bool = match find(
-  env.types,
-  d => type_decl_is(d, s)
-) {
+pub(pkg) fn plain_data_eq(env: EqEnv, s: SymId) : Bool = match type_decl_of(env, s) {
   Some(DType(_, _, [], _, _, _, _, _, _, _)) -> not in_bad(env.bad, s)
   _ -> false
 }
-
-#[doc("The type declarations of the program `ds`.")]
-pub(pkg) fn eq_types(ds: [Decl]) : [Decl] = type_decls(ds, [])
 
 fn type_decls(ds: [Decl], acc: [Decl]) : [Decl] = match ds {
   [] -> acc
@@ -1129,10 +1140,15 @@ pub(pkg) fn ty_is_eq(env: EqEnv, t: Ty) : Bool = match t {
   _ -> true
 }
 
-fn type_decl_is(d: Decl, s: SymId) : Bool = match d {
-  DType(_, ds, _, _, _, _, _, _, _, _) -> sym_raw(ds) >= 0 and sym_raw(ds) == sym_raw(s)
-  _ -> false
-}
+fn type_decl_of(env: EqEnv, s: SymId) : Option[Decl] =
+  if sym_raw(s) < 0 {
+    None
+  } else {
+    match idx_chain_sym(env.types, s) {
+      [] -> None
+      [d, ..._] -> Some(d)
+    }
+  }
 
 #[doc("A comparison the program may not make: where it is, the operand type, and whether it is `==`/`!=` (else an ordering).")]
 pub(pkg) type CmpSite = CS(Int, Int, Ty, Bool)
@@ -1214,7 +1230,7 @@ fn first_some(xs: [Ty], f: (Ty) -> Option[Ty]) : Option[Ty] = match xs {
   }
 }
 
-fn is_record(env: EqEnv, s: SymId) : Bool = match find(env.types, d => type_decl_is(d, s)) {
+fn is_record(env: EqEnv, s: SymId) : Bool = match type_decl_of(env, s) {
   Some(DType(_, _, _, TBRecord(_), _, _, _, _, _, _)) -> true
   _ -> false
 }

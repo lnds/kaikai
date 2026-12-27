@@ -3,7 +3,8 @@
 #
 # `--core-cache-stats` lists the groups a build typed. After each edit
 # below the list names exactly the groups whose text changed or that read
-# something that did, and the emitted C equals a build without the cache.
+# something that did, and the emitted C equals a build without the cache. A
+# first build of another target types its own groups and none of a module both reach.
 
 set -eu
 
@@ -51,7 +52,7 @@ SRC
 
 build() { # out, flags...
   out="$1"; shift
-  "$KAIC2" $EDITION_FLAG --path "$PROJ" --path "$ROOT/stdlib" "$@" "$PROJ/main.kai" \
+  "$KAIC2" $EDITION_FLAG --path "$PROJ" --path "$ROOT/stdlib" "$@" "$PROJ/${TARGET:-main}.kai" \
     > "$PROJ/$out" 2> "$PROJ/err" || { cat "$PROJ/err"; fail "the program does not build"; }
 }
 
@@ -112,4 +113,13 @@ client: say
 main: main
 "
 
-echo "typedc_group_reruns: OK — each edit typed the groups it reaches and no other"
+cat > "$PROJ/other.kai" <<'SRC'
+import client
+pub type Extra = { n: Int }
+fn main() : Unit / Stdout = Stdout.print(int_to_string(client.alone(Extra { n: 2 }.n)))
+SRC
+TARGET=other
+expect "another target over the same modules" "other: main
+"
+
+echo "typedc_group_reruns: OK — each edit typed the groups it reaches and no other, whichever the target"

@@ -42,10 +42,10 @@ fn start(p: Pool, backend: String, t: Task) : Slot / Ffi {
   }
 }
 
-#[doc("Start queued tasks with `backend` until `jobs` children are in flight.")]
+#[doc("Start queued tasks with `backend` until `jobs` children are in flight; none once an interrupt is pending.")]
 pub fn fill(p: Pool, backend: String) : Pool / Ffi =
   match p.todo {
-    [t, ...rest] if list.length(p.running) < p.jobs ->
+    [t, ...rest] if list.length(p.running) < p.jobs and cli_sys.pending_signal() == 0 ->
       fill(Pool { ...p, todo: rest, running: p.running ++ [start(p, backend, t)] }, backend)
     _ -> p
   }
@@ -53,51 +53,50 @@ pub fn fill(p: Pool, backend: String) : Pool / Ffi =
 fn reap(s: Slot) : Done / Ffi =
   Done { key: s.key, rc: if s.pid < 0 { 127 } else { cli_sys.wait(s.pid) }, log: s.log }
 
+# The child in flight that ends first, reaped; the oldest one when none can be told.
+fn settle_one(p: Pool) : Pool / Ffi {
+  let ended = cli_sys.wait_any()
+  let first = match list.find(p.running, s => s.pid == ended) {
+    Some(s) -> Some(s)
+    None -> list.head(p.running)
+  }
+  match first {
+    None -> p
+    Some(s) ->
+      Pool { ...p, running: p.running |? (r => r.key != s.key), done: p.done ++ [reap(s)] }
+  }
+}
+
 fn finished(p: Pool, key: String) : Option[Done] = list.find(p.done, d => d.key == key)
 
-#[doc("The task `key` finished, starting it first if still queued: its result and the pool after it.")]
+# `key` first in the queue, so the next free slot is its own.
+fn hurried(p: Pool, key: String) : Pool =
+  Pool { ...p, todo: (p.todo |? (t => t.key == key)) ++ (p.todo |? (t => t.key != key)) }
+
+#[doc("The task `key` finished, starting it next if still queued: its result and the pool after it. Meanwhile each child that ends leaves its slot to the next task.")]
 pub fn await(p: Pool, backend: String, key: String) : (Done, Pool) / Ffi =
   match finished(p, key) {
     Some(d) -> (d, p)
-    None -> match list.find(p.running, s => s.key == key) {
-      Some(s) -> {
-        let d = reap(s)
-        let rest = Pool { ...p, running: p.running |? (r => r.key != key), done: p.done ++ [d] }
-        (d, fill(rest, backend))
-      }
-      None -> match list.find(p.todo, t => t.key == key) {
-        Some(t) -> {
-          let room = make_room(p)
-          let d = reap(start(room, backend, t))
-          (d, Pool { ...room, todo: room.todo |? (q => q.key != key), done: room.done ++ [d] })
-        }
-        None -> (Done { key, rc: 127, log: "" }, p)
+    None -> {
+      let next = fill(hurried(p, key), backend)
+      match next.running {
+        # Nothing runs and nothing may start: the key is unknown, or an interrupt is pending.
+        [] -> (Done { key, rc: 127, log: "" }, next)
+        _ -> await(settle_one(next), backend, key)
       }
     }
   }
 
-#[doc("Run `t` now, once a slot is free: its result and the pool after it.")]
-pub fn now(p: Pool, backend: String, t: Task) : (Done, Pool) / Ffi {
-  let room = make_room(p)
-  let d = reap(start(room, backend, t))
-  (d, Pool { ...room, done: room.done ++ [d] })
-}
+#[doc("Run `t` ahead of the queue: its result and the pool after it.")]
+pub fn now(p: Pool, backend: String, t: Task) : (Done, Pool) / Ffi =
+  await(Pool { ...p, todo: [t, ...p.todo] }, backend, t.key)
 
-# Wait for the oldest children in flight until one more may start.
-fn make_room(p: Pool) : Pool / Ffi =
-  match p.running {
-    [s, ...rest] if list.length(p.running) >= p.jobs ->
-      make_room(Pool { ...p, running: rest, done: p.done ++ [reap(s)] })
-    _ -> p
-  }
-
-#[doc("Run every queued task to its end, or stop starting them once an interrupt is pending: a pool with nothing in flight.")]
+#[doc("Run every queued task to its end, or those in flight once an interrupt is pending: a pool with nothing in flight.")]
 pub fn finish(p: Pool, backend: String) : Pool / Ffi {
-  let next = if cli_sys.pending_signal() != 0 { p } else { fill(p, backend) }
+  let next = fill(p, backend)
   match next.running {
     [] -> next
-    [s, ...rest] ->
-      finish(Pool { ...next, running: rest, done: next.done ++ [reap(s)] }, backend)
+    _ -> finish(settle_one(next), backend)
   }
 }
 

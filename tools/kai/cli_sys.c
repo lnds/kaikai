@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -344,7 +345,23 @@ int64_t kaicli_wait(int64_t handle) {
     if (n != (ssize_t) sizeof(code)) code = -1;
     close((int) handle);
     while (waitpid(middleman[handle], NULL, 0) < 0 && errno == EINTR) {}
+    middleman[handle] = 0;
     return code;
+}
+
+/* The handle of a spawned child that has ended, waiting for one; -1 when
+   none is running. Its status is still to be read with kaicli_wait. */
+int64_t kaicli_wait_any(void) {
+    static struct pollfd live[KAICLI_MAX_FD];
+    nfds_t n = 0;
+    for (int h = 0; h < KAICLI_MAX_FD; h++)
+        if (middleman[h] > 0) live[n++] = (struct pollfd) { .fd = h, .events = POLLIN };
+    if (n == 0) return -1;
+    int r;
+    while ((r = poll(live, n, -1)) < 0 && errno == EINTR) {}
+    for (nfds_t i = 0; r > 0 && i < n; i++)
+        if (live[i].revents) return live[i].fd;
+    return -1;
 }
 
 /* Start the pushed argv with its stdout on a pipe: the read end, or -1.
