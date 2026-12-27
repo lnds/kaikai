@@ -84,6 +84,28 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.8 (2026-12-27)
+
+### Fixed
+
+- **perceus**: close every unwind push when a `!` returns early
+- **stage1**: reject int_to_le4 and int_to_le8 instead of emitting a call
+- **stage0**: keep the arena allocator the region gate links against
+- **stage1**: skip string literals when scanning an interpolation
+- **stage0**: reject malformed unicode escapes in char literals
+- **stage1**: decode unicode escapes, bind underscore names, fix zero-argument tail calls
+- **stage0**: decode unicode escapes and reject constructors used as values
+- **stage1**: reject interpolations with trailing tokens
+- **stage0**: correct runtime leaks, char encoding and parse range checks
+- **stage1**: repair kaic1 miscompiles, rejections and invalid C
+- **stage0**: repair kaic0 miscompiles, crashes and invalid C
+
+### Changed
+
+- **stage0**: drop the bench and property-check harness from the frozen header
+- **stage0**: drop the boxed-args variant reuse bridge
+- **stage0**: drop runtime functions no emitter reaches
+
 ## v0.210.7 (2026-12-26)
 
 ### Fixed
