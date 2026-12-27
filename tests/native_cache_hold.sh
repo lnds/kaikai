@@ -1,7 +1,8 @@
 #!/bin/sh
 # A native link uses the cached objects the build already holds: trimming every
 # one of them between the emit and the link does not fail the build, and the
-# build leaves no hold dir behind. Whole-program and per-module paths.
+# build leaves no hold dir behind. The linker is given files, never /dev/fd
+# names. Whole-program and per-module paths.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
@@ -11,6 +12,15 @@ KAI="$ROOT/bin/kai"
 }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
+
+# A cc that records the arguments of each link it runs.
+cat > "$WORK/cc" <<EOF
+#!/bin/sh
+case " \$* " in *" -o $WORK/out-"*) printf '%s\n' "\$@" >> "$WORK/link.args" ;; esac
+exec ${CC:-cc} "\$@"
+EOF
+chmod +x "$WORK/cc"
+export CC="$WORK/cc"
 
 # check <name> <modular 0|1> <store under kai/ whose objects the hook trims>
 check() {
@@ -29,6 +39,9 @@ check() {
     "$KAI" build main.kai -o "$WORK/out-$name" > "$WORK/out-$name.log" 2>&1 || {
     echo "native-cache-hold FAIL ($name: link after trim)"; cat "$WORK/out-$name.log"; exit 1
   }
+  grep -q "^$xdg/kai/holds/hold\..*\.o$" "$WORK/link.args" || { echo "native-cache-hold FAIL ($name: no held object in the link)"; exit 1; }
+  if grep '^/dev/fd/' "$WORK/link.args"; then echo "native-cache-hold FAIL ($name: a link input named by descriptor)"; exit 1; fi
+  rm "$WORK/link.args"
   [ "$("$WORK/out-$name")" = "hold-ok" ] || { echo "native-cache-hold FAIL ($name: wrong output)"; exit 1; }
   [ -z "$(find "$xdg/kai/holds" -mindepth 1 2> /dev/null)" ] || { echo "native-cache-hold FAIL ($name: hold dir left behind)"; exit 1; }
 }
