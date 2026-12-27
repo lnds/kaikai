@@ -33,6 +33,7 @@ These are rejected or unsupported by both `kaic0` and `kaic1` unless marked othe
 - **Lexer messages.** `kaic0` reports a bad token as `lex error in <slice>`, without the specific message the lexer computed.
 - **`assert` outside a test body** panics, in both plain builds and `--test` builds. Only a `test` block turns a failed assertion into a test failure.
 - **Interpolated expressions** must be a single expression. `"#{a b}"` is a parse error, and a `\u{...}` escape must have 1 to 6 hex digits and a valid code point.
+- **Nullary constructors past the cache.** `kaic0` and `kaic1` output caches one cell per distinct nullary constructor, up to 256 per binary. A constructor past that is allocated again on every use, and its cell is marked immortal so it is never reclaimed. A program with 300 nullary constructors cycled through 1000 calls reports 388 variant allocations under `KAI_TRACE_RC=1`; the same program with 200 reports 200.
 - **Runtime accounting.** Variant allocations made by `kai_alloc_var` skip the per-site and history traces that `kai_alloc` records, so `KAI_TRACE_RC` reports under-count them. A record's field and name arrays are allocated outside the `KAI_MAX_HEAP` ceiling, and a failed `malloc` there is not checked. Growing the variable-name and slot-mask tables is not checked for out-of-memory either.
 
 ## What is **not** in kaikai-minimal
