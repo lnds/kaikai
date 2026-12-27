@@ -84,6 +84,25 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.210.7 (2026-12-26)
+
+### Fixed
+
+- **perceus**: treat reads in a guard as lent, like those in an arm body
+- **native**: fail the build when the core object cannot be emitted
+- **compiler**: keep one copy of each stacked attribute and accept the core Json signatures
+- **typer**: judge rows, literals, scopes and captures by their own declaration
+- **driver**: report every declaration form and never cache a rejected run
+- **fmt**: keep a case-block body under contract clauses
+- **emit**: lower patterns, regions, FFI structs and specialisations correctly
+- **perceus**: see borrowed arguments through unit coercions
+- **refine**: check refined values in impls, constants, laws and powers
+- **runtime**: read and write file chunks on hosts without a file pool
+
+### Changed
+
+- **native**: trim the runtime bitcode once, when it is built
+
 ## v0.210.6 (2026-12-26)
 
 ### Fixed
