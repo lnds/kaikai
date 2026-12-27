@@ -55,6 +55,7 @@ make_sandbox() {
       -e 's#/usr/lib/llvm-\$_rc_want/bin/clang#/nonexistent/c#' \
       "$ROOT/tools/gen-runtime-bc.sh" > "$dir/tools/gen-runtime-bc.sh"
   chmod +x "$dir/tools/gen-runtime-bc.sh"
+  cp "$ROOT/tools/runtime-bc-trim.c" "$dir/tools/"
   # The generator runs the thread-local hoist gate on what it produced. That
   # gate has its own test; here it is stubbed, so this sandbox exercises status
   # resolution and nothing else (the stub clang emits an empty .bc anyway).
@@ -87,6 +88,12 @@ EOF
 
 # An inherited LLVM_CONFIG would name the host's reader over the sandbox's.
 unset LLVM_CONFIG
+# The trimmer needs libLLVM, so the sandboxes stand one in: it tags what it
+# was given, and the failing one must leave the root without a bitcode.
+printf '#!/bin/sh\nprintf "trimmed\\n" > "$2"\n' > "$TMP/trim-ok"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/trim-fail"
+chmod +x "$TMP/trim-ok" "$TMP/trim-fail"
+export RUNTIME_BC_TRIM="$TMP/trim-ok"
 status() { PATH="$1/bin:$PATH" "$1/tools/gen-runtime-bc.sh" "${2:-}"; }
 
 echo "== test-p2-status =="
@@ -107,6 +114,24 @@ check_mentions "needs-regen line" "make KAI_LLVM=1 kaic2" "$(status "$TMP/regen"
 #    the status probe agree on what freshness means.
 status "$TMP/regen" >/dev/null 2>&1
 check "after generation" "active" "$(status "$TMP/regen" --status)"
+check "shipped inline bc is the trimmer's output" "trimmed" "$(cat "$TMP/regen/stage0/runtime_inline.bc")"
+
+# 3b. A trimmer that fails is a generation error: the run exits non-zero and
+#     no bitcode is left for the status probe to report as active.
+make_sandbox "$TMP/trimfail" 18
+rc=0
+RUNTIME_BC_TRIM="$TMP/trim-fail" status "$TMP/trimfail" >/dev/null 2>&1 || rc=$?
+check "failing trimmer exits 5" "5" "$rc"
+check "failing trimmer leaves no active state" "optout needs-regen" "$(status "$TMP/trimfail" --status)"
+
+# 3c. Without llvm-config there is no reader to build the trimmer against:
+#     the run opts out cleanly and leaves no bitcode behind.
+make_sandbox "$TMP/noconfig" 18
+rc=0
+out="$(env -u RUNTIME_BC_TRIM LLVM_CONFIG=/nonexistent CLANG18="$TMP/noconfig/bin/clang-18" "$TMP/noconfig/tools/gen-runtime-bc.sh" 2>&1)" || rc=$?
+check "no llvm-config exits 0" "0" "$rc"
+check_mentions "no-llvm-config line" "llvm-config not found" "$out"
+check "no llvm-config leaves no active state" "optout needs-regen" "$(status "$TMP/noconfig" --status)"
 
 # 4. The whole-program bc alone is NOT active: without the inline twin the
 #    modular native path emits user code with every kaix_* op out-of-line.

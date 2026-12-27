@@ -52,14 +52,17 @@ BC_OUT="$ROOT/stage0/runtime_llvm.bc"
 STAMP="$ROOT/stage0/runtime_llvm.bc.stamp"   # input hash the current .bc was built from
 # Per-partition twin for the native-modular backend, with its own staleness:
 # O2 inlines the `kaix_*` hot ops into each partition, and the runtime state
-# stays `external` (owned by the runtime TU at link), never duplicated.
+# stays `external` (owned by the runtime TU at link), never duplicated. It is
+# trimmed in place by tools/runtime-bc-trim.c, once here, not in each partition.
 BC_INLINE="$ROOT/stage0/runtime_inline.bc"
+TRIM_SRC="$ROOT/tools/runtime-bc-trim.c"
+TRIM_BIN="$ROOT/stage2/build/runtime-bc-trim"
 
 mode="${1:-}"
 
-# The staleness key hashes the runtime sources, stage2/llvm/*.h, this script
-# and the clang identity, so a stale .bc is regenerated rather than silently
-# linking an old runtime.
+# The staleness key hashes the runtime sources, stage2/llvm/*.h, this script,
+# the trimmer source and the clang identity, so a stale .bc is regenerated
+# rather than silently linking an old runtime.
 #
 # macOS ships `shasum` (Perl); Debian/Ubuntu ship `sha256sum` (coreutils) and
 # not always `shasum`. Resolve whichever exists so the stamp works on both
@@ -77,7 +80,7 @@ fi
 # linking a bitcode written for a different LLVM. This script is too, so a
 # change to its flags re-emits.
 input_hash() {
-  { $SHA256 "$RUNTIME_C" "$RUNTIME_H" "$ROOT"/stage2/runtime/*.h "$ROOT"/stage2/llvm/*.h "$ROOT/tools/gen-runtime-bc.sh"
+  { $SHA256 "$RUNTIME_C" "$RUNTIME_H" "$ROOT"/stage2/runtime/*.h "$ROOT"/stage2/llvm/*.h "$ROOT/tools/gen-runtime-bc.sh" "$TRIM_SRC"
     printf '%s\n' "$(resolve_clang 2>/dev/null || echo none)"
     printf '%s\n' "$(clang_major "$(resolve_clang 2>/dev/null || echo false)" 2>/dev/null || echo 0)"
   } | $SHA256 | awk '{print $1}'
@@ -149,6 +152,37 @@ resolve_llvm_tool() {
   return 1
 }
 
+# The trimmer reads and writes bitcode, so it links the libLLVM kaic2 links:
+# the same components as stage2/Makefile LLVM_COMPONENTS.
+TRIM_COMPONENTS="passes core analysis target nativecodegen bitwriter"
+
+# Sets TRIM to the runtime-bc-trim of the reader's libLLVM, building it when
+# RUNTIME_BC_TRIM does not name one. Returns 1 when llvm-config is absent, since
+# there is then no reader; a build that fails is a generation error.
+ensure_trimmer() {
+  if [ -n "${RUNTIME_BC_TRIM:-}" ]; then TRIM="$RUNTIME_BC_TRIM"; return 0; fi
+  _et_llvm="${LLVM_CONFIG:-llvm-config}"
+  command -v "$_et_llvm" >/dev/null 2>&1 || return 1
+  mkdir -p "$(dirname "$TRIM_BIN")"
+  # The C++ driver links libc++ or libstdc++, which static libLLVM needs.
+  # shellcheck disable=SC2046
+  { "${CC:-cc}" -c "$TRIM_SRC" -o "$TRIM_BIN.o" $("$_et_llvm" --cflags) &&
+    "${CXX:-c++}" "$TRIM_BIN.o" -o "$TRIM_BIN.tmp" $("$_et_llvm" --ldflags) \
+      $("$_et_llvm" --link-static --libs $TRIM_COMPONENTS) $("$_et_llvm" --link-static --system-libs $TRIM_COMPONENTS); } \
+    || { echo "gen-runtime-bc: cannot build $TRIM_SRC against $("$_et_llvm" --version | sed -n 1p); the runtime bitcode cannot be trimmed." >&2; exit 3; }
+  rm -f "$TRIM_BIN.o"
+  mv -f "$TRIM_BIN.tmp" "$TRIM_BIN"
+  TRIM="$TRIM_BIN"
+}
+
+# Replaces the bitcode at $1 with its trimmed form. A failure leaves $1 as it was.
+trim_in_place() {
+  if "$TRIM" "$1" "$1.trim" && mv -f "$1.trim" "$1"; then return 0; fi
+  rm -f "$1.trim"
+  echo "gen-runtime-bc: runtime-bc-trim failed on $1" >&2
+  return 1
+}
+
 # WebAssembly twins. The libLLVM that reads them is the one kaic2 links, so the
 # writer is the same CLANG as above, pointed at a wasi-sdk sysroot for the C
 # library headers; wasi-sdk's own clang is a newer LLVM and cannot write them.
@@ -184,12 +218,14 @@ gen_wasm_bc() {
     _gw_inl="$ROOT/stage0/runtime_inline.$_gw_t.bc"
     _gw_stamp="$ROOT/stage0/runtime_llvm.$_gw_t.stamp"
     if [ "$mode" != "--force" ] && [ -f "$_gw_bc" ] && [ -f "$_gw_inl" ] && [ "$(cat "$_gw_stamp" 2>/dev/null)" = "$_gw_want" ]; then continue; fi
+    ensure_trimmer || return 1
     for out in "$_gw_bc" "$_gw_inl"; do
       # shellcheck disable=SC2086
       "$_gw_clang" $WASM_COMMON $_gw_defs --sysroot="$_gw_sysroot" -std=c99 -Wno-unused-function -Wno-unused-variable -O2 \
         -emit-llvm -c -DKAI_HOT_ONLY=1 -DKAI_SEPARATE_COMPILATION=1 \
         -I "$ROOT/stage2" -I "$ROOT/stage0" "$RUNTIME_C" -o "$out" || { rm -f "$_gw_bc" "$_gw_inl" "$_gw_stamp"; return 1; }
     done
+    trim_in_place "$_gw_inl" || { rm -f "$_gw_bc" "$_gw_inl" "$_gw_stamp"; return 1; }
     printf '%s\n' "$_gw_defs" > "$_gw_bc.macros"
     echo "$_gw_want" > "$_gw_stamp"
     echo "gen-runtime-bc: generated $_gw_bc + $_gw_inl" >&2
@@ -250,6 +286,12 @@ if [ "$mode" != "--force" ] && [ -f "$BC_OUT" ] && [ -f "$BC_INLINE" ] && [ -f "
   exit 0    # fresh — nothing to do
 fi
 
+if ! ensure_trimmer; then
+  rm -f "$BC_OUT" "$BC_INLINE" "$STAMP"
+  echo "gen-runtime-bc: llvm-config not found, so the runtime bitcode cannot be trimmed; native P2 bitcode disabled." >&2
+  exit 0
+fi
+
 # HOT/OWNER SPLIT. Both bitcodes are compiled -DKAI_HOT_ONLY: they are merged
 # into emitted frames that span parks (see runtime_llvm.c's header note), so
 # under KAI_HOT_ONLY this TU exposes ONLY the leaf value/RC/arithmetic ops that
@@ -280,6 +322,7 @@ fi
   -DKAI_HOT_ONLY=1 -DKAI_SEPARATE_COMPILATION=1 \
   -I "$ROOT/stage2" -I "$ROOT/stage0" \
   "$RUNTIME_C" -o "$BC_INLINE"
+trim_in_place "$BC_INLINE" || { rm -f "$BC_OUT" "$BC_INLINE" "$STAMP"; exit 5; }
 
 # Soundness gate for the split: the hot bitcode must contain NO function that
 # reaches swapcontext or the stack-segment switch. If clang compiled a
