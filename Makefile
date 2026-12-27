@@ -182,6 +182,20 @@ test-rc-budget: kaic2
 test-partition-linearity: kaic2
 	@./tools/partition-linearity-gate.sh
 
+# Checking derives must cost O(types): a check of one file pays for every
+# module it reaches.
+test-derive-linearity: kaic2
+	@./tools/derive-linearity-gate.sh
+
+.PHONY: test-derive-linearity
+
+# In a package of 700 modules and 400 test files, one file costs what it
+# reaches and `--only` a small part of a whole run.
+test-pkg-cost: kaic2
+	@python3 -I tools/pkg-test-cost.py .
+
+.PHONY: test-pkg-cost
+
 # A derived BinSerialize encode must grow linearly with the payload.
 test-binserialize-linearity: kaic2
 	@./tools/binserialize-linearity-gate.sh
@@ -638,7 +652,7 @@ bench-mn-throughput: kaic2
 # Tier 1: pre-PR gate. ~2-4 min. Run before opening / merging a PR.
 # PR description should include the trailing line of this output (or
 # a CI link) — without it, the merge does not happen.
-tier1: test rc-leak-gate test-partition-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
+tier1: test rc-leak-gate test-partition-linearity test-derive-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
 	@echo "tier1 OK — full make test + demos baseline + fmt fixtures + fmt self-hosting ratchet (issue #786) + bench smoke + check smoke + library-mode probes + diagnostics-collected fixtures + negative-space fixtures + stdlib modules compile clean + independence oracle (#962 soundness gate) + package-mode harness (issue #569) + whole-compiler c-modular link (issue #1012) + private-type shadow audit + private-record shadow audit + M:N determinism (N=1==N=4) + kai info smoke + kai doc smoke + Perceus RC leak ledger"
 
 # CI sharding (docs/ci-time-analysis.md §7). The tier1 work is split across
@@ -731,7 +745,7 @@ tier1-shard-2: kaic2
 tier1-shard-3: kaic2
 	$(tier1-shard-start)
 	$(call tier1-light-slice,3)
-	$(MAKE) test-partition-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
+	$(MAKE) test-partition-linearity test-derive-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
 	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=1/3
 	$(call tier1-shard-wall,3)
 	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + stdlib test blocks + core text contracts + fmt meaning-preservation (corpus part 1/3)"
@@ -853,6 +867,7 @@ test-kai-cli-rebuilds: kaic2
 test-kai-cli: kaic2
 	@tools/test-kai-cli.sh
 	@tests/kai_test_jobs.sh
+	@tests/kai_test_only.sh
 	@tests/guard_memo.sh
 	@tests/guard_interfaces.sh
 	@tests/test_only_root.sh
@@ -1611,10 +1626,10 @@ tier1-backend-parity: bin/kai
 # tier1 shards, `tier1-unsharded`, and `daily-tail`. A phase added here or to
 # `tier1` needs an owner among them.
 daily: tier1 daily-tail
-	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget"
+	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost"
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget
-	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget"
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost
+	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.
 tier1-unsharded: demos-no-regression test-stage0 test-stage1 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-migrate test-mn-determinism test-runtime-global-audit rc-leak-gate

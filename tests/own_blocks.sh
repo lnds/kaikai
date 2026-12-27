@@ -50,6 +50,15 @@ Functorial.identity DepSeq for Stack #0
 Functorial.identity DepSeq for Stack #1
 Functorial.identity DepSeq for Stack #2
 deplib: two" "$checks"
+
+  # `--list` names what the run reports, law checks included, and builds nothing.
+  for target in "app ." "deplib deplib.kai"; do
+    pkg="${target% *}" spec="${target#* }"
+    ran="$(run_in $pkg check $backend --json $spec 2> /dev/null | grep '^{"type":"check"' | sed 's/,"status".*/}/' | LC_ALL=C sort)"
+    listed="$(run_in $pkg check $backend --json --list $spec 2> /dev/null | LC_ALL=C sort)"
+    [ -n "$ran" ] || { echo "own-blocks FAIL ($pkg check --json $backend reports nothing)"; fail=1; }
+    expect "$pkg check --list $backend" "$ran" "$listed"
+  done
 done
 [ "$fail" = 0 ] && echo "own-blocks OK"
 exit "$fail"

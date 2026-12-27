@@ -5,8 +5,10 @@ spelling of the files every coverage record names.
 """)]
 
 import cli_blocks
+import collections.map
 import cli_compile
 import cli_fs
+import cli_memo_key
 import cli_sys
 import cli_test_query
 import cli_toolchain
@@ -32,29 +34,73 @@ fn site_lines(site: String) : [Int] =
       None -> []
     })
 
-# `"<file>":[<line>,...]`, the lines a coverage build can report for `file`.
-fn coverable_entry(t: Toolchain, flags: [String], file: String, tmp: String) : Result[
-  String,
-  Int
-] / Stderr + Env + File + Ffi {
-  let sites = cli_test_query.run_kaic2(t, flags, file, ["--list-coverable"], tmp)!
-  let lines = list.uniq(list.sort(sites || site_lines)) | (l => int_to_string(l))
-  Ok("#{cli_test_query.quote(file)}:[#{string.join(lines, ",")}]")
+# A line of kaic2's listing, `<file>` and its sites after tabs, as the file and `<line>,...`.
+fn listed(l: String) : (String, String) {
+  let parts = string.split(l, "\t")
+  let lines = list.uniq(list.sort(list.drop(parts, 1) || site_lines))
+  (list.head(parts) ?? "", lines | (n => int_to_string(n)) |> string.join(","))
 }
 
+# The lines of `files`, in one parse-only run of kaic2.
+fn parsed_lines(
+  t: Toolchain,
+  flags: [String],
+  files: [String],
+  tmp: String
+) : Result[[(String, String)], Int] / Stderr + Env + File + Ffi =
+  if list.is_empty(files) {
+    Ok([])
+  } else {
+    let names = "#{tmp}/coverable.files"
+    let _ = file.write(names, string.join(files, "\n"))
+    cli_test_query.run_kaic2(t, flags, names, ["--list-coverable"], tmp) | (ls => (ls | listed))
+  }
+
+# What tells a file's state apart, with the flags its lines were read under.
+fn state_of(flags: [String], f: String) : String / Ffi =
+  "#{f}\t#{cli_sys.stat_id(f)}\t#{string.join(flags, " ")}"
+
+# The lines kept by earlier runs: `<file>`, its state and the flags, then the lines, after tabs.
+fn kept_lines(store: String) : Map[String, String] / File =
+  map.from(
+    string.split(cli_fs.read_or_empty(store), "\n")
+      || (l => match list.reverse(string.split(l, "\t")) {
+        [lines, ...key] if not list.is_empty(key) ->
+          [(string.join(list.reverse(key), "\t"), lines)]
+        _ -> []
+      })
+  )
+
+fn keep(store: String, rows: [(String, String)]) : Unit / File + Ffi {
+  let part = "#{store}.#{cli_sys.getpid()}.part"
+  match file.write(part, rows | (r => "#{r.fst}\t#{r.snd}") |> string.join("\n")) {
+    Ok(_) -> {
+      let _ = file.rename(part, store)
+    }
+    Err(_) -> ()
+  }
+}
+
+# `"<file>":[<line>,...]` for each of one package's `files`: the lines a
+# coverage build can report. A file is parsed when it changed since they were kept.
 fn coverable_entries(
   t: Toolchain,
   flags: [String],
   files: [String],
-  done_rev: [String],
   tmp: String
-) : Result[[String], Int] / Stderr + Env + File + Ffi =
-  match files {
-    [] -> Ok(list.reverse(done_rev))
-    _ if cli_sys.pending_signal() != 0 -> Err(1)
-    [f, ...rest] ->
-      coverable_entries(t, flags, rest, [coverable_entry(t, flags, f, tmp)!, ...done_rev], tmp)
+) : Result[[String], Int] / Stderr + Env + File + Ffi {
+  let dir = cli_memo_key.user_cache_dir(flags)
+  let store = "#{dir}/coverable"
+  let old = if dir == "" { map.empty() } else { kept_lines(store) }
+  let states = files | (f => (f, state_of(flags, f)))
+  let changed = states |? (s => not map.contains(old, s.snd))
+  let fresh = map.from(parsed_lines(t, flags, changed | .fst, tmp)!)
+  let rows = states | (s => (s, map.get(fresh, s.fst) ?? map.get(old, s.snd) ?? ""))
+  if dir != "" and (not list.is_empty(changed)) {
+    keep(store, rows |? (r => cli_sys.settled(r.fst.fst)) | (r => (r.fst.snd, r.snd)))
   }
+  Ok(rows | (r => "#{cli_test_query.quote(r.fst.fst)}:[#{r.snd}]"))
+}
 
 # Each group is one package's files, parsed under that package's flags.
 fn coverable_groups(
@@ -65,10 +111,11 @@ fn coverable_groups(
 ) : Result[[String], Int] / Stderr + Env + File + Ffi =
   match groups {
     [] -> Ok(list.concat(list.reverse(done_rev)))
+    _ if cli_sys.pending_signal() != 0 -> Err(1)
     [[], ...rest] -> coverable_groups(t, rest, done_rev, tmp)
     [[f, ...fs], ...rest] -> {
       let flags = cli_compile.front_flags(t, f, tmp)!
-      let entries = coverable_entries(t, flags, [f, ...fs], [], tmp)!
+      let entries = coverable_entries(t, flags, [f, ...fs], tmp)!
       coverable_groups(t, rest, [entries, ...done_rev], tmp)
     }
   }

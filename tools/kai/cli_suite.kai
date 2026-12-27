@@ -17,6 +17,7 @@ import cli_memo_place
 import cli_plan
 import cli_prebuild
 import cli_sys
+import cli_test_query
 import cli_toolchain
 import fs.file
 
@@ -71,6 +72,60 @@ fn jobs_of(a: Ask) : Int / Ffi =
   if a.jobs > 0 { a.jobs } else { default_jobs(cli_sys.ncpu(), cli_sys.phys_mem()) }
 
 fn selects(a: Ask) : Bool = string.join(a.only, "\n") != ""
+
+# The ids of the only blocks to run, the selection a walk hands its packages included; none selects all.
+fn only_ids() : [String] / Env =
+  string.split(cli_caches.env_or(ONLY_ENV, ""), "\n") |? (id => id != "")
+
+#[doc("The entry and the steps of a run left by `--only`: a file that holds none of the selected blocks is neither checked nor built.")]
+pub fn selected(src: String, steps: [Step]) : (String, [Step]) / Env + Ffi {
+  let only = only_ids()
+  let kept = if src == "" or cli_test_query.holds_any(only, src) { src } else { "" }
+  let left = steps
+    |? (s => match s {
+      cli_blocks.Build(r) -> cli_test_query.holds_any(only, r.src)
+      cli_blocks.Warn(_) -> true
+    })
+  (kept, left)
+}
+
+#[doc("Every runner of a run in run order: the entry, then the steps' builds.")]
+pub fn runner_srcs(src: String, steps: [Step]) : [String] =
+  (if src == "" { [] } else { [src] })
+    ++ (steps
+      || (s => match s {
+        cli_blocks.Build(r) -> [r.src]
+        cli_blocks.Warn(_) -> []
+      }))
+
+#[doc("""
+What a run of `kind` blocks over the entry `src` and `steps` reports without
+building or running anything: the records of the blocks (`want_list`) that
+`--only` selects, and each file's `deps` record (`want_deps`).
+""")]
+pub fn list(
+  t: Toolchain,
+  kind: String,
+  src: String,
+  steps: [Step],
+  want_list: Bool,
+  want_deps: Bool,
+  tmp: String
+) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+  cli_toolchain.ensure_built(t)!
+  let want = cli_test_query.Want { kind, list: want_list, deps: want_deps, only: only_ids() }
+  cli_test_query.append(t, runner_srcs(src, steps), want, tmp)
+}
+
+#[doc("Print the warnings among `steps`.")]
+pub fn warn(steps: [Step]) : Unit / Stderr =
+  steps
+    |> foreach(
+      s => match s {
+        cli_blocks.Warn(msg) -> Stderr.eprint(msg)
+        cli_blocks.Build(_) -> ()
+      }
+    )
 
 fn log_file(tmp: String, name: String) : String / File {
   let f = "#{tmp}/#{name}"
@@ -165,23 +220,26 @@ fn share_digests(t: Toolchain, tmp: String) : Unit / Env + File + Ffi {
   }
 }
 
-#[doc("Build and run the blocks of the entry `src` (empty for a library), then `steps`: the last failing status, else 0.")]
+#[doc("Build and run the blocks of the entry `src` (empty for a library), then `steps`, those `--only` leaves: the last failing status, else 0.")]
 pub fn run(
   t: Toolchain,
   b: Backend,
   pass: Pass,
   a: Ask,
-  src: String,
-  steps: [Step],
+  entry: String,
+  whole: [Step],
   tmp: String
 ) : Result[Int, Int] / Stderr + Env + File + Ffi {
+  let left = selected(entry, whole)
+  let src = left.fst
+  let steps = left.snd
   share_digests(t, tmp)
   let entry_status = if src == "" {
     0
   } else {
-    let entry = cli_blocks.Runner { src, out: cli_blocks.runner_out(tmp, src), header: "" }
-    cli_compile.compile(t, b, cli_blocks.runner_job(pass, entry, tmp))!
-    cli_blocks.run_binary(src, entry.out, tmp, "")
+    let r = cli_blocks.Runner { src, out: cli_blocks.runner_out(tmp, src), header: "" }
+    cli_compile.compile(t, b, cli_blocks.runner_job(pass, r, tmp))!
+    cli_blocks.run_binary(src, r.out, tmp, "")
   }
   cli_prebuild.run(t, b, pass, jobs_of(a), steps, entry_status, tmp, src != "")
 }

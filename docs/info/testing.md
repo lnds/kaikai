@@ -28,6 +28,8 @@ kai bench [<spec>] [--iters N] [-j <n>]  # run benchmarks
 kai check [<spec>]                 # run property blocks
 kai check --json [<spec>]          # machine-readable results
 kai check --only <id> [<spec>]     # run named blocks (repeatable)
+kai check --json --list [<spec>]   # the blocks a run holds, nothing runs
+kai check --json --deps [<spec>]   # + the files each file is built from
 kai check -j <n> [<spec>]          # up to n builds at once
 ```
 
@@ -160,7 +162,9 @@ module both import.
 `kai test` runs these builds in parallel — one per CPU by default
 (at most one per 3 GiB of memory),
 `-j <n>` (`--jobs <n>`) to bound it — and runs the binaries one at a
-time, in order. Each file's check output prints right before its
+time, in order. A build that ends leaves its place to the next at once.
+A file loads and types the modules it reaches, and what one build typed
+the next ones read from the package's cache. Each file's check output prints right before its
 results, so the output and the exit status are the same at any job
 count.
 
@@ -223,7 +227,8 @@ and file hold. Under `./...` that directory is where the walk starts,
 so every package's ids carry its directory and stay distinct.
 
 `--only <id>` runs just the named blocks, spelled as `--json` emits
-them, and repeats to name several. The exit code covers the selected
+them, and repeats to name several. A file that holds none of them is
+neither checked nor built, so its errors do not reach the run. The exit code covers the selected
 set; an `--only` that matches nothing is an error, not an empty pass.
 
 ```sh
@@ -266,6 +271,9 @@ spells its file. `external` holds the rest (stdlib modules, dependencies)
 as absolute paths, so a consumer can fingerprint them or ignore them.
 `--deps` alone adds the records to a normal run; with `--list` nothing
 runs. Both need `--json` and work under `./...`.
+
+`kai check` takes both. Its list holds `check` records, those of the law
+checks a file's impls bring included.
 
 ```sh
 kai test --json --list .

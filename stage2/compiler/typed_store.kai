@@ -4,8 +4,10 @@ Where the typed cut keeps modules between builds.
 `tm-<key>.kab` holds one typed module, group by group, under the key of
 everything its typing read. `tg-<slot>.kab` names the last such blob of a
 module, so a build whose key is new still finds the groups of the build
-before it. The functions typed on demand belong to no module's blob; the
-program keeps them together under a slot of their own.
+before it: the last one of the same target, or, for a target's first
+build, of any other in the cache, since a group's key names all its typing
+read. The functions typed on demand belong to no module's blob; the
+program keeps them together under slots of their own.
 """)]
 
 import compiler.ast_decl
@@ -85,12 +87,18 @@ fn home_name(cx: StoreCx, m: ModuleDecls) : String = m.name ?? cx.target
 
 # ---- slots ------------------------------------------------------------
 
+# What has a slot: `own`, kept per target, and `shared`, the last of any target's.
+type Slots = { own: String, shared: String }
+
+fn slots_of(cx: StoreCx, what: String) : Slots =
+  Slots { own: slot_key("#{what}|#{cx.target}"), shared: slot_key(what) }
+
 # A module is typed one way as a root and another as an import, and with or without its blocks:
 # each way keeps its own last blob.
-fn module_slot(cx: StoreCx, m: ModuleDecls) : String {
+fn module_slots(cx: StoreCx, m: ModuleDecls) : Slots {
   let name = home_name(cx, m)
   let root = is_root_module(cx.roots, st_module_id(name))
-  slot_key("module|#{name}|#{root}|#{any(m.decls, is_block)}|#{cx.target}")
+  slots_of(cx, "module|#{name}|#{root}|#{any(m.decls, is_block)}")
 }
 
 fn is_block(d: Decl) : Bool = match decl_unwrap(d) {
@@ -100,7 +108,7 @@ fn is_block(d: Decl) : Bool = match decl_unwrap(d) {
   _ -> false
 }
 
-fn late_slot(cx: StoreCx) : String = slot_key("late|#{cx.target}")
+fn late_slots(cx: StoreCx) : Slots = slots_of(cx, "late")
 
 fn slot_key(text: String) : String = ck_hex("#{uc_typed_key_version()}|#{text}")
 
@@ -128,6 +136,11 @@ fn point_slot(cx: StoreCx, slot: String, key: String) : Unit / Console + File + 
     )
   }
 
+fn point_slots(cx: StoreCx, s: Slots, key: String) : Unit / Console + File + Mutable {
+  point_slot(cx, s.own, key)
+  point_slot(cx, s.shared, key)
+}
+
 # ---- blobs ------------------------------------------------------------
 
 fn read_blob(path: String, sha: String) : Option[OpenBlob] / File =
@@ -148,20 +161,24 @@ pub(pkg) fn module_restore(
     let found = read_blob(tm_blob_path(cx.dir, key), tm_header_sha(key)) || blob_module
     if is_some(found) {
       cache_touch(tm_blob_path(cx.dir, key))
-      point_slot(cx, module_slot(cx, m), key)
+      point_slots(cx, module_slots(cx, m), key)
     }
     found
   }
+
+fn last_blob(cx: StoreCx, slot: String) : Option[OpenBlob] / File =
+  last_key(cx, slot) || (k => read_blob(tm_blob_path(cx.dir, k), tm_header_sha(k)))
 
 #[doc("The groups of the last build of `m`.")]
 pub(pkg) fn module_store(cx: StoreCx, m: ModuleDecls) : GroupStore / Console + File =
   if cx.dir == "" {
     store_new(None)
   } else {
-    store_new(
-      last_key(cx, module_slot(cx, m))
-        || (k => read_blob(tm_blob_path(cx.dir, k), tm_header_sha(k)))
-    )
+    let s = module_slots(cx, m)
+    store_new(match last_blob(cx, s.own) {
+      Some(b) -> Some(b)
+      None -> last_blob(cx, s.shared)
+    })
   }
 
 #[doc("The memo typing the declarations of `m` through `st`.")]
@@ -191,7 +208,7 @@ pub(pkg) fn module_publish(
         store_parts(st, ds)
       )
       cache_publish_bytes(tm_blob_path(cx.dir, key), blob)
-      point_slot(cx, module_slot(cx, m), key)
+      point_slots(cx, module_slots(cx, m), key)
     }
   }
 
@@ -217,14 +234,18 @@ pub(pkg) fn late_store(cx: StoreCx) : GroupStore / Console + File =
   if cx.dir == "" {
     store_new(None)
   } else {
-    store_new(read_blob(slot_path(cx, late_slot(cx)), tm_header_sha(late_slot(cx))))
+    let s = late_slots(cx)
+    let own = read_blob(slot_path(cx, s.own), tm_header_sha(s.own))
+    store_new(match own {
+      Some(b) -> Some(b)
+      None -> read_blob(slot_path(cx, s.shared), tm_header_sha(s.shared))
+    })
   }
 
 #[doc("Report the functions typed on demand and keep them for the next build, when any had to be typed.")]
 pub(pkg) fn late_publish(cx: StoreCx, st: GroupStore) : Unit / Console + File + Mutable =
   if cx.dir != "" and store_ran(st, cx.tab) != [] {
     note_ran(cx, st, "on demand")
-    let slot = late_slot(cx)
     let frame =
       ModuleFrame {
         delta: module_env_delta_empty(),
@@ -233,9 +254,13 @@ pub(pkg) fn late_publish(cx: StoreCx, st: GroupStore) : Unit / Console + File + 
         module_doc: None,
         tail: []
       }
-    cache_publish_bytes(
-      slot_path(cx, slot),
-      blob_encode(tm_header_sha(slot), frame, store_loose(st))
+    let s = late_slots(cx)
+    each(
+      [s.own, s.shared],
+      slot => cache_publish_bytes(
+        slot_path(cx, slot),
+        blob_encode(tm_header_sha(slot), frame, store_loose(st))
+      )
     )
   }
 

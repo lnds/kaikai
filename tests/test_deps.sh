@@ -50,6 +50,17 @@ for backend in --backend=c ""; do
   fi
 done
 
+# `kai check` lists and names its files' sources the same way.
+printf 'import depsfix.gamma\n\ncheck "three" with n: Int {\n  gamma.three() == 3\n}\n' > "$WORK/pkg/p_test.kai"
+kai check --backend=c --json --list --deps . > "$WORK/check.out" 2> "$WORK/check.err"
+check "check sources" '["depsfix/gamma.kai","kai.toml","p_test.kai"]' "$(sources "$WORK/check.out" p_test.kai)"
+check "check list" '{"type":"check","id":"p_test.kai:three","file":"p_test.kai","line":3}' "$(grep '"type":"check"' "$WORK/check.out")"
+kai check --backend=c --json --deps . 2> /dev/null > "$WORK/check.run"
+check "deps of a check run equal deps of its list" "$(grep '"type":"deps"' "$WORK/check.out")" "$(grep '"type":"deps"' "$WORK/check.run")"
+check "a check run with --deps runs" 1 "$(grep -c '"id":"p_test.kai:three".*"status":"pass"' "$WORK/check.run")"
+if kai check --list . > /dev/null 2>&1; then echo "test-deps FAIL (check --list without --json)"; fail=1; fi
+rm "$WORK/pkg/p_test.kai"
+
 # A change to one module reaches only the test files that read it.
 printf 'import depsfix.alpha\n\npub fn three() : Int = alpha.one() + 2\n' > "$WORK/pkg/depsfix/gamma.kai"
 kai test --backend=c --json --list --deps . > "$WORK/after.out" 2> /dev/null
