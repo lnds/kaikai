@@ -467,7 +467,8 @@ chain of imports limits the gain. By lines of source:
 **The store.** `<cache>/units/<package root>/<configuration>/<module>.{kaii,o}`.
 The configuration is the target, backend, profile, budget, block kind and
 coverage. A unit that has no blocks to run, or is not probed, is looked up and
-stored under the plain configuration, so a test build shares it. The compiler's digest is in the header and not in the path, so a new
+stored under the plain configuration, so a test build shares it. The compiler's
+digest is in the header and not in the path, so a new
 compiler replaces files instead of adding a directory. A fetched dependency has
 its package root in the checkout of its version, so its users share it. A build
 holds a lock on its configuration, and files are renamed into place. What is
