@@ -286,7 +286,10 @@ fn main() : Int = 0
 `import` brings in a module for the file that writes it: `import loop`
 opens its public names bare, `import loop as lp` binds the qualifier
 `lp` alone, and `import loop.{while}` brings `while` alone; picking a
-name the module does not export is an error. `use E`
+name the module does not export is an error. Picking a sum type brings
+its constructors too, except those the file picks by name from another
+module: after `import a.{T, Busy}` and `import b.{U}`, `Busy` is `a`'s
+even when `U` has one. `use E`
 opens an effect's operations so they resolve by bare name, at file top
 or inside any block. `use` takes an effect
 (PascalCase) or a kind (`use kind Fiat`, see `kai info kinds`) —
