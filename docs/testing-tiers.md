@@ -222,7 +222,7 @@ results `native-wasm` reads, and in `tier1-wasm` the wasm walk stores those
 of the WASI walk (`tools/lib/parity-reference.sh`). An `.out.expected` golden
 is not used as the reference: it pins stdout alone, and reading it instead
 would stop comparing the target with what this tree's C backend does. The
-M:N corpus gate keeps its own C build, because it compares one binary with
+nightly M:N corpus run keeps its own C build, because it compares one binary with
 itself across thread counts and builds with the default `cc`, where
 `native-parity` builds with clang. Locally it runs as
 `tools/test-backend-parity.sh` from the repo root after `make all`.
@@ -427,8 +427,8 @@ radius was never confined to scheduler code either — at
 scheduler paths change for **every** program.
 
 `tools/run-mn-corpus-determinism.sh` walks the same entry-point corpus
-as backend parity (shared walk: `tools/lib/corpus.sh`) on both
-backends. Per fixture it takes the `KAI_THREADS=1` run as the
+as backend parity (shared walk: `tools/lib/corpus.sh`), on the native
+backend in a PR and on both in the nightly run. Per fixture it takes the `KAI_THREADS=1` run as the
 reference, then runs at each higher thread count and requires the
 stdout **and** the exit code to reproduce it.
 
@@ -504,9 +504,13 @@ required `tier1-mn-corpus` check; always-on
 is local), sharded per `tools/mn-corpus-shards.txt`. The shard split is
 asserted to partition the corpus before any fixture runs — a shard list
 that quietly stopped naming a directory would leave the gate green over
-a smaller corpus. PR path: N=4, 2 repeats. Nightly cron and manual
-dispatch: N in {2,4,8}, 3 repeats. Locally: `make test-mn-corpus`,
-scoped with `MN_CORPUS_DIRS` while iterating.
+a smaller corpus. PR path, and the 4-hourly run on `main`: native
+backend, N=4, 2 repeats. Nightly cron and manual dispatch: both
+backends, N in {2,4,8}, 3 repeats. A divergence only the C backend shows
+is therefore found after the merge, by the nightly run, which opens or
+updates a `daily-failure` issue when it fails (`main-full-notify.yml`).
+Locally: `make test-mn-corpus` runs both backends; scope it with
+`MN_CORPUS_DIRS` and `MN_CORPUS_BACKENDS` while iterating.
 
 ## Formatter meaning-preservation discipline (issue #1605)
 

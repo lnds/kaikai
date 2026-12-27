@@ -139,6 +139,18 @@ def deep_corpus_deadline_fits_its_job(_tmp):
 
 
 @case
+def c_half_of_the_mn_corpus_runs_nightly_and_is_reported(_tmp):
+    step = job("tier1-mn-corpus.yml", "mn-corpus-shard")
+    deep, called = re.search(r'(?s)if \[ "\$DEEP" = "true" \]; then(.*?)\n +else\n(.*?)\n +fi', step).groups()
+    assert 'MN_CORPUS_BACKENDS="c native"' in deep, "the nightly run does not walk both backends"
+    assert "MN_CORPUS_BACKENDS=native " in called, "a called run does not walk the native backend alone"
+    watched = re.search(r"workflows: \[(.*)\]", read(".github/workflows/main-full-notify.yml")).group(1).split(", ")
+    for path in ("tier1.yml", "tier1-native.yml", "tier1-mn-corpus.yml"):
+        name = re.search(r"(?m)^name: (.*)$", read(f".github/workflows/{path}")).group(1)
+        assert name in watched, f"nobody hears a red scheduled run of {name}"
+
+
+@case
 def doc_blocks_failure_is_filed_after_a_timeout(_tmp):
     text = job("doc-blocks-main.yml", "file-failure")
     assert "needs: doc-blocks" in text and "needs.doc-blocks.result != 'success'" in text
