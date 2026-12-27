@@ -3,9 +3,10 @@
 import compiler.ast_ids
 import compiler.default_wrappers
 import compiler.emit_shared_syms
-import compiler.scc
+import compiler.infer_index
 import compiler.kir
 import compiler.kir_syms
+import compiler.scc
 import compiler.symtab
 import compiler.tail_report
 
@@ -23,29 +24,64 @@ pub(pkg) fn kt_homed(m: KtMiss, target: String) : Bool = match m {
 #[doc("Print on stderr each of `misses` that is a call between functions of `kp` on a cycle of direct calls, a function calling itself included: a call between functions that never call back grows no stack.")]
 pub(pkg) fn kt_report(kp: KProgram, nm: KNames, misses: [KtMiss]) : Unit / Console = match misses {
   [] -> ()
-  _ -> kr_print(misses, kr_recursive(kp.fns, map(kp.fns, f => kfn_sym(nm, f))), kp)
-}
-
-fn kr_print(misses: [KtMiss], recursive: [String], kp: KProgram) : Unit / Console = match misses {
-  [] -> ()
-  [KtMiss(f, callee, pos, why), ...rest] -> {
-    let nm = kp_names(kp)
-    let caller = kfn_sym(nm, f)
-    if kr_has(recursive, caller)
-      and (callee == "" or kr_has(recursive, callee))
-      and (not kr_synthetic(kp, nm, f, callee)) {
-      eprint(kr_text(kr_name(kp, f), kr_callee(kp, nm, callee), pos, why))
-    } else {
-      ()
-    }
-    kr_print(rest, recursive, kp)
+  _ -> {
+    let nodes = map_indexed(ksym_fns(nm, kp.fns), (i, r) => KrNode { at: i, row: r })
+    let ix = kr_index(nodes)
+    kr_print(misses, kr_recursive(nodes, ix), ix, kp, nm)
   }
 }
 
-fn kr_synthetic(kp: KProgram, nm: KNames, f: KFn, callee: String) : Bool =
+# A function by its place in the program, which is its node in the graph of direct calls.
+type KrNode = { at: Int, row: KSymFn }
+
+# The functions by symbol, and by the symbol of the thunk a closure over a named function is made of.
+type KrIndex = { fns: NameIndex[KrNode], thunks: NameIndex[KrNode] }
+
+# Filled from the last function, so the first of a symbol is the newest in its chain.
+fn kr_index(nodes: [KrNode]) : KrIndex =
+  kr_index_into(list_reverse(nodes), KrIndex { fns: idx_empty(), thunks: idx_empty() })
+
+fn kr_index_into(nodes: [KrNode], ix: KrIndex) : KrIndex = match nodes {
+  [] -> ix
+  [n, ...rest] -> kr_index_into(
+    rest,
+    KrIndex {
+      fns: idx_prepend(ix.fns, n.row.sym, n),
+      thunks: idx_prepend(ix.thunks, c_user_thunk_sym(n.row.sym), n)
+    }
+  )
+}
+
+fn kr_fn(ix: KrIndex, sym: String) : Option[KrNode] =
+  find(idx_chain(ix.fns, sym), n => n.row.sym == sym)
+
+fn kr_thunk(ix: KrIndex, sym: String) : Option[KrNode] =
+  find(idx_chain(ix.thunks, sym), n => c_user_thunk_sym(n.row.sym) == sym)
+
+fn kr_print(
+  misses: [KtMiss],
+  recursive: NameIndex[String],
+  ix: KrIndex,
+  kp: KProgram,
+  nm: KNames
+) : Unit / Console = match misses {
+  [] -> ()
+  [KtMiss(f, callee, pos, why), ...rest] -> {
+    if kr_has(recursive, kfn_sym(nm, f))
+      and (callee == "" or kr_has(recursive, callee))
+      and (not kr_synthetic(kp, ix, f, callee)) {
+      eprint(kr_text(kr_name(kp, f), kr_callee(kp, ix, callee), pos, why))
+    } else {
+      ()
+    }
+    kr_print(rest, recursive, ix, kp, nm)
+  }
+}
+
+fn kr_synthetic(kp: KProgram, ix: KrIndex, f: KFn, callee: String) : Bool =
   is_default_wrapper(kp.tab, fnid_sym(kfn_fid(f)))
-    or (match find(kp.fns, g => kfn_sym(nm, g) == callee) {
-      Some(g) -> is_default_wrapper(kp.tab, fnid_sym(kfn_fid(g)))
+    or (match kr_fn(ix, callee) {
+      Some(g) -> is_default_wrapper(kp.tab, fnid_sym(kfn_fid(g.row.f)))
       None -> false
     })
 
@@ -67,90 +103,62 @@ fn kr_name(kp: KProgram, f: KFn) : String {
   }
 }
 
-fn kr_callee(kp: KProgram, nm: KNames, callee: String) : String =
+fn kr_callee(kp: KProgram, ix: KrIndex, callee: String) : String =
   if callee == "" {
     "a closure"
   } else {
-    match find(kp.fns, g => kfn_sym(nm, g) == callee) {
-      Some(g) -> string_concat_all(["`", kr_name(kp, g), "`"])
+    match kr_fn(ix, callee) {
+      Some(g) -> string_concat_all(["`", kr_name(kp, g.row.f), "`"])
       None -> "a function"
     }
   }
 
-fn kr_has(xs: [String], x: String) : Bool = any(xs, y => y == x)
+fn kr_has(syms: NameIndex[String], x: String) : Bool = any(idx_chain(syms, x), y => y == x)
 
-# A call through a closure may reach any function a closure is made of, so it is an edge to each of them.
-fn kr_recursive(fns: [KFn], syms: [String]) : [String] {
-  let thunks = map(syms, c_user_thunk_sym)
-  let taken = flat_map(fns, f => kr_closures(f, syms, thunks))
-  let edges = kr_edges_all(fns, syms, thunks, taken, 0, [])
-  let ring =
-    flat_map(scc_groups(list_length(fns), edges), g => flat_map(g, i => kr_sym_at(syms, i)))
-  list_append(ring, flat_map(edges, e => if e.fst == e.snd { kr_sym_at(syms, e.fst) } else { [] }))
+# The symbols of the functions on a cycle. A call through a closure may reach
+# any function a closure is made of: one node past the functions stands for
+# every such call, so the edges grow with the program and not with the
+# product of its indirect calls and its closures.
+fn kr_recursive(nodes: [KrNode], ix: KrIndex) : NameIndex[String] {
+  let hub = list_length(nodes)
+  let edges = flat_map(nodes, n => kr_edges(n, ix, hub))
+  let ring = list_append(
+    flat_map(scc_groups(hub + 1, edges), g => g),
+    flat_map(edges, e => if e.fst == e.snd { [e.fst] } else { [] })
+  )
+  let marks = kr_mark(ring, array_make(hub + 1, false))
+  kr_syms(filter(nodes, n => array_get(marks, n.at)), idx_empty())
 }
 
-fn kr_sym_at(syms: [String], i: Int) : [String] = match nth(syms, i) {
-  Some(s) -> [s]
-  None -> []
+fn kr_mark(ats: [Int], marks: Array[Bool]) : Array[Bool] / Mutable = match ats {
+  [] -> marks
+  [i, ...rest] -> kr_mark(rest, array_set(marks, i, true))
 }
 
-fn kr_stmts(f: KFn) : [KStmt] = flat_map(f.blocks, kr_block_stmts)
+fn kr_syms(nodes: [KrNode], acc: NameIndex[String]) : NameIndex[String] = match nodes {
+  [] -> acc
+  [n, ...rest] -> kr_syms(rest, idx_prepend(acc, n.row.sym, n.row.sym))
+}
 
-fn kr_block_stmts(b: KBlock) : [KStmt] = b.stmts
+# A closure stands for a lifted lambda by its symbol, for a named function by its thunk.
+fn kr_target(sym: String, ix: KrIndex) : Option[KrNode] = match kr_fn(ix, sym) {
+  Some(n) -> Some(n)
+  None -> kr_thunk(ix, sym)
+}
 
-# The functions the closures made in `f` stand for: a lifted lambda by its symbol, a named function by its thunk.
-fn kr_closures(f: KFn, syms: [String], thunks: [String]) : [Int] = flat_map(
-  kr_stmts(f),
-  s => match s {
-    KLet(_, _, KClosure(sym, _, _), _) -> kr_target(sym, syms, thunks)
-    _ -> []
-  }
-)
+fn kr_edges(n: KrNode, ix: KrIndex, hub: Int) : [(Int, Int)] =
+  flat_map(n.row.f.blocks, b => flat_map(b.stmts, s => kr_stmt_edges(n.at, s, ix, hub)))
 
-fn kr_target(sym: String, syms: [String], thunks: [String]) : [Int] = match kr_index_of(
-  syms,
-  sym,
-  0
-) {
-  Some(j) -> [j]
-  None -> match kr_index_of(thunks, sym, 0) {
-    Some(j) -> [j]
+fn kr_stmt_edges(i: Int, s: KStmt, ix: KrIndex, hub: Int) : [(Int, Int)] = match s {
+  KLet(_, _, KCall(sym, _), _) -> match kr_target(sym, ix) {
+    Some(n) -> [(i, n.at)]
     None -> []
   }
-}
-
-fn kr_edges_all(
-  fns: [KFn],
-  syms: [String],
-  thunks: [String],
-  taken: [Int],
-  i: Int,
-  acc: [(Int, Int)]
-) : [(Int, Int)] = match fns {
-  [] -> acc
-  [f, ...rest] -> kr_edges_all(
-    rest,
-    syms,
-    thunks,
-    taken,
-    i + 1,
-    list_append(kr_edges(i, f, syms, thunks, taken), acc)
-  )
-}
-
-fn kr_edges(i: Int, f: KFn, syms: [String], thunks: [String], taken: [Int]) : [(Int, Int)] =
-  flat_map(
-    kr_stmts(f),
-    s => match s {
-      KLet(_, _, KCall(sym, _), _) -> map(kr_target(sym, syms, thunks), j => (i, j))
-      KLet(_, _, KClosure(sym, _, _), _) -> map(kr_target(sym, syms, thunks), j => (i, j))
-      KLet(_, _, KCallIndirect(_, _), _) -> map(taken, j => (i, j))
-      KLet(_, _, KCallIndirectBorrow(_, _), _) -> map(taken, j => (i, j))
-      _ -> []
-    }
-  )
-
-fn kr_index_of(syms: [String], sym: String, i: Int) : Option[Int] = match syms {
-  [] -> None
-  [s, ...rest] -> if s == sym { Some(i) } else { kr_index_of(rest, sym, i + 1) }
+  KLet(_, _, KClosure(sym, _, _), _) -> match kr_target(sym, ix) {
+    Some(n) -> [(i, n.at), (hub, n.at)]
+    None -> []
+  }
+  KLet(_, _, KCallIndirect(_, _), _) -> [(i, hub)]
+  KLet(_, _, KCallIndirectBorrow(_, _), _) -> [(i, hub)]
+  _ -> []
 }
