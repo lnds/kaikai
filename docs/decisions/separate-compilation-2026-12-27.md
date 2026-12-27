@@ -509,6 +509,14 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 
 ### What each stage must prove
 
+**A pull request stays fast.** It runs what it runs today plus the speed gate,
+and nothing in this table lengthens it. The heavy proofs run once a day on
+`main`: the corpus with no budget and with no limit, the random edits against
+clean builds, the runs at several thread counts, and the unrelated-module
+changes of stage 1. A pull request runs a short sample of the one it touches, a
+minute at most. A failure of the daily run is fixed before the next stage
+starts.
+
 | Stage | Gate |
 |---|---|
 | all | The speed gate passes. Two hops give the same `stage2.c`. The generated-program test and backend parity pass. `cost-ab` stays within its limit |
