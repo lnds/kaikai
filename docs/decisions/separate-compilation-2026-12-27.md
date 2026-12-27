@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-27
 **Issue:** #3746
-**Status:** proposed; the owner accepts it by merging it and answering
-[the questions at the end](#questions-for-the-owner)
+**Status:** accepted by the owner on 2026-12-27, with the answers recorded in
+[Decided by the owner](#decided-by-the-owner)
 
 ## The decision
 
@@ -106,13 +106,19 @@ A need is an ordinary `KaiValue`: an immortal constant when it is known, a
 counted cell when it is built. So lambdas capture it, fibers copy it, and
 ownership counts it with the rules that exist. No pass below learns a new idea.
 
-**Where needs come from.** Mostly from the bounds, but a bound can be missing
-today: `fn dbl[t](x: t) : String = show(x) ++ show(x)` compiles and runs. So
-needs are inferred, as effect rows of private functions are: the operations the
-body uses on its parameters, plus the needs of what it calls. They are solved
-per group of mutually recursive functions. They belong to the signature an
-importer reads. The language does not change: a need is never written, and never
-appears in a type.
+**Where needs come from.** From the signature, by the rule effect rows already
+follow. A `pub` or `pub(pkg)` function states every protocol its type parameters
+must have, and a missing one is an error that shows the bound to add. In a
+private function they are inferred, per group of mutually recursive functions:
+the operations the body uses on its parameters, plus the needs of what it calls.
+A stated bound that the body does not use stays a need, since the signature
+decides.
+
+Today a bound can be missing anywhere: `pub fn dbl[t](x: t) : String = show(x) ++
+show(x)` compiles and runs. Such exported functions must gain their bounds
+(`t: Show`), also for `==` (`Eq`) and `<` (`Ord`), and `kai migrate` writes them.
+The hidden parameters are never written and appear in no type; the protocols are
+written, as effects are.
 
 A need always reduces to one on a bare parameter: `Show` for `[t]` is built
 from `Show` for `t`, because there is one impl per protocol and head. The set
@@ -121,8 +127,9 @@ is therefore finite, and polymorphic recursion works: `nest[t]` calling
 at a growing type" goes away. When an impl is for particular arguments of a
 head, the need stays whole and the caller, who knows the types, solves it.
 
-A missing impl is still an error at the call that fixes the type, which is
-where it is reported now.
+A missing impl is an error at the call that fixes the type. Today it is reported
+inside the generic body, which the caller may not own. A private function whose
+need was inferred names the operation that asks for it in a note.
 
 **What one representation does not cover:**
 
@@ -147,7 +154,8 @@ operation is the structural walk that `==` runs today.
 One program accepted today has no shared copy: an operation with its *own* type
 parameter, whose impl needs something of it that the protocol does not say
 (`put[a](h: Self, x: a)` with a body that calls `show(x)`). A caller holding
-only the dictionary cannot know that need. See question 1 for the owner.
+only the dictionary cannot know that need. The operation takes bounds instead
+([decided](#decided-by-the-owner)).
 
 **Copies.** A copy is made for known type arguments and, when a function takes
 functions, for a known function with nothing captured. That replaces
@@ -218,8 +226,9 @@ their imports, and the implicit prelude is what every *other* module gets. A
 group that turns out to be a cycle must be cut, since the library allows none.
 
 A file may also use `m.f` without importing `m`, if another file of the
-program imports it. That makes a file's meaning depend on the program. See
-question 2 for the owner.
+program imports it. That makes a file's meaning depend on the program, so it
+becomes an import of the file, with a warning, and later an error
+([decided](#decided-by-the-owner)).
 
 ### 3. Impl lookup
 
@@ -314,7 +323,8 @@ when a function starts or stops tail-calling closures, and then only units that
 tail-call the function are compiled again.
 
 The rule for the future: *an inferred fact may be in an interface only if a
-program's behaviour depends on it.* An optimisation is not a reason.
+program's behaviour depends on it.* An optimisation is not a reason, except in
+`--release`, where [the speed of programs](#speed-of-programs) comes first.
 `nounwind` and `memory(none)` leave under this rule.
 
 The small-function rule follows from the same aim. A body in an interface makes
@@ -456,7 +466,8 @@ chain of imports limits the gain. By lines of source:
 
 **The store.** `<cache>/units/<package root>/<configuration>/<module>.{kaii,o}`.
 The configuration is the target, backend, profile, budget, block kind and
-coverage. The compiler's digest is in the header and not in the path, so a new
+coverage. A unit that has no blocks to run, or is not probed, is looked up and
+stored under the plain configuration, so a test build shares it. The compiler's digest is in the header and not in the path, so a new
 compiler replaces files instead of adding a directory. A fetched dependency has
 its package root in the checkout of its version, so its users share it. A build
 holds a lock on its configuration, and files are renamed into place. What is
@@ -484,6 +495,7 @@ halves are per unit, or it would store results that depend on the program.
 
 | Stage | Adds | Removes |
 |---|---|---|
+| **0. The speed gate** | `benchmarks/` checked in CI against 0.210.8 | |
 | **1. Facts through the door** | The door, with interfaces as values in memory. Conventions from signatures. The program unit and its numbers. Qualified names everywhere | Every row of the table above except specialisation and pruning; the convention scans over all declarations |
 | **2. Shared generics and budgets** | Needs, dictionaries, budgeted copies, `--explain` for shared calls | `monomorph_pass`, `monomorph_discover`, `monomorph_growth`, `monomorph_instances`, `closure_spec`, the leak check, the run-time dispatchers of generic bodies |
 | **3. Back half per unit** | Unboxing, ownership, KIR and emission as one function from a unit to an object, for both backends | `stage_mono` to `stage_emit` over the program, the partitions of `emit_native_core.kai` and their keys, `ncore_prune_unreachable`, `core_cut.kai`, the core object and its settle pass |
@@ -498,7 +510,7 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 
 | Stage | Gate |
 |---|---|
-| all | Two hops give the same `stage2.c`. The generated-program test and backend parity pass. `cost-ab` stays within its limit |
+| all | The speed gate passes. Two hops give the same `stage2.c`. The generated-program test and backend parity pass. `cost-ab` stays within its limit |
 | 1 | For each unit, the emitted text does not change when unrelated modules are added, renamed or reordered. Red-black tree, `alloc-trmc` and `vec-layout` are not slower, on a quiet machine. No program of the corpus changes between accepted and rejected, which is what the new rule for op-name collisions must show |
 | 2 | The corpus and generated programs give the same results with no budget, the default and no limit. `benchmarks/` is not slower with the default |
 | 3 | `benchmarks/` is not slower with only small leaves inlined across units. An object from a unit alone equals the one from the whole program. A pass that reads another unit's body fails to compile, since the door does not offer it |
@@ -578,21 +590,41 @@ all three.
 - The size of interfaces and the time to read them. If a large package shows
   decoding, entries are read by offset, which the format allows.
 
-## Questions for the owner
+## Speed of programs
 
-1. **An operation's own type parameter.** An impl may use an operation on a type
-   parameter that belongs to the operation, though the protocol cannot say so:
-   `put[a: Show](...)` does not parse. *Recommended:* accept bounds there, and
-   make the unstated need an error that shows the bound to add. This rejects
-   programs accepted today, so it needs your word. In this repository one
-   protocol, a test fixture, declares such an operation, and its impl needs
-   nothing. The alternative is a search at run time, which can fail there.
-2. **`m.f` without `import m`.** It works today when any other file imports `m`.
-   *Recommended:* `kai` treats it as an import of the file, with a warning, and
-   Orongo makes it an error.
-3. **How a function asks to be specialised.** *Recommended:* `#[specialize]` on
-   the generic function: its copies are always bought and cost nothing to the
-   buyer. It is an attribute, so there is no new syntax, and an older compiler
-   ignores it.
-4. **The budgets:** 1, 4 and 16, with 240 lines free, until stage 2 measures the
-   library.
+A program built with `--release` is not slower than one built with the compiler
+from before this change, and neither is one built with the default profile. This
+is a condition of every stage and not a hope. Three things put it at risk:
+
+| Risk | What guards it |
+|---|---|
+| A generic call left shared goes through a dictionary | The budget, `#[specialize]`, and the list of shared calls in `--explain` |
+| An exported function loses what is inferred from its body today: borrowed parameters, raw parameters that a lambda in the body allows, the donated cell | `^` in the signature; a lint that tells when a `pub` function would gain from it. If a benchmark still loses, the fact goes into the interface for `--release` only, or its body is exported |
+| Bodies above the size limit are no longer inlined across modules | Link-time optimisation in `--release`, and a larger limit for that profile |
+
+`--release` may compile more and export more than the other profiles. It pays in
+build time, never in the speed of the program.
+
+**The gate comes before stage 1.** CI measures what the compiler costs and not
+what programs cost. The gate runs `benchmarks/` on both backends, compares
+instructions and allocations, which a busy machine does not change, and reports
+time apart. The base is a fixed release, 0.210.8, and not the previous pull
+request: small losses that each pass as noise must not add up. A stage that
+cannot meet it does not merge.
+
+## Decided by the owner
+
+1. **Protocols are explicit in exported signatures**, as effects are in the row.
+   Private functions infer them.
+2. **An operation's own type parameter takes bounds** (`put[a: Show](...)`), and
+   an unstated need there is an error that shows the bound to add. This rejects
+   some programs accepted today. In this repository one protocol, a test
+   fixture, declares such an operation, and its impl needs nothing.
+3. **`m.f` without `import m`** is treated as an import of the file, with a
+   warning, and the next edition makes it an error.
+4. **`#[specialize]`** on a generic function makes its copies always bought, at
+   no cost to the buyer. It has a limit: a chain of copies at growing types ends
+   in the shared copy, with a note in `--explain`, so the build always ends.
+5. **Budgets** start at 1 for `--debug`, 4 by default and 16 for `--release`,
+   with the free size in the same unit as the budget, KIR statements. Stage 2
+   settles them with the library and the benchmarks.
