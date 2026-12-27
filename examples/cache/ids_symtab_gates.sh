@@ -28,23 +28,23 @@ KAIC2="$ROOT/stage2/kaic2"
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 
 if [ ! -x "$KAIC2" ]; then
-  echo "typedc_symtab_gates: FAIL (kaic2 not built at $KAIC2)"
+  echo "ids_symtab_gates: FAIL (kaic2 not built at $KAIC2)"
   exit 1
 fi
 
 out="$("$KAIC2" $EDITION_FLAG --symtab-selftest 2>&1)" || {
-  echo "typedc_symtab_gates: FAIL (selftest exited non-zero)"
+  echo "ids_symtab_gates: FAIL (selftest exited non-zero)"
   echo "$out"
   exit 1
 }
 
 case "$out" in
   OK*)
-    echo "typedc_symtab_gates: OK"
+    echo "ids_symtab_gates: OK"
     echo "  $out"
     ;;
   *)
-    echo "typedc_symtab_gates: FAIL"
+    echo "ids_symtab_gates: FAIL"
     echo "  $out"
     exit 1
     ;;

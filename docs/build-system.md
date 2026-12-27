@@ -102,30 +102,37 @@ The shared caches under `~/Library/Caches/kai` (`$XDG_CACHE_HOME/kai`,
 else `~/.cache/kai`) — `cmodular`, `lto`, `nmodular`, `nativedep`, `core`, `pkg`
 — are content-addressed and keyed by compiler identity, so every new
 `kaic2` mints new keys. They are bounded by recency, as in Go's build
-cache:
+cache, and by size:
 
 - **A hit refreshes its entry's mtime** (a `utimensat`, skipped when the
-  mtime is under an hour old): a c-modular object, or a nativedep object
-  and its dependency list, on a hit,
-  the objects a native-modular link uses, the `core/<toolchain id>`
-  directory and the package's bucket on every compile verb, and the
-  checkout of each fetched dependency a build resolves. Inside a bucket
-  (`core/<toolchain id>/{pkg,loose}/<hash>`) each parsed or typed blob and
-  memo file is refreshed by the compile or check that reads it. The
-  wrapper stamps the bucket's `.used` for each compile, and `kaic2`, which
-  has no `utime`, republishes a blob it read that is an hour older than
-  the stamp.
-- **The trim runs at most once per 24 h.** The first compile-verb `kai`
-  after the stamp `<cache root>/trim-stamp` ages out forks a detached,
-  low-priority child once its own work is done; the child removes
-  entries unused for 5 days. The unit is a file for `cmodular`,
-  `lto`, `nmodular` and `nativedep`, and a checkout for `pkg`. In `core`
-  an unused toolchain directory goes whole; in one still in use the unit
-  is a file of its buckets, or a whole binary-memo entry. Entries are published by write-to-temp + rename
-  and a fresh temp file is never old enough to go; a path another
-  process removed first is skipped.
-- `KAI_CACHE_TRIM=0` disables the trim; `KAI_CACHE_TRIM_DAYS=<n>` changes
-  the age (default 5).
+  mtime is under a minute old): a c-modular object, a nativedep object and
+  its dependency list, the objects a native-modular link uses, and the
+  checkout of each fetched dependency a build resolves. In
+  `core/<toolchain id>`, and in a bucket inside it (`{pkg,loose}/<hash>`),
+  each parsed blob and memo file is refreshed by the compile or check that
+  reads it. The wrapper stamps the directory's `.used` for each compile, and
+  `kaic2`, which has no `utime`, republishes a blob it read that is an hour older
+  than the stamp.
+- **The trim removes entries unused for 5 days, then the least recently
+  used past 20 GB.** The limit is on what the stores above take on disk, all
+  compilers and projects together. A trim that finds the cache over it
+  keeps the newest nine tenths, so what is written before the next trim has
+  room. The unit is a file, a whole binary-memo entry, or in `pkg` a checkout.
+- **It runs in a detached, low-priority child** of a `kai` verb that is
+  done, when `<cache root>/trim-stamp` says the next one is due: a minute
+  after the last, or twenty times as long as that one took. One runs at a
+  time (`trim-lock`). It walks the stores once to weigh them by last use and
+  once to remove. Between two trims the cache can pass the limit by what
+  the builds of that time write beyond the free tenth.
+- **It takes nothing a running build uses.** A build holds a lock on
+  `<cache root>/running/<pid>` while it reads the caches, and a trim spares
+  whatever was used since the oldest of them began. A killed build's lock
+  goes with it. Entries are published by write-to-temp + rename; a path
+  another process removed first is skipped.
+- `KAI_CACHE_MAX=<size>` changes the limit (`50G`, `500M`; `0` is none);
+  `KAI_CACHE_TRIM_DAYS=<n>` changes the age (default 5); `KAI_CACHE_TRIM=0`
+  disables the trim, limit included. Gates: `tests/cache_trim.sh`,
+  `tests/cache_limit.sh`.
 - `kai clean` deletes the cwd package's bucket of the shared core cache (and any `.kai-cache` an older kai left in it); `kai clean --cache`
   deletes the shared caches. Both print what they freed.
 
@@ -316,6 +323,8 @@ CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1
 Its base is the previous commit, so losses under 1 % would add up unseen. The `cost-ab-release` job closes that: `--exact --fail-above 1` against the compiler of the release `benchmarks/BASE` names, built from its tag by the same recipe (`cost-ab-release-base`, cached per tag). It runs once a day in `daily.yml`, not on pull requests; a red one opens the `daily-failure` issue.
 
 `tools/pkg-cost-ab.py <base-tree> <branch-tree>` covers what `cost-ab` cannot: the wall time of `kai build` on a generated 41-module package (native, `KAI_BIN_MEMO=0`, each side with its own warm cache, alternating rounds, medians), which exercises the wrapper's per-module work (cache lookups, object holds, link). The `pkg-cost-ab` job of `tier1-native.yml` runs it on PRs that reach the native build and fails above +3 % on the median; it is not in the aggregator's `needs`.
+
+`tools/edit-cost.py <tree>` holds the incremental cache to its purpose: after an edit, a default `kai build` is not slower than one with `KAI_CACHE=0`. It generates packages of about 800, 12 000 and 112 000 lines, alternates the two after a new body-level edit each round, and also prints the cold and unchanged builds and the disk each side took; `--package DIR --edit FILE` measures a real package. The same `pkg-cost-ab` job runs the first two sizes on pull requests, and `make test-edit-cost` (in `daily-tail`) all three; both fail above +3 % on the median and on the fastest round. A new cache layer earns its place here.
 
 ### Where the cost goes — `KAI_PASS_CLOCK`
 

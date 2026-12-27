@@ -268,20 +268,19 @@ expect "check: --backend is validated" 2 \
 
 # A package's cache lives in the shared core cache, under the compiler's
 # toolchain id: a `.kai-cache` that comes with the package is neither read nor
-# written, and both the parse and the typed blobs land in the package's bucket.
+# written, and the parsed modules land in the package's bucket.
 C="$TMP/cachekey"
 XDG="$TMP/xdg-cachekey"
 mkdir -p "$C/.kai-cache/0-0"
 printf 'name = "ck"\n' > "$C/kai.toml"
 printf 'pub fn two() : Int = 2\n' > "$C/util.kai"
 printf 'import util\nfn main() : Int = util.two() - 2\n' > "$C/main.kai"
-printf 'x' > "$C/.kai-cache/0-0/tm-0.kab"
+printf 'x' > "$C/.kai-cache/0-0/old.kab"
 printf 'x' > "$C/.kai-cache/stale.kab"
 tid="$("$KAI" env KAI_TOOLCHAIN_ID)"
 (cd "$C" && XDG_CACHE_HOME="$XDG" KAI_CACHE_TRIM=0 "$KAI" build --backend=c . -o "$TMP/ck.bin" >/dev/null 2>&1) || true
 bucket="$(ls -d "$XDG"/kai/core/"$tid"/pkg/* 2>/dev/null | head -1)"
-if [ -n "$bucket" ] && ls "$bucket" | grep -q '^tm-' \
-   && ls "$bucket" | grep -q '^[0-9a-f]*-[0-9a-f]*\.kab$' \
+if [ -n "$bucket" ] && ls "$bucket" | grep -q '^[0-9a-f]*-[0-9a-f]*\.kab$' \
    && [ "$(ls "$C/.kai-cache" | tr "\n" " ")" = "0-0 stale.kab " ] \
    && [ "$(cat "$C/.kai-cache/stale.kab")" = "x" ]; then
   ok "cache: a package's entries live in its shared bucket; a shipped .kai-cache is left alone"

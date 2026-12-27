@@ -32,14 +32,12 @@ bucket="$(ls -d "$XDG_CACHE_HOME"/kai/core/*/pkg/* 2>/dev/null | head -1)"
 [ -n "$bucket" ] || fail "no package bucket in the shared cache"
 
 copied=0
-for kind in '*-0000000000000000.kab' 'tm-*.kab'; do
-  a="$(grep -l alpha_marker "$bucket"/$kind 2>/dev/null | head -1 || true)"
-  b="$(grep -l beta_marker "$bucket"/$kind 2>/dev/null | head -1 || true)"
-  if [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
-    cp "$a" "$b"
-    copied=$((copied + 1))
-  fi
-done
+a="$(grep -l alpha_marker "$bucket"/*-0000000000000000.kab 2>/dev/null | head -1 || true)"
+b="$(grep -l beta_marker "$bucket"/*-0000000000000000.kab 2>/dev/null | head -1 || true)"
+if [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
+  cp "$a" "$b"
+  copied=$((copied + 1))
+fi
 [ "$copied" -ge 1 ] || fail "found no blob pair to swap"
 
 [ "$(run)" = "12" ] || fail "a blob renamed onto another key was trusted"

@@ -501,7 +501,7 @@ halves are per unit, or it would store results that depend on the program.
 | **2. Shared generics and budgets** | Needs, dictionaries, budgeted copies, `--explain` for shared calls | `monomorph_pass`, `monomorph_discover`, `monomorph_growth`, `monomorph_instances`, `closure_spec`, the leak check, the run-time dispatchers of generic bodies |
 | **3. Back half per unit** | Unboxing, ownership, KIR and emission as one function from a unit to an object, for both backends | `stage_mono` to `stage_emit` over the program, the partitions of `emit_native_core.kai` and their keys, `ncore_prune_unreachable`, `core_cut.kai`, the core object and its settle pass |
 | **4. Front half per unit** | Scoping, kinds, aliases, protocols, resolution and typing from interfaces | The program-wide tables of `driver_front.kai`, `driver_lower.kai` and `driver_solve.kai`, `core_reach.kai`, `core_impl_hold.kai`, demand-driven typing |
-| **5. The store** | `.kaii` and `.o` on disk, records of use, the check | The typed cache, the parse caches, the object caches (§ What is deleted) |
+| **5. The store** | `.kaii` and `.o` on disk, records of use, the check | The parse caches, the object caches (§ What is deleted) |
 | **6. Parallel units, compiled library** | Units on all cores, the library in the release, bitcode for `--release` | `warm-core`, the start-up preparation of the runtime |
 
 Stages 1 and 2 change what is generated; 3 and 4 only who generates it.
@@ -535,24 +535,22 @@ function bounce, rename a file.
 
 | What | Files | Stage |
 |---|---|---|
-| Typed cache (`tm-*`, `tg-*`) | `typed_cut`, `typed_store`, `module_blob`, `group_memo`, `decl_deps`, `cache_delta` and its test | 5 |
 | Parse caches | `user_cache`, the core blobs of `core_front` and `driver_core_load` | 5 |
 | Core object, its index and pre-keys | `ncore_index`, the split in `emit_native_core`, `stage_settle` | 3 |
 | Core cuts | `core_cut`, `core_reach`, `core_impl_hold` | 3 and 4 |
 | Whole-program back half | the files named in stages 2 and 3 | 2 and 3 |
 | Per-module object caches of `kai` | `nmodular` and `cmodular` | 5 |
 | Flags and variables | `--user-cache`, `--core-cache-dir`, `--core-cache-stats`, `--toolchain-id`, `--full-core`, `KAI_CORE_CACHE*`, `KAI_NATIVE_CORE_OBJ`, `KAI_CORE_PRUNE`, `KAI_MODULAR` | with their code |
-| Tests | `examples/cache/{corec,emitc,ncoreobj,nmodular,typedc,userb}_*`; the gates `tools/core-{early-cut,typed-cut,defer,front,full}-gate.sh`, `tools/ncore-prekey-gate.sh` and `tools/prune-differential.sh`, with their targets | with their code |
-| Documents | `docs/cache-design.md`, `docs/incremental-rebuilds-design.md`, the cache sections of `docs/build-system.md` | 5 |
+| Tests | `examples/cache/{corec,emitc,ncoreobj,nmodular,userb}_*`; the gates `tools/core-{early-cut,typed-cut,defer,front,full}-gate.sh`, `tools/ncore-prekey-gate.sh` and `tools/prune-differential.sh`, with their targets | with their code |
+| Documents | `docs/cache-design.md`, the cache sections of `docs/build-system.md` | 5 |
 
 A test that checks a behaviour users keep (a damaged file, a read-only
 directory, a planted object) moves to the store, not to the bin. The memo of
 linked binaries stays: it makes an unchanged `kai run` fast, and it keys on what
 the link reads. The random-edit tool and its cases stay.
 
-The typed cache goes at stage 5, and with it the time and the disk that #3743
-reports. Removing it earlier, on that issue's own terms, does not affect this
-plan.
+The typed cache is gone already:
+[it cost more than it saved](typed-cache-removed-2026-12-27.md).
 
 `docs/design.md` and principle 2 of `CLAUDE.md` say "generics monomorphised", and
 `docs/protocols.md` says "no dictionary, no hidden parameter". Stage 2 corrects

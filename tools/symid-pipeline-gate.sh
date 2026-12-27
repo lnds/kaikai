@@ -258,7 +258,7 @@ need '^perceus main list_reverse#[0-9]+ list_reverse@list$'
 
 # A pipe callee carries the id of the declaration its receiver's type
 # picked whether or not another module declares the name, so `ma`'s cached
-# typed blob serves a program where the pick is uncontested and one where
+# blob serves a program where the pick is uncontested and one where
 # it is contested, in either order. Both programs carry byte-identical
 # copies of `ma` and `mc`.
 CUT="$ROOT/examples/methods/contest_cut"
@@ -272,7 +272,7 @@ cut_ids() {
 for step in two one two one; do
   got=$(cut_ids --path "$CUT/$step" "$CUT/$step/main.kai")
   out="step $step: $got id line(s), want 1"
-  [ "$got" = 1 ] || fail "a pipe callee lost its id across programs sharing a cached typed blob"
+  [ "$got" = 1 ] || fail "a pipe callee lost its id across programs sharing a cached blob"
 done
 
 # A constructor's home is its identity: an arm tests, and a construction

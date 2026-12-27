@@ -38,14 +38,12 @@ b2="$(bucket 2)"
 planted="$PKG/.kai-cache/$tid"
 mkdir -p "$planted"
 n=0
-for kind in '*-0000000000000000.kab' 'tm-*.kab'; do
-  old="$(grep -l alpha_marker "$b1"/$kind 2>/dev/null | head -1 || true)"
-  new="$(grep -l alpha_marker "$b2"/$kind 2>/dev/null | head -1 || true)"
-  if [ -n "$old" ] && [ -n "$new" ]; then
-    cp "$old" "$planted/$(basename "$new")"
-    n=$((n + 1))
-  fi
-done
+old="$(grep -l alpha_marker "$b1"/*-0000000000000000.kab 2>/dev/null | head -1 || true)"
+new="$(grep -l alpha_marker "$b2"/*-0000000000000000.kab 2>/dev/null | head -1 || true)"
+if [ -n "$old" ] && [ -n "$new" ]; then
+  cp "$old" "$planted/$(basename "$new")"
+  n=$((n + 1))
+fi
 [ "$n" -ge 1 ] || fail "found no blob to plant"
 before="$(cksum "$planted"/* | sort)"
 

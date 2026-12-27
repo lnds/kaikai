@@ -1,4 +1,8 @@
-#[doc("Recency and eviction of the shared build caches: a hit keeps its entry young, and entries unused for days are trimmed.")]
+#[doc("""
+Recency and eviction of the shared build caches: a hit keeps its entry
+young, entries unused for days are trimmed, and past the size limit the
+least recently used go first.
+""")]
 
 import cli_caches
 import cli_fs
@@ -7,18 +11,42 @@ import cli_memo_key
 import cli_sys
 import fs.file
 
-#[doc("Mark the entry at `path` as used now, unless that was within the last hour; false when it does not exist.")]
+#[doc("Mark the entry at `path` as used now, unless that was within the last minute; false when it does not exist.")]
 extern "C"("kaicli_refresh") pub fn refresh(path: String) : Bool / Ffi
 
 extern "C"("kaicli_tree_bytes") fn tree_bytes(root: String) : Int / Ffi
 
 extern "C"("kaicli_trim_add") fn trim_add(root: String, unit: Int) : Unit / Ffi
 
-extern "C"("kaicli_trim_spawn") fn trim_spawn(max_age: Int) : Bool / Ffi
+extern "C"("kaicli_trim_spawn") fn trim_spawn(
+  base: String,
+  max_age: Int,
+  max_bytes: Int
+) : Bool / Ffi
+
+extern "C"("kaicli_build_begin") fn build_begin(running: String) : Unit / Ffi
+
+extern "C"("kaicli_build_end") fn build_end() : Unit / Ffi
 
 const DAY : Int = 86400
 
 const DEFAULT_DAYS : Int = 5
+
+const MIB : Int = 1048576
+
+const GIB : Int = 1073741824
+
+const DEFAULT_MAX : Int = 20 * GIB
+
+#[doc("Run `body`, a build that reads the shared caches: until it returns, no trim removes what it uses.")]
+pub fn during[a](os: String, body: () -> a / e) : a / Env + File + Ffi + e {
+  let running = "#{cli_caches.base(os)}/running"
+  let _ = cli_fs.mkdir_p(running)
+  build_begin(running)
+  let r = body()
+  build_end()
+  r
+}
 
 #[doc("Stamp the bucket as used now: the compile reading it ages its blobs against this.")]
 pub fn stamp(bucket: String) : Unit / File + Ffi {
@@ -29,10 +57,7 @@ pub fn stamp(bucket: String) : Unit / File + Ffi {
 }
 
 # `depth` is how many levels down an entry sits; 0 makes every file one.
-# `TOOLCHAINS` trims inside each compiler's directory as well as whole ones.
 type Store = { knob: String, sub: String, depth: Int }
-
-const TOOLCHAINS : Int = -1
 
 fn stores() : [Store] = [
   Store { knob: "KAI_MODULAR_CACHE_DIR", sub: "cmodular", depth: 0 },
@@ -41,7 +66,7 @@ fn stores() : [Store] = [
   Store { knob: "KAI_NATIVE_MODULAR_CACHE_DIR", sub: "nmodular", depth: 0 },
   Store { knob: "KAI_NATIVE_DEP_CACHE_DIR", sub: "nativedep", depth: 0 },
   Store { knob: "KAI_HOLD_CACHE_DIR", sub: "holds", depth: 0 },
-  Store { knob: "KAI_CORE_CACHE_DIR", sub: "core", depth: TOOLCHAINS },
+  Store { knob: "KAI_CORE_CACHE_DIR", sub: "core", depth: 0 },
   Store { knob: "KAIKAI_CACHE", sub: "pkg", depth: 2 }
 ]
 
@@ -56,19 +81,54 @@ fn max_age_days() : Int / Env =
     _ -> DEFAULT_DAYS
   }
 
-fn due(stamp: String) : Bool / Ffi =
-  (not cli_sys.is_file(stamp)) or cli_io.epoch() - cli_sys.mtime(stamp) >= DAY
+# A size such as `20G` or `500M`; a bare number counts GiB.
+fn size_bytes(text: String) : Option[Int] =
+  match (string.drop_suffix(text, "G"), string.drop_suffix(text, "M")) {
+    (Some(n), _) -> scaled(n, GIB)
+    (_, Some(n)) -> scaled(n, MIB)
+    _ -> scaled(text, GIB)
+  }
 
-#[doc("Start the daily trim of entries unused for `KAI_CACHE_TRIM_DAYS` (default 5) in a detached child; `KAI_CACHE_TRIM=0` turns it off.")]
-pub fn trim_if_due(os: String) : Unit / Env + File + Ffi {
+fn scaled(digits: String, unit: Int) : Option[Int] =
+  match string.to_int(digits) {
+    Some(n) if n >= 0 -> Some(n * unit)
+    _ -> None
+  }
+
+# The most the shared caches may take, 0 for no limit.
+fn max_bytes() : Int / Stderr + Env {
+  let text = cli_caches.env_or("KAI_CACHE_MAX", "20G")
+  match size_bytes(text) {
+    Some(n) -> n
+    None -> {
+      Stderr.eprint(
+        "kai: warning: KAI_CACHE_MAX=#{text} is not a size such as 20G or 500M; using 20G"
+      )
+      DEFAULT_MAX
+    }
+  }
+}
+
+# The stamp says when the next trim is due; one that says nothing, or more than a day, is not believed.
+fn due(stamp: String) : Bool / File + Ffi {
+  let now = cli_io.epoch()
+  match string.to_int(cli_fs.read_or_empty(stamp)) {
+    Some(next) -> now >= next or next - now > DAY
+    None -> true
+  }
+}
+
+#[doc("Start a trim, when one is due, in a detached child: entries unused for `KAI_CACHE_TRIM_DAYS` (default 5) go, then the least recently used past `KAI_CACHE_MAX` (default 20G); `KAI_CACHE_TRIM=0` turns it off.")]
+pub fn trim_if_due(os: String) : Unit / Stderr + Env + File + Ffi {
   let base = cli_caches.base(os)
   let stamp = "#{base}/trim-stamp"
   if cli_caches.env_or("KAI_CACHE_TRIM", "1") != "0" and cli_sys.is_dir(base) and due(stamp) {
-    let _ = file.write(stamp, "")
+    let _ = file.write(stamp, int_to_string(cli_io.epoch() + 60))
     let roots = live(os)
     if not list.is_empty(roots) {
+      let max = max_bytes()
       roots |> foreach(r => trim_add(r.fst, r.snd))
-      let _ = trim_spawn(max_age_days() * DAY)
+      let _ = trim_spawn(base, max_age_days() * DAY, max)
     }
   }
 }
@@ -92,6 +152,7 @@ fn remove_counting(path: String) : Int / Ffi {
 pub fn clean_shared(os: String) : Unit / Stdout + Env + File + Ffi {
   let freed = live(os) |> list.foldl(0, (acc, r) => acc + remove_counting(r.fst))
   let _ = file.delete("#{cli_caches.base(os)}/trim-stamp")
+  let _ = file.delete("#{cli_caches.base(os)}/trim-lock")
   let _ = remove_counting("#{cli_caches.base(os)}/jobs")
   Stdout.print("kai: removed the shared cache (#{size_text(freed)})")
 }

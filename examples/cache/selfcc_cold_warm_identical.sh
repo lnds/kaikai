@@ -1,5 +1,5 @@
 #!/bin/sh
-# The compiler's own source, built with the per-module typed cache, is
+# The compiler's own source, built with the cache of parsed modules, is
 # byte-identical to the plain build in both outputs the cache could
 # perturb: the emitted C and the KIR dump. The cold build (every module
 # misses and publishes) and the warm one (every module hits) must each

@@ -432,6 +432,18 @@ def bench_base_moves_alone(tmp):
 
 
 @case
+def edit_cost_sees_a_cache_that_costs(tmp):
+    def built(name, with_cache):
+        t = Tree(f"{tmp}/{name}", "tools/edit-cost.py")
+        t.stub("bin/kai", f'if [ "${{KAI_CACHE:-1}}" = 0 ]; then sleep 0.2; else sleep {with_cache}; fi\n')
+        return t.run("python3", "-I", "tools/edit-cost.py", "--sizes", "small", "--rounds", "2",
+                     "--fail-above", "20", ".")
+
+    passes(built("even", 0.2), "a cache that costs nothing")
+    fails(built("slow", 0.4), "a default build slower than KAI_CACHE=0", "over the 20.0% limit")
+
+
+@case
 def cost_jobs_reach_their_aggregator(_tmp):
     for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release")):
         text = job(workflow, aggregator)

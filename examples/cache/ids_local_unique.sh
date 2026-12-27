@@ -16,7 +16,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 fail() {
-  echo "typedc_local_ids_unique: FAIL — $1"
+  echo "ids_local_unique: FAIL — $1"
   exit 1
 }
 
@@ -52,4 +52,4 @@ for f in put1 put2 put3; do
   cmp -s "$WORK/a.$f" "$WORK/b.$f" || fail "$f changed its binder id when a declaration was added after it"
   cmp -s "$WORK/a.$f" "$WORK/c.$f" || fail "$f changed its binder id when a declaration was added before it"
 done
-echo "typedc_local_ids_unique: OK — binder ids differ across functions and do not move when a declaration is added around them"
+echo "ids_local_unique: OK — binder ids differ across functions and do not move when a declaration is added around them"

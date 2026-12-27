@@ -66,10 +66,10 @@ same() {
   fi
 }
 
-# User blobs only: the core and typed-module caches key differently.
+# User blobs only: the core cache keys differently.
 user_keys() {
   find "$PROJ/.kai-cache" -name '*.kab' -exec basename {} \; \
-    | grep -v '^core-' | grep -v '^tm-' | sort
+    | grep -v '^core-' | sort
 }
 
 build "$PROJ/plain.c"

@@ -21,9 +21,9 @@ choice.
 > total wall while `cc` dominates." The typer is now ~4% of an
 > end-to-end build. **Do not revive A.2.** The A.1/A.2 sections below are
 > preserved as the original scope but describe levers whose premise has
-> evaporated; the live successor is a per-module typed-interface cache
-> (#1298), sequenced after the header-slicing work (#1296) and pursued
-> only if a re-measure shows the typer became the front-end bottleneck.
+> evaporated. A per-module typed cache did ship later, for user files, and
+> was removed: it made an edit slower
+> (`docs/decisions/typed-cache-removed-2026-12-27.md`).
 
 ## Goal
 
@@ -522,18 +522,12 @@ entry sits under a `kai.toml`. The toolchain id is the compiler binary's
 mtime and size, so a rebuilt or swapped compiler never reads another's
 entries; the shared cache's recency trim removes a toolchain directory that
 stops being used, and the cache is off when the id cannot be read or the
-shared core cache is off. Both the post-parse and the typed blobs live in
+shared core cache is off. The post-parse blobs live in
 that directory; `KAI_CACHE=0` disables it. A loose file keeps its blobs in
 `loose/<hash of its absolute source directory>` of the same directory. No
 cache is ever read from the project: a `.kai-cache/` that arrives with a
 checkout is ignored, since a blob is trusted by where it lives and what its
-header says, and a checkout supplies both. A loose file is one root, but
-its imports still partition, so the typed cut serves hits for them.
-Measured on the compiler's own source (a loose file; front end only,
-`KAI_THREADS=1`, leaf edit, n=5): the first build costs +3.4 s (+15 %),
-a body edit is 14 % faster (22.6 s to 19.4 s) and a signature edit 12 %
-faster (22.9 s to 20.2 s). A one-module `hello` builds in 106 ms with the
-cache on or off.
+header says, and a checkout supplies both.
 
 Every blob is checked on read: the header echoes the key the blob was written
 under, and a reader compares it with the key it looked up; it also carries a

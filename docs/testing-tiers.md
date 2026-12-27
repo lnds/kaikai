@@ -345,8 +345,8 @@ on the C backend.
 (a body, a signature, a type, an alias, an impl, a declaration added, removed
 or moved, a renamed import, a blank line) and builds it after each edit with
 the caches the earlier builds left and without any. The two must agree on exit
-code, diagnostics and emitted C, and the groups typed again must be ones the
-edit can reach. It runs on every PR inside `test-user-cache`, under a 40 s
+code, diagnostics and emitted C, and the cached build must store the modules the
+edit wrote and nothing else. It runs on every PR inside `test-user-cache`, under a 40 s
 budget (`KAI_RANDOM_EDITS_BUDGET`).
 
 ```

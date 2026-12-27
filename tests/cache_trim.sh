@@ -91,26 +91,26 @@ check "aged entries trimmed (file, toolchain dir, checkout)" \
 check "fresh entry survives" [ -e "$cache/cmodular/fresh.o" ]
 check "stamp written" [ -f "$cache/trim-stamp" ]
 
-# A stamp under a day old holds the trim back.
+# The stamp says when the next trim is due, and holds it back until then.
 plant
 build
-check "stamp limits the trim to once a day" stays "$cache/cmodular/old.o"
+check "no second trim until the stamp says so" stays "$cache/cmodular/old.o"
 
 # Inside a compiler's directory in use, a bucket is trimmed file by file and
 # a kept binary goes or stays whole.
 proj="$cache/core/livetid/pkg/proj"
 mkdir -p "$proj/bins/hot" "$proj/bins/cold" "$cache/core/livetid/loose/gone"
-for f in tm-old.kab tm-fresh.kab bins/hot/meta bins/hot/bin bins/cold/meta bins/cold/bin; do
+for f in old.kab fresh.kab bins/hot/meta bins/hot/bin bins/cold/meta bins/cold/bin; do
   : > "$proj/$f"
 done
 : > "$cache/core/livetid/loose/gone/old.kab"
-age 9 "$proj/tm-old.kab" "$proj/bins/hot/bin" "$proj/bins/cold/meta" \
+age 9 "$proj/old.kab" "$proj/bins/hot/bin" "$proj/bins/cold/meta" \
   "$cache/core/livetid/loose/gone/old.kab" "$cache/core/livetid/loose/gone"
 rm -f "$cache/trim-stamp"
 build
 check "stale blobs trimmed inside a toolchain dir in use" \
-  all_gone "$proj/tm-old.kab" "$cache/core/livetid/loose/gone" "$proj/bins/cold"
-check "fresh blob beside them survives" [ -e "$proj/tm-fresh.kab" ]
+  all_gone "$proj/old.kab" "$cache/core/livetid/loose/gone" "$proj/bins/cold"
+check "fresh blob beside them survives" [ -e "$proj/fresh.kab" ]
 check "a used binary entry stays whole" [ -e "$proj/bins/hot/bin" ]
 
 # A compile that reads a blob marks it used, so the edited project's live
@@ -125,15 +125,14 @@ printf 'pub fn word() : String = "one"\npub fn other() : Int = 2\n' > "$work/pkg
 two
 find "$cache/core" -path '*/loose/*' -type f -exec perl -e '$t = time - 9 * 86400; utime($t, $t, @ARGV)' {} +
 two
-unread="$(blobs 'tm-*.kab' -mmin +60)"
-typed="$(blobs 'tm-*.kab' -mmin -10)"
-parsed="$(blobs '*.kab' ! -name 'tm-*' -mmin -10)"
+unread="$(blobs '*.kab' -mmin +60)"
+parsed="$(blobs '*.kab' -mmin -10)"
 rm -f "$cache/trim-stamp"
 build
-check "a cold and a warm compile leave typed and parsed blobs" \
-  [ -n "$unread" -a -n "$typed" -a -n "$parsed" ]
+check "a cold and a warm compile leave parsed blobs" \
+  [ -n "$unread" -a -n "$parsed" ]
 check "blobs no compile reads any more are trimmed" all_gone $unread
-check "blobs a compile reads stay" all_here $typed $parsed
+check "blobs a compile reads stay" all_here $parsed
 rm -f "$work/pkg/two.kai" "$work/pkg/util.kai"
 plant
 build

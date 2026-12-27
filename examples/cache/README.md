@@ -9,7 +9,7 @@ tests.
 
 Two targets run them, both in tier 1:
 
-    make -C stage2 test-user-cache   # userb_*.sh, typedc_*.sh
+    make -C stage2 test-user-cache   # userb_*.sh, ids_*.sh
     make -C stage2 test-core-cache   # corec_*, emitc_*, wrapper_*, ncoreobj_*, nmodular_*
 
 Run one alone with `sh examples/cache/<name>.sh`.
@@ -47,17 +47,19 @@ exactly the decls a fresh parse would:
 - `userb_cold_warm_identical.sh`
 - `userb_kind_decl_module.sh` — the same for a module declaring a `kind`.
 
-## Typed cut (`typedc_*.sh`)
+Both:
 
-Restoring a module's typed blob instead of re-inferring it: the interface
-hash that decides whether importers must be re-inferred
-(`typedc_iface_hash_gates.sh`), the symbol table
-(`typedc_symtab_gates.sh`), and output byte-identity with the cut active
-on the C path, the native path, a wide package, and the shared
-core-cache directory (`typedc_cut_*.sh`). `typedc_group_reruns.sh` pins
-which groups of declarations each kind of edit types again, and
-`typedc_random_edits.sh` compares cached and clean builds over random edits
-(`tools/random-edits.py`; past failures in `tests/random_edits/`).
+- `userb_real_literal_exact.sh` — a Real literal is the same number restored
+  from a blob as parsed.
+- `userb_random_edits.sh` — cached and clean builds agree over random edits,
+  and an edit stores only the modules it wrote (`tools/random-edits.py`; past
+  failures in `tests/random_edits/`).
+
+## Ids (`ids_*.sh`)
+
+What the caches and every pass rely on ids for: the symbol table's
+properties (`ids_symtab_gates.sh`) and program-wide unique local ids
+(`ids_local_unique.sh`).
 
 ## Core cache (`corec_*.sh`, `emitc_*.sh`)
 

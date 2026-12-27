@@ -9,13 +9,15 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 /* A hit younger than this is not worth a metadata write. */
-#define REFRESH_AFTER 3600
+#define REFRESH_AFTER 60
 
 int kaicli_refresh(const char *path) {
     struct stat st;
@@ -53,18 +55,107 @@ static void remove_tree(const char *path) {
     else unlink(path);
 }
 
-/* The `unit` of the core store: a directory per compiler, each holding the
-   per-project buckets under `pkg` and `loose`. */
-#define TOOLCHAINS -1
+/* ---- running builds ---- */
 
-static void trim_dir(const char *dir, int unit, time_t cutoff);
+/* A build that reads the caches holds a lock on `<running>/<pid>`, whose
+   mtime is when it began. The lock goes with the process, so a killed build
+   leaves a file and no claim. */
+static char build_path[PATH_MAX];
+static int build_fd = -1, build_depth;
+static pid_t build_pid;
 
-static void trim_toolchain(const char *p, time_t cutoff) {
-    static const char *const buckets[] = { "pkg", "loose" };
-    for (int i = 0; i < 2; i++) {
-        char sub[PATH_MAX];
-        if (snprintf(sub, sizeof sub, "%s/%s", p, buckets[i]) < (int) sizeof sub)
-            trim_dir(sub, 0, cutoff);
+static int lock_build(void) {
+    for (;;) {
+        int fd = open(build_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (fd < 0) return -1;
+        struct stat held, named;
+        int locked;
+        while ((locked = flock(fd, LOCK_EX)) != 0 && errno == EINTR) {}
+        if (locked != 0) {
+            close(fd);
+            return -1;
+        }
+        if (fstat(fd, &held) == 0 && stat(build_path, &named) == 0 &&
+            held.st_ino == named.st_ino) {
+            futimens(fd, NULL);
+            return fd;
+        }
+        close(fd);
+    }
+}
+
+void kaicli_build_begin(const char *running) {
+    if (build_pid != getpid()) {
+        /* A forked child leaves its parent's claim alone. */
+        if (build_fd >= 0) close(build_fd);
+        build_fd = -1;
+        build_depth = 0;
+        build_pid = getpid();
+    }
+    if (build_depth++ > 0) return;
+    int n = snprintf(build_path, sizeof build_path, "%s/%ld", running, (long) build_pid);
+    if (n < (int) sizeof build_path) build_fd = lock_build();
+}
+
+void kaicli_build_end(void) {
+    if (--build_depth > 0 || build_fd < 0) return;
+    unlink(build_path);
+    close(build_fd);
+    build_fd = -1;
+}
+
+/* When the oldest running build began, or `now` when none runs. */
+static time_t oldest_build(const char *running, time_t now) {
+    DIR *d = opendir(running);
+    if (!d) return now;
+    struct dirent *e;
+    time_t oldest = now;
+    while ((e = readdir(d)) != NULL) {
+        char p[PATH_MAX];
+        struct stat st;
+        if (e->d_name[0] == '.') continue;
+        if (snprintf(p, sizeof p, "%s/%s", running, e->d_name) >= (int) sizeof p) continue;
+        int fd = open(p, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) unlink(p);
+        else if (fstat(fd, &st) == 0 && st.st_mtime < oldest) oldest = st.st_mtime;
+        close(fd);
+    }
+    closedir(d);
+    return oldest;
+}
+
+/* ---- the trim ---- */
+
+/* The trim walks the stores twice: once to weigh what was used when, which
+   settles the cutoff, and once to remove what is older. */
+#define SLOTS (1 << 20)
+#define SPARED (2 * REFRESH_AFTER)
+static time_t trim_now, trim_cutoff;
+static int trim_removes;
+static int64_t *slot_bytes, slot_width;
+
+static int64_t disk_total;
+
+static int add_disk(const char *p, const struct stat *st, int flag, struct FTW *ftw) {
+    (void) p; (void) flag; (void) ftw;
+    disk_total += (int64_t) st->st_blocks * 512;
+    return 0;
+}
+
+static int64_t disk_bytes(const char *p, const struct stat *st) {
+    if (!S_ISDIR(st->st_mode)) return (int64_t) st->st_blocks * 512;
+    disk_total = 0;
+    nftw(p, add_disk, 16, FTW_PHYS);
+    return disk_total;
+}
+
+static void trim_entry(const char *p, const struct stat *st, time_t used) {
+    if (trim_removes) {
+        if (used < trim_cutoff) remove_tree(p);
+    } else if (used >= trim_cutoff) {
+        int64_t slot = used < trim_now ? (trim_now - used) / slot_width : 0;
+        slot_bytes[slot] += disk_bytes(p, st);
     }
 }
 
@@ -74,45 +165,36 @@ static int sealed_entry(const char *p, struct stat *meta) {
     return snprintf(m, sizeof m, "%s/meta", p) < (int) sizeof m && lstat(m, meta) == 0;
 }
 
-static void trim_files(const char *p, const struct stat *st, time_t cutoff) {
-    int old = st->st_mtime < cutoff;
+static void trim_dir(const char *dir, int unit);
+
+/* A directory goes once it is empty, unless it is young: a fresh one is a
+   build's object dir, still waiting for its first object. */
+static void trim_files(const char *p, const struct stat *st) {
     struct stat meta;
-    if (!S_ISDIR(st->st_mode)) {
-        if (old) unlink(p);
-    } else if (sealed_entry(p, &meta)) {
-        if (meta.st_mtime < cutoff) remove_tree(p);
-    } else {
-        trim_dir(p, 0, cutoff);
-        if (old) rmdir(p);
+    if (!S_ISDIR(st->st_mode)) trim_entry(p, st, st->st_mtime);
+    else if (sealed_entry(p, &meta)) trim_entry(p, st, meta.st_mtime);
+    else {
+        trim_dir(p, 0);
+        if (trim_removes && st->st_mtime < trim_cutoff) rmdir(p);
     }
 }
 
-static void trim_entry(const char *p, int unit, time_t cutoff) {
-    struct stat st;
-    if (lstat(p, &st) != 0) return;
-    int old = st.st_mtime < cutoff;
-    if (unit == 0) trim_files(p, &st, cutoff);
-    else if (old && (unit == 1 || unit == TOOLCHAINS)) remove_tree(p);
-    else if (unit == TOOLCHAINS) trim_toolchain(p, cutoff);
-    else if (unit > 1 && S_ISDIR(st.st_mode)) trim_dir(p, unit - 1, cutoff);
-}
-
 /* Entries are the files below `dir` when `unit` is 0, else whatever sits
-   `unit` levels down (a directory goes whole). Under TOOLCHAINS an unused
-   compiler's directory goes whole and a live one's buckets are trimmed file
-   by file. An entry older than `cutoff` is removed; a vanished path is
-   someone else's doing and not an error. A directory emptied this way goes
-   only if it was already old: a fresh one is a build's object dir, still
-   waiting for its first object. */
-static void trim_dir(const char *dir, int unit, time_t cutoff) {
+   `unit` levels down (a directory goes whole). A vanished path is someone
+   else's doing and not an error. */
+static void trim_dir(const char *dir, int unit) {
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char p[PATH_MAX];
-        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) < (int) sizeof p)
-            trim_entry(p, unit, cutoff);
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int) sizeof p) continue;
+        if (lstat(p, &st) != 0) continue;
+        if (unit == 0) trim_files(p, &st);
+        else if (unit == 1) trim_entry(p, &st, st.st_mtime);
+        else if (S_ISDIR(st.st_mode)) trim_dir(p, unit - 1);
     }
     closedir(d);
 }
@@ -128,9 +210,62 @@ void kaicli_trim_add(const char *root, int64_t unit) {
     trim_units[trim_n++] = (int) unit;
 }
 
+static void trim_walk(int removes) {
+    trim_removes = removes;
+    for (int i = 0; i < trim_n; i++) trim_dir(trim_roots[i], trim_units[i]);
+}
+
+/* Over `max_bytes`, the newest entries that fit in nine tenths of it stay:
+   the rest is room for what is written before the next trim. */
+static void cut_to_size(int64_t max_age, int64_t max_bytes) {
+    slot_width = max_age / SLOTS + 1;
+    slot_bytes = calloc(SLOTS, sizeof *slot_bytes);
+    if (!slot_bytes) return;
+    trim_walk(0);
+    int64_t total = 0, kept = 0, slot = 0;
+    for (int64_t i = 0; i < SLOTS; i++) total += slot_bytes[i];
+    if (total > max_bytes) {
+        while (kept + slot_bytes[slot] <= max_bytes - max_bytes / 10) kept += slot_bytes[slot++];
+        trim_cutoff = trim_now - slot * slot_width + 1;
+    }
+    free(slot_bytes);
+}
+
+/* What a running build has used is as young as its beginning, give or take
+   the refresh a hit skips and the time it took to claim. */
+static void spare_running(const char *running) {
+    time_t used = oldest_build(running, trim_now + SPARED) - SPARED;
+    if (used < trim_cutoff) trim_cutoff = used;
+}
+
+/* The next trim waits twenty times as long as this one took. */
+static void write_due(const char *stamp) {
+    time_t now = time(NULL);
+    int64_t wait = 20 * (int64_t) (now - trim_now);
+    FILE *f = fopen(stamp, "w");
+    if (!f) return;
+    fprintf(f, "%lld", (long long) now + (wait > 60 ? wait : 60));
+    fclose(f);
+}
+
+static void trim(const char *base, int64_t max_age, int64_t max_bytes) {
+    char lock[PATH_MAX], running[PATH_MAX], stamp[PATH_MAX];
+    if (snprintf(lock, sizeof lock, "%s/trim-lock", base) >= (int) sizeof lock) return;
+    snprintf(running, sizeof running, "%s/running", base);
+    snprintf(stamp, sizeof stamp, "%s/trim-stamp", base);
+    int fd = open(lock, O_RDWR | O_CREAT, 0666);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) return;
+    trim_now = time(NULL);
+    trim_cutoff = trim_now - (time_t) max_age;
+    if (max_bytes > 0) cut_to_size(max_age, max_bytes);
+    spare_running(running);
+    trim_walk(1);
+    write_due(stamp);
+}
+
 /* The trim runs in a detached, low-priority child so the build that
    triggered it never waits; the child holds no stdio of the caller. */
-int kaicli_trim_spawn(int64_t max_age) {
+int kaicli_trim_spawn(const char *base, int64_t max_age, int64_t max_bytes) {
     pid_t pid = fork();
     if (pid != 0) return pid > 0;
     setsid();
@@ -142,7 +277,6 @@ int kaicli_trim_spawn(int64_t max_age) {
         if (null > 2) close(null);
     }
     nice(10);
-    time_t cutoff = time(NULL) - (time_t) max_age;
-    for (int i = 0; i < trim_n; i++) trim_dir(trim_roots[i], trim_units[i], cutoff);
+    trim(base, max_age, max_bytes);
     _exit(0);
 }
