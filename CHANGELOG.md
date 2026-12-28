@@ -84,6 +84,13 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.211.2 (2026-12-27)
+
+### Changed
+
+- **test**: resolve the covered paths of a coverage build once per compile
+- **emit**: index the functions the tail call report looks up
+
 ## v0.211.1 (2026-12-27)
 
 ### Fixed
