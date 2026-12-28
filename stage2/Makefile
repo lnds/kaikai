@@ -524,7 +524,8 @@ test-check: $(TARGET) build
 	    || { echo "check FAIL $$name"; exit 1; }; \
 	done
 
-# End-to-end: emitted C from kaic2 matches stage 1's stdout byte for byte.
+# End-to-end: emitted C from kaic2 matches stage 1's stdout byte for byte. Each
+# stage's C is built against its own runtime.
 test-run: $(TARGET) build
 	@set -e; \
 	for f in ../examples/minimal/*.kai; do \
@@ -533,7 +534,7 @@ test-run: $(TARGET) build
 	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/run-$$name.c -o build/run-$$name $(LDLIBS_M) ; \
 	  ./build/run-$$name > build/run-$$name.out; \
 	  ../stage1/kaic1 $$f > build/run-$$name-s1.c; \
-	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/run-$$name-s1.c -o build/run-$$name-s1 $(LDLIBS_M) ; \
+	  $(CC) $(CFLAGS) -I ../stage0 build/run-$$name-s1.c -o build/run-$$name-s1 $(LDLIBS_M) ; \
 	  ./build/run-$$name-s1 > build/run-$$name-s1.out; \
 	  diff -q build/run-$$name.out build/run-$$name-s1.out > /dev/null \
 	    && echo "run OK $$name" \
@@ -549,7 +550,7 @@ test-blocks: $(TARGET) build
 	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/$$name-t.c -o build/$$name-t $(LDLIBS_M) ; \
 	  ./build/$$name-t 2> build/$$name-t.err || true; \
 	  ../stage1/kaic1 --test $$f > build/$$name-t-s1.c; \
-	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/$$name-t-s1.c -o build/$$name-t-s1 $(LDLIBS_M) ; \
+	  $(CC) $(CFLAGS) -I ../stage0 build/$$name-t-s1.c -o build/$$name-t-s1 $(LDLIBS_M) ; \
 	  ./build/$$name-t-s1 2> build/$$name-t-s1.err || true; \
 	  diff -q build/$$name-t.err build/$$name-t-s1.err > /dev/null \
 	    && echo "tests OK $$name" \
