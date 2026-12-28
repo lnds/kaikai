@@ -65,7 +65,7 @@ something the module never mentions does, or needs another module's body.
 | Type head tags: the position of the declaration in the program | `rec_stamp.kai`, `htd_sym_loop` | Program unit |
 | Emitted name of a type: longer when another module declares the same one | `spec_names.kai`, `sym_contested` | Always the home-qualified name |
 | Layout of a constructor: a payload type is found by name, and boxed when the name is contested | `type_home.kai`, `payload_slot_kind` | The resolved identity, fixed where the type is declared |
-| Var cells become registers only if no function in the program performs a bare `State` | `kir_inline.kai`, `kvs_program_unaliased` | A condition on the installing function: nothing called under the handler has `State` or an open tail in its row |
+| Var cells become registers only if no function in the program performs a bare `State` | `kir_inline.kai`, `kvs_program_unaliased` | A condition on the installing function: nothing called under the handler has a bare `State` in its row, nor takes a value that could bring one |
 | Known-function specialisation only at call sites in the root file | `closure_spec.kai` | Same rule in every unit, under the budget |
 | Raw or boxed parameters: a lambda, a handler or an extern in the body forces boxed | `fnreg.kai`, `classify_unbox_sig` | Signature only, when exported |
 | Which slots consume their argument | `perceus_borrow.kai`, `pcs_build_consume_map` | Exported: every slot without `^` is consumed |
@@ -78,6 +78,13 @@ something the module never mentions does, or needs another module's body.
 | Op-name collisions: is the effect handled anywhere | `evidence.kai`, `obl_is_collision` | The function's own row and handlers |
 | Impl registry, impl table, runners, exports, `main` | `emit_native_core.kai` | Program unit |
 | Unused code | `ncore_prune_unreachable` | The linker (`--gc-sections`, `-dead_strip`) |
+| The unit a lambda, a clause or the thunk of a function value is emitted in | the root's unit | The unit that writes it (stage 3) |
+
+> **Status (2026-12-28):** stage 1 removed every row but five. Specialisation
+> and `closure_spec.kai` wait for stage 2; the bounce fact is computed over the
+> program until interfaces are stored; unused code is still pruned before the
+> link; the last row belongs to stage 3. `tools/unit-text-gate.py` holds the
+> rest.
 
 Two things are already right. A symbol's id is a hash of its class, home and
 name (`sym_derive_word`), not a position. And the borrow convention of a `pub`
@@ -276,28 +283,39 @@ duplicate is always inside one unit and is found there.
 **Constructor numbers.** The tag in a cell does two jobs. A `match` needs to
 tell apart the constructors of *one type*. The runtime needs to find a
 constructor's name, slot kinds and head among *all* of them. Only the second
-needs the program. The cell keeps both, in the same 8 bytes: an 8-bit number
-inside the type, which is a compile-time constant and serves `match`, and the
+needs the program. The cell keeps both, in the same 8 bytes: an 8-bit place
+in the type, which is a compile-time constant and serves `match`, and the
 16-bit program-wide number, which construction reads from a constant defined in
-the program unit. The slot count that has the 8 bits today moves to the table
-that the runtime already reads for slot kinds. A type with more than 255
-constructors is matched by the program-wide number minus the type's first; the
-largest in the compiler and library has 98. Builtin constructors keep their
-fixed numbers.
+the program unit. The constant holds the upper half of the header, tag, place
+and number, so a cell's header is stored whole. An enum slot holds the same
+word. The slot count that had the 8 bits moves to the table that the runtime
+already reads for slot kinds. Generated code never looks it up there for a cell
+a pattern matched: it passes the count. A type with more constructors than the
+byte tells apart (244 beside the 12 reserved places) is matched by the
+program-wide number minus the type's first; the largest in the compiler and
+library has 98. Builtin constructors keep their fixed numbers.
 
-Measured by editing the C of the red-black tree benchmark, nine runs:
+Places repeat between types, so the static type of the value decides, never the
+arms. Where that type declares every constructor that can build the value, the
+`match` reads the place, in a cell or in an enum slot. Over a union of types it
+compares the whole word, one constructor after another, even when the arms name
+one component only. So it does where the type is not known.
 
-| | Instructions | Median user time |
-|---|---:|---:|
-| Constants, as today | 2.27 G | 0.50 s |
-| Number read at construction only | 2.49 G | 0.45 s |
-| Number read at every `match` too | 2.55 G | 0.52 s |
+Measured on the red-black tree benchmark with the C backend at `-O2`: the
+constants defined in another object against constants the C compiler folds, and
+the base compiler, nine alternating runs of each, three times:
 
-The reads add instructions. The machine was too loaded to show a difference in
-time, so this does not prove there is none. Reading the whole 8-byte header as
-one constant should cost less than building it in parts, but that has not been
-measured. Stage 1 must settle it on a quiet machine before anything rests on it.
-In `--release` the link sees the constants and folds them.
+| | Instructions | Fewest cycles | Best user time |
+|---|---:|---:|---:|
+| Before, constants and slot count in the cell | 2.27 G | 1.13 G | 0.29 s |
+| Word and place, constants folded | 2.20 G | 1.13 G | 0.29 s |
+| Word and place, constants read | 2.09 G | 1.14 G | 0.29 s |
+
+Reading the word costs no time that can be told from noise. The machine was not
+idle (load 4 to 10), so the columns are minima.
+
+The native backend on x86-64 runs the same program in 1 243.9 M instructions,
+against 1 241.0 M for 0.210.8 (callgrind).
 
 ### 5. Conventions, and what a body may change
 
@@ -592,7 +610,6 @@ all three.
   The closure in the table above stands in for them.
 - The time saved after an edit. The figures give what is repeated today, not what
   a build will take. Stage 5 must report it.
-- The cost of the numbers read at construction, on a quiet machine.
 - The size of interfaces and the time to read them. If a large package shows
   decoding, entries are read by offset, which the format allows.
 

@@ -4,6 +4,7 @@ import compiler.arm_reuse_site
 import compiler.ast
 import compiler.ast_ids
 import compiler.ctor_ix
+import compiler.ctor_num
 import compiler.emit_shared_lams
 import compiler.emit_tcrec_live
 import compiler.kir
@@ -455,7 +456,7 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
       # scalar scrutinee (Int / Real) segfaults. Both take the linear
       # `lower_guard_chain`.
       if match_has_any_guard(arms) or (not match_has_discriminating_pattern(arms)) {
-        lower_guard_chain(x, arms, scrv, owned, st1)
+        lower_guard_chain(x, scr, arms, scrv, owned, st1)
       } else 
       # List patterns (`[]`, `[h, ...t]`, `[a, b, ...rest]`) need a length-
       # aware decision tree, not the variant tag-switch: cons arms of
@@ -483,13 +484,15 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt) : LRes / Con
       if match_is_record(arms) {
         lower_record_match(x, arms, scrv, owned, st1)
       } else {
-        # The variant tag register carries `SInt32` (the raw `variant_tag`
-        # word), NOT `SBoxed`: a `KSwitch` scrutinee must be an integer so the
-        # native backend emits a real LLVM `switch`. The repr is decided here,
-        # in the lowering, never re-derived by a backend.
-        match bind_op_slot(st1, KTagOf(scrv), SInt32, kpos_of(x)) {
-          LRes(tagv, st2) ->
-            lower_match_blocks(x, arms, scrv, tagv, owned, st2)
+        # The place register carries `SInt32`, NOT `SBoxed`: a `KSwitch`
+        # scrutinee must be an integer so the native backend emits a real LLVM
+        # `switch`. The repr is decided here, in the lowering, never re-derived
+        # by a backend.
+        match arms_switch(arms, match_scr_type(scr), st1) {
+          SwPlace(first) -> match bind_op_slot(st1, KTagOf(scrv, first), SInt32, kpos_of(x)) {
+            LRes(placev, st2) -> lower_match_blocks(x, arms, scrv, Some(placev), owned, st2)
+          }
+          SwCtor -> lower_match_blocks(x, arms, scrv, None, owned, st1)
         }
       }
   }
@@ -718,7 +721,7 @@ fn lower_match_blocks(
   x: Expr,
   arms: [Arm],
   scrv: KVal,
-  tagv: KVal,
+  placev: Option[KVal],
   owned: Bool,
   st: LowerSt
 ) : LRes / Console =
@@ -726,22 +729,28 @@ fn lower_match_blocks(
     LSPre(join, sd, st_decl) ->
       match two_labels(st_decl) {
         LSL2(lcont, ldef, st4) -> {
-          let tagged = map(
+          let numbered = map(
             arms,
             a => match a {
-              Arm(p, _, _) -> (arm_tag(p, st4), a)
+              Arm(p, _, _) -> (arm_num(p, st4), a)
             }
           )
-          match plan_arms(tagged, st4, []) {
+          match plan_arms(numbered, st4, []) {
             ArmPlan(cases, st5) -> {
               let pend0 = st5.tcpend
-              let st6 = ls_seal(
-                st5,
-                KSwitch(tagv, cases, switch_default(cases, arms, ldef, st5), kpos_of(x)),
-                ldef
-              )
+              let st6 = match placev {
+                Some(v) -> {
+                  let ks = place_cases(cases)
+                  ls_seal(
+                    st5,
+                    KSwitch(v, ks, switch_default(ks, arms, ldef, st5), kpos_of(x)),
+                    ldef
+                  )
+                }
+                None -> seal_ctor_tests(cases, scrv, ldef, kpos_of(x), st5)
+              }
               # The default block holds the catch-all arm's body (a `_` or other
-              # non-variant pattern → tag -1, routed here rather than to a
+              # non-variant pattern, routed here rather than to a
               # duplicate switch case). With no catch-all the default panics.
               let st7 = lower_default_arm(arms, scrv, join, lcont, ldef, owned, sd, pend0, st6)
               # One switch case per DISTINCT tag (plan_arms dedups). A tag matched
@@ -750,7 +759,7 @@ fn lower_match_blocks(
               # case block that discriminates on the payload.
               let st8 = lower_variant_groups(
                 cases,
-                tagged,
+                numbered,
                 scrv,
                 join,
                 lcont,
@@ -772,6 +781,27 @@ fn lower_match_blocks(
         }
       }
   }
+
+# Test the scrutinee against each case's constructor in turn; a miss on all
+# of them is the default block, where the lowering goes on.
+fn seal_ctor_tests(
+  cases: [ArmCase],
+  scrv: KVal,
+  ldef: String,
+  pos: KPos,
+  st: LowerSt
+) : LowerSt / Console = match cases {
+  [] -> ls_seal(st, KBr(ldef, pos), ldef)
+  [ArmCase(num, lbl), ...rest] -> match bind_op(st, KPrim(KpCtorIs, [scrv, KCtorV(num)]), pos) {
+    LRes(cond, st1) -> match rest {
+      [] -> pt_condbr(cond, PtTo(lbl, ldef), pos, st1)
+      _ -> match ls_fresh_label(st1) {
+        LSLabel(next, st2) ->
+          seal_ctor_tests(rest, scrv, ldef, pos, pt_condbr(cond, PtTo(lbl, next), pos, st2))
+      }
+    }
+  }
+}
 
 # Lower the catch-all arm's body into the default block, or a panic when there
 # is none. Literal matches are diverted before the switch, so this is a
@@ -828,8 +858,8 @@ fn lower_default_arm(
 # `reuse_neutralise_exit_drop` — storing/dropping the wrong register, a raw
 # scalar from the nested arm freed as a pointer.
 fn lower_variant_groups(
-  cases: [KCase],
-  arms: [(Int, Arm)],
+  cases: [ArmCase],
+  arms: [(Option[CtorNum], Arm)],
   scrv: KVal,
   join: String,
   lcont: String,
@@ -841,8 +871,8 @@ fn lower_variant_groups(
   st: LowerSt
 ) : LowerSt / Console = match cases {
   [] -> st
-  [KC(tag, lbl), ...crest] -> {
-    let group = arms_with_tag(arms, tag)
+  [ArmCase(num, lbl), ...crest] -> {
+    let group = arms_of_ctor(arms, num)
     let st1 = lower_one_group(
       group,
       scrv,
@@ -1008,13 +1038,21 @@ fn lower_group_chain(
 # The chain's final fail panics, as the other chains. The binds are pure slot aliases (`KLitOp(scrv)` / `KProj`), so a
 # rejected guard's unused binder owns nothing — no drop is owed (the oracle
 # emits none either; byte-id parity by construction).
-fn lower_guard_chain(x: Expr, arms: [Arm], scrv: KVal, owned: Bool, st: LowerSt) : LRes / Console =
+fn lower_guard_chain(
+  x: Expr,
+  scr: Expr,
+  arms: [Arm],
+  scrv: KVal,
+  owned: Bool,
+  st: LowerSt
+) : LRes / Console =
   match match_preamble(x, scrv, owned, st) {
     LSPre(join, sd, st1) ->
       match ls_fresh_label(st1) {
         LSLabel(lcont, st2) -> {
           let pend0 = st2.tcpend
-          let st3 = lower_guard_arms(arms, scrv, join, lcont, owned, sd, pend0, st2)
+          let st3 =
+            lower_guard_arms(arms, scrv, match_scr_type(scr), join, lcont, owned, sd, pend0, st2)
           match_finish(owned, sd, LRes(KVar(join), ls_set_tcpend(reopen(st3, lcont), pend0)))
         }
       }
@@ -1030,6 +1068,7 @@ fn lower_guard_chain(x: Expr, arms: [Arm], scrv: KVal, owned: Bool, st: LowerSt)
 fn lower_guard_arms(
   arms: [Arm],
   scrv: KVal,
+  t: SymId,
   join: String,
   lcont: String,
   owned: Bool,
@@ -1044,13 +1083,14 @@ fn lower_guard_arms(
   }
   [Arm(p, opt_guard, body), ...rest] -> match ls_fresh_label(st) {
     LSLabel(next_fail, st0) ->
-      match guard_emit_pat_test(p, scrv, next_fail, arm_reuses(body, st0), st0) {
+      match guard_emit_pat_test(p, scrv, t, next_fail, arm_reuses(body, st0), st0) {
         LMArm(st_body, _) -> lower_guard_arm(
           p,
           opt_guard,
           body,
           rest,
           scrv,
+          t,
           join,
           lcont,
           owned,
@@ -1073,6 +1113,7 @@ fn lower_guard_arm(
   body: Expr,
   rest: [Arm],
   scrv: KVal,
+  t: SymId,
   join: String,
   lcont: String,
   owned: Bool,
@@ -1108,6 +1149,7 @@ fn lower_guard_arm(
     lower_guard_arms(
       rest,
       scrv,
+      t,
       join,
       lcont,
       owned,

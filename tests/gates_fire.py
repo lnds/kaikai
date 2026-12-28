@@ -159,8 +159,8 @@ def doc_blocks_failure_is_filed_after_a_timeout(_tmp):
 @case
 def evidence_frame_sees_the_walk(tmp):
     t = Tree(tmp, "tools/evidence-frame-gate.sh", "EDITION")
-    push = 'kaix_evidence_push_with_jmp_l(&n, KAI_EFF("as#Cell"));'
-    walk = '{ const char *eff_ = KAI_EFF("Cell"); void *n = kaix_evidence_require(kaix_evidence_lookup_node_l(eff_), eff_); }'
+    push = 'kaix_evidence_push_with_jmp_l(&n, KAI_EFF("as#Cell__two_instances_through_call"));'
+    walk = '{ const char *eff_ = KAI_EFF("Cell__two_instances_through_call"); void *n = kaix_evidence_require(kaix_evidence_lookup_node_l(eff_), eff_); }'
     gate = ("sh", "tools/evidence-frame-gate.sh")
     t.stub("stage2/kaic2", f"echo '{push}'\n")
     passes(t.run(*gate), "evidence frame")
@@ -468,6 +468,17 @@ def walker_audit_reports_a_failed_scan(tmp):
     for f in ("ast.kai", "ast_decl.kai"):
         t.write(f"stage2/compiler/{f}", read(f"stage2/compiler/{f}").replace("type Decl", "type Renamed"))
     fails(t.run("bash", "tools/walker-catchall-audit.sh"), "a type with no constructors read", "scan errored")
+
+
+@case
+def unit_text_sees_a_whole_program_number(tmp):
+    t = Tree(tmp, "tools/unit-text-gate.py")
+    unit = "for u in shapes user; do echo //KAIFILE:x::$u.c; echo \"tag = %s;\"; done\n"
+    src = 'src=$(dirname "$2")\n'
+    t.stub("steady", src + unit % "12")
+    passes(t.run("python3", "tools/unit-text-gate.py", "./steady"), "unit text")
+    t.stub("numbered", src + unit % "$(ls $src | wc -l)")
+    fails(t.run("python3", "tools/unit-text-gate.py", "./numbered"), "a number counted over the program", "shapes.c changes")
 
 
 @case

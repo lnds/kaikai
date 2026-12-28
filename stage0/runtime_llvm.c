@@ -78,11 +78,11 @@
 #include <stddef.h>
 
 /* The native emitter's layout module (emit_native_fn.kai) models the
- * cell as `{ i32 rc, i8 tag, i8 var_n_args, i16 variant_tag, [N x i64] }`
+ * cell as `{ i32 rc, i8 tag, i8 sub, i16 variant_tag, [N x i64] }`
  * with the slot array at the union offset. These pins are that contract. */
 _Static_assert(offsetof(KaiValue, rc) == 0, "native emitter layout: rc at 0");
 _Static_assert(offsetof(KaiValue, tag) == 4, "native emitter layout: tag at 4");
-_Static_assert(offsetof(KaiValue, var_n_args) == 5, "native emitter layout: var_n_args at 5");
+_Static_assert(offsetof(KaiValue, sub) == 5, "native emitter layout: sub at 5");
 _Static_assert(offsetof(KaiValue, variant_tag) == 6, "native emitter layout: variant_tag at 6");
 /* The RC ledger widens the header; only the C backend builds with it. */
 #ifndef KAI_TRACE_RC
@@ -524,151 +524,38 @@ KAIX_CORE_THUNK2(mailbox_alloc_bounded_unowned)
 KAIX_CORE_THUNK2(mailbox_assign_owner)
 KAIX_CORE_THUNK2(spawn_actor_fiber)
 
-/* ---------- M3d: variants + match ---------- */
-KaiValue *kaix_variant(int32_t tag, const char *name, int32_t n, KaiValue **args) {
-    /* LLVM backend still passes args as KaiValue **; bridge to the
-     * slot-mask shape by stamping each as a pointer slot. mask==0
-     * means "all slots boxed", which is what the legacy boxed path
-     * always emitted. */
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    KaiVarSlot stack_slots[16];
-    KaiVarSlot *slots = stack_slots;
-    KaiVarSlot *heap = NULL;
-    if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-        heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-        slots = heap;
-    }
-    for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    KaiValue *r = kai_variant_u(tag, name, n, 0, slots);
-    if (heap) free(heap);
-    return r;
-}
-
-__attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t tag, const char *name, int32_t n, KaiValue **args) {
+/* ---------- variants + match ---------- */
+__attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t ctor, int32_t n, KaiValue **args) {
     KaiVarSlot slots[KAI_IMMORTAL_VAR_MAXN];
     for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    return kai_variant_u(tag, name, n, 0, slots);
+    return kai_variant_u(ctor, n, slots);
 }
 
-/* `kaix_variant` for the native backend: a cell whose slots cannot hit the
- * immortal-args cache is built straight from `args`, skipping the generic
- * constructor. */
-KaiValue *kaix_variant_fresh(int32_t tag, const char *name, int32_t n, KaiValue **args) {
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    if (n == 1 && !kai_slot_internable(args[0])) {
-        KaiValue *v = kai_alloc_var_nz(1);
-        v->variant_tag = tag;
-        v->var_n_args = 1;
-        kai_var_slots(v)[0].ptr = args[0];
-        return v;
-    }
+/* A payload-carrying cell of boxed slots. `ctor` is the constructor's word.
+ * One whose slots cannot hit the immortal-args cache is built straight from
+ * `args`, skipping the generic constructor. */
+KaiValue *kaix_variant_fresh(int32_t ctor, int32_t n, KaiValue **args) {
     int internable = n <= KAI_IMMORTAL_VAR_MAXN;
     for (int i = 0; i < n && internable; i++) internable = kai_slot_internable(args[i]);
-    if (!internable || kai_tag_is_reusable(tag)) {
+    if (!internable || kai_ctor_is_reusable(kai_ctor_number(ctor))) {
         KaiValue *v = kai_alloc_var_nz(n);
-        v->variant_tag = tag;
-        v->var_n_args = (uint8_t) n;
+        kai_ctor_set(v, ctor);
         for (int i = 0; i < n; i++) kai_var_slots(v)[i].ptr = args[i];
         return v;
     }
-    return kaix_variant_interned(tag, name, n, args);
+    return kaix_variant_interned(ctor, n, args);
 }
 
-/* i64-inline parity — typed-slot variant construction.
- *
- * The LLVM backend's all-boxed `kaix_variant` (above) round-trips every
- * `Int` field through `kaix_int` (box) at construction and `kaix_to_int`
- * (unbox) at every read, while the C backend keeps `Int` fields as raw
- * `int64_t` words inside the cell (Lane B i64-inline, kind-1 raw binders).
- * On the rb-tree that round-trip was the whole LLVM-vs-C wall gap
- * (`balance_left`: C emits 0 `kai_int`, LLVM emitted 21 `kaix_int` + 10
- * `kaix_to_int`).
- *
- * This entry mirrors the C backend's typed construction path: the IR
- * builds a `KaiVarSlot[]` (one machine word per slot) directly — raw
- * `i64`/`double`/enum-tag words for primitive slots, pointer words for
- * boxed slots — and the `slot_mask` (2 bits per slot, from the SAME
- * `variant_slot_kind` the C backend uses) tells the runtime which is
- * which. `kai_variant_u` registers tag→mask in its preamble
- * (runtime.h §kai_variant_u, `kai_slotmask_register(tag, mask)`), so the
- * generic drop walker reads the correct mask and skips RC on raw slots —
- * no separate payload-ctor startup table needed for correctness (that is
- * a `kai_variant_u_fast` perf optimisation, layered later if the wall
- * still lags).
- *
- * `slots` aliases the IR's `[n x i64]` buffer: `KaiVarSlot` is a union of
- * one word, binary-compatible with `i64`/`KaiValue *`, so the emitter's
- * `store i64` (raw) and `store i64 ptrtoint(ptr)` (boxed) land the right
- * bits in either slot kind. */
-/* The mask is NOT an argument — it is read from the tag's startup-registered
- * slot mask (`kai_slot_mask_of`, stamped by `kaix_register_one_payload_ctor`).
- * Keeping the ctor at 4 args (no mask arg) means the stage1-built emitter never
- * widens the CallInst, so its RC pass cannot dup+scribble a reused-node handle
- * (the `<Invalid operator>` verify failure the 5-arg form hit in the TRMC
- * spine). One mask source for construction, read, and the drop walker.
- * `kai_variant_u_fast` reads `kai_slot_mask_of(tag)` for the slot layout. */
-__attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t tag, const char *name, int32_t n,
-                              KaiVarSlot *slots) {
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    return kai_variant_u_fast(tag, n, slots);
+/* A cell with a typed slot. `slots` aliases the emitter's `[n x i64]`
+ * buffer: a `KaiVarSlot` is one word, so a raw word and a pointer word land
+ * the right bits in either slot kind. */
+__attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t ctor, int32_t n, KaiVarSlot *slots) {
+    return kai_variant_u_fast(ctor, n, slots);
 }
 
-/* Startup registration for the fast path: stamp tag→name and tag→mask so
- * `kaix_variant_masked` / `kaix_variant_at_masked` can skip the per-call
- * register. The LLVM `_kai_proto_init_llvm` emits one call per primitive-
- * slot ctor. Mirror of the C backend's `kai_register_payload_ctors` (run
- * from `_kai_register_proto_tables`), but one-at-a-time like the reusable-
- * tag registry. */
-void kaix_register_one_payload_ctor(int32_t tag, const char *name, int32_t mask) {
-    kai_varname_register(tag, name);
-    kai_slotmask_register(tag, (uint32_t) mask);
-}
-
-/* Nullary construction as an array load from `kai_enum_by_tag`; a miss
- * interns the cell. */
-KaiValue *kaix_nullary_fast(int32_t tag, const char *name) {
-    return kai_nullary_fast(tag, name);
-}
-
-/* Startup seed for `kaix_nullary_fast`: build + intern each nullary ctor's
- * singleton once (immortal, rc==INT32_MAX), so the steady-state array load
- * hits. Also makes a direct enum-slot tag store sound regardless of
- * construction order (the `kai_enum_slot_box` read needs the table
- * populated). Mirror of the C backend's `emit_nullary_enum_seed` (run at
- * main entry). The LLVM `_kai_proto_init_llvm` emits one call per nullary. */
-void kaix_seed_nullary(int32_t tag, const char *name) {
-    (void) kai_variant_u(tag, name, 0, 0, NULL);
-}
-
-/* 1 iff `v` is a KAI_VARIANT whose tag name matches `name`. Legacy
-   match discriminator — kept as a fallback for emit paths that do
-   not resolve a constructor name to a tag at compile time (synthetic
-   AST nodes that slip past `evar_find_tag_opt`). The fast path is
-   `kaix_is_variant_tag` below. */
-int kaix_is_variant(KaiValue *v, const char *name) {
-    return v && v->tag == KAI_VARIANT && strcmp(kai_variant_name_of(v->variant_tag), name) == 0;
-}
-
-/* 1 iff `v` is a KAI_VARIANT whose variant_tag equals `tag`. The
-   primary match discriminator under the LLVM backend
-   emits this when the constructor name resolves through the
-   atom-style global table in docs/variant-tags.md. Constant-folds to
-   a single i32 compare under -O2, eliminating the strcmp call that
-   the legacy `kaix_is_variant` path retains for fallback. */
-int kaix_is_variant_tag(KaiValue *v, int32_t tag) {
-    return v && v->tag == KAI_VARIANT && v->variant_tag == tag;
-}
-
-/* KIR Lane 1.2 Parte B — the raw `i32 variant_tag` word a `KTagOf` reads
- * (the SInt32 slot). The native backend's `KSwitch` switches on this
- * integer, so it emits a real LLVM `switch` (one i32 compare / a jump
- * table under -O2) instead of the legacy `is_variant_tag` compare chain.
- * Borrowing: does NOT touch `v`'s refcount (the scrutinee's lifetime is
- * the match arm's, dropped at the arm exit), mirroring the C-direct
- * oracle's borrowing `scr->variant_tag` field read. */
-int32_t kaix_variant_tag_of(KaiValue *v) {
-    return v ? v->variant_tag : -1;
-}
+/* A constructor's number in a type of more constructors than the byte the
+ * cell keeps can tell apart: `first` is the word of the type's first. */
+int32_t kaix_ctor_index(KaiValue *v, int32_t first) { return v->variant_tag - kai_ctor_number(first); }
 
 /* Read the i-th argument of a variant. return a BORROWED
    reference for pointer slots, matching the C backend's
@@ -733,20 +620,16 @@ double kaix_variant_arg_f64(KaiValue *v, int i) {
    guards or literal patterns that want a KaiValue* Bool. */
 KaiValue *kaix_eq_raw(KaiValue *a, KaiValue *b) { return kai_bool(kai_op_eq(a, b)); }
 
-/* Variant-tag equality test for the native match decision tree
-   (kir_lower_variant.kai). A `match` arm that shares its top-level tag
-   with a sibling but discriminates on a nullary CONSTRUCTOR sub-pattern
-   (`Branch(Red, ..)` vs `Branch(Black, ..)`, `Some(None)` vs `Some(_)`)
-   tests the sub-slot's variant_tag against the expected ctor tag — the
-   mirror of the C-direct oracle's `emit_enum_slot_test` /
-   `emit_variant_tag_test` (`slot->variant_tag == t`). It compares ONLY
-   the immediate tag: unlike `kaix_eq_raw` it never recurses into fields
-   nor routes through a custom `Eq` impl (which would panic on a type
-   whose Eq is an unimplemented proto-dispatch). Borrowing — does NOT
-   touch `v`'s refcount; the immortal Bool singleton needs no drop. */
-KaiValue *kaix_tag_eq(KaiValue *v, int32_t tag) {
-    return kai_bool(v && v->variant_tag == tag);
-}
+/* Is the variant cell `v` built by the constructor `ctor`? Every type's
+ * constructors have words of their own, so the operand may be a union of
+ * several types. Borrows `v`. */
+KaiValue *kaix_ctor_is(KaiValue *v, int32_t ctor) { return kai_bool(kai_ctor_word_of(v) == ctor); }
+
+/* Does the constructor of the cell `v`, or the one its enum slot `i` names, have
+ * that place in its type? Tells apart the constructors of one type only. The
+ * place is the second byte of the constructor's word. */
+__attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place) { return v->sub == place; }
+__attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place) { return ((const uint8_t *) &kai_var_slots(v)[i])[1] == place; }
 
 /* Panic with a message. The LLVM match lowering calls this in the
    fall-through block of the last arm when no pattern matches, so the
@@ -787,30 +670,7 @@ KaiValue *kaix_arena_alloc(KaiTag tag) {
 
 KaiValue *kaix_arena_cons(KaiValue *h, KaiValue *t)                       { return kai_arena_cons(h, t); }
 KaiValue *kaix_arena_record(int n, KaiValue **fields, const char **names) { return kai_arena_record(n, fields, names); }
-KaiValue *kaix_arena_variant(int32_t tag, const char *name, int n, KaiValue **args) {
-    /* Same boxed-args bridge as kaix_variant: stamp into slot-mask shape
-     * with mask 0 and forward to the arena variant ctor. */
-    if (n <= 0) return kai_arena_variant(tag, name, 0, 0, NULL);
-    KaiVarSlot stack_slots[16];
-    KaiVarSlot *slots = stack_slots;
-    KaiVarSlot *heap = NULL;
-    if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-        heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-        slots = heap;
-    }
-    for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    KaiValue *r = kai_arena_variant(tag, name, n, 0, slots);
-    if (heap) free(heap);
-    return r;
-}
-/* Arena mirror of kaix_variant_masked: `slots` aliases the IR's [n x i64]
- * word buffer (a KaiVarSlot* — the union is one machine word). The mask is
- * the tag's startup-registered slot layout, the same source the drop walker
- * reads, so a raw Int slot bump-allocated here drops correctly at the pop. */
-KaiValue *kaix_arena_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots) {
-    if (n <= 0) return kai_arena_variant(tag, name, 0, 0, NULL);
-    return kai_arena_variant(tag, name, n, kai_slot_mask_of(tag), slots);
-}
+KaiValue *kaix_arena_variant(int32_t ctor, int n, KaiVarSlot *slots) { return kai_arena_variant(ctor, n, slots); }
 /* The region exit's value is an owned call arg: copied out, then released
  * (a no-op on an arena cell). */
 KaiValue *kaix_deep_copy_out(KaiValue *v) {
@@ -866,8 +726,9 @@ KaiValue *kaix_take_slot(KaiValue *cell, KaiValue *child) {
     else if (cell->as.cons.tail == child) cell->as.cons.tail = NULL;
     return child;
   }
-  uint32_t mask = kai_slot_mask_of(cell->variant_tag);
-  for (int i = 0; i < cell->var_n_args; ++i) {
+  uint64_t shape = kai_ctor_shape(cell->variant_tag);
+  uint32_t mask = (uint32_t) shape;
+  for (int i = 0; i < kai_shape_n(shape); ++i) {
     if ((mask == 0 || kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR) && kai_var_slots(cell)[i].ptr == child) {
       kai_var_slots(cell)[i].ptr = NULL;
       break;
@@ -915,7 +776,7 @@ KaiValue *kaix_incref_if_shared(KaiValue *donor, KaiValue *child) {
  *      `kaix_drop_reuse_token(scr, n)` — UNIQUE hands back the shell (its
  *      children having MOVED into the borrow binds), SHARED/MISMATCH
  *      decrefs non-recursively and returns NULL,
- *   3. rebuild with `kaix_variant_at(token, …)` — writes the new ctor
+ *   3. rebuild with `kaix_variant_at_argv(…)` — writes the new ctor
  *      into the donated cell IN PLACE (move semantics, no slot decref) or
  *      falls back to a fresh alloc when the token is NULL,
  *   4. on a tail that never consumes the token, free the bare shell with
@@ -925,6 +786,7 @@ KaiValue *kaix_incref_if_shared(KaiValue *donor, KaiValue *child) {
  * lives there. `KaiReuse` is `KaiValue*` (runtime.h §reuse-token). */
 __attribute__((always_inline)) KaiReuse kaix_drop_reuse_token(KaiValue *v, int n) { return kai_drop_reuse_token(v, n); }
 void      kaix_reuse_free(KaiReuse at)                   { kai_reuse_free(at); }
+void      kaix_token_free(KaiReuse at, int32_t n)        { kai_token_free(at, n); }
 
 /* The arm-top capture of a scrutinee its pattern matched: the tag test already
  * proved a variant cell of the rebuild's arity, so only uniqueness is tested. */
@@ -963,7 +825,7 @@ KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i) {
 
 /* A flat arm takes its scrutinee apart (`kai_arm_take`). On a cell it could
  * not take, each bound child gets its own reference. */
-int32_t kaix_arm_take(KaiValue *v, int32_t unbound)   { return kai_arm_take(v, (uint32_t) unbound); }
+int32_t kaix_arm_take(KaiValue *v, int32_t unbound, int32_t n) { return kai_arm_take(v, (uint32_t) unbound, n); }
 void    kaix_arm_share(int32_t took, KaiValue *child) { if (!took) kai_incref(child); }
 
 /* Borrow read of a variant pointer slot — the bind-site uses this in the
@@ -974,92 +836,30 @@ void    kaix_arm_share(int32_t took, KaiValue *child) { if (!took) kai_incref(ch
  * slots, so the raw `.ptr` read is the borrow. */
 KaiValue *kaix_variant_arg_borrow(KaiValue *v, int i)   { return kai_var_slots(v)[i].ptr; }
 
-/* Rebuild-in-place over a donated token. Same boxed-args bridge as
- * `kaix_variant`: the LLVM emit hands KaiValue** for boxed args (Ints are
- * tagged immediates stored straight into mask==0 `.ptr` slots), stamp the
- * slot-mask shape with mask==0 and forward. A NULL token falls through to
- * a fresh `kai_variant_u` inside `kai_variant_at`. */
-KaiValue *kaix_variant_at(KaiReuse at, int32_t tag, const char *name,
-                          int n, KaiValue **args) {
-  if (n <= 0) return kai_variant_at(at, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_variant_at(at, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
+/* Rebuild in place over a donated token, else a fresh cell. `slots[0].ptr`
+ * carries the token and `slots[1..n-1]` the payload words, each at the kind
+ * the constructor lays its slot with. */
+__attribute__((always_inline)) KaiValue *kaix_variant_at_argv(int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_at((KaiReuse) slots[0].ptr, ctor, n - 1, slots + 1);
 }
 
-/* `kaix_variant_at` behind the plain 4-arg ctor call shape: `args[0]`
- * carries the arm-top reuse token, `args[1..n-1]` the slots. The TRMC
- * variant step rides this instead of a widened 5-arg call, which the
- * stage1-built emitter miscompiles (its RC pass wraps the node handle in
- * a dup that scribbles on the LLVM CallInst). */
-KaiValue *kaix_variant_at_argv(int32_t tag, const char *name, int n,
-                               KaiValue **args) {
-  return kaix_variant_at((KaiReuse) args[0], tag, name, n - 1, args + 1);
+/* The same over a token that is null or a cell of the rebuild's slot count. */
+__attribute__((always_inline)) KaiValue *kaix_variant_into_argv(int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_into((KaiReuse) slots[0].ptr, ctor, n - 1, slots + 1);
 }
 
-/* i64-inline parity — reuse-in-place rebuild with a `slot_mask`.
- * The TRMC step (`llvm_emit_trmc_goto`) rebuilds a ctor INTO the donated
- * unique cell. It must write the SAME word kinds the typed construction
- * path (`kaix_variant_masked`) wrote, else a kind-1 Int slot the read side
- * fetches via `kaix_variant_arg_i64` (`.i64`) would hold a boxed pointer
- * (corruption: the LLVM rb-tree's `height` diverged from C until this
- * landed). `slots` aliases the IR's `[n x i64]` buffer: raw i64 for Int
- * slots, ptrtoint(ptr) for the rest. `kai_variant_at` re-registers
- * tag→mask, so a token-donated rebuild and a fresh alloc carry the same
- * mask. */
-__attribute__((always_inline)) KaiValue *kaix_variant_at_masked(KaiReuse at, int32_t tag, const char *name,
-                                 int n, int32_t mask, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_at(at, tag, name, 0, 0, NULL);
-  return kai_variant_at(at, tag, name, n, (uint32_t) mask, slots);
+/* Rebuild over the scrutinee when it is unique, else a fresh cell. */
+__attribute__((always_inline)) KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_reuse_at(scr, ctor, n, slots);
 }
 
-/* i64-inline twin of `kaix_variant_at_argv`, KEPT AT 4 ARGS (tag,name,n,slots)
- * so the TRMC spine step's CallInst is not widened to a 5th `mask` arg — the
- * stage1-built emitter's RC pass dups a widened reused-node handle and
- * scribbles the CallInst (the `<Invalid operator>` verify failure). The mask is
- * NOT an argument: it is read from the tag's startup-registered slot mask
- * (`kai_slot_mask_of`, stamped by `kaix_register_one_payload_ctor` in tarea C),
- * so a token-donated rebuild lays the SAME word kinds a fresh
- * `kaix_variant_masked` cell does — the 3-routes-or-none invariant.
- * `slots[0].ptr` carries the arm-top reuse token, `slots[1..n-1]` the real
- * payload words (raw i64 for a kind-1 Int slot, ptrtoint(ptr) for boxed). */
-__attribute__((always_inline)) KaiValue *kaix_variant_at_argv_i64(int32_t tag, const char *name, int n,
-                                   KaiVarSlot *slots) {
-  return kaix_variant_at_masked((KaiReuse) slots[0].ptr, tag, name, n - 1,
-                                (int32_t) kai_slot_mask_of(tag), slots + 1);
-}
-
-/* i64-inline twin of `kaix_variant_reuse_at`: rebuild-in-place laying the SAME
- * kind-1 raw words a fresh `kaix_variant_masked` cell does. The mask is NOT an
- * argument — read from the tag's startup-registered slot mask
- * (`kai_slot_mask_of`), so the reuse and fresh routes share one mask source and
- * the CallInst stays at 4 args (no widening → no kaic1 dup-scribble). Mirror of
- * the C backend's `emit_reuse_variant_body` (`kai_variant_reuse_at` with the
- * real mask). Without the raw layout the reuse route wrote `.ptr` for a slot
- * the drop-walker (reading the tag's mask) treats as `.i64` — a tagged pointer
- * read as an integer (the rb-tree height divergence). */
-__attribute__((always_inline)) KaiValue *kaix_variant_reuse_at_i64(KaiValue *scr, int32_t tag,
-                                    const char *name, int n, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  return kai_variant_reuse_at(scr, tag, name, n,
-                              (uint32_t) kai_slot_mask_of(tag), slots);
-}
-
-/* A rebuild whose token cannot host it, for a tag whose slot mask is
- * registered at startup: the token's block is recycled, then a fresh cell is
- * built inline, so the slot words never round-trip through the stack. */
-__attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t tag, int32_t n,
+/* A rebuild whose token cannot host it, of a constructor with a typed slot:
+ * the token's block is recycled, then a fresh cell is built inline, so the
+ * slot words never round-trip through the stack. */
+__attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t ctor, int32_t n,
                                                                 KaiVarSlot *slots) {
   kai_reuse_free(at);
-  return kai_variant_u_fast(tag, n, slots);
+  return kai_variant_u_fast(ctor, n, slots);
 }
 
 /* Prefetch a cell the caller is about to visit; returns it unchanged. */
@@ -1070,10 +870,10 @@ __attribute__((always_inline)) KaiValue *kaix_prefetch(KaiValue *p) {
 
 /* The reuse token can host the rebuild in place (kai_variant_at's test). */
 __attribute__((always_inline)) int32_t kaix_reuse_fits(KaiValue *at, int32_t n) {
-  return at != NULL && at->tag == KAI_VARIANT && at->var_n_args == n;
+  return at != NULL && at->tag == KAI_VARIANT && kai_var_n(at) == n;
 }
 
-/* A unique token rebuilt as its own constructor keeps its tag and its rc of 1. */
+/* A unique token rebuilt as its own constructor keeps its header. */
 __attribute__((always_inline)) KaiValue *kaix_reuse_keep(KaiValue *at) {
 #ifdef KAI_TRACE_RC
   kai_rc_count_reuse();
@@ -1088,9 +888,9 @@ __attribute__((always_inline)) KaiValue *kaix_reuse_move_keep(KaiValue *at) {
   return at;
 }
 
-/* Retag a fitting token whose slots the caller already wrote. */
-__attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t tag) {
-  at->variant_tag = tag;
+/* The header of a fitting token whose slots the caller already wrote. */
+__attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t ctor) {
+  kai_ctor_set(at, ctor);
   at->rc = 1;
 #ifdef KAI_TRACE_RC
   kai_rc_count_reuse();
@@ -1098,38 +898,24 @@ __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t
   return at;
 }
 
-/* Retag the unique scrutinee of a same-arity rebuild whose slots the caller
+/* The header of the unique scrutinee of a same-arity rebuild whose slots the caller
  * already wrote. */
-__attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t tag) {
-  scr->variant_tag = tag;
+__attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t ctor) {
+  kai_ctor_set(scr, ctor);
   kai_rc_count_reuse();
   return scr;
 }
 
-/* `kaix_variant_at_argv_i64` with the slot mask given by the caller. */
-KaiValue *kaix_variant_at_argv_k(int32_t tag, const char *name, int n,
-                                   int32_t mask, KaiVarSlot *slots) {
-  return kaix_variant_at_masked((KaiReuse) slots[0].ptr, tag, name, n - 1, mask, slots + 1);
-}
-
-/* The two reuse rebuilds above with the slot mask given by the caller, a
- * compile-time constant in C-printed code, so the slot copy folds. */
-KaiValue *kaix_variant_reuse_at_k(KaiValue *scr, int32_t tag,
-                                    const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  return kai_variant_reuse_at(scr, tag, name, n, (uint32_t) mask, slots);
-}
-
-KaiValue *kaix_variant_reuse_move_k(KaiValue *scr, int32_t tag,
-                                    const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  if (scr != NULL && !kai_is_value(scr) && scr->tag == KAI_VARIANT &&
-      scr->var_n_args == n && kai_check_unique(scr)) {
+/* An in-place move over the scrutinee when it is unique, which gives up the
+ * reference the match exit would drop. The scrutinee has the rebuild's slots. */
+KaiValue *kaix_variant_reuse_move(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots) {
+  if (scr != NULL && !kai_is_value(scr) && scr->tag == KAI_VARIANT && kai_check_unique(scr)) {
     for (int i = 0; i < n; ++i) kai_var_slots(scr)[i] = slots[i];
-    scr->variant_tag = tag;
+    kai_ctor_set(scr, ctor);
     kai_rc_count_reuse();
     return scr;
   }
-  return kai_variant_u(tag, name, n, (uint32_t) mask, slots);
+  return kai_variant_u_fast(ctor, n, slots);
 }
 
 /* A lambda thunk's read of capture i. Borrowed: the closure owns its
@@ -1196,16 +982,10 @@ KaiValue *kaix_field_borrow_at(KaiValue *rec, int32_t i)     { return kai_op_fie
    oracle does. */
 double kaix_real_field(KaiValue *v) { return v->as.r; }
 double kaix_take_real(KaiValue *v)  { return kai_take_real(v); }
-/* Enum-slot pack: read the variant_tag of a (nullary, interned) enum value
-   and release the box — the word a kind-3 slot stores. Mirror of the C
-   backend's `kai_take_enum` at construction (`{.i64 = kai_take_enum(...)}`);
-   the decref is a no-op on the immortal singleton. */
+/* The word a kind-3 slot stores for a nullary constructor's cell, and the
+ * cell for the word. */
 int64_t kaix_take_enum(KaiValue *v)  { return kai_take_enum(v); }
-/* Enum-slot unpack: re-box a kind-3 slot's immediate tag word into its
-   interned immortal singleton — the read half of `kaix_take_enum`. The
-   emitter's static-kind slot read (`KProjKind`) loads the raw word inline
-   and calls this instead of the mask-consulting `kaix_variant_arg`. */
-KaiValue *kaix_enum_slot_box(int64_t tag) { return kai_enum_slot_box(tag); }
+KaiValue *kaix_enum_slot_box(int64_t slot) { return kai_enum_slot_box(slot); }
 /* Borrow-read a boxed Bool's raw i32 payload (0/1) without decref'ing —
    the box→raw border for a boxed Bool reaching the raw i1 path. */
 /* Every boxed Bool is one of the two shared singletons, so the read is an
@@ -2488,53 +2268,15 @@ void kaix_check_register(const char *desc, const char *spec, KaiFn body, int lin
     kai_block_register(e);
 }
 
-/* Option C — protocol dispatch tables. The LLVM emitter generates the
- * body of `_kai_proto_init_llvm` per program: it calls
- * `kaix_register_one_impl` once per impl and
- * `kaix_register_one_variant_head` once per variant. When the program
- * declares no protocols the IR still defines the function as a
- * no-op. */
+/* The program unit's start-up hook: it links the constructor table and
+ * registers each protocol impl. */
 extern void _kai_proto_init_llvm(void);
 
-/* Variant-tag -> head-tag registration shim. The LLVM IR calls this
- * once per variant entry; we accumulate in a heap array and rebind
- * the runtime pointer + length each time. */
-/* Proto-dispatch state: one instance across a separate-compilation build (the
- * merged runtime bodies must share the same variant-head + impl tables the
- * root populated at startup). External + owner-defined under sep-comp. */
-#if defined(KAI_SEPARATE_COMPILATION)
-extern int32_t *_kaix_v2h_heap;
-extern int32_t  _kaix_v2h_capacity;
-#  if defined(KAI_RUNTIME_OWNER)
-int32_t *_kaix_v2h_heap     = NULL;
-int32_t  _kaix_v2h_capacity = 0;
-#  endif
-#else
-static int32_t *_kaix_v2h_heap     = NULL;
-static int32_t  _kaix_v2h_capacity = 0;
-#endif
-
-void kaix_register_one_variant_head(int32_t variant_tag, int32_t head_tag) {
-    if (variant_tag >= _kaix_v2h_capacity) {
-        int32_t newcap = _kaix_v2h_capacity == 0 ? 32 : _kaix_v2h_capacity * 2;
-        while (variant_tag >= newcap) newcap *= 2;
-        _kaix_v2h_heap = (int32_t *) realloc(_kaix_v2h_heap, (size_t) newcap * sizeof(int32_t));
-        for (int32_t i = _kaix_v2h_capacity; i < newcap; ++i) _kaix_v2h_heap[i] = 0;
-        _kaix_v2h_capacity = newcap;
-    }
-    _kaix_v2h_heap[variant_tag] = head_tag;
-    kai_register_variant_heads(_kaix_v2h_heap, _kaix_v2h_capacity);
-}
-
-/* layer 3 — reusable-tag registration shim. The LLVM IR
- * calls this once per tag that the Perceus recogniser marked as a
- * reuse target; it stamps the runtime bitset so kai_variant_u stops
- * immortalising those cells (which would saturate rc and block
- * reuse-in-place). Mirrors the C backend's
- * kai_register_reusable_tags(arr, n) but one-at-a-time, matching the
- * per-entry shape of the other kaix_register_one_* shims. */
-void kaix_register_one_reusable_tag(int32_t tag) {
-    kai_register_reusable_tags(&tag, 1);
+/* The table of the program's constructors, one entry per number: shapes,
+ * nullary cells, heads, and names by their offset in one text. */
+void kaix_link_ctors(int32_t n, const uint64_t *shapes, const void *cells, const int32_t *heads,
+                     const uint32_t *names_at, const char *names) {
+    kai_ctors = (KaiCtorTable) { n, shapes, (const KaiNullary *) cells, heads, names_at, names };
 }
 
 /* Impl-table registration shim. The LLVM IR calls this once per impl
@@ -2710,3 +2452,7 @@ int main(int argc, char **argv) {
     return status;
 }
 #endif /* !KAI_HOT_ONLY */
+
+#ifdef KAI_BOOT_COMPAT_CTOR_TAGS
+#include "boot_compat/ctor_tags.h"
+#endif

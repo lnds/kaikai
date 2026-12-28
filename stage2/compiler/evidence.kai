@@ -15,7 +15,7 @@
 # (`with State[Int](0) as c1` → `State@c1`); two `State@c1` / `State@c2`
 # are two obligations, one `State@c1` performed twice is one. A bare
 # (unaliased) handler keys on the effect alone — the by-name
-# dynamic dispatch, where the collision lives.
+# dynamic dispatch.
 #
 # The walker mirrors the op-coverage discipline in infer.kai: a clause
 # body executes OUTSIDE its own `with`, so clause bodies walk under the
@@ -30,10 +30,9 @@ import compiler.ast_ids
 import compiler.written
 import compiler.symtab
 import compiler.local_names
-import compiler.infer_state
 import compiler.diag_type_text
 import compiler.infer_program
-import compiler.evidence_scan
+import compiler.op_collision
 
 # How an obligation is satisfied at the demanding function.
 pub type Supplier
@@ -529,78 +528,28 @@ fn obl_render_list(tab: SymTab, ns: LocalNames, os: [Obligation]) : Unit / Conso
   }
 }
 
-# A collision is the by-name walk binding the wrong evidence, not an ordinary
-# unhandled effect. It needs an op name declared by two or more effects:
-#
-#   - cross-effect: a bare call whose chosen effect is not discharge-backed
-#     (no `handle`, no `default {}`, not signed by the fn) while a sibling
-#     effect sharing the op name is, so the perform diverts to its evidence.
-#   - cross-instance: an aliased call whose tag is suppressed across a clause
-#     or lambda boundary while another instance of the effect exists. A cell
-#     alias keeps its tag, so it never lands here.
-#[doc("evidence: true when an op resolution is an op-name collision the by-name walk mis-binds.")]
-pub(pkg) fn obl_is_collision(o: OpResolution, decls: [Decl], hs: Handles) : Bool = match o {
-  OPR(owner, _, cands, chosen, alias, tagged, _, _, _) ->
-    if list_length(cands) <= 1 {
-      false
+# Render the collisions of function `f`: obligations with NO supplier.
+fn obl_render_collisions(cs: [OpCollision], tab: SymTab, f: FnId) : Unit / Console =
+  foreach(
+    cs,
+    c => if fnid_eq(c.owner, f) {
+      print(
+        concat_all([
+          "  ",
+          written_text(decl_name(tab, c.performed)),
+          "  (via ",
+          c.op,
+          ")  -> NONE (collision: `",
+          c.op,
+          "` shared by ",
+          join_with(map(c.shared, s => written_text(decl_name(tab, s))), ", "),
+          "; by-name dispatch binds the wrong instance)"
+        ])
+      )
     } else {
-      match alias {
-        Some(_) -> (not tagged) and obl_eff_instance_count(hs, chosen) >= 2  # cross-instance
-        None -> (not obl_eff_backed(decls, hs, chosen))
-          and (not obl_fn_signs(decls, owner, chosen))
-          and obl_sibling_backed(decls, hs, cands, chosen)
-      }
+      ()
     }
-}
-
-# The cross-effect case needs a backed sibling for the perform to divert
-# to; two unbacked effects sharing an op name are dead code, not a collision.
-fn obl_sibling_backed(
-  decls: [Decl],
-  hs: Handles,
-  cands: [SymId],
-  chosen: SymId
-) : Bool = match cands {
-  [] -> false
-  [c, ...rest] -> ((not sym_same(c, chosen)) and obl_eff_backed(decls, hs, c))
-    or obl_sibling_backed(decls, hs, rest, chosen)
-}
-
-# Render the real collisions attributed to function `f` (an
-# obligation with NO supplier). The clean obligations are unused here —
-# the discharge-backed test reads the declarations, not the per-fn walk.
-fn obl_render_collisions(
-  ors: [OpResolution],
-  decls: [Decl],
-  hs: Handles,
-  tab: SymTab,
-  f: FnId
-) : Unit / Console = match ors {
-  [] -> ()
-  [o, ...rest] -> {
-    match o {
-      OPR(owner, op, cands, chosen, _, _, _, _, _) ->
-        if fnid_eq(owner, f) and obl_is_collision(o, decls, hs) {
-          print(
-            concat_all([
-              "  ",
-              written_text(decl_name(tab, chosen)),
-              "  (via ",
-              written_text(op),
-              ")  -> NONE (collision: `",
-              written_text(op),
-              "` shared by ",
-              join_with(map(cands, c => written_text(decl_name(tab, c))), ", "),
-              "; by-name dispatch binds the wrong instance)"
-            ])
-          )
-        } else {
-          ()
-        }
-    }
-    obl_render_collisions(rest, decls, hs, tab, f)
-  }
-}
+  )
 
 #[doc("evidence: run the obligation analysis and dump it per function; analysis-only, emits nothing codegen reads.")]
 pub fn dump_evidence_obligations(
@@ -611,15 +560,19 @@ pub fn dump_evidence_obligations(
   target: String
 ) : Int / Console + File + Mutable {
   # Run inference to anchor op-call callees and capture the per-call-site
-  # resolution record. The structural walk reports the clean obligations
-  # (op calls that survive as nodes in the typed AST); the resolution
-  # record reports the collisions, which the typer decides but which can
-  # be erased before the typed AST (a `@cap` read buried in a string
-  # interpolation never survives as a structural op-call node).
+  # resolution record, which holds the op calls through an alias even where
+  # the typed AST erased them (one buried in a string interpolation).
   let tab = tin.tab
   let r = infer_program(file, decls, tin, false)
   print("# evidence-obligations")
-  dump_evidence_loop(tab, r.decls, r.op_res, r.decls, entry, target)
+  dump_evidence_loop(
+    tab,
+    r.decls,
+    op_collisions(r.op_res, r.decls, _d => file),
+    r.decls,
+    entry,
+    target
+  )
   0
 }
 
@@ -634,7 +587,7 @@ fn evidence_in_root(mo: Option[String], target: String) : Bool = match mo {
 fn dump_evidence_loop(
   tab: SymTab,
   all: [Decl],
-  ors: [OpResolution],
+  collisions: [OpCollision],
   ds: [Decl],
   entry: SymId,
   target: String
@@ -647,16 +600,13 @@ fn dump_evidence_loop(
           print(concat_all(["fn ", written_text(decl_name(tab, fnid_sym(fid)))]))
           let obls = list_reverse(obl_walk(all, is_entry(entry, fid), body, [], []))
           obl_render_list(tab, ln_of_decl(d), obls)
-          # collisions attributed to this fn, from the resolution
-          # record (catches op calls erased before the typed AST); the
-          # discharge-backed test reads the declarations.
-          obl_render_collisions(ors, all, obl_handles(all), tab, fid)
+          obl_render_collisions(collisions, tab, fid)
         }
         false -> ()
       }
       _ -> ()
     }
 
-    dump_evidence_loop(tab, all, ors, rest, entry, target)
+    dump_evidence_loop(tab, all, collisions, rest, entry, target)
   }
 }

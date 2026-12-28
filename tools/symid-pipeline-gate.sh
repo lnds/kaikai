@@ -35,16 +35,16 @@ need() {
 }
 
 need '^unbox send shout#[0-9]+ shout@sink$'
-need '^unbox send Sink\.put#[0-9]+ Sink@sink$'
+need '^unbox send Sink__sink\.put#[0-9]+ Sink@sink$'
 need '^perceus send shout#[0-9]+ shout@sink$'
-need '^perceus send Sink\.put#[0-9]+ Sink@sink$'
-need '^kperform kaiu_sink__send Sink\.put#[0-9]+ Sink@sink$'
+need '^perceus send Sink__sink\.put#[0-9]+ Sink@sink$'
+need '^kperform kaiu_sink__send Sink__sink\.put#[0-9]+ Sink@sink$'
 
 id_of() {
   printf '%s\n' "$out" | grep -E "$1" | sed -E 's/.*#([0-9]+) .*/\1/'
 }
 
-[ "$(id_of '^perceus send Sink\.put#')" = "$(id_of '^kperform kaiu_sink__send Sink\.put#')" ] \
+[ "$(id_of '^perceus send Sink__sink\.put#')" = "$(id_of '^kperform kaiu_sink__send Sink__sink\.put#')" ] \
   || fail "KPerform carries a different effect id than Perceus read"
 
 # An op written on a row alias carries the identity of the component that
@@ -56,8 +56,8 @@ ALIASFIX="$ROOT/examples/effects/perform_through_row_alias"
 out=$("$ROOT/stage2/kaic2" --edition "$(cat "$ROOT/EDITION")" --dump-symids \
         --path "$ALIASFIX" --path "$ROOT/stdlib" "$ALIASFIX/main.kai")
 
-need '^kperform kaiu_main__spoken Loud\.say#[0-9]+ Loud@main$'
-[ "$(printf '%s\n' "$out" | grep -cE '^kperform kaiu_main__spoken Loud\.say#[0-9]+ Loud@main$')" = 2 ] \
+need '^kperform kaiu_main__spoken Loud__main\.say#[0-9]+ Loud@main$'
+[ "$(printf '%s\n' "$out" | grep -cE '^kperform kaiu_main__spoken Loud__main\.say#[0-9]+ Loud@main$')" = 2 ] \
   || fail "the alias-written and directly written performs do not both carry Loud's id"
 [ "$(printf '%s\n' "$out" | grep -E '^kperform kaiu_main__spoken ' | sed -E 's/.*#([0-9-]+) .*/\1/' | sort -u | wc -l | tr -d ' ')" = 1 ] \
   || fail "the two performs of Loud.say carry different ids"
@@ -65,14 +65,14 @@ need '^kperform kaiu_main__spoken Loud\.say#[0-9]+ Loud@main$'
 # A capability passed as a value carries the same identity: the parameter's
 # annotation is a `TyCon` naming the effect, so the op dispatched against
 # that binder's evidence node must name the declaration the others do.
-need '^kperform kaiu_main__through_cap Loud\.say#l_[0-9]+#[0-9]+ Loud@main$'
+need '^kperform kaiu_main__through_cap Loud__main\.say#l_[0-9]+#[0-9]+ Loud@main$'
 # A named instance used inside its handle body dispatches against that
 # handle's evidence node and names the effect its head resolved to.
-need '^kperform kaiu_main__named Loud\.say#n_[0-9]+#[0-9]+ Loud@main$'
+need '^kperform kaiu_main__named Loud__main\.say#n_[0-9]+#[0-9]+ Loud@main$'
 
 # Every way of writing the op names one declaration: on the row alias, on
 # the effect, through a capability parameter, and through a named instance.
-[ "$(printf '%s\n' "$out" | grep -E '^kperform kaiu_main__(spoken|through_cap|named) Loud\.say' | sed -E 's/.*#([0-9-]+) .*/\1/' | sort -u | wc -l | tr -d ' ')" = 1 ] \
+[ "$(printf '%s\n' "$out" | grep -E '^kperform kaiu_main__(spoken|through_cap|named) Loud__main\.say' | sed -E 's/.*#([0-9-]+) .*/\1/' | sort -u | wc -l | tr -d ' ')" = 1 ] \
   || fail "the four ways of writing Loud.say do not all carry one id"
 
 # Two modules each declare `effect Log`. A contested effect is spelled
@@ -148,7 +148,7 @@ cold=$(own_lines)
 warm=$(own_lines)
 out=$(printf 'cold:\n%s\nwarm:\n%s\n' "$cold" "$warm")
 need '^cold:$'
-has "$cold" '^own effect Loud#[0-9]+ Loud@main$' \
+has "$cold" '^own effect Loud__main#[0-9]+ Loud@main$' \
   || fail "a cold build lost an effect declaration's id"
 has "$warm" '#-1' \
   && fail "a warm build reaches the late passes with a declaration stripped of its id"
@@ -368,12 +368,12 @@ KAI
 for pass in cold warm; do
   out=$("$ROOT/stage2/kaic2" --edition "$(cat "$ROOT/EDITION")" --user-cache --user-cache-dir "$ECACHE" \
           --core-cache-dir "$ECACHE" --dump-symids --path "$ROOT/stdlib" "$EFIX")
-  [ "$(printf '%s\n' "$out" | grep -cE '^perceus (send|add) Child\.(get|put|rec)#[a-z0-9]+#[0-9]+ Child@capability_param_core_type_homonym$')" = 5 ] \
+  [ "$(printf '%s\n' "$out" | grep -cE '^perceus (send|add) Child__capability_param_core_type_homonym\.(get|put|rec)#[a-z0-9]+#[0-9]+ Child@capability_param_core_type_homonym$')" = 5 ] \
     || fail "a capability spelled like a core type did not name the file's effect ($pass)"
   has "$out" 'Child@os' && fail "a capability op named the core type ($pass)"
   out=$("$ROOT/stage2/kaic2" --edition "$(cat "$ROOT/EDITION")" --user-cache --user-cache-dir "$ECACHE" \
           --core-cache-dir "$ECACHE" --dump-symids --path "$EIMP" --path "$ROOT/stdlib" "$EIMP/main.kai")
-  need '^perceus twice Child\.get#c#[0-9]+ Child@tasks$'
+  need '^perceus twice Child__tasks\.get#c#[0-9]+ Child@tasks$'
   has "$out" 'Child@os' && fail "an imported capability op named the core type ($pass)"
 done
 

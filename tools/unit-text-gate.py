@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""A module's emitted C does not change when modules it never mentions are added,
+renamed or reordered.
+
+A small package is emitted unit by unit (`--emit=c-modular`) as it is and next
+to noise: modules that declare the same type, constructor, effect and function
+names, handle and perform the same effects, rebuild their own values in place
+and implement the same protocols. Every unit both programs hold must have the
+same text, the root apart: it is the module that changed, and it carries the
+program unit.
+
+Usage: unit-text-gate.py <kaic2> [<kaic2 flag>...]
+"""
+import difflib
+import os
+import subprocess
+import sys
+import tempfile
+
+SHAPES = """
+#[derive(Show, Eq, Ord)]
+pub type Color = Red | Green | Blue
+
+#[derive(Show, Eq, Ord)]
+pub type Point = { x: Int, y: Int, c: Color }
+
+pub type Shape = Circle(Int) | Square(Int, Color) | Empty
+
+pub type Tree = Leaf | Node(Color, Tree, Int, Tree)
+
+pub effect Log { note(m: String) : Unit }
+
+pub fn area(s: Shape) : Int = match s {
+  Circle(r) -> 3 * r * r
+  Square(n, Red) -> n * n
+  Square(n, _) -> n * n + 1
+  Empty -> 0
+}
+
+fn paint(t: Tree) : Tree = match t {
+  Node(Red, l, k, r) -> Node(dark(k), l, k, r)
+  Node(c, l, k, r) -> Node(c, paint(l), k, r)
+  Leaf -> Leaf
+}
+
+fn dark(k: Int) : Color = if k > 3 { Green } else { Blue }
+
+pub fn grow(n: Int) : Tree = if n == 0 { Leaf } else { paint(Node(Red, grow(n - 1), n, Leaf)) }
+
+pub fn above(xs: [Int], floor: Int) : [Int] = filter(xs, x => x > floor)
+
+pub fn total(xs: [Int]) : Int {
+  var sum := 0
+  each(xs, x => { sum := sum + x })
+  sum
+}
+
+pub fn logged(n: Int) : Int / Log {
+  Log.note("n is #{n}")
+  n + 1
+}
+
+pub fn quiet(n: Int) : Int =
+  handle { logged(n) } with Log { note(_m, resume) -> resume(()) }
+"""
+
+USER = """
+import shapes
+
+pub fn describe(s: shapes.Shape) : String = match s {
+  Circle(r) -> "circle #{r}"
+  Square(n, c) -> "square #{n} #{shade(c)}"
+  Empty -> "nothing"
+}
+
+fn shade(c: shapes.Color) : String = match c {
+  Red -> "red"
+  _ -> "other"
+}
+
+pub fn corner(n: Int) : shapes.Point = shapes.Point { x: n, y: 0 - n, c: Green }
+
+pub fn sorted(ps: [shapes.Point]) : [shapes.Point] = sort(ps)
+"""
+
+NOISE = """
+#[derive(Show, Eq, Ord)]
+pub type Color = Blue | Red | Violet(Int)
+
+#[derive(Show, Eq, Ord)]
+pub type Point = { c: Color, x: Int }
+
+pub type Shape = Empty | Square(Int) | Circle(Color)
+
+pub type Tree = Node(Tree, Tree) | Leaf
+
+pub effect Log {
+  flush() : Unit
+  note(n: Int) : Unit
+}
+
+pub fn flip(t: Tree) : Tree = match t {
+  Node(l, r) -> Node(flip(r), flip(l))
+  Leaf -> Leaf
+}
+
+fn bump() : Unit / State[Int] = State.set(State.get() + 1)
+
+pub fn counted(n: Int) : Int =
+  handle {
+    bump()
+    bump()
+    State.get()
+  } with State[Int](n) {
+    get(resume) -> resume(state)
+    set(v, resume) -> resume((), v)
+  }
+
+fn loud(n: Int) : Int / Stdout =
+  handle {
+    Log.note(n)
+    Log.flush()
+    Stdout.print("never")
+    n
+  } with Log {
+    note(_n, resume) -> resume(())
+    flush(resume) -> resume(())
+  }
+
+pub fn muted(n: Int) : Int =
+  handle { loud(n) } with Stdout { print(_s, resume) -> resume(()) }
+
+pub fn run(n: Int) : String {
+  let _t = flip(Node(Leaf, Node(Leaf, Leaf)))
+  let p = Point { c: Violet(n), x: n }
+  "#{p} #{counted(n) + muted(n)}"
+}
+"""
+
+MAIN = """
+%s
+
+fn main() : Unit / Stdout {
+  print(user.describe(shapes.Circle(shapes.quiet(2))))
+  print("#{shapes.total(shapes.above([1, 2, 3], 1))} #{shapes.area(shapes.Empty)}")
+  print("#{user.sorted([user.corner(2), user.corner(1)])}")
+  let _t = shapes.grow(3)
+%s
+}
+"""
+
+# The same noise reaches the core functions it needs in every program, so a
+# core unit holds the same functions in all of them.
+PROGRAMS = {
+    "plain": (["zz_a", "shapes", "user"], ["zz_a"]),
+    "added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"]),
+    "reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"]),
+}
+SUBJECT = ["shapes", "user"]
+
+
+def units(kaic2, src):
+    r = subprocess.run([*kaic2, "--emit=c-modular", src], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"unit-text: the compiler failed on {src}:\n{r.stderr[:2000]}")
+    out, name = {}, None
+    for line in r.stdout.split("\n"):
+        if line.startswith("//KAIFILE:"):
+            name = line.rsplit("::", 1)[1]
+            out[name] = []
+        elif name:
+            out[name].append(line)
+    return out
+
+
+def main():
+    kaic2 = [os.path.abspath(sys.argv[1]), *sys.argv[2:]]
+    got = {}
+    with tempfile.TemporaryDirectory() as d:
+        for name, (imports, noise) in PROGRAMS.items():
+            pkg = os.path.join(d, name)
+            os.makedirs(pkg)
+            files = {"shapes": SHAPES, "user": USER, **{n: NOISE for n in noise}}
+            calls = "\n".join(f"  print({n}.run(1))" for n in noise)
+            files["main"] = MAIN % ("\n".join(f"import {i}" for i in imports), calls)
+            for f, text in files.items():
+                with open(os.path.join(pkg, f + ".kai"), "w") as h:
+                    h.write(text)
+            got[name] = units(kaic2, os.path.join(pkg, "main.kai"))
+    plain = got.pop("plain")
+    mine = {f"{s}.c" for s in SUBJECT}
+    if not mine <= plain.keys():
+        sys.exit(f"unit-text: the program has no unit of its own for {sorted(mine - plain.keys())}")
+    compared, bad = 0, 0
+    for name, other in got.items():
+        for f in sorted(plain.keys() & other.keys()):
+            if "__root__" in f or "main" in f:
+                continue
+            compared += 1
+            if plain[f] != other[f]:
+                bad += 1
+                print(f"unit-text: {f} changes when unrelated modules are {name}:")
+                for line in list(difflib.unified_diff(plain[f], other[f], "plain", name, lineterm="", n=0))[2:14]:
+                    print("  " + line[:200])
+    if bad:
+        sys.exit(1)
+    print(f"unit-text OK: {compared} units keep their text")
+
+
+main()

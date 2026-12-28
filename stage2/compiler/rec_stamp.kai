@@ -21,11 +21,14 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.core_refs
 import compiler.core_types
+import compiler.ctor_num
+import compiler.fn_index
 import compiler.impl_identity
+import compiler.symtab
 import compiler.util
 
-#[doc("A stamped record type: its declaration and the head tag its values carry.")]
-pub(pkg) type RecStamp = RecStamp(SymId, Int)
+#[doc("A stamped record type: its declaration and the head its values carry.")]
+pub(pkg) type RecStamp = RecStamp(SymId, HeadNum)
 
 # A derived `impl Eq`: its impl function and the type it is for.
 type DerivedEq = DerivedEq(SymId, SymId)
@@ -110,12 +113,12 @@ fn pir_target(p: ProtoImplReg) : SymId = match p {
   PIR(_, target, _, _, _, _, _) -> ref_sym(target)
 }
 
-#[doc("The head tag of every record declaration among `ids`, counted as the runtime impl table counts it, and the fixed one of each tuple type.")]
-pub(pkg) fn rec_stamps(decls: [Decl], ids: [SymId]) : [RecStamp] = list_append(
+#[doc("The head of every record declaration among `ids`, and the fixed one of each tuple type. `tab` names the declarations.")]
+pub(pkg) fn rec_stamps(decls: [Decl], ids: [SymId], tab: SymTab) : [RecStamp] = list_append(
   tuple_stamps(),
   match ids {
     [] -> []
-    _ -> rs_walk(decls, ids, user_head_base(), [])
+    _ -> rs_walk(decls, ids, tab, [])
   }
 )
 
@@ -123,23 +126,18 @@ pub(pkg) fn rec_stamps(decls: [Decl], ids: [SymId]) : [RecStamp] = list_append(
 fn tuple_stamps() : [RecStamp] =
   map(
     filter(rt_heads(), h => rt_head_is_tuple(h)),
-    h => RecStamp(rt_head_decl_sym(h), rt_head_tag(h))
+    h => RecStamp(rt_head_decl_sym(h), HnFixed(rt_head_tag(h)))
   )
 
-fn rs_walk(ds: [Decl], ids: [SymId], tag: Int, acc: [RecStamp]) : [RecStamp] = match ds {
+fn rs_walk(ds: [Decl], ids: [SymId], tab: SymTab, acc: [RecStamp]) : [RecStamp] = match ds {
   [] -> acc
-  [d, ...rest] ->
-    if decl_takes_head_tag(d) {
-      rs_walk(rest, ids, tag + 1, rs_add(d, ids, tag, acc))
+  [DType(_, s, _, TBRecord(_), _, _, _, _, _, _), ...rest] ->
+    rs_walk(rest, ids, tab, if rs_has(ids, s) {
+      [RecStamp(s, HnLinked(decl_stem(tab, s))), ...acc]
     } else {
-      rs_walk(rest, ids, tag, acc)
-    }
-}
-
-fn rs_add(d: Decl, ids: [SymId], tag: Int, acc: [RecStamp]) : [RecStamp] = match d {
-  DType(_, s, _, TBRecord(_), _, _, _, _, _, _) ->
-    if rs_has(ids, s) { [RecStamp(s, tag), ...acc] } else { acc }
-  _ -> acc
+      acc
+    })
+  [_, ...rest] -> rs_walk(rest, ids, tab, acc)
 }
 
 fn rs_has(ids: [SymId], s: SymId) : Bool = match ids {
@@ -147,73 +145,16 @@ fn rs_has(ids: [SymId], s: SymId) : Bool = match ids {
   [i, ...rest] -> if sym_raw(i) == sym_raw(s) { true } else { rs_has(rest, s) }
 }
 
-#[doc("The head tag a record value of type `ty` is built with; 0 when its type is not stamped.")]
-pub(pkg) fn rec_stamp_of(stamps: [RecStamp], ty: Option[Ty]) : Int = match stamps {
-  [] -> 0
+#[doc("The head a record value of type `ty` is built with; none when its type is not stamped.")]
+pub(pkg) fn rec_stamp_of(stamps: [RecStamp], ty: Option[Ty]) : HeadNum = match stamps {
+  [] -> HnNone
   _ -> match ty {
-    Some(t) -> rs_tag(stamps, ty_head_sym(t))
-    None -> 0
+    Some(t) -> rs_head(stamps, ty_head_sym(t))
+    None -> HnNone
   }
 }
 
-fn rs_tag(stamps: [RecStamp], s: SymId) : Int = match stamps {
-  [] -> 0
-  [RecStamp(i, tag), ...rest] -> if sym_raw(i) == sym_raw(s) { tag } else { rs_tag(rest, s) }
-}
-
-#[doc("Head tag of the type an impl targets: the fixed one of a type the runtime numbers, a user record or sum's by its declaration, -1 for any other.")]
-pub(pkg) fn impl_head_tag(target: DeclRef, decls: [Decl]) : Int = match rt_head_of_ref(target) {
-  Some(h) -> rt_head_tag(h)
-  None -> decl_head_tag(ref_sym(target), decls)
-}
-
-#[doc("Head tag of the record or sum the declaration `s` is, or -1 when `decls` holds no such declaration.")]
-fn decl_head_tag(s: SymId, decls: [Decl]) : Int =
-  if sym_raw(s) < 0 { 0 - 1 } else { htd_sym_loop(decls, s, 0) }
-
-fn htd_sym_loop(ds: [Decl], s: SymId, idx: Int) : Int = match ds {
-  [] -> 0 - 1
-  [d, ...rest] -> match htd_nominal(d) {
-    Some(t) -> if sym_same(t, s) { user_head_base() + idx } else { htd_sym_loop(rest, s, idx + 1) }
-    None -> htd_sym_loop(rest, s, idx)
-  }
-}
-
-#[doc("Head tag of the sum that declares the constructor `c`, or -1 when no declaration of `decls` does.")]
-pub(pkg) fn ctor_owner_head_tag(c: SymId, decls: [Decl]) : Int =
-  if sym_raw(c) < 0 { 0 - 1 } else { htd_ctor_loop(decls, c, 0) }
-
-fn htd_ctor_loop(ds: [Decl], c: SymId, idx: Int) : Int = match ds {
-  [] -> 0 - 1
-  [d, ...rest] -> match htd_nominal(d) {
-    Some(_) ->
-      if htd_declares_ctor(d, c) { user_head_base() + idx } else { htd_ctor_loop(rest, c, idx + 1) }
-    None -> htd_ctor_loop(rest, c, idx)
-  }
-}
-
-#[doc("True for a record or sum declaration: the decls that take a head tag, in stream order from `user_head_base()`.")]
-fn decl_takes_head_tag(d: Decl) : Bool = match htd_nominal(d) {
-  Some(_) -> true
-  None -> false
-}
-
-# The id of a record or sum declaration; the only decls that take a tag.
-fn htd_nominal(d: Decl) : Option[SymId] = match d {
-  DType(_, s, _, body, _, _, _, _, _, _) -> match body {
-    TBRecord(_) -> Some(s)
-    TBSum(_) -> Some(s)
-    _ -> None
-  }
-  _ -> None
-}
-
-fn htd_declares_ctor(d: Decl, c: SymId) : Bool = match d {
-  DType(_, _, _, TBSum(vs), _, _, _, _, _, _) -> any(
-    vs,
-    v => match v {
-      Var(k, _, _, _) -> sym_same(k, c)
-    }
-  )
-  _ -> false
+fn rs_head(stamps: [RecStamp], s: SymId) : HeadNum = match stamps {
+  [] -> HnNone
+  [RecStamp(i, h), ...rest] -> if sym_raw(i) == sym_raw(s) { h } else { rs_head(rest, s) }
 }

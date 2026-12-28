@@ -1,61 +1,5 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 
-/* A constructor's name and per-slot kind bits live in a process-wide
- * table indexed by tag, not in the node. A tag is recorded the first time
- * it is constructed, on whichever thread gets there first.
- *
- * The table spans the whole tag space (`variant_tag` is a uint16_t), so it
- * never grows or moves. Each field is one atomic word and every store to
- * it writes the same value, so relaxed ordering suffices. Tags are hashed
- * across the span: name and mask share an entry so a tag touches one page. */
-#define KAI_VARIANT_TAG_SPACE 65536
-#define KAI_SLOTMASK_RECORDED (UINT64_C(1) << 32)
-typedef struct {
-    _Atomic(const char *) name;
-    _Atomic uint64_t      mask;   /* KAI_SLOTMASK_RECORDED | mask once recorded */
-} KaiCtorMeta;
-#if defined(KAI_SEPARATE_COMPILATION)
-extern KaiCtorMeta kai_ctor_meta[KAI_VARIANT_TAG_SPACE];
-#  if defined(KAI_RUNTIME_OWNER)
-KaiCtorMeta kai_ctor_meta[KAI_VARIANT_TAG_SPACE];
-#  endif
-#else
-static KaiCtorMeta kai_ctor_meta[KAI_VARIANT_TAG_SPACE];
-#endif
-
-static inline int kai_variant_tag_in_space(int32_t tag) {
-    return (uint32_t) tag < KAI_VARIANT_TAG_SPACE;
-}
-
-static void kai_varname_register(int32_t tag, const char *name) {
-    if (!kai_variant_tag_in_space(tag) || name == NULL) return;
-    if (atomic_load_explicit(&kai_ctor_meta[tag].name, memory_order_relaxed) == NULL) {
-        atomic_store_explicit(&kai_ctor_meta[tag].name, name, memory_order_relaxed);
-    }
-}
-
-static const char *kai_variant_name_of(int32_t tag) {
-    if (!kai_variant_tag_in_space(tag)) return "";
-    const char *name = atomic_load_explicit(&kai_ctor_meta[tag].name, memory_order_relaxed);
-    return name != NULL ? name : "";
-}
-
-/* The first mask recorded for a tag wins. The recorded bit and the mask
- * share a word so a thread that sees the tag as recorded sees its mask. */
-static void kai_slotmask_register(int32_t tag, uint32_t mask) {
-    if (!kai_variant_tag_in_space(tag)) return;
-    if (atomic_load_explicit(&kai_ctor_meta[tag].mask, memory_order_relaxed) == 0) {
-        atomic_store_explicit(&kai_ctor_meta[tag].mask, KAI_SLOTMASK_RECORDED | mask,
-                              memory_order_relaxed);
-    }
-}
-
-/* A tag never recorded reads as 0: every slot a pointer. */
-static uint32_t kai_slot_mask_of(int32_t tag) {
-    if (!kai_variant_tag_in_space(tag)) return 0;
-    return (uint32_t) atomic_load_explicit(&kai_ctor_meta[tag].mask, memory_order_relaxed);
-}
-
 /* ---------- record field-name arrays ----------
  *
  * A record cell points at a name array that outlives it. Emitted code caches
@@ -294,7 +238,7 @@ static KAI_TLS int kai_cell_pool_n = 0;
 /* Variant blocks (header + n inline slots in one allocation) are recycled
  * through free lists keyed by arity, so reuse is size-matched by
  * construction. */
-#define KAI_VAR_BLOCK_POOL_MAXN 255   /* every arity var_n_args can hold */
+#define KAI_VAR_BLOCK_POOL_MAXN 255   /* every slot count a shape can hold */
 /* Per-arity free list of whole variant blocks, threaded through the dead
  * blocks themselves: a freed block's first word holds the next one. It has
  * no cap, because a block is slab memory that cannot go back to libc; a
@@ -614,7 +558,7 @@ static KaiValue *kai_alloc_var(int n) {
 
 /* No-zero variant block allocator: kai_alloc_var without the zero-init. The
  * slots are left indeterminate, so the caller must write all `n` before any
- * read. The header fields the runtime reads (rc, tag, var_n_args, variant_tag,
+ * read. The header fields the runtime reads (rc, tag, the constructor word,
  * and alloc_site under tracing) are written here or by the caller. */
 #ifdef KAI_TRACE_RC
 static KaiValue *kai_alloc_var_nz_traced(int n, void *site) {
@@ -669,13 +613,13 @@ static KaiValue *kai_alloc_rec(int n) {
 #else
         v = kai_alloc(KAI_RECORD);
 #endif
-        v->var_n_args = (uint8_t) total;
+        v->sub = (uint8_t) total;
         return v;
     }
     v = (KaiValue *) kai_heap_malloc(bsz);
     v->rc = 1;
     v->tag = (uint8_t) KAI_RECORD;
-    v->var_n_args = (uint8_t) total;
+    v->sub = (uint8_t) total;
     v->variant_tag = 0;
     kai_rc_count_alloc((int) KAI_RECORD);
 #ifdef KAI_TRACE_RC

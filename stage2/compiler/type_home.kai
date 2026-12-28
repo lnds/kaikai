@@ -112,37 +112,31 @@ fn th_scan(hs: [TyHome], cur: Option[String], found: Option[TyHome], n: Int) : O
   }
 
 # A tagged Int rides `.i64`, a Real `.r`, and an all-nullary sum its
-# immediate tag instead of a pointer to the interned singleton; anything
-# else — including a contested name — is a boxed `KaiValue *`.
-#[doc("Slot-kind code of payload type `te` declared in module `cur`: 1 Int, 2 Real, 3 enum, 0 boxed pointer.")]
-fn payload_slot_kind(hs: TyHomeTab, cur: Option[String], te: TypeExpr) : Int =
-  match te.tkind {
-    TyName(r, targs) ->
-      if list_length(targs) != 0 {
-        0
-      } else {
-        match scalar_ty_named(ref_spelled(r)) {
-          Some(TyInt) -> 1
-          Some(TyReal) -> 2
-          Some(_) -> 0
-          None -> match type_home_entry(hs, r, cur) {
-            Some(TH(_, _, en)) -> if en { 3 } else { 0 }
-            None -> 0
-          }
-        }
-      }
-    _ -> 0
+# constructor word instead of a pointer to the constructor's cell; anything
+# else is a boxed `KaiValue *`.
+#[doc("Slot-kind code of the payload type `te`, whose references are settled: 1 Int, 2 Real, 3 enum, 0 boxed pointer.")]
+fn payload_slot_kind(hs: TyHomeTab, te: TypeExpr) : Int = match te.tkind {
+  TyName(r, []) -> match scalar_ty_named(ref_spelled(r)) {
+    Some(TyInt) -> 1
+    Some(TyReal) -> 2
+    Some(_) -> 0
+    None -> match th_of_sym(hs, ref_sym(r)) {
+      Some(TH(_, _, true)) -> 3
+      _ -> 0
+    }
   }
+  _ -> 0
+}
 
 #[doc("The most payload slots a constructor can carry raw: the variant slot mask holds 2 bits per slot in 32 bits.")]
 pub(pkg) fn raw_slot_cap() : Int = 16
 
 #[doc("The slot-kind codes of a constructor's payload types, the one layout every writer and reader consults: all boxed when the constructor is wider than `raw_slot_cap`.")]
-pub(pkg) fn payload_slot_kinds(hs: TyHomeTab, cur: Option[String], tys: [TypeExpr]) : [Int] =
+pub(pkg) fn payload_slot_kinds(hs: TyHomeTab, tys: [TypeExpr]) : [Int] =
   if list_length(tys) > raw_slot_cap() {
     repeat(0, list_length(tys))
   } else {
-    map(tys, t => payload_slot_kind(hs, cur, t))
+    map(tys, t => payload_slot_kind(hs, t))
   }
 
 #[doc("The type a reference `r` denotes: the declaration it denotes, whatever the reader declares under the same name; the reader's ladder when it denotes none.")]
@@ -479,6 +473,39 @@ pub(pkg) fn tsh_variant_has_type(hs: TyHomes, c: SymId) : Bool = match hs {
   ) {
     Some(_) -> true
     None -> false
+  }
+}
+
+#[doc("The unions among the sums of `ds`: those listing a type another declaration makes, so that a value of the sum may be built by a constructor it does not declare.")]
+pub(pkg) fn tsh_unions(ds: [Decl], v: TyHomeView) : [SymId] = flat_map(
+  ds,
+  d => match decl_transparent_inner(d) {
+    Some(inner) -> tsh_unions([inner], v)
+    None -> match d {
+      DType(_, t, _, TBSum(vs), _, _, _, _, mo, _) ->
+        if any(vs, c => tsh_lists_type(tsh_at(v, mo), t, c)) { [t] } else { [] }
+      _ -> []
+    }
+  }
+)
+
+# Only what the declaring file sees counts: a homonym elsewhere in the program
+# makes no variant a type.
+fn tsh_lists_type(v: TyHomeView, t: SymId, c: Variant) : Bool = match (v, c) {
+  (THV(TyHomes(_, target, _, views, _, _, tab, _), cur), Var(s, _, _, _)) -> {
+    let home = st_module_id(tsh_reader(cur, target))
+    let nm = tsh_name(tab, s)
+    if (not sym_same(sym_owner(tab, s), home)) or tsh_is_scalar(nm) {
+      true
+    } else if st_type_candidates(tab, nm) == [] {
+      false
+    } else {
+      match sv_resolve_type(tab, fv_of(views, home), nm) {
+        SvNone -> false
+        SvSym(o) -> not sym_same(o, t)
+        _ -> true
+      }
+    }
   }
 }
 

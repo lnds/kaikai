@@ -51,17 +51,17 @@ static KaiValue *_kai_net_err_local(KaiCont *k, int fd, int err) {
 
 static KaiValue *_kai_net_err_msg(KaiCont *k, const char *msg) {
     KaiValue *m = kai_str(msg);
-    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
+    KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = m}});
     return kai_cont_resume(k, err);
 }
 
 static KaiValue *_kai_net_some(KaiValue *v) {
-    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+    return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = v}});
 }
 
 /* `_kai_net_err_msg` for an op that answers Option[Result]. */
 static KaiValue *_kai_net_some_err_msg(KaiCont *k, const char *msg) {
-    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str(msg)}});
+    KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = kai_str(msg)}});
     return kai_cont_resume(k, _kai_net_some(err));
 }
 
@@ -75,7 +75,7 @@ static int _kai_net_port(int64_t port, in_port_t *out) {
 static KaiValue *_kai_net_port_err(KaiCont *k, const char *op, int64_t port) {
     char msg[96];
     snprintf(msg, sizeof(msg), "%s: port %lld outside 0..65535", op, (long long) port);
-    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str_dyn(msg)}});
+    KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = kai_str_dyn(msg)}});
     return kai_cont_resume(k, err);
 }
 
@@ -223,7 +223,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_connect(void *self, KaiValue *host, Ka
         return _kai_net_err(k, who, saved_errno ? saved_errno : ECONNREFUSED);
     }
     KaiValue *conn = _kai_net_make_conn(fd);
-    KaiValue *ok   = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = conn}});
+    KaiValue *ok   = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = conn}});
     return kai_cont_resume(k, ok);
 }
 #endif
@@ -300,7 +300,7 @@ static KaiValue *kai_default_nettcp_listen(void *self, KaiValue *host, KaiValue 
     }
 
     KaiValue *l  = _kai_net_make_listener(fd, actual_port);
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = l}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = l}});
     return kai_cont_resume(k, ok);
 }
 
@@ -327,7 +327,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_accept(void *self, KaiValue *l, KaiCon
         if (cfd >= 0) {
             kai_socket_set_nonblock(cfd);
             KaiValue *conn = _kai_net_make_conn(cfd);
-            KaiValue *ok   = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = conn}});
+            KaiValue *ok   = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = conn}});
             return kai_cont_resume(k, ok);
         }
         int e = kai_errno();
@@ -391,7 +391,7 @@ static KaiValue *_kai_net_send(KaiCont *k, KaiValue *c, KaiValue *data, unsigned
     _kai_net_peer_text(fd, who, sizeof(who));
     int err = _kai_net_send_all(fd, buf, n, c, data);
     if (err != 0) return _kai_net_err(k, who, err);
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_int((int64_t) n)}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = kai_int((int64_t) n)}});
     return kai_cont_resume(k, ok);
 }
 
@@ -447,7 +447,7 @@ static KaiValue *_kai_net_byte_list(const unsigned char *buf, size_t n) {
 }
 
 static KaiValue *_kai_net_ok(KaiValue *v) {
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = v}});
 }
 
 static KaiValue *_kai_net_some_err(KaiCont *k, int fd, int e) {
@@ -605,7 +605,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_timeout(void *self, KaiValue *c,
     ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
         kai_heap_free(buf);
-        return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+        return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
     }
     if (got < 0) {
         kai_heap_free(buf);
@@ -642,7 +642,7 @@ KAI_SCHED_FN KaiValue *kai_default_nettcp_recv_bytes_timeout(void *self, KaiValu
     ssize_t got = _kai_net_recv_some(c, max, buf, (size_t) cap, (int64_t) (kai_reactor_now_ns() + kai_time_real_wait_ns((uint64_t) budget)), &e);
     if (got == -2) {
         kai_heap_free(buf);
-        return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+        return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
     }
     if (got < 0) {
         kai_heap_free(buf);
@@ -783,7 +783,7 @@ static KaiValue *_kai_unix_make_listener(int fd, const char *path, const struct 
 }
 
 static KaiValue *_kai_unix_ok(KaiCont *k, KaiValue *v) {
-    return kai_cont_resume(k, kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}}));
+    return kai_cont_resume(k, kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = v}}));
 }
 
 /* listen(path, mode) -> Result[Listener, String]. */
@@ -949,7 +949,7 @@ static KaiValue *kai_default_netdns_resolve(void *self, KaiValue *host, KaiCont 
     }
     KaiValue *list = _kai_net_ipaddr_list(res);
     freeaddrinfo(res);
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = list}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = list}});
     return kai_cont_resume(k, ok);
 }
 
@@ -1034,7 +1034,7 @@ static KaiValue *kai_default_netudp_bind(void *self, KaiValue *host, KaiValue *p
     }
 
     KaiValue *s  = _kai_net_make_udpsocket(fd, actual_port);
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = s}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = s}});
     return kai_cont_resume(k, ok);
 }
 
@@ -1083,7 +1083,7 @@ static KaiValue *kai_default_netudp_send(void *self, KaiValue *sock, KaiValue *d
     }
 
     KaiValue *cnt = kai_int((int64_t) w);
-    KaiValue *ok  = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = cnt}});
+    KaiValue *ok  = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = cnt}});
     return kai_cont_resume(k, ok);
 }
 
@@ -1128,7 +1128,7 @@ static KaiValue *kai_default_netudp_recv(void *self, KaiValue *sock, KaiValue *m
     KaiValue *pfields[2] = { addr, bytes };
     static const char *pnames[2] = { "fst", "snd" };
     KaiValue *pair = kai_record(2, pfields, pnames);
-    KaiValue *ok   = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = pair}});
+    KaiValue *ok   = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = pair}});
     return kai_cont_resume(k, ok);
 }
 

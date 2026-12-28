@@ -324,13 +324,14 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
         case KAI_RANGE:  return kai_list_to_string(v);
         case KAI_VARIANT: {
             KaiValue *acc = kai_str(kai_variant_name_of(v->variant_tag));
-            if (v->var_n_args > 0) {
+            uint64_t shape = kai_ctor_shape(v->variant_tag);
+            if (kai_shape_n(shape) > 0) {
                 KaiValue *lp = kai_string_concat(acc, kai_str("(")); kai_decref(acc); acc = lp;
                 /* Primitive slots are boxed on the fly by
                  * kai_variant_slot_box. */
-                for (int i = 0; i < v->var_n_args; ++i) {
+                for (int i = 0; i < kai_shape_n(shape); ++i) {
                     if (i) { KaiValue *sep = kai_string_concat(acc, kai_str(", ")); kai_decref(acc); acc = sep; }
-                    uint32_t k = kai_var_slot_kind(kai_slot_mask_of(v->variant_tag), i);
+                    uint32_t k = kai_var_slot_kind((uint32_t) shape, i);
                     KaiValue *s;
                     if (k == KAI_VAR_SLOT_PTR) {
                         s = kai_to_string(kai_var_slots(v)[i].ptr);
@@ -748,7 +749,7 @@ static KaiValue *kai_core_int_to_byte(KaiValue *v) {
     if (!kai_is_int(v)) {
         if (v) kai_decref(v);
         KaiValue *err = kai_str("int_to_byte: not an Int");
-        return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = err}});
+        return kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = err}});
     }
     int64_t n = kai_intf(v);
     kai_decref(v);
@@ -756,10 +757,10 @@ static KaiValue *kai_core_int_to_byte(KaiValue *v) {
         char buf[64];
         snprintf(buf, sizeof(buf), "int_to_byte: %lld is out of 0..255", (long long) n);
         KaiValue *err = kai_str_dyn(buf);
-        return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = err}});
+        return kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = err}});
     }
     KaiValue *ok_payload = kai_byte((uint8_t) n);
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = ok_payload}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = ok_payload}});
 }
 
 static KaiValue *kai_core_byte_to_int(KaiValue *v) {

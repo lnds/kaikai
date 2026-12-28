@@ -65,7 +65,7 @@ fail() {
 }
 
 probe=$(compared --package-root "$CENSUS/probe" --package-root "$ROOT/stage2" --path "$ROOT/stage2" --path "$ROOT/stdlib" "$CENSUS/probe/main.kai")
-for f in main.cmp_direct main.cmp_field main.cmp_nested main.cmp_binder main.cmp_ref main.has__mono__Written; do
+for f in main.cmp_direct main.cmp_field main.cmp_nested main.cmp_binder main.cmp_ref 'main.has__mono__Written$u$ucompiler$u$uwritten'; do
   printf '%s\n' "$probe" | grep -qx "$f" || fail "--check-written-eq no longer reports the probe's $f"
 done
 if printf '%s\n' "$probe" | grep -q "^main\.ok_"; then

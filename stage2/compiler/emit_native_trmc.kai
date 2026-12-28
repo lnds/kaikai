@@ -31,6 +31,7 @@ import compiler.emit_native_fn
 import compiler.emit_native_ops_calls
 import compiler.emit_native_ops_cons
 import compiler.emit_shared_syms
+import compiler.ctor_num
 import compiler.kir
 import compiler.util
 
@@ -102,10 +103,26 @@ fn nemit_arm_top_incref_binders(ctx: Handle, token: Handle, bs: [String]) : Unit
 # A flat arm takes its scrutinee apart: `kaix_arm_take` frees a unique shell
 # whose children pass to the binders; a shared cell loses one reference and
 # each binder gets one of its own.
-pub fn nemit_arm_take(ctx: Handle, cell: Handle, bs: [KVal], mask: Int) : Unit / Console {
+pub fn nemit_arm_take(
+  ctx: Handle,
+  cell: Handle,
+  bs: [KVal],
+  slots: Int,
+  mask: Int
+) : Unit / Console {
   let p = native_ctx_ptrt(ctx)
   let i32t = native_ctx_i32t(ctx)
-  let took = ncall_sig2(ctx, "kaix_arm_take", i32t, p, i32t, cell, llvm_const_i32(i32t, mask))
+  let took = ncall_sig3(
+    ctx,
+    "kaix_arm_take",
+    i32t,
+    p,
+    i32t,
+    i32t,
+    cell,
+    llvm_const_i32(i32t, mask),
+    llvm_const_i32(i32t, slots)
+  )
   nemit_arm_share(ctx, took, bs)
 }
 
@@ -130,13 +147,7 @@ fn nemit_arm_share(ctx: Handle, took: Handle, bs: [KVal]) : Unit / Console = mat
 # null-safe shell-only free (no cascade into the moved children); reset to null.
 pub fn nemit_arm_token_free(ctx: Handle) : Unit / Console {
   let p = native_ctx_ptrt(ctx)
-  let _d = ncall_sig1(
-    ctx,
-    "kaix_reuse_free",
-    native_ctx_voidt(ctx),
-    native_ctx_ptrt(ctx),
-    nemit_load_reg(ctx, kir_armru_reg())
-  )
+  nemit_token_free(ctx, nemit_load_reg(ctx, kir_armru_reg()), ntok_arity(ctx, kir_armru_reg()))
   nemit_store_reg(ctx, kir_armru_reg(), llvm_const_null(p))
 }
 
@@ -146,7 +157,7 @@ pub fn ntrmc_blocks_have_step(blocks: [KBlock]) : Bool = match blocks {
 }
 
 fn ntrmc_term_is_step(t: KTerm) : Bool = match t {
-  KTrmcStep(_, _, _, _, _, _, _, _, _, _, _) -> true
+  KTrmcStep(_, _, _, _, _, _, _, _, _, _) -> true
   _ -> false
 }
 
@@ -167,7 +178,6 @@ pub fn nemit_trmc_step(
   ctx: Handle,
   hole_slot: Int,
   spine: KSpine,
-  tag: Int,
   slot_mask: Int,
   drops: DropSet,
   head_vals: [KVal],
@@ -177,12 +187,11 @@ pub fn nemit_trmc_step(
 ) : Unit / Console =
   match spine {
     KSpineCons(_) -> ntrmc_cons_step(ctx, head_vals, asg, drops, in_region)
-    KSpineCtor(cname) ->
+    KSpineCtor(_, num) ->
       ntrmc_variant_step(
         ctx,
         hole_slot,
-        cname,
-        tag,
+        num,
         slot_mask,
         head_vals,
         asg,
@@ -204,13 +213,7 @@ fn ntrmc_cons_step(
 ) : Unit / Console {
   let p = native_ctx_ptrt(ctx)
   # A cons spine never hosts the arm-top token; it is freed, not dropped.
-  let _f = ncall_sig1(
-    ctx,
-    "kaix_reuse_free",
-    native_ctx_voidt(ctx),
-    native_ctx_ptrt(ctx),
-    nemit_load_reg(ctx, kir_armru_reg())
-  )
+  nemit_token_free(ctx, nemit_load_reg(ctx, kir_armru_reg()), ntok_arity(ctx, kir_armru_reg()))
   nemit_store_reg(ctx, kir_armru_reg(), llvm_const_null(p))
   let cons_fn = if in_region { "kaix_arena_cons" } else { "kaix_cons" }
   let node = ncall_sig2(ctx, cons_fn, p, p, p, ntrmc_head_val(ctx, head_vals), llvm_const_null(p))
@@ -230,8 +233,7 @@ fn ntrmc_cons_step(
 fn ntrmc_variant_step(
   ctx: Handle,
   hole_slot: Int,
-  cname: String,
-  tag: Int,
+  num: CtorNum,
   slot_mask: Int,
   head_vals: [KVal],
   asg: [KAssign],
@@ -254,9 +256,9 @@ fn ntrmc_variant_step(
   # arena and drops per-node RC to zero.
   let nodeslot = llvm_build_alloca_entry(ctx, p, "node")
   let node = if in_region {
-    ntrmc_variant_build_arena(ctx, tag, cname, slot_mask, hole_slot, head_vals)
+    ntrmc_variant_build_arena(ctx, num, slot_mask, hole_slot, head_vals)
   } else {
-    ntrmc_variant_build(ctx, tag, cname, slot_mask, hole_slot, head_vals, kept)
+    ntrmc_variant_build(ctx, num, slot_mask, hole_slot, head_vals, kept)
   }
   llvm_build_store(native_ctx_b(ctx), node, nodeslot)
   let node1 = llvm_build_load(native_ctx_b(ctx), p, nodeslot)
@@ -267,35 +269,21 @@ fn ntrmc_variant_step(
 }
 
 # The region spine cell: bump-allocate a fresh variant in the current arena via
-# `kaix_arena_variant_masked` over an `[nslots x i64]` word buffer (the hole a
+# `kaix_arena_variant` over an `[nslots x i64]` word buffer (the hole a
 # NULL word, every other slot at its mask kind). No arm-top reuse token — the
 # RC.
 fn ntrmc_variant_build_arena(
   ctx: Handle,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   slot_mask: Int,
   hole_slot: Int,
   head_vals: [KVal]
 ) : Handle / Console {
-  let p = native_ctx_ptrt(ctx)
-  let i32t = native_ctx_i32t(ctx)
   let nslots = list_length(head_vals) + 1
   let arrty = llvm_array_type(native_ctx_i64t(ctx), nslots)
   let arr = llvm_build_alloca_entry(ctx, arrty, "aslots")
   ntrmc_store_arena_slots(ctx, arr, arrty, head_vals, hole_slot, slot_mask, 0)
-  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
-  let ptb = llvm_buf_new()
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  let ab = llvm_buf_new()
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
-  llvm_buf_push(ab, gname)
-  llvm_buf_push(ab, llvm_const_i32(i32t, nslots))
-  llvm_buf_push(ab, arr)
-  ncall_finish(ctx, "kaix_arena_variant_masked", p, ptb, ab)
+  nemit_variant_call(ctx, "kaix_arena_variant", num, nslots, arr)
 }
 
 # Store each variant slot word into `arr[i]` (no token offset — the arena build
@@ -340,8 +328,7 @@ fn ntrmc_store_arena_slots(
 # skips the `kept` slots it already holds.
 fn ntrmc_variant_build(
   ctx: Handle,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   slot_mask: Int,
   hole_slot: Int,
   head_vals: [KVal],
@@ -354,8 +341,7 @@ fn ntrmc_variant_build(
     ctx,
     tok,
     ntok_arity(ctx, kir_armru_reg()),
-    tag,
-    nm,
+    num,
     slot_mask != 0,
     words,
     kept
@@ -466,13 +452,7 @@ pub fn nemit_trmc_apply(ctx: Handle, leaf: KVal) : Unit / Console {
   # RETURNS directly and SKIPS the L0 continuation where `KArmTokenFree` lives —
   # so the captured scrutinee shell would leak once per recursion level. The free
   # is null-safe (a step-consumed or never-captured token is null).
-  let _f = ncall_sig1(
-    ctx,
-    "kaix_reuse_free",
-    native_ctx_voidt(ctx),
-    native_ctx_ptrt(ctx),
-    nemit_load_reg(ctx, kir_armru_reg())
-  )
+  nemit_token_free(ctx, nemit_load_reg(ctx, kir_armru_reg()), ntok_arity(ctx, kir_armru_reg()))
   nemit_store_reg(ctx, kir_armru_reg(), llvm_const_null(p))
   # A donor-capable fn exiting through the TRMC apply frees an unconsumed
   # cross-call token here, like every `KRet` does.

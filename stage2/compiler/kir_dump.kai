@@ -6,8 +6,9 @@
 
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.ctor_num
 import compiler.emit_shared_syms
-import compiler.fnreg
+import compiler.fn_iface
 import compiler.kir
 import compiler.kir_inline
 import compiler.kir_tail_plan
@@ -30,6 +31,7 @@ pub fn emit_kir(
   specs: SpecNames,
   inline_on: Bool,
   stamp_ids: [SymId],
+  unions: [SymId],
   entry: SymId
 ) : String / Console {
   # `decls` is already post-perceus / post-tcrec — alias-resolve and
@@ -48,6 +50,7 @@ pub fn emit_kir(
     [],
     false,
     stamp_ids,
+    unions,
     entry
   )
   kir_dump_program(if inline_on { kir_tail_program(kir_inline_program(kp), Some("")) } else { kp })
@@ -126,7 +129,7 @@ fn kir_dump_ctors(cs: [KCtor], acc: String) : String = match cs {
       "  ctor ",
       c.name,
       " #",
-      int_to_string(c.tag),
+      cnum_text(c.num),
       " [",
       kir_dump_slots(c.slots, ""),
       "]\n"
@@ -353,7 +356,7 @@ fn kir_dump_rc(rc: KRCOp) : String = match rc {
     "]"
   ])
   KArmTokenFree -> "arm-token-free"
-  KArmTake(d, bs, m) -> concat_all([
+  KArmTake(d, bs, _, m) -> concat_all([
     "arm-take ",
     kir_dump_val(d),
     " [",
@@ -381,26 +384,26 @@ fn kir_dump_op(tab: SymTab, op: KOp) : String = match op {
   KCallIndirectBorrow(fv, cargs) ->
     concat_all(["call_ind_borrow ", kir_dump_val(fv), "(", kir_dump_vals(cargs, ""), ")"])
   KPrim(p, cargs) -> concat_all(["prim ", kprim_text(p), "(", kir_dump_vals(cargs, ""), ")"])
-  KCon(nm, tag, mask, inits, rgn) -> concat_all([
+  KCon(nm, num, mask, inits, rgn) -> concat_all([
     "con ",
     nm,
     " #",
-    int_to_string(tag),
+    cnum_text(num),
     kir_dump_mask(mask),
     kir_dump_rgn(rgn),
     " {",
     kir_dump_inits(inits, ""),
     "}"
   ])
-  KRecord(fields, rgn, tag) -> concat_all([
+  KRecord(fields, rgn, head) -> concat_all([
     "record",
     kir_dump_rgn(rgn),
-    kir_dump_head(tag),
+    kir_dump_head(head),
     " {",
     kir_dump_finits(fields, ""),
     "}"
   ])
-  KConReuse(rk, d, nm, tag, inits) ->
+  KConReuse(rk, d, nm, num, inits) ->
     concat_all([
       "con-reuse ",
       kir_dump_reuse_kind(rk),
@@ -409,16 +412,16 @@ fn kir_dump_op(tab: SymTab, op: KOp) : String = match op {
       " ",
       nm,
       " #",
-      int_to_string(tag),
+      cnum_text(num),
       " {",
       kir_dump_inits(inits, ""),
       "}"
     ])
-  KRecordReuse(d, fields, kept, tag) ->
+  KRecordReuse(d, fields, kept, head) ->
     concat_all([
       "record-reuse ",
       kir_dump_val(d),
-      kir_dump_head(tag),
+      kir_dump_head(head),
       " {",
       kir_dump_finits(fields, ""),
       "} kept=",
@@ -429,7 +432,8 @@ fn kir_dump_op(tab: SymTab, op: KOp) : String = match op {
   KProjBorrow(v, i) -> concat_all(["projb ", kir_dump_val(v), ".", int_to_string(i)])
   KProjKind(v, i, k) ->
     concat_all(["projk ", kir_dump_val(v), ".", int_to_string(i), "/", int_to_string(k)])
-  KTagOf(v) -> cat2("tagof ", kir_dump_val(v))
+  KTagOf(v, None) -> cat2("tagof ", kir_dump_val(v))
+  KTagOf(v, Some(first)) -> concat_all(["tagof ", kir_dump_val(v), " from ", first])
   KClosure(sym, ar, caps) ->
     concat_all(["closure ", sym, "/", int_to_string(ar), " [", kir_dump_vals(caps, ""), "]"])
   KPerform(eff, targs, op2, via, cargs) -> concat_all([
@@ -459,7 +463,10 @@ fn kir_dump_kept(kept: Option[[Int]]) : String = match kept {
 
 fn kir_dump_rgn(rgn: Bool) : String = if rgn { " @arena" } else { "" }
 
-fn kir_dump_head(tag: Int) : String = if tag == 0 { "" } else { cat2(" @head", int_to_string(tag)) }
+fn kir_dump_head(h: HeadNum) : String = match h {
+  HnNone -> ""
+  _ -> cat2(" @head ", hnum_text(h))
+}
 
 fn kir_dump_inits(xs: [KSlotInit], acc: String) : String = match xs {
   [] -> acc
@@ -496,7 +503,7 @@ fn kir_dump_term(t: KTerm) : String = match t {
     concat_all(
       ["tcrec-goto ", l, " {", kir_dump_assigns(asg, ""), "} drops=", drops_text(dm)]
     )
-  KTrmcStep(l, hole, sp, tag, i64m, dm, heads, asg, _, kept, _) ->
+  KTrmcStep(l, hole, sp, i64m, dm, heads, asg, _, kept, _) ->
     concat_all([
       "trmc-step ",
       l,
@@ -504,8 +511,6 @@ fn kir_dump_term(t: KTerm) : String = match t {
       int_to_string(hole),
       " ",
       kir_dump_spine(sp),
-      " #",
-      int_to_string(tag),
       kir_dump_mask(i64m),
       " head=[",
       kir_dump_vals(heads, ""),
@@ -522,7 +527,7 @@ fn kir_dump_term(t: KTerm) : String = match t {
 
 fn kir_dump_spine(sp: KSpine) : String = match sp {
   KSpineCons(nm) -> nm
-  KSpineCtor(nm) -> nm
+  KSpineCtor(nm, num) -> concat_all([nm, " #", cnum_text(num)])
 }
 
 fn kir_dump_cases(cs: [KCase], acc: String) : String = match cs {
@@ -554,6 +559,7 @@ fn kir_dump_vals(vs: [KVal], acc: String) : String = match vs {
 fn kir_dump_val(v: KVal) : String = match v {
   KVar(n) -> n
   KIntV(n) -> int_to_string(n)
+  KCtorV(num) -> cat2("#", cnum_text(num))
   KRealV(r) -> real_exact_text(r)
   KFixedV(span, _) -> span
   KBoolV(b) -> if b { "true" } else { "false" }

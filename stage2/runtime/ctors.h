@@ -1,4 +1,10 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
+
+/* The slots of a variant's or a record's block. */
+static inline int kai_cell_slots(const KaiValue *v) {
+    return v->tag == KAI_RECORD ? v->sub : kai_var_n(v);
+}
+
 #ifdef KAI_TRACE_RC
 #define KAI_RC_RECYCLE_TRACE(_kc) do {                                       \
     int32_t freed_tag = (_kc)->tag;                                          \
@@ -7,7 +13,7 @@
     kai_rc_history_log((_kc), /* op=free */ 3, freed_tag);                   \
     { uint64_t *p64 = (uint64_t *) (_kc);                                    \
       size_t _psz = (freed_tag == (int32_t) KAI_VARIANT || freed_tag == (int32_t) KAI_RECORD)                   \
-          ? kai_var_block_size((_kc)->var_n_args) : sizeof(KaiValue);        \
+          ? kai_var_block_size(kai_cell_slots(_kc)) : sizeof(KaiValue);      \
       size_t nq = _psz / sizeof(uint64_t);                                   \
       for (size_t i = 0; i < nq; i++) p64[i] = KAI_RC_SENTINEL_U64; }        \
 } while (0)
@@ -18,13 +24,11 @@
 /* A record wider than a cell is its own libc block; every other record rides
  * the cell path. */
 #define KAI_REC_IS_BLOCK(_kc) ((_kc)->tag == (int32_t) KAI_RECORD &&         \
-    offsetof(KaiValue, as) + (size_t) (_kc)->var_n_args * sizeof(KaiVarSlot) > sizeof(KaiValue))
+    offsetof(KaiValue, as) + (size_t) (_kc)->sub * sizeof(KaiVarSlot) > sizeof(KaiValue))
 
 #ifdef KAI_CELL_POOL_ACTIVE
 #define KAI_RC_RECYCLE_POOL(_kc) do {                                        \
-    if ((_kc)->tag == (int32_t) KAI_VARIANT) {                              \
-        kai_var_block_free((_kc), (_kc)->var_n_args);                        \
-    } else if (KAI_REC_IS_BLOCK(_kc)) {                                      \
+    if (KAI_REC_IS_BLOCK(_kc)) {                                             \
         kai_heap_free(_kc);                                                  \
     } else if (!kai_cell_pool_push(_kc)) {                                    \
         kai_cell_free(_kc);                                                  \
@@ -154,10 +158,11 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
              * across the loop). A unique variant child transfers to the
              * free stack with no decrement: it is the per-node traffic of
              * a tree free. Every other slot drops as a decref would. FAM
-             * payload slots are inline in this block — the whole block
-             * returns to the per-arity variant pool at the recycle step. */
-            uint32_t fmask = kai_slot_mask_of(v->variant_tag);
-            int fn_args = v->var_n_args;
+             * payload slots are inline in this block, which returns here to
+             * the pool of its slot count. */
+            uint64_t shape = kai_ctor_shape(v->variant_tag);
+            uint32_t fmask = (uint32_t) shape;
+            int fn_args = kai_shape_n(shape);
             for (int i = 0; i < fn_args; ++i) {
                 if (fmask != 0 && kai_var_slot_kind(fmask, i) != KAI_VAR_SLOT_PTR) continue;
                 KaiValue *c = kai_var_slots(v)[i].ptr;
@@ -168,8 +173,11 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
                     kai_drop_child(c, depth, st);
                 }
             }
+            KAI_RC_RECYCLE_TRACE(v);
+            kai_var_block_free(v, fn_args);
+            kai_rc_count_free();
+            return;
         }
-            break;
         case KAI_CLOSURE:
             for (int i = 0; i < v->as.clo.n_captures; ++i) kai_drop_child(v->as.clo.captures[i], depth, st);
             if (v->as.clo.n_captures > 1) kai_caps_free(v->as.clo.captures, v->as.clo.n_captures);

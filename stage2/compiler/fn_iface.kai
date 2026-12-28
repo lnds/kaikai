@@ -1,0 +1,133 @@
+#[doc("""
+The door for functions: how a caller that cannot see a body calls it.
+
+A pass takes the calling convention of a function another module declares from
+here and nowhere else. The entry is made from an `FnSig`, which has no body in
+it, so what a body does never changes how another module calls the function.
+What a private function's body allows beyond its signature is inferred by the
+passes that use it, for private functions alone.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.fnreg
+import compiler.spec_names
+import compiler.symtab
+import compiler.type_text
+
+#[doc("What a declaration is to its callers beyond its types: an ordinary function; the program's entry, which the runtime calls; a protocol's dispatcher; the shim of an `extern` function; or an `extern \"kai\"` one whose runtime symbol has a raw entry.")]
+pub type FnForm = FmPlain | FmEntry | FmDispatch | FmShim | FmRuntime
+
+#[doc("A function as its declaration states it.")]
+pub type FnSig = {
+  id: FnId,
+  exported: Bool,
+  form: FnForm,
+  generic: Bool,
+  params: [Param],
+  ret: Option[TypeExpr]
+}
+
+#[doc("The signature of the function `d` declares; None for any other declaration. `entry` is the program's entry point.")]
+pub fn fn_sig_of(d: Decl, entry: SymId) : Option[FnSig] = match d {
+  DFn(exported, fid, tparams, params, ret, _, body, _, _, _, _, _) ->
+    Some(FnSig {
+      id: fid,
+      exported: exported,
+      form: if is_entry(entry, fid) { FmEntry } else { decl_form(body) },
+      generic: tbs_declared(tparams) != [],
+      params: params,
+      ret: ret
+    })
+  _ -> None
+}
+
+# An `extern` or a dispatcher is declared as one: its body is the mark of it.
+fn decl_form(body: Expr) : FnForm =
+  if body_has_raw_entry(body) {
+    FmRuntime
+  } else if body_is_extern(body) {
+    FmShim
+  } else if body_is_proto_dispatch_local(body) {
+    FmDispatch
+  } else {
+    FmPlain
+  }
+
+#[doc("Whether the signature alone settles how the function is called. A private one may lend or take more than it writes.")]
+pub fn fn_sig_settles(s: FnSig) : Bool =
+  s.exported
+    or (match s.form {
+      FmShim -> true
+      FmRuntime -> true
+      _ -> false
+    })
+
+# A scalar param or a scalar return is enough, at any arity: a slot is raw
+# when its declared type is a scalar. An effect row excludes nothing, since the
+# evidence frame rides as the first arg beside the raw params. The runtime
+# calls the entry point boxed, and a dispatcher hands every argument on to an
+# impl found at run time, which the impl table calls boxed too.
+#[doc("The raw slots of the function, or None when every slot is boxed.")]
+pub fn fn_raw_slots(s: FnSig) : Option[UFnSig] = match (s.form, s.ret) {
+  (FmEntry, _) -> None
+  (FmDispatch, _) -> None
+  (FmShim, _) -> None
+  (_, Some(ret)) if not s.generic -> {
+    let rt = resolve_ty(ret)
+    if any_param_unboxable(s.params) or ty_is_unboxable_t(rt) {
+      Some(US(map(s.params, param_ty), rt, param_raw_mask(s.params)))
+    } else {
+      None
+    }
+  }
+  _ -> None
+}
+
+#[doc("The slots the signature lends: the callee reads them and the caller keeps them. A runtime entry reads its boxed slots without taking them.")]
+pub fn fn_lent_slots(s: FnSig) : [Int] = match s.form {
+  FmRuntime -> boxed_param_positions(s.params, 0)
+  FmShim -> []
+  _ -> slots_where(s.params, 0, p => p.pborrow)
+}
+
+#[doc("The slots the callee owns. A shim releases every boxed value it is given, and a `Unit` slot carries none.")]
+pub fn fn_taken_slots(s: FnSig) : [Int] = match s.form {
+  FmRuntime -> []
+  FmShim -> slots_where(s.params, 0, p => not param_is_unit(p))
+  _ -> slots_where(s.params, 0, p => not p.pborrow)
+}
+
+fn slots_where(ps: [Param], i: Int, holds: (Param) -> Bool) : [Int] = match ps {
+  [] -> []
+  [p, ...rest] ->
+    if holds(p) { [i, ...slots_where(rest, i + 1, holds)] } else { slots_where(rest, i + 1, holds) }
+}
+
+fn param_is_unit(p: Param) : Bool = match p.ptype {
+  Some(t) -> match resolve_ty(t) {
+    TyUnit -> true
+    _ -> false
+  }
+  None -> false
+}
+
+#[doc("The registry entry for `d`, under the name it is emitted with. `entry` is the program's entry point, which keeps the boxed ABI.")]
+pub fn fn_of_decl_sym(d: Decl, tab: SymTab, specs: SpecNames, entry: SymId) : Option[EFn] =
+  match d {
+    DFn(_, fid, _, params, _, _, _, _, _, _, _, mo) ->
+      fn_sig_of(d, entry)
+        | (s => EFn(fn_emit_name(tab, specs, fid), list_length(params), mo, fn_raw_slots(s), fid))
+    _ -> None
+  }
+
+#[doc("The function registry of a decl stream, each entry carrying its declaration's identity and the name `tab` and `specs` emit it under. `entry` is the program's entry point.")]
+pub fn register_fn_decls(decls: [Decl], tab: SymTab, specs: SpecNames, entry: SymId) : [EFn] =
+  match decls {
+    [] -> []
+    [d, ...rest] -> match fn_of_decl_sym(d, tab, specs, entry) {
+      Some(fs) -> [fs, ...register_fn_decls(rest, tab, specs, entry)]
+      None -> register_fn_decls(rest, tab, specs, entry)
+    }
+  }

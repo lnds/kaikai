@@ -40,6 +40,26 @@ static void kai_llvm_internalize_except_main(LLVMModuleRef m) {
     }
 }
 
+/* The program unit's constants arrive as zeroed globals and one function that
+ * stores their values: make each store its global's initialiser and drop the
+ * function, so a read folds wherever the definition is in sight. A module
+ * without the function only declares them. All stay inside the linked image. */
+static void kai_llvm_settle_consts(LLVMModuleRef m) {
+    LLVMValueRef f = LLVMGetNamedFunction(m, "_kai_unit_consts");
+    for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g)) {
+        const char *nm = LLVMGetValueName(g);
+        if (strncmp(nm, "_kaiu_ctor_", 11) != 0 && strncmp(nm, "_kaiu_cell_", 11) != 0
+            && strncmp(nm, "_kaiu_head_", 11) != 0) continue;
+        if (LLVMGetLinkage(g) == LLVMExternalLinkage) LLVMSetVisibility(g, LLVMHiddenVisibility);
+        LLVMSetGlobalConstant(g, 1);
+    }
+    if (!f) return;
+    for (LLVMValueRef i = LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(f)); i; i = LLVMGetNextInstruction(i)) {
+        if (LLVMIsAStoreInst(i)) LLVMSetInitializer(LLVMGetOperand(i, 1), LLVMGetOperand(i, 0));
+    }
+    LLVMDeleteFunction(f);
+}
+
 /* Bitcode laid out for another architecture links without complaint once its
  * triple is overwritten, and miscompiles; refuse it. */
 static int kai_llvm_bc_arch_clash(LLVMModuleRef src, const char *dst_triple, const char *bc_path) {
@@ -420,6 +440,8 @@ static void kai_obj_seal(const char *obj, const char *dest) {
 static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runtime) {
     int64_t rc = 0;
     char *err = NULL;
+
+    kai_llvm_settle_consts((LLVMModuleRef) m);
 
     /* Debug hook (KIR native walk): dump the in-memory module IR to the
      * path in KAI_NATIVE_DUMP_IR before verify, so a malformed module can

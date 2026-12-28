@@ -1,7 +1,9 @@
 #[doc("Match-arm lowering helpers: scrutinee release, tail-call seeding, arm planning, guards and reuse of the scrutinee.")]
 
 import compiler.ast
+import compiler.ast_decl
 import compiler.ast_ids
+import compiler.ctor_num
 import compiler.marks
 import compiler.util
 import compiler.kir
@@ -32,6 +34,16 @@ pub(pkg) fn match_scr_is_borrowed(scr: Expr) : Bool = match scr.kind {
     _ -> false
   }
   _ -> false
+}
+
+#[doc("The nominal type the scrutinee of a match has; `sym_none()` when none is known.")]
+pub(pkg) fn match_scr_type(scr: Expr) : SymId = match (scr.ty, scr.kind) {
+  (Some(t), _) -> rec_head_sym(t)
+  (None, ECall(callee, [inner])) -> match callee.kind {
+    EMark(MkBorrow) -> match_scr_type(inner)
+    _ -> sym_none()
+  }
+  _ -> sym_none()
 }
 
 # Match-exit drop of an owned scrutinee: decref `sd` in the continuation
@@ -378,27 +390,66 @@ pub(pkg) fn arms_have_arm_top(arms: [Arm], st: LowerSt) : Bool = match arms {
   }
 }
 
-# One switch case per DISTINCT variant tag, in first-appearance order.
-# Non-variant arms (tag -1, e.g. a wildcard `_`) get NO case — they are the
-# default block (`lower_default_arm`). A tag SHARED by several arms
-# (`Exited(0)` / `Exited(_)`) gets ONE case whose block holds a sub-fail-
-# chain (`lower_variant_groups`); emitting a case per arm would create the
-# duplicate i32 switch entry LLVM rejects (the `Duplicate integer as switch
-# case` native-parity family). The case label is the GROUP block; each
-# group's arms are recovered by tag in `lower_variant_groups`.
-pub(pkg) fn plan_arms(tagged: [(Int, Arm)], st: LowerSt, acc: [KCase]) : ArmPlan / Console =
-  match tagged {
-    [] -> ArmPlan(list_reverse(acc), st)
-    [(tag, _), ...rest] ->
-      if tag < 0 or kcase_has_tag(acc, tag) {
-        plan_arms(rest, st, acc)
+#[doc("How a match finds its arm: by the place of the scrutinee's constructor in its type, counted from the type's first when the cell's byte cannot hold it, or by testing one constructor at a time, when values of other types reach the match too.")]
+pub(pkg) type ArmSwitch = SwPlace(Option[String]) | SwCtor
+
+#[doc("How the match of `arms` over a value of the type `t` finds its arm.")]
+pub(pkg) fn arms_switch(arms: [Arm], t: SymId, st: LowerSt) : ArmSwitch =
+  match flat_map(arms, a => arm_ctor(a)) {
+    [] -> SwPlace(None)
+    [c, ..._] ->
+      if not ctor_ix_sole(st.ctor_ix, t) {
+        SwCtor
       } else {
-        match ls_fresh_label(st) {
-          LSLabel(lbl, st1) ->
-            plan_arms(rest, st1, [KC(tag, lbl), ...acc])
+        match ls_ctor_num(st, c) {
+          CnWide(_, _, first) -> SwPlace(Some(first))
+          _ -> SwPlace(None)
         }
       }
   }
+
+fn arm_ctor(a: Arm) : [SymId] = match a {
+  Arm(p, _, _) -> match arm_disc_pat(p).pkind {
+    PVariant(r, _) -> [ref_sym(r)]
+    PVariantRecord(r, _) -> [ref_sym(r)]
+    _ -> []
+  }
+}
+
+# One case per DISTINCT constructor, in first-appearance order. An arm that
+# names none (e.g. a wildcard `_`) gets NO case — it is the default block
+# (`lower_default_arm`). A constructor SHARED by several arms (`Exited(0)` /
+# `Exited(_)`) gets ONE case whose block holds a sub-fail-chain
+# (`lower_variant_groups`): a case per arm would be the duplicate switch entry
+# LLVM rejects.
+pub(pkg) fn plan_arms(
+  numbered: [(Option[CtorNum], Arm)],
+  st: LowerSt,
+  acc: [ArmCase]
+) : ArmPlan / Console = match numbered {
+  [] -> ArmPlan(list_reverse(acc), st)
+  [(None, _), ...rest] -> plan_arms(rest, st, acc)
+  [(Some(num), _), ...rest] ->
+    if any(acc, c => case_is_of(c, num)) {
+      plan_arms(rest, st, acc)
+    } else {
+      match ls_fresh_label(st) {
+        LSLabel(lbl, st1) -> plan_arms(rest, st1, [ArmCase(num, lbl), ...acc])
+      }
+    }
+}
+
+fn case_is_of(c: ArmCase, num: CtorNum) : Bool = match c {
+  ArmCase(n, _) -> cnum_same(n, num)
+}
+
+#[doc("The switch cases of a match that finds its arm by place.")]
+pub(pkg) fn place_cases(cases: [ArmCase]) : [KCase] = map(
+  cases,
+  c => match c {
+    ArmCase(num, lbl) -> KC(cnum_place(num), lbl)
+  }
+)
 
 # A switch whose cases name every constructor of the scrutinee's type sends
 # the default to its last case: no value of the type reaches it, and the
@@ -418,12 +469,6 @@ fn first_variant_ctor(arms: [Arm]) : Option[SymId] = match arms {
     PVariantRecord(r, _) -> Some(ref_sym(r))
     _ -> first_variant_ctor(rest)
   }
-}
-
-# Has a switch case for `tag` already been planned? (dedup of a shared tag).
-fn kcase_has_tag(cases: [KCase], tag: Int) : Bool = match cases {
-  [] -> false
-  [KC(t, _), ...rest] -> if t == tag { true } else { kcase_has_tag(rest, tag) }
 }
 
 # A match that no arm matched panics, as the C backend does: the typer does
@@ -481,12 +526,11 @@ fn arm_is_default(p: Pattern) : Bool = match arm_disc_pat(p).pkind {
   _ -> true
 }
 
-# The variant tag an arm matches. Non-variant patterns carry tag -1 so
-# `plan_arms` routes them to the default path instead of a switch case.
-pub(pkg) fn arm_tag(p: Pattern, st: LowerSt) : Int = match arm_disc_pat(p).pkind {
-  PVariant(r, _) -> kcr_tag(kcr_of_pat(st, r))
-  PVariantRecord(r, _) -> kcr_tag(kcr_of_pat(st, r))
-  _ -> 0 - 1
+#[doc("The number of the constructor an arm matches; None sends the arm to the default path instead of a case.")]
+pub(pkg) fn arm_num(p: Pattern, st: LowerSt) : Option[CtorNum] = match arm_disc_pat(p).pkind {
+  PVariant(r, _) -> Some(kcr_num(kcr_of_pat(st, r)))
+  PVariantRecord(r, _) -> Some(kcr_num(kcr_of_pat(st, r)))
+  _ -> None
 }
 
 # Whether the arm rebuilds in place. Under a live region nothing does: a ctor
@@ -590,8 +634,9 @@ pub(pkg) fn lower_arm_rc(
     }
     None -> match arm_scr_release(owned, guarded, p, body, st) {
       ScrTaken -> match arm_take_plan(p, st.ctor_ix) {
-        ArmTake(bs, _, mask) -> {
-          let st1 = ls_emit(st, KRC(KArmTake(KVar(sd), arm_take_regs(bs, st), mask), kpos_of(body)))
+        ArmTake(bs, n, mask) -> {
+          let st1 =
+            ls_emit(st, KRC(KArmTake(KVar(sd), arm_take_regs(bs, st), n, mask), kpos_of(body)))
           set_reuse_gc_for_arm(p, body, ls_emit(st1, KStore(sd, kv_settled(), kpos_of(body))))
         }
       }
@@ -611,10 +656,10 @@ fn nested_alias_binders(all: [LocalId], direct: [LocalId]) : [LocalId] = match a
 }
 
 # The arms whose top-level tag is `tag`, in source order.
-pub(pkg) fn arms_with_tag(arms: [(Int, Arm)], tag: Int) : [Arm] = match arms {
+pub(pkg) fn arms_of_ctor(arms: [(Option[CtorNum], Arm)], num: CtorNum) : [Arm] = match arms {
   [] -> []
-  [(t, a), ...rest] ->
-    if t == tag { [a, ...arms_with_tag(rest, tag)] } else { arms_with_tag(rest, tag) }
+  [(Some(n), a), ...rest] if cnum_same(n, num) -> [a, ...arms_of_ctor(rest, num)]
+  [_, ...rest] -> arms_of_ctor(rest, num)
 }
 
 # A discriminating variant arm: its payload tests route a miss to
@@ -628,7 +673,8 @@ pub(pkg) fn emit_arm_subtests_and_binds(
 ) : LowerSt / Console =
   bind_pattern_fields(p, scrv, pt_arm_subtests(p, scrv, body_lbl, fail_lbl, st))
 
-# Emit ONLY the pattern test for a guard-chain arm, routing a MISMATCH to
+# Emit ONLY the pattern test for a guard-chain arm over a value of the type
+# `t`, routing a MISMATCH to
 # the caller-supplied `fail_lbl` (the next arm's start). The bind + guard are
 # threaded by the caller after this returns. Opens a FRESH body label, seals
 # a `condbr (test) ? body : fail_lbl`, and returns `LMArm(st_at_body, _)` (the
@@ -638,6 +684,7 @@ pub(pkg) fn emit_arm_subtests_and_binds(
 pub(pkg) fn guard_emit_pat_test(
   p: Pattern,
   scrv: KVal,
+  t: SymId,
   fail_lbl: String,
   reuse_arm: Bool,
   st: LowerSt
@@ -645,7 +692,7 @@ pub(pkg) fn guard_emit_pat_test(
   match p.pkind {
     # An as-pattern emits the inner pattern's test (the binder is bound after,
     # by `bind_default_pattern`); `a @ A` tests the `A` tag, `a @ _` passes.
-    PAs(_, inner) -> guard_emit_pat_test(inner, scrv, fail_lbl, reuse_arm, st)
+    PAs(_, inner) -> guard_emit_pat_test(inner, scrv, t, fail_lbl, reuse_arm, st)
     # A list arm reuses the list-match cell walk, which takes the caller's
     # fail label directly. It binds head/tail/rest as it tests (the same
     # borrow-then-dup discipline as the unguarded chain: `lower_arm_rc`
@@ -659,7 +706,7 @@ pub(pkg) fn guard_emit_pat_test(
     _ -> if psub_is_discriminating(p) {
       match ls_fresh_label(st) {
         LSLabel(body_lbl, st1) ->
-          LMArm(reopen(pt_seal(p, scrv, PtTo(body_lbl, fail_lbl), st1), body_lbl), fail_lbl)
+          LMArm(reopen(pt_seal(p, scrv, t, PtTo(body_lbl, fail_lbl), st1), body_lbl), fail_lbl)
       }
     } else {
       guard_pat_passthrough(p, fail_lbl, st)

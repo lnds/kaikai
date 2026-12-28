@@ -12,13 +12,14 @@ list / record / range literals are the box allocations.
 A function earns `PConst` (→ LLVM `memory(none)` in the native backend)
 iff its lowered body performs NO memory access at all — no allocation, no
 RC op, no effect op, no mutation, no pointer read — so its result depends
-only on its scalar arguments. That demands an all-raw ABI (`classify_unbox_sig`
+only on its scalar arguments. That demands an all-raw ABI (`fn_raw_slots`
 returns a signature with every param + the return an unboxed C scalar):
 a boxed param is a pointer, and reading through it is a memory access. The
 analysis is interprocedural: `f` is `PConst` only when every user function
-it calls is already `PConst`, computed as a greatest fixed point: every
-all-raw, locally clean candidate starts at `PConst` and is only ever
-demoted.
+it calls is a function of its own module already `PConst`, computed as a
+greatest fixed point: every all-raw, locally clean candidate starts at
+`PConst` and is only ever demoted. A body in another module is not looked
+at, so a call of one is taken to touch memory.
 
 `memory(read)` and return `noalias` are not inferred: a "read-only" kaikai
 body can still write memory through a runtime builtin that increfs its
@@ -35,6 +36,7 @@ table to stamp attributes.
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.fn_iface
 import compiler.written
 import compiler.symtab
 import compiler.spec_names
@@ -100,7 +102,7 @@ pub fn purity_const_fns(marks: [PurityMark]) : [FnId] = match marks {
 # ---- candidate collection ------------------------------------------
 
 # A candidate carries the fn identity, whether its ABI is all-raw
-# (`classify_unbox_sig` returned an all-raw signature), and the local
+# (`fn_raw_slots` returned an all-raw signature), and the local
 # body scan result: `LImpure` (a memory access the scan found directly)
 # or `LConst(callees)` (const iff every callee confirms `PConst`).
 type Candidate = Cand(FnId, Option[String], Bool, Local)
@@ -119,28 +121,21 @@ fn pty_collect_candidates_rev(decls: [Decl], entry: SymId, acc: [Candidate]) : [
 
 fn pty_cand_of_decl(d: Decl, entry: SymId) : Option[Candidate] {
   match d {
-    DFn(_, fid, tparams, params, opt_ret, row, body, _, _, _, _, mo) -> {
-      let raw = pty_sig_is_all_raw(is_entry(entry, fid), tparams, params, opt_ret, row, body)
+    DFn(_, fid, _, _, _, _, body, _, _, _, _, mo) -> {
+      let raw = pty_slots_all_raw(and_then(fn_sig_of(d, entry), fn_raw_slots))
       Some(Cand(fid, mo, raw, pty_scan_body(body)))
     }
     _ -> None
   }
 }
 
-# All-raw iff `classify_unbox_sig` classifies AND every param is a raw
+# All-raw iff `fn_raw_slots` finds raw slots AND every param is a raw
 # scalar (a mixed boxed/raw signature reads through the boxed pointer).
 # The return being raw is implied by the classification's scalar-return
 # branch; we re-check the param mask so a boxed-param raw-return fn
 # (which reads its pointer param) is excluded.
-fn pty_sig_is_all_raw(
-  entry: Bool,
-  tparams: [TBinder],
-  params: [Param],
-  opt_ret: Option[TypeExpr],
-  row: RowExpr,
-  body: Expr
-) : Bool {
-  match classify_unbox_sig(entry, tparams, params, opt_ret, row, body) {
+fn pty_slots_all_raw(slots: Option[UFnSig]) : Bool {
+  match slots {
     None -> false
     Some(US(_, ret_t, mask)) ->
       ty_is_unboxable_t(ret_t) and pty_all_true(mask) and list_length(mask) > 0
@@ -319,20 +314,32 @@ fn pty_refine_one(c: Candidate, marks: [PurityMark]) : PurityMark = match c {
     let keep = raw
       and (match loc {
         LImpure -> false
-        LConst(callees) -> pty_all_callees_const(callees, marks)
+        LConst(callees) -> pty_all_callees_const(callees, mo, marks)
       })
     PM(n, mo, if keep { PConst } else { PImpure })
   }
 }
 
 # A callee the table does not hold (a constructor, a builtin, a function
-# with no declaration here) is never confirmed.
-fn pty_all_callees_const(callees: [FnId], marks: [PurityMark]) : Bool {
-  match callees {
-    [] -> true
-    [f, ...rest] ->
-      if pty_is_const(purity_of(marks, f)) { pty_all_callees_const(rest, marks) } else { false }
-  }
+# with no declaration here) is never confirmed, nor is one of another module.
+fn pty_all_callees_const(
+  callees: [FnId],
+  mo: Option[String],
+  marks: [PurityMark]
+) : Bool = match callees {
+  [] -> true
+  [f, ...rest] ->
+    if pty_is_const(pty_purity_at(marks, f, mo)) {
+      pty_all_callees_const(rest, mo, marks)
+    } else {
+      false
+    }
+}
+
+fn pty_purity_at(marks: [PurityMark], f: FnId, mo: Option[String]) : Purity = match marks {
+  [] -> PImpure
+  [PM(g, home, v), ...rest] ->
+    if fnid_eq(f, g) and mo_eq(home, mo) { v } else { pty_purity_at(rest, f, mo) }
 }
 
 fn pty_is_const(v: Purity) : Bool = match v {

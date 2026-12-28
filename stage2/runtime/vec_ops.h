@@ -669,26 +669,21 @@ KAI_RT_SHARED int kai_op_eq(KaiValue *a, KaiValue *b) {
                 return _eq_res;
             }
             if (a->variant_tag != b->variant_tag) return 0;
-            if (a->var_n_args != b->var_n_args) return 0;
-            /* If either cell carries primitive slots, the
-             * masks must agree slot-by-slot (a variant of the same
-             * tag/name must have the same layout). Then compare each
-             * slot by its kind: pointer slots recurse via kai_op_eq,
-             * primitive slots compare raw scalars. The mask==0 hot
-             * path stays on the original pointer-by-pointer walk. */
-            if (kai_slot_mask_of(a->variant_tag) == 0 && kai_slot_mask_of(b->variant_tag) == 0) {
-                for (int i = 0; i < a->var_n_args; ++i) {
+            /* Pointer slots recurse via kai_op_eq, primitive slots compare raw
+             * scalars. The mask==0 hot path is a pointer-by-pointer walk. */
+            uint64_t shape = kai_ctor_shape(a->variant_tag);
+            int n = kai_shape_n(shape);
+            if ((uint32_t) shape == 0) {
+                for (int i = 0; i < n; ++i) {
                     if (!kai_op_eq(kai_var_slots(a)[i].ptr, kai_var_slots(b)[i].ptr)) return 0;
                 }
             } else {
-                if (kai_slot_mask_of(a->variant_tag) != kai_slot_mask_of(b->variant_tag)) return 0;
-                for (int i = 0; i < a->var_n_args; ++i) {
-                    uint32_t k = kai_var_slot_kind(kai_slot_mask_of(a->variant_tag), i);
+                for (int i = 0; i < n; ++i) {
+                    uint32_t k = kai_var_slot_kind((uint32_t) shape, i);
                     if (k == KAI_VAR_SLOT_PTR) {
                         if (!kai_op_eq(kai_var_slots(a)[i].ptr, kai_var_slots(b)[i].ptr)) return 0;
                     } else if (k == KAI_VAR_SLOT_INT || k == KAI_VAR_SLOT_ENUM) {
-                        /* ENUM compares its immediate variant_tag like a raw
-                         * Int; two enum slots are equal iff same tag. */
+                        /* Two enum slots are equal iff their words are. */
                         if (kai_var_slots(a)[i].i64 != kai_var_slots(b)[i].i64) return 0;
                     } else if (k == KAI_VAR_SLOT_REAL) {
                         if (kai_var_slots(a)[i].r != kai_var_slots(b)[i].r) return 0;

@@ -1,5 +1,5 @@
-# compiler/fnreg.kai — function-declaration registry + unbox classifier
-# + the free-variable use scanner.
+# compiler/fnreg.kai — the function-declaration registry entry, the AST->Ty
+# resolution a signature is read with, and the free-variable use scanner.
 #
 # What this module owns
 #
@@ -7,13 +7,9 @@
 #     module-of-origin, and the unboxed-signature classification
 #     (`Some(US(param_tys, ret_ty))` for a raw-C-scalar calling
 #     convention, `None` for the classical boxed `KaiValue *` one).
-#   - `register_fn_decls` — build the `[EFn]` registry from a `[Decl]`.
-#   - `fn_of_decl_sym` / `classify_unbox_sig` + `body_is_effectful` —
-#     the unbox classifier: decide whether a top-level DFn passes or
-#     returns raw scalars.
 #   - `resolve_ty` / `row_of_expr` (+ the row helpers) and `param_ty` /
-#     `ty_is_unboxable_t` — the AST->Ty resolution the classifier needs to
-#     read declared param/return types.
+#     `ty_is_unboxable_t` — the AST->Ty resolution that
+#     reads declared param/return types.
 #   - `scan_uses_expr` + the `scan_uses_*` family — the use scanner
 #     that unbox / perceus consult to keep let-bindings boxed when
 #     their only read site is inside a captured lambda.
@@ -24,7 +20,6 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.symtab
 import compiler.expr_positions
-import compiler.core_builtins
 import compiler.builtins
 import compiler.util
 import compiler.written
@@ -32,7 +27,6 @@ import compiler.spec_names
 import compiler.infer_glue
 import compiler.infer_unit_tables
 import compiler.scalar_ty
-import compiler.type_text
 
 # Unboxed signature `US(param_tys, ret_ty, raw_mask)`. `param_tys[i]` is the
 # param's real Ty, raw or boxed; `raw_mask[i]` is true when param `i` passes
@@ -49,174 +43,9 @@ pub type EFn = EFn(Written, Int, Option[String], Option[UFnSig], FnId)
 pub fn fn_emit_name(tab: SymTab, specs: SpecNames, f: FnId) : Written =
   if fnid_inst(f) == spec_none() { decl_name(tab, fnid_sym(f)) } else { spec_text(specs, f) }
 
-#[doc("The registry entry for `d`, under the name it is emitted with. `entry` is the program's entry point, which keeps the boxed ABI.")]
-pub fn fn_of_decl_sym(d: Decl, tab: SymTab, specs: SpecNames, entry: SymId) : Option[EFn] {
-  match d {
-    DFn(_, fid, tparams, params, opt_ret, row, body, _, _, _, _, mo) ->
-      Some(
-        EFn(
-          fn_emit_name(tab, specs, fid),
-          list_length(params),
-          mo,
-          classify_unbox_sig(is_entry(entry, fid), tparams, params, opt_ret, row, body),
-          fid
-        )
-      )
-    _ -> None
-  }
-}
-
 #[doc("The identity `e` was registered with, or `fnid_none()` when the registry was built without a symbol table.")]
 pub fn efn_sym(e: EFn) : FnId = match e {
   EFn(_, _, _, _, s) -> s
-}
-
-# The unboxed signature of a top-level DFn, or None for the boxed
-# `KaiValue *` convention. A scalar param or a scalar return is enough.
-#
-# An effect row does not exclude a fn: its evidence frame rides as the
-# first arg beside the raw params, and a perform boxes its args and
-# unboxes its result at the op boundary. Monomorphic specs arrive with
-# `tparams = []` and a concrete signature, so they classify.
-#
-# Excluded: the entry point, generic fns, extern bodies without a raw
-# entry, protocol-dispatch shims, bodies that install a handler, and
-# bodies containing a lambda.
-
-pub fn classify_unbox_sig(
-  entry: Bool,
-  tparams: [TBinder],
-  params: [Param],
-  opt_ret: Option[TypeExpr],
-  row: RowExpr,
-  body: Expr
-) : Option[UFnSig] {
-  # The entry point keeps its boxed signature: the runtime starts it
-  # and reads its result as a `KaiValue *` for the closing decref. A
-  # raw-Int entry would clash with that ABI.
-  if entry {
-    None
-  } else if tbs_declared(tparams) != [] {
-    None
-  } else if body_is_extern(body) and (not body_has_raw_entry(body)) {
-    None
-  } else 
-  # Protocol-dispatch shims (`proto_dispatch_marker_in`) emit a runtime
-  # `kai_lookup_impl` + an indirect call that hands ALL args to the
-  # impl as boxed `KaiValue *`. A mixed/raw signature would mint a
-  # `kair_<p>` param the shim then passes to a boxed fn-pointer slot
-  # (`cc: undeclared identifier 'kai_<p>'`). Keep these fully boxed.
-  if body_is_proto_dispatch_local(body) {
-    None
-  } else if body_is_effectful(body) {
-    None
-  } else 
-  # A body containing a lambda stays boxed. Raw params are not propagated
-  # into the lambda body, and a closure capturing one builds its
-  # `KaiValue *[]` capture array from `kai_<p>`, which does not exist for a
-  # raw param. All-raw signatures are affected too.
-  if body_has_lambda(body) {
-    None
-  } else {
-    # A scalar param or a scalar return qualifies, at any arity. A raw-return
-    # impl needs a `__boxed` shim before the impl table can hold it, because
-    # the table calls every entry as `KaiValue *`.
-    opt_ret
-      || (rty => {
-        let ret_t = resolve_ty(rty)
-        let scalar_ret = ty_is_unboxable_t(ret_t)
-        if any_param_unboxable(params) or scalar_ret {
-          Some(US(map(params, param_ty), ret_t, param_raw_mask(params)))
-        } else {
-          None
-        }
-      })
-  }
-}
-
-# True iff `e` contains a lambda ANYWHERE in its tree. Used to bound
-# mixed-signature eligibility: a fn whose body has a lambda cannot be
-# given a mixed boxed/raw signature, because the unbox pass does not
-# thread the raw-param env into a captured lambda body (the capture
-# would read `kai_<p>` for a raw param). MUST descend INTO `ELambda`
-# bodies as well — a `true` at the top is enough, but nested lambdas in
-# otherwise-non-lambda positions must still be found.
-pub fn body_has_lambda(e: Expr) : Bool = body_kind_has_lambda(e.kind)
-
-pub fn body_kind_has_lambda(k: ExprKind) : Bool {
-  match k {
-    ELambda(_, _) -> true
-    ECall(callee, args_) -> body_has_lambda(callee) or any_has_lambda(args_)
-    EBinop(_, a, b) -> body_has_lambda(a) or body_has_lambda(b)
-    EUnop(_, x) -> body_has_lambda(x)
-    EIf(c, t_, eo) -> body_has_lambda(c) or body_has_lambda(t_) or opt_has_lambda(eo)
-    EMatch(scr, arms) -> body_has_lambda(scr) or any_arm_has_lambda(arms)
-    EBlock(stmts, tail) -> any_stmt_has_lambda(stmts) or opt_has_lambda(tail)
-    EField(b, _) -> body_has_lambda(b)
-    EIndex(a, b) -> body_has_lambda(a) or body_has_lambda(b)
-    ERecordLit(_, fs) -> any_field_has_lambda(fs)
-    EList(els) -> any_elem_has_lambda(els)
-    ERange(a, b, opt_step) -> body_has_lambda(a) or body_has_lambda(b) or opt_has_lambda(opt_step)
-    EPipe(a, b) -> body_has_lambda(a) or body_has_lambda(b)
-    EDispatchPipe(_, a, b) -> body_has_lambda(a) or body_has_lambda(b)
-    ELitUnit(inner, _) -> body_has_lambda(inner)
-    EBang(x) -> body_has_lambda(x)
-    # Loop intrinsics carry their pred/body lambdas as ARGS; missing
-    # them here classifies the enclosing fn raw-sig while the pasted
-    # loop body still reads the boxed `kai_<p>` prefix (undeclared for
-    # a raw param).
-    EIntrinsic(_, args_) -> any_has_lambda(args_)
-    ESurface(sf) -> any_has_lambda(surface_children(sf))
-    _ -> false
-  }
-}
-
-fn opt_has_lambda(opt: Option[Expr]) : Bool = match opt {
-  Some(e) -> body_has_lambda(e)
-  None -> false
-}
-
-fn any_has_lambda(es: [Expr]) : Bool = match es {
-  [] -> false
-  [h, ...rest] -> if body_has_lambda(h) { true } else { any_has_lambda(rest) }
-}
-
-fn any_arm_has_lambda(arms: [Arm]) : Bool = match arms {
-  [] -> false
-  [Arm(_, g, b), ...rest] ->
-    if opt_has_lambda(g) {
-      true
-    } else if body_has_lambda(b) {
-      true
-    } else {
-      any_arm_has_lambda(rest)
-    }
-}
-
-fn any_field_has_lambda(fs: [FieldInit]) : Bool = match fs {
-  [] -> false
-  [FI(_, v), ...rest] -> if body_has_lambda(v) { true } else { any_field_has_lambda(rest) }
-}
-
-fn any_elem_has_lambda(els: [ListElem]) : Bool = match els {
-  [] -> false
-  [ElPlain(x), ...rest] -> if body_has_lambda(x) { true } else { any_elem_has_lambda(rest) }
-  [ElSpread(x), ...rest] -> if body_has_lambda(x) { true } else { any_elem_has_lambda(rest) }
-}
-
-fn any_stmt_has_lambda(ss: [Stmt]) : Bool = match ss {
-  [] -> false
-  [s, ...rest] -> if stmt_has_lambda(s) { true } else { any_stmt_has_lambda(rest) }
-}
-
-fn stmt_has_lambda(s: Stmt) : Bool = match s {
-  SLet(_, _, rhs) -> body_has_lambda(rhs)
-  SVar(_, _, _, _, _) -> false
-  SAssert(cond, m) -> body_has_lambda(cond) or opt_has_lambda(m)
-  SExprStmt(x) -> body_has_lambda(x)
-  SIndexAssign(b, i, v, _, _) -> body_has_lambda(b) or body_has_lambda(i) or body_has_lambda(v)
-  SAssign(b, v, _, _) -> body_has_lambda(b) or body_has_lambda(v)
-  SUse(_, _, _) -> false
 }
 
 # Per-param raw mask: `true` at position i iff param i lowers to a raw
@@ -233,40 +62,6 @@ pub fn any_param_unboxable(ps: [Param]) : Bool = match ps {
   [] -> false
   [p, ...rest] -> if ty_is_unboxable_t(param_ty(p)) { true } else { any_param_unboxable(rest) }
 }
-
-# Body shapes that keep a fn's signature boxed: an `EHandle` or a `var`
-# desugar (SVar) installs a handler whose clauses capture the fn's
-# locals through a boxed env, and `!` or a `Mutable` intrinsic. A
-# plain perform does not: it reaches its handler through the frame.
-pub fn body_is_effectful(e: Expr) : Bool = xp_exists(e, true, body_node_effectful)
-
-fn body_node_effectful(e: Expr) : Bool = match e.kind {
-  EHandle(_, _, _, _, _, _, _) -> true
-  EBang(_) -> true
-  ESym(s, _) -> match builtin_of(s) {
-    Some(b) -> builtin_is_mutable_intrinsic(b)
-    None -> false
-  }
-  # `var x = init` installs a `State[T]` handler at codegen, evidence at run
-  # time even when the declared row is empty.
-  EBlock(ss, _) -> any(ss, s => stmt_declares_var(s))
-  _ -> false
-}
-
-fn stmt_declares_var(s: Stmt) : Bool = match s {
-  SVar(_, _, _, _, _) -> true
-  _ -> false
-}
-
-#[doc("The function registry of a decl stream, each entry carrying its declaration's identity and the name `tab` and `specs` emit it under. `entry` is the program's entry point.")]
-pub fn register_fn_decls(decls: [Decl], tab: SymTab, specs: SpecNames, entry: SymId) : [EFn] =
-  match decls {
-    [] -> []
-    [d, ...rest] -> match fn_of_decl_sym(d, tab, specs, entry) {
-      Some(fs) -> [fs, ...register_fn_decls(rest, tab, specs, entry)]
-      None -> register_fn_decls(rest, tab, specs, entry)
-    }
-  }
 
 pub fn mo_eq(a: Option[String], b: Option[String]) : Bool {
   match a {

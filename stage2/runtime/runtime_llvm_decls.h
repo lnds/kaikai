@@ -18,11 +18,10 @@ static inline KaiValue *kaix_arena_record(int n, KaiValue **fields, const char *
 static inline KaiValue *kaix_arena_record_p(int n, KaiValue **fields, const char **names, const char ***site);
 static inline KaiValue *kaix_arena_record_s(int n, int32_t mask, KaiVarSlot *slots, const char **names, const char ***site);
 static inline KaiValue *kaix_arena_record_w4(int n, int32_t mask, const char **names, const char ***site, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
-static inline KaiValue *kaix_arena_variant(int32_t tag, const char *name, int n, KaiValue **args);
-static inline KaiValue *kaix_arena_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots);
+static inline KaiValue *kaix_arena_variant(int32_t ctor, int n, KaiVarSlot *slots);
 KaiValue *kaix_args_thunk(KaiValue *s, KaiValue **a, int n);
 static inline void kaix_arm_share(int32_t took, KaiValue *child);
-static inline int32_t kaix_arm_take(KaiValue *v, int32_t unbound);
+static inline int32_t kaix_arm_take(KaiValue *v, int32_t unbound, int32_t n);
 static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValue *v);
 KaiValue *kaix_array_empty_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_get_borrow_thunk(KaiValue *s, KaiValue **a, int n);
@@ -275,6 +274,8 @@ KaiValue *kaix_core_vec_slice(KaiValue *v, KaiValue *s, KaiValue *n);
 KaiValue *kaix_core_vec_tail_from(KaiValue *v, KaiValue *s);
 KaiValue *kaix_core_write_stdout(KaiValue *v);
 void kaix_cov_hit(const char *site);
+static inline int32_t kaix_ctor_index(KaiValue *v, int32_t first);
+static inline KaiValue *kaix_ctor_is(KaiValue *v, int32_t ctor);
 static inline void kaix_decref(KaiValue *v);
 static inline KaiValue *kaix_deep_copy_out(KaiValue *v);
 KaiValue *kaix_default_cancel_raise(void *self, KaiCont *k);
@@ -376,7 +377,8 @@ static inline __attribute__((always_inline)) KaiReuse kaix_drop_reuse_token(KaiV
 static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i);
 KaiValue *kaix_each_thunk(KaiValue *s, KaiValue **a, int n);
 const char *kaix_eff_label(const char **slot, const char *text);
-static inline KaiValue *kaix_enum_slot_box(int64_t tag);
+static inline __attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place);
+static inline KaiValue *kaix_enum_slot_box(int64_t slot);
 void kaix_env_set(void *env, int64_t j, KaiValue *v);
 KaiValue *kaix_eprint_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_eq(KaiValue *a, KaiValue *b);
@@ -467,10 +469,9 @@ static inline __attribute__((always_inline)) int kaix_is_cons(KaiValue *v);
 static inline __attribute__((always_inline)) KaiValue *kaix_is_cons_b(KaiValue *v);
 static inline __attribute__((always_inline)) int kaix_is_nil(KaiValue *v);
 static inline __attribute__((always_inline)) KaiValue *kaix_is_nil_b(KaiValue *v);
-static inline int kaix_is_variant(KaiValue *v, const char *name);
-static inline int kaix_is_variant_tag(KaiValue *v, int32_t tag);
 KaiValue *kaix_js_take_str(uint32_t n);
 KaiValue *kaix_le(KaiValue *a, KaiValue *b);
+void kaix_link_ctors(int32_t n, const uint64_t *shapes, const void *cells, const int32_t *heads, const uint32_t *names_at, const char *names);
 KaiValue *kaix_list_append_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_list_length_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_list_reverse_thunk(KaiValue *s, KaiValue **a, int n);
@@ -494,7 +495,6 @@ KaiValue *kaix_ne(KaiValue *a, KaiValue *b);
 static inline KaiValue *kaix_neg(KaiValue *a);
 static inline KaiValue *kaix_nil(void);
 static inline KaiValue *kaix_not(KaiValue *a);
-static inline KaiValue *kaix_nullary_fast(int32_t tag, const char *name);
 void kaix_op_discard(KaiEvidence *node, KaiValue *op_r);
 int kaix_op_discarded(void *node_v, void *k_v);
 static inline KaiValue *kaix_op_finish(void *node_v, void *k_v, KaiValue *op_r);
@@ -502,6 +502,7 @@ static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b);
 void kaix_panic_no_impl(const char *proto, const char *op, int32_t head);
 KaiValue *kaix_panic_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_pbkdf2_hmac_sha256_thunk(KaiValue *s, KaiValue **a, int n);
+static inline __attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place);
 static inline KaiValue *kaix_pow_int(KaiValue *a, KaiValue *b);
 static inline __attribute__((always_inline)) KaiValue *kaix_prefetch(KaiValue *p);
 KaiValue *kaix_print_thunk(KaiValue *s, KaiValue **a, int n);
@@ -553,21 +554,17 @@ KaiValue *kaix_ref_store_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_ref_take_ok_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_ref_take_thunk(KaiValue *s, KaiValue **a, int n);
 void kaix_register_one_impl(int32_t proto_id, int32_t op_id, int32_t head_tag, void *fn);
-static inline void kaix_register_one_payload_ctor(int32_t tag, const char *name, int32_t mask);
-void kaix_register_one_reusable_tag(int32_t tag);
-void kaix_register_one_variant_head(int32_t variant_tag, int32_t head_tag);
 KaiValue *kaix_resume_frame_push(KaiValue *clo);
 void kaix_resume_frames_drop(KaiEvidence *node);
 KaiValue *kaix_resume_frames_run(KaiEvidence *node, KaiValue *v);
-static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t tag);
+static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t ctor);
 static inline __attribute__((always_inline)) int32_t kaix_reuse_fits(KaiValue *at, int32_t n);
 static inline void kaix_reuse_free(KaiReuse at);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_keep(KaiValue *at);
-static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t tag);
+static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t ctor);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_keep(KaiValue *at);
 static inline KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVarSlot *slots, const char **names, uint64_t kept_mask, const char ***site);
 KaiValue *kaix_scrypt_thunk(KaiValue *s, KaiValue **a, int n);
-static inline void kaix_seed_nullary(int32_t tag, const char *name);
 KaiValue *kaix_seg_handle(KaiValue *body, KaiValue *ret, int32_t n, KaiValue **clauses);
 KaiValue *kaix_seg_request(int32_t op, int32_t n, KaiValue **args);
 KaiValue *kaix_seg_resume(KaiValue *k, KaiValue *v, KaiValue **k_out);
@@ -603,7 +600,6 @@ KaiValue *kaix_string_to_lower_ascii_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_string_to_real_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_string_to_upper_ascii_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_sub(KaiValue *a, KaiValue *b);
-static inline KaiValue *kaix_tag_eq(KaiValue *v, int32_t tag);
 static inline KaiValue *kaix_tail_apply(KaiValue *clo, int32_t n, KaiValue **args);
 static inline int64_t kaix_take_enum(KaiValue *v);
 static inline double kaix_take_real(KaiValue *v);
@@ -617,6 +613,7 @@ KaiValue *kaix_to_int_radix_thunk(KaiValue *s, KaiValue **a, int n);
 static inline double kaix_to_real(KaiValue *v);
 static inline const char *kaix_to_str_data(KaiValue *v);
 static inline KaiValue *kaix_to_string(KaiValue *v);
+static inline void kaix_token_free(KaiReuse at, int32_t n);
 static inline int kaix_truthy(KaiValue *v);
 static inline uint64_t kaix_udiv_chk(uint64_t a, uint64_t b);
 static inline KaiValue *kaix_uint32(int64_t v);
@@ -633,26 +630,20 @@ static inline KaiValue *kaix_unit(void);
 static inline void kaix_unw_pop(KaiFiber *f);
 KaiFiber *kaix_unw_push_ev_state_f(KaiFiber **cache, void *ev);
 static inline KaiFiber *kaix_unw_push_f(KaiFiber **cache, KaiValue **base, int64_t n);
-static inline KaiValue *kaix_variant(int32_t tag, const char *name, int32_t n, KaiValue **args);
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_arg(KaiValue *v, int i);
 static inline KaiValue *kaix_variant_arg_borrow(KaiValue *v, int i);
 static inline double kaix_variant_arg_f64(KaiValue *v, int i);
 static inline int64_t kaix_variant_arg_i64(KaiValue *v, int i);
 static inline KaiValue *kaix_variant_arg_scalar(KaiValue *v, int i);
-static inline KaiValue *kaix_variant_at(KaiReuse at, int32_t tag, const char *name, int n, KaiValue **args);
-static inline KaiValue *kaix_variant_at_argv(int32_t tag, const char *name, int n, KaiValue **args);
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_argv_i64(int32_t tag, const char *name, int n, KaiVarSlot *slots);
-static inline KaiValue *kaix_variant_at_argv_k(int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_masked(KaiReuse at, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
-static inline KaiValue *kaix_variant_fresh(int32_t tag, const char *name, int32_t n, KaiValue **args);
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t tag, int32_t n, KaiVarSlot *slots);
-static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t tag, const char *name, int32_t n, KaiValue **args);
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots);
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at_i64(KaiValue *scr, int32_t tag, const char *name, int n, KaiVarSlot *slots);
-static inline KaiValue *kaix_variant_reuse_at_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
-static inline KaiValue *kaix_variant_reuse_move_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_argv(int32_t ctor, int n, KaiVarSlot *slots);
+static inline KaiValue *kaix_variant_fresh(int32_t ctor, int32_t n, KaiValue **args);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t ctor, int32_t n, KaiVarSlot *slots);
+static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t ctor, int32_t n, KaiValue **args);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_into_argv(int32_t ctor, int n, KaiVarSlot *slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t ctor, int32_t n, KaiVarSlot *slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots);
+static inline KaiValue *kaix_variant_reuse_move(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots);
 static inline KaiValue **kaix_variant_slot_addr(KaiValue *node, int slot);
-static inline int32_t kaix_variant_tag_of(KaiValue *v);
 KaiValue *kaix_vec_empty_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_vec_field_boxed(KaiValue *v, int64_t i, int32_t fidx, int32_t owned);
 static inline __attribute__((always_inline)) double kaix_vec_field_f64(KaiValue *v, int64_t i, int32_t fidx, int32_t n, int32_t owned);
@@ -709,28 +700,9 @@ static inline KaiValue *kaix_arena_record_s(int n, int32_t mask, KaiVarSlot *slo
 static inline KaiValue *kaix_arena_record_w4(int n, int32_t mask, const char **names, const char ***site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     return kai_arena_record_w4(n, (uint32_t) mask, names, site, a, b, c, d);
 }
-static inline KaiValue *kaix_arena_variant(int32_t tag, const char *name, int n, KaiValue **args) {
-    /* Same boxed-args bridge as kaix_variant: stamp into slot-mask shape
-     * with mask 0 and forward to the arena variant ctor. */
-    if (n <= 0) return kai_arena_variant(tag, name, 0, 0, NULL);
-    KaiVarSlot stack_slots[16];
-    KaiVarSlot *slots = stack_slots;
-    KaiVarSlot *heap = NULL;
-    if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-        heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-        slots = heap;
-    }
-    for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    KaiValue *r = kai_arena_variant(tag, name, n, 0, slots);
-    if (heap) free(heap);
-    return r;
-}
-static inline KaiValue *kaix_arena_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots) {
-    if (n <= 0) return kai_arena_variant(tag, name, 0, 0, NULL);
-    return kai_arena_variant(tag, name, n, kai_slot_mask_of(tag), slots);
-}
+static inline KaiValue *kaix_arena_variant(int32_t ctor, int n, KaiVarSlot *slots) {return kai_arena_variant(ctor, n, slots); }
 static inline void kaix_arm_share(int32_t took, KaiValue *child) {if (!took) kai_incref(child); }
-static inline int32_t kaix_arm_take(KaiValue *v, int32_t unbound) {return kai_arm_take(v, (uint32_t) unbound); }
+static inline int32_t kaix_arm_take(KaiValue *v, int32_t unbound, int32_t n) {return kai_arm_take(v, (uint32_t) unbound, n); }
 static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValue *v) {
   if (kai_check_unique(v)) {
 #ifdef KAI_TRACE_RC
@@ -812,6 +784,8 @@ static inline KaiValue *kaix_core_release_userdata(KaiValue *u) {return kai_ffi_
 static inline KaiValue *kaix_core_retain_userdata(KaiValue *v) {return kai_ffi_retain(v); }
 static inline KaiValue *kaix_core_take_userdata(KaiValue *u) {return kai_ffi_take(u); }
 static inline KaiValue *kaix_core_unit_name(KaiValue *x) {if (x) kai_decref(x); return kai_str(""); }
+static inline int32_t kaix_ctor_index(KaiValue *v, int32_t first) {return v->variant_tag - kai_ctor_number(first); }
+static inline KaiValue *kaix_ctor_is(KaiValue *v, int32_t ctor) {return kai_bool(kai_ctor_word_of(v) == ctor); }
 static inline void kaix_decref(KaiValue *v) {kai_decref(v); }
 static inline KaiValue *kaix_deep_copy_out(KaiValue *v) {
     KaiValue *r = kai_deep_copy_out(v);
@@ -831,7 +805,8 @@ static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i) {
   if (token != kai_reuse_null) kai_decref(kai_var_slots(token)[i].ptr);
   return token;
 }
-static inline KaiValue *kaix_enum_slot_box(int64_t tag) {return kai_enum_slot_box(tag); }
+static inline __attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place) {return ((const uint8_t *) &kai_var_slots(v)[i])[1] == place; }
+static inline KaiValue *kaix_enum_slot_box(int64_t slot) {return kai_enum_slot_box(slot); }
 static inline KaiValue *kaix_eq_raw(KaiValue *a, KaiValue *b) {return kai_bool(kai_op_eq(a, b)); }
 static inline KaiHandlerId kaix_ev_handler_id(void *ev) {return ((KaiHandlerId *) ev)[0]; }
 static inline void *kaix_evidence_node_handler(void *node_v) {
@@ -894,20 +869,11 @@ static inline __attribute__((always_inline)) int kaix_is_cons(KaiValue *v) {retu
 static inline __attribute__((always_inline)) KaiValue *kaix_is_cons_b(KaiValue *v) {return kai_bool(kai_seq_norm(v) && v->tag == KAI_CONS); }
 static inline __attribute__((always_inline)) int kaix_is_nil(KaiValue *v) {return !kai_seq_norm(v) || v->tag == KAI_NIL; }
 static inline __attribute__((always_inline)) KaiValue *kaix_is_nil_b(KaiValue *v) {return kai_bool(!kai_seq_norm(v) || v->tag == KAI_NIL); }
-static inline int kaix_is_variant(KaiValue *v, const char *name) {
-    return v && v->tag == KAI_VARIANT && strcmp(kai_variant_name_of(v->variant_tag), name) == 0;
-}
-static inline int kaix_is_variant_tag(KaiValue *v, int32_t tag) {
-    return v && v->tag == KAI_VARIANT && v->variant_tag == tag;
-}
 static inline KaiValue *kaix_mod(KaiValue *a, KaiValue *b) {return kai_op_mod(a, b); }
 static inline KaiValue *kaix_mul(KaiValue *a, KaiValue *b) {return kai_op_mul(a, b); }
 static inline KaiValue *kaix_neg(KaiValue *a) {return kai_op_neg(a); }
 static inline KaiValue *kaix_nil(void) {return kai_nil(); }
 static inline KaiValue *kaix_not(KaiValue *a) {return kai_op_boolnot(a); }
-static inline KaiValue *kaix_nullary_fast(int32_t tag, const char *name) {
-    return kai_nullary_fast(tag, name);
-}
 static inline KaiValue *kaix_op_finish(void *node_v, void *k_v, KaiValue *op_r) {
     KaiEvidence *node = (KaiEvidence *) node_v;
     KaiCont *k = (KaiCont *) k_v;
@@ -921,6 +887,7 @@ static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b) {
     kai_decref(a); kai_decref(b);
     return kai_bool(r);
 }
+static inline __attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place) {return v->sub == place; }
 static inline KaiValue *kaix_pow_int(KaiValue *a, KaiValue *b) {return kai_op_pow_int(a, b); }
 static inline __attribute__((always_inline)) KaiValue *kaix_prefetch(KaiValue *p) {
   __builtin_prefetch(p, 0, 3);
@@ -944,12 +911,8 @@ static inline KaiValue *kaix_record_s(int n, int32_t mask, KaiVarSlot *slots, co
 static inline KaiValue *kaix_record_w4(int n, int32_t mask, const char **names, const char ***site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     return kai_record_w4(n, (uint32_t) mask, names, site, a, b, c, d);
 }
-static inline void kaix_register_one_payload_ctor(int32_t tag, const char *name, int32_t mask) {
-    kai_varname_register(tag, name);
-    kai_slotmask_register(tag, (uint32_t) mask);
-}
-static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t tag) {
-  at->variant_tag = tag;
+static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t ctor) {
+  kai_ctor_set(at, ctor);
   at->rc = 1;
 #ifdef KAI_TRACE_RC
   kai_rc_count_reuse();
@@ -957,7 +920,7 @@ static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValu
   return at;
 }
 static inline __attribute__((always_inline)) int32_t kaix_reuse_fits(KaiValue *at, int32_t n) {
-  return at != NULL && at->tag == KAI_VARIANT && at->var_n_args == n;
+  return at != NULL && at->tag == KAI_VARIANT && kai_var_n(at) == n;
 }
 static inline void kaix_reuse_free(KaiReuse at) {kai_reuse_free(at); }
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_keep(KaiValue *at) {
@@ -966,8 +929,8 @@ static inline __attribute__((always_inline)) KaiValue *kaix_reuse_keep(KaiValue 
 #endif
   return at;
 }
-static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t tag) {
-  scr->variant_tag = tag;
+static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_commit(KaiValue *scr, int32_t ctor) {
+  kai_ctor_set(scr, ctor);
   kai_rc_count_reuse();
   return scr;
 }
@@ -978,9 +941,6 @@ static inline __attribute__((always_inline)) KaiValue *kaix_reuse_move_keep(KaiV
 static inline KaiValue *kaix_reuse_or_alloc_record_s(KaiValue *scr, int n, int32_t mask, KaiVarSlot *slots, const char **names, uint64_t kept_mask, const char ***site) {
   return kai_reuse_or_alloc_record_site(scr, n, (uint32_t) mask, slots, names, kept_mask, site);
 }
-static inline void kaix_seed_nullary(int32_t tag, const char *name) {
-    (void) kai_variant_u(tag, name, 0, 0, NULL);
-}
 static inline KaiValue *kaix_static_closure(KaiValue **slot, KaiFn fn, int arity) {
     return kai_static_closure(slot, fn, arity);
 }
@@ -990,9 +950,6 @@ static inline uint32_t kaix_str_len32(KaiValue *v) {return (uint32_t) v->as.s.le
 static inline KaiValue *kaix_str_n(const char *s, int64_t n) {return kai_str_from_bytes(s, (size_t) n); }
 static inline KaiValue *kaix_string_concat(KaiValue *a, KaiValue *b) {return kai_string_concat(a, b); }
 static inline KaiValue *kaix_sub(KaiValue *a, KaiValue *b) {return kai_op_sub(a, b); }
-static inline KaiValue *kaix_tag_eq(KaiValue *v, int32_t tag) {
-    return kai_bool(v && v->variant_tag == tag);
-}
 static inline KaiValue *kaix_tail_apply(KaiValue *clo, int32_t n, KaiValue **args) {
     return kai_tail_apply(clo, n, args);
 }
@@ -1006,8 +963,9 @@ static inline KaiValue *kaix_take_slot(KaiValue *cell, KaiValue *child) {
     else if (cell->as.cons.tail == child) cell->as.cons.tail = NULL;
     return child;
   }
-  uint32_t mask = kai_slot_mask_of(cell->variant_tag);
-  for (int i = 0; i < cell->var_n_args; ++i) {
+  uint64_t shape = kai_ctor_shape(cell->variant_tag);
+  uint32_t mask = (uint32_t) shape;
+  for (int i = 0; i < kai_shape_n(shape); ++i) {
     if ((mask == 0 || kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR) && kai_var_slots(cell)[i].ptr == child) {
       kai_var_slots(cell)[i].ptr = NULL;
       break;
@@ -1021,6 +979,7 @@ static inline int64_t kaix_to_int(KaiValue *v) {return kai_intf(v); }
 static inline double kaix_to_real(KaiValue *v) {return v->as.r; }
 static inline const char *kaix_to_str_data(KaiValue *v) {return v->as.s.bytes; }
 static inline KaiValue *kaix_to_string(KaiValue *v) {return kai_to_string(v); }
+static inline void kaix_token_free(KaiReuse at, int32_t n) {kai_token_free(at, n); }
 static inline int kaix_truthy(KaiValue *v) {return kai_op_truthy(v); }
 static inline uint64_t kaix_udiv_chk(uint64_t a, uint64_t b) {return kai_udiv_chk(a, b); }
 static inline KaiValue *kaix_uint32(int64_t v) {return kai_uint32((uint32_t) v); }
@@ -1032,24 +991,6 @@ static inline uint64_t kaix_umod_chk(uint64_t a, uint64_t b) {return kai_umod_ch
 static inline KaiValue *kaix_unit(void) {return kai_unit(); }
 static inline void kaix_unw_pop(KaiFiber *f) {kai_unw_pop(f); }
 static inline KaiFiber *kaix_unw_push_f(KaiFiber **cache, KaiValue **base, int64_t n) {return kai_unw_push_c(cache, base, (intptr_t) n); }
-static inline KaiValue *kaix_variant(int32_t tag, const char *name, int32_t n, KaiValue **args) {
-    /* LLVM backend still passes args as KaiValue **; bridge to the
-     * slot-mask shape by stamping each as a pointer slot. mask==0
-     * means "all slots boxed", which is what the legacy boxed path
-     * always emitted. */
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    KaiVarSlot stack_slots[16];
-    KaiVarSlot *slots = stack_slots;
-    KaiVarSlot *heap = NULL;
-    if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-        heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-        slots = heap;
-    }
-    for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    KaiValue *r = kai_variant_u(tag, name, n, 0, slots);
-    if (heap) free(heap);
-    return r;
-}
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_arg(KaiValue *v, int i) {
     /* The slot mask discriminates the read: a typed slot (Int / Real /
      * enum) re-boxes exactly as `kai_variant_slot_box` does — the boxed-view
@@ -1078,91 +1019,49 @@ static inline int64_t kaix_variant_arg_i64(KaiValue *v, int i) {
 static inline KaiValue *kaix_variant_arg_scalar(KaiValue *v, int i) {
     return kai_variant_slot_box(v, i);
 }
-static inline KaiValue *kaix_variant_at(KaiReuse at, int32_t tag, const char *name, int n, KaiValue **args) {
-  if (n <= 0) return kai_variant_at(at, tag, name, 0, 0, NULL);
-  KaiVarSlot stack_slots[16];
-  KaiVarSlot *slots = stack_slots;
-  KaiVarSlot *heap = NULL;
-  if (n > (int)(sizeof(stack_slots) / sizeof(stack_slots[0]))) {
-    heap = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
-    slots = heap;
-  }
-  for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-  KaiValue *r = kai_variant_at(at, tag, name, n, 0, slots);
-  if (heap) free(heap);
-  return r;
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_argv(int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_at((KaiReuse) slots[0].ptr, ctor, n - 1, slots + 1);
 }
-static inline KaiValue *kaix_variant_at_argv(int32_t tag, const char *name, int n, KaiValue **args) {
-  return kaix_variant_at((KaiReuse) args[0], tag, name, n - 1, args + 1);
-}
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_argv_i64(int32_t tag, const char *name, int n, KaiVarSlot *slots) {
-  return kaix_variant_at_masked((KaiReuse) slots[0].ptr, tag, name, n - 1,
-                                (int32_t) kai_slot_mask_of(tag), slots + 1);
-}
-static inline KaiValue *kaix_variant_at_argv_k(int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  return kaix_variant_at_masked((KaiReuse) slots[0].ptr, tag, name, n - 1, mask, slots + 1);
-}
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_at_masked(KaiReuse at, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_at(at, tag, name, 0, 0, NULL);
-  return kai_variant_at(at, tag, name, n, (uint32_t) mask, slots);
-}
-static inline KaiValue *kaix_variant_fresh(int32_t tag, const char *name, int32_t n, KaiValue **args) {
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    if (n == 1 && !kai_slot_internable(args[0])) {
-        KaiValue *v = kai_alloc_var_nz(1);
-        v->variant_tag = tag;
-        v->var_n_args = 1;
-        kai_var_slots(v)[0].ptr = args[0];
-        return v;
-    }
+static inline KaiValue *kaix_variant_fresh(int32_t ctor, int32_t n, KaiValue **args) {
     int internable = n <= KAI_IMMORTAL_VAR_MAXN;
     for (int i = 0; i < n && internable; i++) internable = kai_slot_internable(args[i]);
-    if (!internable || kai_tag_is_reusable(tag)) {
+    if (!internable || kai_ctor_is_reusable(kai_ctor_number(ctor))) {
         KaiValue *v = kai_alloc_var_nz(n);
-        v->variant_tag = tag;
-        v->var_n_args = (uint8_t) n;
+        kai_ctor_set(v, ctor);
         for (int i = 0; i < n; i++) kai_var_slots(v)[i].ptr = args[i];
         return v;
     }
-    return kaix_variant_interned(tag, name, n, args);
+    return kaix_variant_interned(ctor, n, args);
 }
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t tag, int32_t n, KaiVarSlot *slots) {
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_fresh_at(KaiReuse at, int32_t ctor, int32_t n, KaiVarSlot *slots) {
   kai_reuse_free(at);
-  return kai_variant_u_fast(tag, n, slots);
+  return kai_variant_u_fast(ctor, n, slots);
 }
-static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t tag, const char *name, int32_t n, KaiValue **args) {
+static __attribute__((noinline)) KaiValue *kaix_variant_interned(int32_t ctor, int32_t n, KaiValue **args) {
     KaiVarSlot slots[KAI_IMMORTAL_VAR_MAXN];
     for (int i = 0; i < n; i++) slots[i].ptr = args[i];
-    return kai_variant_u(tag, name, n, 0, slots);
+    return kai_variant_u(ctor, n, slots);
 }
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t tag, const char *name, int32_t n, KaiVarSlot *slots) {
-    if (n <= 0) return kai_variant_u(tag, name, 0, 0, NULL);
-    return kai_variant_u_fast(tag, n, slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_into_argv(int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_into((KaiReuse) slots[0].ptr, ctor, n - 1, slots + 1);
 }
-static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at_i64(KaiValue *scr, int32_t tag, const char *name, int n, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  return kai_variant_reuse_at(scr, tag, name, n,
-                              (uint32_t) kai_slot_mask_of(tag), slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_masked(int32_t ctor, int32_t n, KaiVarSlot *slots) {
+    return kai_variant_u_fast(ctor, n, slots);
 }
-static inline KaiValue *kaix_variant_reuse_at_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  if (n <= 0) return kai_variant_reuse_at(scr, tag, name, 0, 0, NULL);
-  return kai_variant_reuse_at(scr, tag, name, n, (uint32_t) mask, slots);
+static inline __attribute__((always_inline)) KaiValue *kaix_variant_reuse_at(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots) {
+  return kai_variant_reuse_at(scr, ctor, n, slots);
 }
-static inline KaiValue *kaix_variant_reuse_move_k(KaiValue *scr, int32_t tag, const char *name, int n, int32_t mask, KaiVarSlot *slots) {
-  if (scr != NULL && !kai_is_value(scr) && scr->tag == KAI_VARIANT &&
-      scr->var_n_args == n && kai_check_unique(scr)) {
+static inline KaiValue *kaix_variant_reuse_move(KaiValue *scr, int32_t ctor, int n, KaiVarSlot *slots) {
+  if (scr != NULL && !kai_is_value(scr) && scr->tag == KAI_VARIANT && kai_check_unique(scr)) {
     for (int i = 0; i < n; ++i) kai_var_slots(scr)[i] = slots[i];
-    scr->variant_tag = tag;
+    kai_ctor_set(scr, ctor);
     kai_rc_count_reuse();
     return scr;
   }
-  return kai_variant_u(tag, name, n, (uint32_t) mask, slots);
+  return kai_variant_u_fast(ctor, n, slots);
 }
 static inline KaiValue **kaix_variant_slot_addr(KaiValue *node, int slot) {
     return &kai_var_slots(node)[slot].ptr;
-}
-static inline int32_t kaix_variant_tag_of(KaiValue *v) {
-    return v ? v->variant_tag : -1;
 }
 static inline KaiValue *kaix_vec_field_boxed(KaiValue *v, int64_t i, int32_t fidx, int32_t owned) {return kai_vec_field_boxed(v, i, fidx, owned); }
 static inline __attribute__((always_inline)) double kaix_vec_field_f64(KaiValue *v, int64_t i, int32_t fidx, int32_t n, int32_t owned) {return kai_vec_field_f64(v, i, fidx, n, owned); }
@@ -1178,4 +1077,7 @@ static inline __attribute__((always_inline)) KaiValue *kaix_vec_set_f64(KaiValue
 static inline __attribute__((always_inline)) KaiValue *kaix_vec_set_i64(KaiValue *v, int64_t i, int64_t x) {return kai_vec_set_bits(v, i, x, KAI_INT); }
 static inline __attribute__((always_inline)) KaiValue *kaix_vec_set_rec_bits(KaiValue *v, int64_t i, int64_t n, const int64_t *bits, const char *kinds) {return kai_vec_set_rec_bits(v, i, n, bits, kinds); }
 static inline KaiValue *kaix_vec_set_rec_raw(KaiValue *v, KaiValue *i, int64_t n, KaiValue **xs) {return kai_vec_set_rec_raw(v, i, n, xs); }
+#ifdef KAI_BOOT_COMPAT_CTOR_TAGS
+#include "boot_compat/ctor_tags.h"
+#endif
 #endif

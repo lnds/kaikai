@@ -3,7 +3,10 @@ Values built on the heap: records and variants, their slot arrays and
 their reuse, and the indirect call of a function value.
 """)]
 
+import compiler.ctor_num
+import compiler.emit_native_linked
 import compiler.kir
+import compiler.token_arity
 import compiler.emit_native_arm_slots
 import compiler.emit_native_fn
 import compiler.emit_native_ops_calls
@@ -11,18 +14,24 @@ import compiler.emit_shared_syms
 import compiler.util
 
 #[doc("""
-`KTagOf` reads the raw `i32` variant tag (SInt32). The result feeds a
-`KSwitch`; NOT boxed. Inline header load (`scr->variant_tag`, the C
-oracle's read) — no shim, no null branch; a KTagOf scrutinee is always a
-heap variant/cons cell, never a tagged immediate.
+The place in its type of the constructor of `v`, as a raw `i32` for a
+`KSwitch`: the cell's byte, or its number counted from the constructor of
+stem `first`. The scrutinee is always a heap cell, never a tagged immediate.
 """)]
-pub fn nemit_tagof(ctx: Handle, v: KVal) : Handle / Console {
+pub fn nemit_tagof(ctx: Handle, v: KVal, first: Option[String]) : Handle / Console {
   let sv = nemit_atom(ctx, v)
-  nemit_tag_read(ctx, sv)
+  match first {
+    None -> nemit_place_read(ctx, sv)
+    Some(s) -> {
+      let i32t = native_ctx_i32t(ctx)
+      let from = nemit_first_word(ctx, s)
+      ncall_sig2(ctx, "kaix_ctor_index", i32t, native_ctx_ptrt(ctx), i32t, sv, from)
+    }
+  }
 }
 
 # Push each slot-init atom BOXED into a fresh buffer — the mask==0 ctor
-# route (`kaix_variant`), where every slot is a pointer word.
+# route, where every slot is a pointer word.
 fn nemit_init_buf(ctx: Handle, inits: [KSlotInit]) : Handle / Console {
   let buf = llvm_buf_new()
   nemit_push_inits(ctx, buf, inits)
@@ -107,19 +116,6 @@ fn nemit_push_names(ctx: Handle, names: Handle, fs: [KFieldInit]) : Unit / Conso
   }
 }
 
-#[doc("""
-`kaix_rec_stamp(ptr rec, i32 tag) -> ptr` on a stamped record; an
-untagged one is left as built.
-""")]
-pub fn nemit_stamp(ctx: Handle, v: Handle, tag: Int) : Handle =
-  if tag == 0 {
-    v
-  } else {
-    let p = native_ctx_ptrt(ctx)
-    let i32t = native_ctx_i32t(ctx)
-    ncall_sig2(ctx, "kaix_rec_stamp", p, p, i32t, v, llvm_const_i32(i32t, tag))
-  }
-
 #[doc("An indirect call to a closure value: `kaix_apply(clo, n, argbuf)`.")]
 pub fn nemit_call_indirect(ctx: Handle, fv: KVal, cargs: [KVal]) : Handle / Console =
   nemit_apply_call_sym(ctx, "kaix_apply", nemit_atom(ctx, fv), nemit_atoms_buf(ctx, cargs))
@@ -142,79 +138,32 @@ pub fn nemit_call_indirect_borrow(ctx: Handle, fv: KVal, cargs: [KVal]) : Handle
 
 #[doc("""
 A `KCon`, routed to the cheapest runtime entry:
-  - nullary (no slots) → a constant cell for a user ctor, the lazily
-    seeded `kaix_nullary_fast` singleton for a builtin one.
-  - a kind-1 Int slot (`mask != 0`) → `kaix_variant_masked` over an `[n x i64]`
-    word buffer: Int slots are raw `.i64` words, boxed slots `ptrtoint(ptr)`,
-    the mask telling the runtime + drop walker which is which.
+  - nullary (no slots) → the constructor's one immortal cell.
+  - a typed slot (`mask != 0`), or any in a region → an `[n x i64]` word
+    buffer: Int slots are raw `.i64` words, boxed slots `ptrtoint(ptr)`.
   - all-pointer payload → `kaix_variant_fresh`, which interns immortal
     arguments.
 """)]
 pub fn nemit_con(
   ctx: Handle,
-  nm: String,
-  tag: Int,
+  num: CtorNum,
   mask: Int,
   inits: [KSlotInit],
   rgn: Bool
 ) : Handle / Console = match inits {
-  # Nullary ctors are shared immortal singletons; they never enter the arena
-  # (a wholesale free would dangle the singleton), so `rgn` does not apply.
-  [] -> nemit_nullary_fast(ctx, tag, nm)
-  # `mask != 0` gates the raw route; the mask VALUE is not passed — the runtime
-  # reads it from the tag's startup-registered mask (`kai_slot_mask_of`). A
-  # region-branded ctor routes to the arena mirror of each entry.
-  _ -> if mask == 0 {
-    nemit_variant_call(
-      ctx,
-      if rgn { "kaix_arena_variant" } else { "kaix_variant_fresh" },
-      tag,
-      nm,
-      nemit_init_buf(ctx, inits)
-    )
-  } else {
-    nemit_variant_masked_call(
-      ctx,
-      if rgn { "kaix_arena_variant_masked" } else { "kaix_variant_masked" },
-      tag,
-      nm,
-      inits
-    )
-  }
-}
-
-# A user nullary ctor is a private constant cell holding its `KaiValue` header
-# (rc = INT32_MAX, KAI_VARIANT, no slots, variant_tag LE), padded to 16 bytes so
-# the global is 16-aligned: the optimiser folds a tag test or an RC drop on it.
-fn nemit_nullary_cell(ctx: Handle, tag: Int) : Handle / Console {
-  let hdr = [255, 255, 255, 127, 9, 0, tag % 256, tag / 256, 0, 0, 0, 0, 0, 0, 0, 0]
-  let bytes = from_bytes(
-    map(
-      hdr,
-      b => match int_to_byte(b) {
-        Ok(x) -> x
-        Err(_) -> 0u8
-      }
-    )
-  )
-  llvm_build_string_span(native_ctx_b(ctx), bytes)
-}
-
-# `kaix_nullary_fast(i32 tag, i8* name) -> ptr` — a builtin nullary reads the
-# lazily-seeded immortal singleton (an array load) instead of the cold
-# `kai_variant_u`.
-fn nemit_nullary_fast(ctx: Handle, tag: Int, nm: String) : Handle / Console =
-  if tag >= user_variant_tag_base() {
-    nemit_nullary_cell(ctx, tag)
-  } else {
-    nemit_nullary_singleton(ctx, tag, nm)
-  }
-
-fn nemit_nullary_singleton(ctx: Handle, tag: Int, nm: String) : Handle / Console {
-  let p = native_ctx_ptrt(ctx)
-  let i32t = native_ctx_i32t(ctx)
-  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
-  ncall_sig2(ctx, "kaix_nullary_fast", p, i32t, p, llvm_const_i32(i32t, tag), gname)
+  [] -> nemit_ctor_cell(ctx, num)
+  _ ->
+    if rgn {
+      nemit_variant_words_call(ctx, "kaix_arena_variant", num, inits)
+    } else if mask != 0 {
+      nemit_variant_words_call(ctx, "kaix_variant_masked", num, inits)
+    } else {
+      let args = nemit_init_buf(ctx, inits)
+      let n = llvm_buf_len(args)
+      let argarr = nemit_ptr_array(ctx, args)
+      llvm_buf_free(args)
+      nemit_variant_call(ctx, "kaix_variant_fresh", num, n, argarr)
+    }
 }
 
 # An `[n x i64]` alloca of the slot words, each stored in the step that
@@ -288,74 +237,43 @@ fn nemit_real_slot_word(ctx: Handle, v: KVal) : Handle / Console = match v {
   }
 }
 
-# The immediate-tag `i64` word for a kind-3 enum slot. A `KIntV` is the
-# lowering's literal-ctor peephole (the tag itself — no singleton read); any
-# other atom is the boxed enum value, consumed via `kaix_take_enum` (the
-# decref is a no-op on the immortal singleton, kept for C-oracle symmetry).
+# The `i64` word for a kind-3 enum slot: the constructor's, or the one the
+# boxed enum value carries.
 fn nemit_enum_slot_word(ctx: Handle, v: KVal) : Handle / Console = match v {
-  KIntV(tag) -> llvm_const_int(native_ctx_i64t(ctx), tag)
+  KCtorV(num) -> nemit_enum_word(ctx, num)
   _ -> {
     let b = nemit_atom(ctx, v)
     ncall_sig1(ctx, "kaix_take_enum", native_ctx_i64t(ctx), native_ctx_ptrt(ctx), b)
   }
 }
 
-# `kaix_variant_masked(i32 tag, i8* name, i32 n, i64* slots) -> ptr` — the fast
-# typed ctor over the `[n x i64]` word buffer. No mask arg: the runtime reads
-# the slot layout from the tag's startup-registered mask (`kai_slot_mask_of`),
-# so the drop walker + this ctor share one source and the CallInst stays narrow.
-# `sym` is `kaix_variant_masked` or its arena mirror `kaix_arena_variant_masked`.
-fn nemit_variant_masked_call(
+fn nemit_variant_words_call(
   ctx: Handle,
   sym: String,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   inits: [KSlotInit]
-) : Handle / Console {
-  let p = native_ctx_ptrt(ctx)
-  let i32t = native_ctx_i32t(ctx)
-  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
-  let n = list_length(inits)
-  let argarr = nemit_i64_slot_array(ctx, inits)
-  let ptb = llvm_buf_new()
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  let ab = llvm_buf_new()
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
-  llvm_buf_push(ab, gname)
-  llvm_buf_push(ab, llvm_const_i32(i32t, n))
-  llvm_buf_push(ab, argarr)
-  ncall_finish(ctx, sym, p, ptb, ab)
-}
+) : Handle / Console =
+  nemit_variant_call(ctx, sym, num, list_length(inits), nemit_i64_slot_array(ctx, inits))
 
-# `kaix_variant(i32 tag, i8* name, i32 n, ptr* args) -> ptr`. The `args`
-# arrive in a C buffer `argvalbuf` (the materialised field atoms); they
-# become a stack `ptr[]` the runtime ctor reads.
+#[doc("`sym(i32 ctor, i32 n, ptr slots) -> ptr`: a runtime constructor over a buffer of `n` slots.")]
 pub fn nemit_variant_call(
   ctx: Handle,
   sym: String,
-  tag: Int,
-  nm: String,
-  argvalbuf: Handle
+  num: CtorNum,
+  n: Int,
+  slots: Handle
 ) : Handle / Console {
   let p = native_ctx_ptrt(ctx)
   let i32t = native_ctx_i32t(ctx)
-  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
-  let n = llvm_buf_len(argvalbuf)
-  let argarr = nemit_ptr_array(ctx, argvalbuf)
-  llvm_buf_free(argvalbuf)
+  let word = nemit_ctor_word(ctx, num)
   let ptb = llvm_buf_new()
   llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
   llvm_buf_push(ptb, i32t)
   llvm_buf_push(ptb, p)
   let ab = llvm_buf_new()
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
-  llvm_buf_push(ab, gname)
+  llvm_buf_push(ab, word)
   llvm_buf_push(ab, llvm_const_i32(i32t, n))
-  llvm_buf_push(ab, argarr)
+  llvm_buf_push(ab, slots)
   ncall_finish(ctx, sym, p, ptb, ab)
 }
 
@@ -372,8 +290,7 @@ pub fn nemit_con_reuse(
   ctx: Handle,
   rk: KReuseKind,
   d: KVal,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   inits: [KSlotInit]
 ) : Handle / Console =
   match rk {
@@ -382,14 +299,14 @@ pub fn nemit_con_reuse(
     # donor handle arg would be RC-dropped mid-build, clobbering its use-list.
     RkVariant -> {
       let scr = nemit_atom(ctx, d)
-      nemit_variant_reuse_call(ctx, scr, tag, nm, inits)
+      nemit_variant_reuse_call(ctx, scr, num, inits)
     }
     RkCons -> {
       let scr = nemit_atom(ctx, d)
       nemit_cons_reuse_call(ctx, scr, nemit_init_buf(ctx, inits))
     }
-    RkTokenVariant -> nemit_con_at(ctx, d, tag, nm, inits)
-    RkDonorVariant -> nemit_con_donor(ctx, ndonor_of(d), tag, nm, inits)
+    RkTokenVariant -> nemit_con_at(ctx, d, num, inits)
+    RkDonorVariant -> nemit_con_donor(ctx, ndonor_of(d), num, inits)
     # The unique-branch in-place MOVE: the fork already proved `d` unique and
     # perceus pairs it only with a rebuild of the pattern's arity, so the words
     # go straight into its slots. No survive-the-exit-drop incref: the lowering
@@ -402,91 +319,47 @@ pub fn nemit_con_reuse(
       if same {
         ncall_sig1(ctx, "kaix_reuse_move_keep", p, p, scr)
       } else {
-        ncall_sig2(ctx, "kaix_reuse_move_commit", p, p, i32t, scr, llvm_const_i32(i32t, tag))
+        let word = nemit_ctor_word(ctx, num)
+        ncall_sig2(ctx, "kaix_reuse_move_commit", p, p, i32t, scr, word)
       }
     }
   }
 
-# `kaix_variant_reuse_at_i64(ptr scr, i32 tag, i8* name, i32 n, i64* slots)` —
-# the Koka move-semantics variant reuse over the `[n x i64]` word buffer. No
-# mask arg: the runtime reads the tag's registered mask, so a reused and a fresh
-# RBNode carry key/value identically (one mask source, narrow CallInst).
+# `kaix_variant_reuse_at(ptr scr, i32 ctor, i32 n, i64* slots)`: the Koka
+# move-semantics variant reuse over the `[n x i64]` word buffer.
 fn nemit_variant_reuse_call(
   ctx: Handle,
   scr: Handle,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   inits: [KSlotInit]
 ) : Handle / Console {
   let p = native_ctx_ptrt(ctx)
   let i32t = native_ctx_i32t(ctx)
-  let gname = llvm_build_global_string(native_ctx_b(ctx), nm)
   let n = list_length(inits)
   let argarr = nemit_i64_slot_array(ctx, inits)
+  let word = nemit_ctor_word(ctx, num)
   let ptb = llvm_buf_new()
   llvm_buf_push(ptb, p)
   llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
   llvm_buf_push(ptb, i32t)
   llvm_buf_push(ptb, p)
   let ab = llvm_buf_new()
   llvm_buf_push(ab, scr)
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
-  llvm_buf_push(ab, gname)
+  llvm_buf_push(ab, word)
   llvm_buf_push(ab, llvm_const_i32(i32t, n))
   llvm_buf_push(ab, argarr)
-  ncall_finish(ctx, "kaix_variant_reuse_at_i64", p, ptb, ab)
+  ncall_finish(ctx, "kaix_variant_reuse_at", p, ptb, ab)
 }
 
-type NTokDef = NTokDef(String, Int)
-
-#[doc("Record the capture arity of each reuse-token register whose every definition steals at one arity.")]
-pub fn nemit_token_arities(ctx: Handle, blocks: [KBlock]) : Unit / Console {
-  let cands = flat_map(blocks, b => flat_map(b.stmts, ntok_steal_def))
-  match cands {
-    [] -> ()
-    _ -> {
-      let others = flat_map(blocks, b => flat_map(b.stmts, s => ntok_other_def(s, cands)))
-      each(cands, d => ntok_record(ctx, d, cands, others))
-    }
-  }
-}
-
-fn ntok_steal_def(s: KStmt) : [NTokDef] = match s {
-  KLet(n, _, KTokenSteal(_, k), _) -> [NTokDef(n, k)]
-  KRC(KArmTopReuse(_, k, _, _), _) -> [NTokDef(kir_armru_reg(), k)]
-  _ -> []
-}
-
-fn ntok_other_def(s: KStmt, cands: [NTokDef]) : [String] = match s {
-  KLet(_, _, KTokenSteal(_, _), _) -> []
-  KLet(n, _, _, _) -> if ntok_has(cands, n) { [n] } else { [] }
-  KStore(n, _, _) -> if ntok_has(cands, n) { [n] } else { [] }
-  _ -> []
-}
-
-fn ntok_has(ds: [NTokDef], n: String) : Bool = any(
-  ds,
-  d => match d {
-    NTokDef(m, _) -> m == n
-  }
-)
-
-fn ntok_record(ctx: Handle, d: NTokDef, cands: [NTokDef], others: [String]) : Unit / Console =
-  match d {
-    NTokDef(n, k) ->
-      if contains(others, n)
-        or any(
-          cands,
-          e => match e {
-            NTokDef(m, j) -> m == n and j != k
-          }
-        ) {
-        ()
-      } else {
+#[doc("Record the arity of each reuse-token register that holds cells of one arity only.")]
+pub fn nemit_token_arities(ctx: Handle, blocks: [KBlock]) : Unit / Console =
+  each(
+    token_arities(blocks),
+    t => match t {
+      TokenArity(n, k) ->
         native_ctx_add_reg(ctx, ntok_key(n), llvm_const_null(native_ctx_ptrt(ctx)), k)
-      }
-  }
+    }
+  )
 
 fn ntok_key(n: String) : String = "tok:#{n}"
 
@@ -499,13 +372,24 @@ pub fn ntok_val_arity(ctx: Handle, v: KVal) : Int = match v {
   _ -> -1
 }
 
+#[doc("Release the reuse token `tok` and none of its children (null: nothing); `arity` is its slot count, or -1.")]
+pub fn nemit_token_free(ctx: Handle, tok: Handle, arity: Int) : Unit / Console {
+  let p = native_ctx_ptrt(ctx)
+  let i32t = native_ctx_i32t(ctx)
+  let voidt = native_ctx_voidt(ctx)
+  let _f = if arity < 0 {
+    ncall_sig1(ctx, "kaix_reuse_free", voidt, p, tok)
+  } else {
+    ncall_sig2(ctx, "kaix_token_free", voidt, p, i32t, tok, llvm_const_i32(i32t, arity))
+  }
+}
+
 # `RkTokenVariant`: rebuild a ctor INTO a donated reuse token (fresh alloc when
 # the token is null).
 fn nemit_con_at(
   ctx: Handle,
   tok: KVal,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   inits: [KSlotInit]
 ) : Handle / Console {
   let tokv = nemit_atom(ctx, tok)
@@ -513,9 +397,8 @@ fn nemit_con_at(
     ctx,
     tokv,
     ntok_val_arity(ctx, tok),
-    tag,
-    nm,
-    inits_registered(inits),
+    num,
+    inits_typed(inits),
     nemit_slot_words(ctx, inits)
   )
 }
@@ -527,13 +410,12 @@ fn nemit_con_at(
 fn nemit_con_donor(
   ctx: Handle,
   reg: String,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   inits: [KSlotInit]
 ) : Handle / Console {
   let p = native_ctx_ptrt(ctx)
   if native_ctx_reg_slot(ctx, reg) < 0 {
-    nemit_variant_at_masked_call(ctx, tag, nm, llvm_const_null(p), inits)
+    nemit_variant_at_masked_call(ctx, num, llvm_const_null(p), inits)
   } else {
     let t = nemit_load_reg(ctx, reg)
     nemit_store_reg(ctx, reg, llvm_const_null(p))
@@ -541,9 +423,8 @@ fn nemit_con_donor(
       ctx,
       t,
       ntok_arity(ctx, reg),
-      tag,
-      nm,
-      inits_registered(inits),
+      num,
+      inits_typed(inits),
       nemit_slot_words(ctx, inits),
       if reg == kir_armru_reg() { nemit_arm_kept(ctx, inits) } else { [] }
     )
@@ -560,15 +441,14 @@ fn ndonor_of(d: KVal) : String = match d {
 #[doc("Rebuild a ctor of `inits` into the reuse token `tok` (null: fresh alloc).")]
 pub fn nemit_variant_at_masked_call(
   ctx: Handle,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   tok: Handle,
   inits: [KSlotInit]
 ) : Handle / Console =
-  nemit_variant_into(ctx, tok, -1, tag, nm, inits_registered(inits), nemit_slot_words(ctx, inits))
+  nemit_variant_into(ctx, tok, -1, num, inits_typed(inits), nemit_slot_words(ctx, inits))
 
-# The tag's slot mask is registered at startup exactly when it is nonzero.
-fn inits_registered(inits: [KSlotInit]) : Bool =
+# A cell with a typed slot is never interned.
+fn inits_typed(inits: [KSlotInit]) : Bool =
   variant_slot_mask(map(inits, it => init_kind(it))) != 0
 
 fn init_kind(it: KSlotInit) : Int = match it {
@@ -585,30 +465,28 @@ fn nemit_slot_words(ctx: Handle, inits: [KSlotInit]) : [Handle] / Console =
 # built only on the fresh-alloc path: an alloca whose address reaches the
 # runtime on every path stays in memory, and the rebuild then copies it back
 # off the stack.
-#[doc("Rebuild a variant of slot `words` into the reuse token `tok` (captured at `arity`, -1 unknown), in place when it fits, else freeing it and allocating fresh; `registered` says the tag's slot mask is registered at startup.")]
+#[doc("Rebuild a variant of slot `words` into the reuse token `tok` (captured at `arity`, -1 unknown), in place when it fits, else freeing it and allocating fresh; `typed` says the constructor has a slot that is no pointer, so its cells are never interned.")]
 pub fn nemit_variant_into(
   ctx: Handle,
   tok: Handle,
   arity: Int,
-  tag: Int,
-  nm: String,
-  registered: Bool,
+  num: CtorNum,
+  typed: Bool,
   words: [Handle]
-) : Handle / Console = nemit_variant_into_kept(ctx, tok, arity, tag, nm, registered, words, None)
+) : Handle / Console = nemit_variant_into_kept(ctx, tok, arity, num, typed, words, None)
 
 #[doc("`nemit_variant_into` where `Some(kept)` says a fitting token is this constructor's unique cell already holding the `kept` slots' words, so only the others are stored.")]
 pub fn nemit_variant_into_kept(
   ctx: Handle,
   tok: Handle,
   arity: Int,
-  tag: Int,
-  nm: String,
-  registered: Bool,
+  num: CtorNum,
+  typed: Bool,
   words: [Handle],
   kept: Option[[Int]]
 ) : Handle / Console = match kept {
-  Some(ks) -> nemit_variant_into_at(ctx, tok, arity, tag, nm, registered, words, ks, true)
-  None -> nemit_variant_into_at(ctx, tok, arity, tag, nm, registered, words, [], false)
+  Some(ks) -> nemit_variant_into_at(ctx, tok, arity, num, typed, words, ks, true)
+  None -> nemit_variant_into_at(ctx, tok, arity, num, typed, words, [], false)
 }
 
 #[doc("`nemit_variant_into` where a fitting token already holds the `skip` slots' words, so only the others are stored; its header is rewritten.")]
@@ -616,22 +494,20 @@ pub fn nemit_variant_into_skip(
   ctx: Handle,
   tok: Handle,
   arity: Int,
-  tag: Int,
-  nm: String,
-  registered: Bool,
+  num: CtorNum,
+  typed: Bool,
   words: [Handle],
   skip: [Int]
 ) : Handle / Console =
-  nemit_variant_into_at(ctx, tok, arity, tag, nm, registered, words, skip, false)
+  nemit_variant_into_at(ctx, tok, arity, num, typed, words, skip, false)
 
 # `same` says the token is this constructor's unique cell, so its header stays.
 fn nemit_variant_into_at(
   ctx: Handle,
   tok: Handle,
   arity: Int,
-  tag: Int,
-  nm: String,
-  registered: Bool,
+  num: CtorNum,
+  typed: Bool,
   words: [Handle],
   skip: [Int],
   same: Bool
@@ -653,15 +529,16 @@ fn nemit_variant_into_at(
   let r1 = if same {
     ncall_sig1(ctx, "kaix_reuse_keep", p, p, tok)
   } else {
-    ncall_sig2(ctx, "kaix_reuse_commit", p, p, i32t, tok, llvm_const_i32(i32t, tag))
+    let word = nemit_ctor_word(ctx, num)
+    ncall_sig2(ctx, "kaix_reuse_commit", p, p, i32t, tok, word)
   }
   llvm_build_store(b, r1, res)
   llvm_build_br(b, join)
   llvm_position_at_end(b, slow)
-  let r2 = if registered {
-    nemit_variant_fresh(ctx, if arity == n { llvm_const_null(p) } else { tok }, tag, words)
+  let r2 = if typed {
+    nemit_variant_fresh(ctx, if arity == n { llvm_const_null(p) } else { tok }, num, words)
   } else {
-    nemit_variant_at_words(ctx, tok, tag, nm, words)
+    nemit_variant_at_words(ctx, tok, num, words)
   }
   llvm_build_store(b, r2, res)
   llvm_build_br(b, join)
@@ -694,45 +571,32 @@ fn nemit_store_into_but(ctx: Handle, tok: Handle, words: [Handle], kept: [Int], 
     }
   }
 
-# `kaix_variant_at_argv_i64(i32 tag, i8* name, i32 n, i64* slots)` over a
+# `kaix_variant_at_argv(i32 ctor, i32 n, i64* slots)` over a
 # `[1+n x i64]` buffer: `slots[0]` the token word, `slots[1..]` the words.
 fn nemit_variant_at_words(
   ctx: Handle,
   tok: Handle,
-  tag: Int,
-  nm: String,
+  num: CtorNum,
   words: [Handle]
 ) : Handle / Console {
   let b = native_ctx_b(ctx)
-  let p = native_ctx_ptrt(ctx)
-  let i32t = native_ctx_i32t(ctx)
   let n = list_length(words) + 1
   let arrty = llvm_array_type(native_ctx_i64t(ctx), n)
   let arr = llvm_build_alloca_entry(ctx, arrty, "slots")
   let tokw = llvm_build_ptrtoint(b, tok, native_ctx_i64t(ctx))
   nemit_store_words(ctx, arr, arrty, [tokw, ...words], 0)
-  let gname = llvm_build_global_string(b, nm)
-  let ptb = llvm_buf_new()
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  llvm_buf_push(ptb, i32t)
-  llvm_buf_push(ptb, p)
-  let ab = llvm_buf_new()
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
-  llvm_buf_push(ab, gname)
-  llvm_buf_push(ab, llvm_const_i32(i32t, n))
-  llvm_buf_push(ab, arr)
-  ncall_finish(ctx, "kaix_variant_at_argv_i64", p, ptb, ab)
+  nemit_variant_call(ctx, "kaix_variant_at_argv", num, n, arr)
 }
 
 # `tok` cannot host the cell: null when captured at the rebuild's arity.
-fn nemit_variant_fresh(ctx: Handle, tok: Handle, tag: Int, words: [Handle]) : Handle / Console {
+fn nemit_variant_fresh(ctx: Handle, tok: Handle, num: CtorNum, words: [Handle]) : Handle / Console {
   let p = native_ctx_ptrt(ctx)
   let i32t = native_ctx_i32t(ctx)
   let n = list_length(words)
   let arrty = llvm_array_type(native_ctx_i64t(ctx), n)
   let arr = llvm_build_alloca_entry(ctx, arrty, "fresh")
   nemit_store_words(ctx, arr, arrty, words, 0)
+  let word = nemit_ctor_word(ctx, num)
   let ptb = llvm_buf_new()
   llvm_buf_push(ptb, p)
   llvm_buf_push(ptb, i32t)
@@ -740,7 +604,7 @@ fn nemit_variant_fresh(ctx: Handle, tok: Handle, tag: Int, words: [Handle]) : Ha
   llvm_buf_push(ptb, p)
   let ab = llvm_buf_new()
   llvm_buf_push(ab, tok)
-  llvm_buf_push(ab, llvm_const_i32(i32t, tag))
+  llvm_buf_push(ab, word)
   llvm_buf_push(ab, llvm_const_i32(i32t, n))
   llvm_buf_push(ab, arr)
   ncall_finish(ctx, "kaix_variant_fresh_at", p, ptb, ab)

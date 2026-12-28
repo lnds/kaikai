@@ -134,18 +134,18 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
             if (st == 0) continue;
             KaiValue *s = kai_str_from_bytes(buf, n);
             free(buf);
-            return kai_cont_resume(k, kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = s}}));
+            return kai_cont_resume(k, kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = s}}));
         }
         int e = kai_errno();
         if (r == 0) {
             /* EOF: a partial line is returned, nothing buffered is None. */
             if (n == 0) {
                 free(buf);
-                return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+                return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
             }
             KaiValue *s = kai_str_from_bytes(buf, n);
             free(buf);
-            return kai_cont_resume(k, kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = s}}));
+            return kai_cont_resume(k, kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = s}}));
         } else if (e == EAGAIN || e == EWOULDBLOCK) {
             KaiFiber *me = kai_unw_push_call(&undo);
             int busy = kai_reactor_park_stdin(me);
@@ -161,7 +161,7 @@ KAI_SCHED_FN KaiValue *kai_default_stdin_read_line(void *self, KaiCont *k)
         } else {
             /* Real I/O error reads as end of stream. */
             free(buf);
-            return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+            return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
         }
     }
 }
@@ -236,13 +236,13 @@ static KaiValue *kai_default_env_args(void *self, KaiCont *k) {
 static KaiValue *kai_default_env_get(void *self, KaiValue *name, KaiCont *k) {
     (void) self;
     if (!name || name->tag != KAI_STR) {
-        return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+        return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
     }
     char nbuf[KAI_ENV_NAME_BUF];
     const char *got = kai_str_to_cstr(name, nbuf, sizeof(nbuf)) == 0 ? getenv(nbuf) : NULL;
-    if (!got) return kai_cont_resume(k, kai_variant_u(1, "None", 0, 0, NULL));
+    if (!got) return kai_cont_resume(k, kai_nullary(KAI_CTOR_NONE));
     KaiValue *s = kai_str_dyn(got);
-    KaiValue *some = kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = s}});
+    KaiValue *some = kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = s}});
     return kai_cont_resume(k, some);
 }
 
@@ -261,7 +261,7 @@ static KaiValue *kai_default_env_set_var(void *self, KaiValue *name,
     (void) self;
     if (!name || name->tag != KAI_STR || !value || value->tag != KAI_STR) {
         KaiValue *m = kai_str("set_var: name and value must be Strings");
-        KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
+        KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = m}});
         return kai_cont_resume(k, err);
     }
     char nbuf[KAI_ENV_NAME_BUF];
@@ -276,7 +276,7 @@ static KaiValue *kai_default_env_set_var(void *self, KaiValue *name,
         return kai_cont_resume(k, _kai_fs_path_err(name, saved_errno));
     }
     KaiValue *u = kai_unit();
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
     return kai_cont_resume(k, ok);
 }
 
@@ -284,7 +284,7 @@ static KaiValue *kai_default_env_unset_var(void *self, KaiValue *name, KaiCont *
     (void) self;
     if (!name || name->tag != KAI_STR) {
         KaiValue *m = kai_str("unset_var: name must be a String");
-        KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
+        KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = m}});
         return kai_cont_resume(k, err);
     }
     char nbuf[KAI_ENV_NAME_BUF];
@@ -294,7 +294,7 @@ static KaiValue *kai_default_env_unset_var(void *self, KaiValue *name, KaiCont *
         return kai_cont_resume(k, _kai_fs_path_err(name, kai_errno()));
     }
     KaiValue *u = kai_unit();
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
     return kai_cont_resume(k, ok);
 }
 

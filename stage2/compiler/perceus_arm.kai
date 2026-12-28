@@ -10,12 +10,12 @@ import compiler.expr_positions
 import compiler.perceus_payer
 import compiler.perceus_exit_drops
 import compiler.borrow_infer
+import compiler.fn_iface
 import compiler.perceus_reads
 import compiler.trmc_self_call
 import compiler.symtab
 import compiler.perceus_borrow
 import compiler.perceus_linear
-import compiler.fnreg
 
 #[doc("Whether a self tail call's arguments may be hoisted, and the fn's borrowed boxed slots, whose bare reads the hoist keeps in place.")]
 pub type PcsHoist = { ok: Bool, bpos: [Int] }
@@ -1135,48 +1135,32 @@ pub(pkg) fn pcs_planned_borrow_map(decls: [Decl]) : BorrowMap =
 
 fn pcs_borrow_decls(decls: [Decl], tab: SymTab, acc: [BorrowDecl]) : [BorrowDecl] = match decls {
   [] -> list_reverse(acc)
-  [d, ...rest] -> match d {
-    DFn(is_pub, fsym, _, params, _, _, body, _, _, _, _, _) ->
-      pcs_borrow_decls(rest, tab, [
-        BD(fsym, pcs_borrowed_positions(is_pub, SelfRef(fsym), params, body, tab)),
-        ...acc
-      ])
-    _ -> pcs_borrow_decls(rest, tab, acc)
+  [d, ...rest] -> match fn_sig_of(d, sym_none()) {
+    Some(s) -> pcs_borrow_decls(rest, tab, [BD(s.id, pcs_lent_slots_of(d, s, tab)), ...acc])
+    None -> pcs_borrow_decls(rest, tab, acc)
   }
 }
 
 fn pcs_planned_decls(decls: [Decl], acc: [BorrowDecl]) : [BorrowDecl] = match decls {
   [] -> list_reverse(acc)
-  [d, ...rest] -> match d {
-    DFn(_, fsym, _, params, _, _, body, _, _, _, _, _) -> {
-      let pos = if body_has_raw_entry(body) {
-        boxed_param_positions(params, 0)
-      } else {
-        pcs_borrow_positions(map(params, .binder), pcs_explicit_borrow_names(params), 0)
-      }
-      pcs_planned_decls(rest, [BD(fsym, pos), ...acc])
-    }
-    _ -> pcs_planned_decls(rest, acc)
+  [d, ...rest] -> match fn_sig_of(d, sym_none()) {
+    Some(s) -> pcs_planned_decls(rest, [BD(s.id, fn_lent_slots(s)), ...acc])
+    None -> pcs_planned_decls(rest, acc)
   }
 }
 
-# An extern shim's marker body references no param, which the inspection
-# walk would read as "borrowed"; the shim consumes every input.
-fn pcs_borrowed_positions(
-  is_pub: Bool,
-  me: SelfRef,
-  params: [Param],
-  body: Expr,
-  tab: SymTab
-) : [Int] =
-  if body_has_raw_entry(body) {
-    boxed_param_positions(params, 0)
-  } else if body_is_extern(body) {
-    []
-  } else {
+# What a private function lends is read off its body too.
+fn pcs_lent_slots_of(d: Decl, s: FnSig, tab: SymTab) : [Int] = match d {
+  DFn(_, fsym, _, params, _, _, body, _, _, _, _, _) if not fn_sig_settles(s) -> {
     let pnames = map(params, .binder)
-    pcs_borrow_positions(pnames, pcs_borrow_params_hybrid(is_pub, me, params, pnames, body, tab), 0)
+    pcs_borrow_positions(
+      pnames,
+      pcs_borrow_params_hybrid(false, SelfRef(fsym), params, pnames, body, tab),
+      0
+    )
   }
+  _ -> fn_lent_slots(s)
+}
 
 # Hybrid borrow decision. A `pub` function's borrow-ness is
 # ABI: only the parameters explicitly marked `^` are borrowed, never

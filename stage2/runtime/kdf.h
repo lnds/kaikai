@@ -246,14 +246,14 @@ static int kai_kdf_length_ok(int64_t len) {
     return len >= 1 && len <= (int64_t) UINT32_MAX * 32 && (uint64_t) len <= SIZE_MAX;
 }
 
-static KaiValue *kai_kdf_none(void) { return kai_variant_u(1, "None", 0, 0, NULL); }
+static KaiValue *kai_kdf_none(void) { return kai_nullary(KAI_CTOR_NONE); }
 
 /* `Some` of the bytes of `p` as a `[Int]`; wipes and releases `p`. */
 static KaiValue *kai_kdf_some(uint8_t *p, size_t n) {
     KaiValue *acc = kai_nil();
     for (size_t i = n; i-- > 0;) acc = kai_cons(kai_int(p[i]), acc);
     kai_kdf_release(p, n);
-    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = acc}});
+    return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = acc}});
 }
 
 static KaiValue *kai_core_pbkdf2_hmac_sha256(KaiValue *password, KaiValue *salt,

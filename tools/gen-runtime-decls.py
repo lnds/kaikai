@@ -126,6 +126,7 @@ def render(text):
     for k in sorted(bodies):
         sig = protos[k][:-1].replace("KAI_RT_SHARED ", "")
         out.append(storage(sig) + sig + " " + bodies[k])
+    out.append('#ifdef KAI_BOOT_COMPAT_CTOR_TAGS\n#include "boot_compat/ctor_tags.h"\n#endif')
     out.append("#endif")
     return "\n".join(out) + "\n"
 
