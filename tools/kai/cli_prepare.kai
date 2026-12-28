@@ -1,0 +1,93 @@
+#[doc("Fills the prepared files of an installation: the release build runs it once, over the layout it is about to pack.")]
+
+import os.env
+import cli_err
+import cli_fs
+import cli_io
+import cli_layout
+import cli_native
+import cli_plan
+import cli_prepared
+import cli_proc
+import cli_sys
+import cli_toolchain
+import fs.file
+
+# One command per set of arguments and levels that names a core object of its own.
+const COMMANDS : [[String]] = [["build"], ["build", "--release"], ["run"], ["test"], ["bench"], ["check"]]
+
+const SAMPLE : String = """
+fn main() : Unit / Console = print("prepared")
+
+test "sample" { assert 1 == 1 }
+
+bench "sample" { 1 + 1 }
+
+check "sample" with n: Int { n == n }
+"""
+
+#[doc("Build a sample with an empty cache through each command, and put what the cache then holds in the place of `l`, sealed. The exit status.")]
+pub fn run(l: Layout) : Int / Stdout + Stderr + Env + File + Ffi {
+  let tmp = cli_fs.scratch_dir()
+  if l.dev or tmp == "" {
+    Stderr.eprint("kai: error: only an installed prefix is prepared, in a scratch directory")
+    1
+  } else {
+    let r = prepare(l, tmp)
+    let _ = cli_sys.remove_tree(tmp)
+    match r {
+      Ok(_) -> 0
+      Err(code) -> code
+    }
+  }
+}
+
+fn prepare(l: Layout, tmp: String) : Result[Unit, Int] / Stdout + Stderr + Env + File + Ffi {
+  let place = cli_prepared.place(l)
+  let core = "#{tmp}/kai/core/#{cli_layout.toolchain_id(l)}"
+  let _ = cli_sys.remove_tree(place)
+  default_env(tmp)
+  sample(tmp)!
+  let t = cli_toolchain.resolve(l)
+  let runtime = cli_plan.runtime_obj(t, t.llvm_c, cli_native.OWNER_DEFS)
+  let entries = dir_list_dir(core)
+    |? (n => string.starts_with(n, "core-") or string.starts_with(n, "ncore-"))
+    | (n => ("#{core}/#{n}", n))
+  let owner = (runtime, cli_plan.prepared_name(t, t.llvm_c, cli_native.OWNER_DEFS, core))
+  if cli_fs.mkdir_p(place)
+    and ([owner, ...entries] |> list.all(e => cli_sys.copy_file(e.fst, "#{place}/#{e.snd}")))
+    and cli_prepared.seal(l, cli_layout.toolchain_id(l), core) {
+    Stdout.print("kai: prepared #{list.length(entries) + 1} files in #{place}")
+    Ok(())
+  } else {
+    cli_err.die("cannot write the prepared files in #{place}")
+  }
+}
+
+# The environment of a user who set nothing, over a cache of its own.
+fn default_env(tmp: String) : Unit / Env {
+  env.entries()
+    |? (kv => string.starts_with(kv.fst, "KAI"))
+    |! (kv => {
+      let _ = env.unset(kv.fst)
+    })
+  ["CC", "CFLAGS"]
+    |! (v => {
+      let _ = env.unset(v)
+    })
+  let _ = env.set("XDG_CACHE_HOME", tmp)
+}
+
+fn sample(tmp: String) : Result[Unit, Int] / Stderr + File + Ffi {
+  let src = "#{tmp}/sample.kai"
+  let log = "#{tmp}/log"
+  let _ = file.write(src, SAMPLE)
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), dir: tmp, out: log, err: log }
+  match COMMANDS |> find(c => cli_proc.run([cli_io.self_exe(), ...c, src], sp) != 0) {
+    None -> Ok(())
+    Some(c) -> {
+      cli_sys.copy_to_stderr(log)
+      cli_err.die("the sample fails under `kai #{string.join(c, " ")}`")
+    }
+  }
+}

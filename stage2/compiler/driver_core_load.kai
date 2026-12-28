@@ -17,6 +17,7 @@ import compiler.module_table
 import compiler.core_front
 import compiler.infer_name_collisions
 import compiler.doc_attr
+import compiler.driver_cli.{CoreCacheOpt}
 import compiler.driver_exports
 import compiler.cache
 import compiler.real_lit
@@ -233,7 +234,8 @@ hit (true: deserialised, lex+parse skipped) or the source was parsed.
 pub(pkg) type CoreCacheLoaded = CclLoaded(CoreLoaded, Bool)
 
 #[doc("""
-Load one core module through the post-parse cache. A header-valid
+Load one core module through the post-parse cache, a prepared blob
+before the cache's own. A header-valid
 blob whose name matches the source content hash is deserialised
 (skipping lex+parse); any miss (absent blob, version/format drift,
 corruption, or a content edit that changed the hash) falls back to
@@ -244,14 +246,14 @@ the cascade+typer emit from it - is byte-identical warm vs cold.
 """)]
 pub(pkg) fn load_core_module(
   path: String,
-  cache_dir: String
+  cc: CoreCacheOpt
 ) : Option[CoreCacheLoaded] / Console + File =
   match __file_read(path) {
     Err(msg) -> {
       eprint("kaic2: #{path}: #{msg}")
       None
     }
-    Ok(src) -> match cc_lookup(cache_dir, src) {
+    Ok(src) -> match core_blob(cc, src) {
       CcHit(decls, rows) -> {
         # Reconstruct the ModuleEntry from the cached decls. The blob
         # already holds the doc- and test-stripped, origin-tagged decls
@@ -270,11 +272,17 @@ pub(pkg) fn load_core_module(
       CcMiss(content_hex) -> load_core_file(path)
         | (pl => match pl {
           CoreL(ds, _, rows) -> {
-            let _w = cc_write(cache_dir, content_hex, ds, rows)
+            if cc.dir != "" { cc_write(cc.dir, content_hex, ds, rows) }
             CclLoaded(pl, false)
           }
         })
     }
+  }
+
+fn core_blob(cc: CoreCacheOpt, src: String) : CcLookup / Console + File =
+  match if cc.prepared == "" { CcMiss("") } else { cc_lookup(cc.prepared, src) } {
+    CcMiss(_) -> cc_lookup(cc.dir, src)
+    hit -> hit
   }
 
 #[doc("""
@@ -309,19 +317,17 @@ pub(pkg) fn cache_roundtrip_file(source_path: String) : Int / Console + File =
     }
   }
 
-# Load the core module set, which every program gets. A non-empty
-# `cache_dir` goes through the per-module post-parse cache; `stats` prints
-# that layer's hit/miss line.
+# Load the core module set, which every program gets, through the per-module
+# post-parse cache when `cc` names one.
 pub(pkg) fn load_core(
-  cache_dir: String,
-  stats: Bool,
+  cc: CoreCacheOpt,
   root: String
 ) : Option[CoresLoaded] / Console + File {
   let paths = filter(core_module_paths(), p => abspath(p) != abspath(root))
-  let loaded = if cache_dir != "" {
-    load_core_cached(paths, cache_dir, stats, 0, 0, [], [], [], [])
+  let loaded = if cc.dir != "" or cc.prepared != "" {
+    load_core_cached(paths, cc, 0, 0, [], [], [], [])
   } else {
-    let _s = if stats { eprint("kaic2: core-parse-cache: off") } else { () }
+    if cc.stats { eprint("kaic2: core-parse-cache: off") }
     load_core_files(paths, [], [], [], [])
   }
   match loaded {
@@ -338,8 +344,7 @@ pub(pkg) fn load_core(
 # and writes its blob, and the return shape matches the uncached loader.
 fn load_core_cached(
   paths: [String],
-  cache_dir: String,
-  stats: Bool,
+  cc: CoreCacheOpt,
   n_hit: Int,
   n_miss: Int,
   acc_decls: [Decl],
@@ -348,10 +353,10 @@ fn load_core_cached(
   acc_rows: [NEnt]
 ) : Option[CoresLoaded] / Console + File = match paths {
   [] -> {
-    report_core_parse_cache(stats, n_hit, n_miss)
+    report_core_parse_cache(cc.stats, n_hit, n_miss)
     Some(PLS(acc_decls, acc_mods, acc_segs, acc_rows))
   }
-  [p, ...rest] -> match load_core_module(p, cache_dir) {
+  [p, ...rest] -> match load_core_module(p, cc) {
     None -> None
     Some(CclLoaded(CoreL(ds, me, rows), was_hit)) -> {
       let mod_name = match me {
@@ -361,8 +366,7 @@ fn load_core_cached(
       let n_miss1 = if was_hit { n_miss } else { n_miss + 1 }
       load_core_cached(
         rest,
-        cache_dir,
-        stats,
+        cc,
         n_hit1,
         n_miss1,
         list_append(acc_decls, ds),

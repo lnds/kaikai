@@ -196,19 +196,66 @@ pub fn link(p: Plan, argv: [String], what: String) : Result[Unit, Int] / Stderr 
     cli_err.die("#{what} link failed")
   }
 
+# The flags of the owner compile. `OWNER_OPT` comes after them and settles the
+# level, so the default flags' own is left out and every profile shares one object.
+fn owner_flags(t: Toolchain) : [String] =
+  if t.cflags_from_env {
+    t.cflags_compile
+  } else {
+    t.cflags_compile |? (w => not string.starts_with(w, "-O"))
+  }
+
+#[doc("The name a prepared runtime owner object goes by: a digest of its sources, flags and target. The C compiler is not in it, since the platform's compilers make objects that link with each other. Header digests are kept in `memo`.")]
+pub fn prepared_name(
+  t: Toolchain,
+  src: String,
+  defs: [String],
+  memo: String
+) : String / File + Ffi {
+  let headers = [t.inc_c, t.inc] | (inc => cli_runtime_headers.portable(memo, inc))
+  let head = cli_hash.lines([...owner_flags(t), OWNER_OPT, ...defs, cli_toolchain.host(t)])
+  "runtime-#{cli_hash.digest([head, cli_hash.Bytes(src), ...headers])}.o"
+}
+
+# The prepared owner object, for a build whose C compile is the default one; else empty.
+fn prepared_obj(
+  t: Toolchain,
+  src: String,
+  defs: [String],
+  memo: String
+) : String / Env + File + Ffi =
+  if t.prepared == "" or (not cli_toolchain.default_cc(t)) {
+    ""
+  } else {
+    cli_toolchain.first_file(["#{t.prepared}/#{prepared_name(t, src, defs, memo)}"])
+  }
+
 #[doc("""
-The runtime owner object for `src` compiled with `defs`, cached under the
-native-modular cache by content; empty when the cache or the compile fails
-(the caller then compiles the runtime into its link line).
+The runtime owner object for `src` compiled with `defs`: the prepared one,
+else one cached under the native-modular cache by content; empty when the
+cache or the compile fails (the caller then compiles the runtime into its
+link line).
 """)]
 pub fn runtime_obj(t: Toolchain, src: String, defs: [String]) : String / Env + File + Ffi {
   let dir = "#{cli_caches.root("KAI_NATIVE_MODULAR_CACHE_DIR", "nmodular", t.os)}/runtime"
+  match prepared_obj(t, src, defs, dir) {
+    "" -> made_obj(t, src, defs, dir)
+    obj -> obj
+  }
+}
+
+fn made_obj(
+  t: Toolchain,
+  src: String,
+  defs: [String],
+  dir: String
+) : String / Env + File + Ffi {
   let made = cli_fs.mkdir_p(dir)
   let headers = [cli_runtime_headers.kept(dir, t.inc_c)]
     ++ (if t.inc != t.inc_c { [cli_runtime_headers.kept(dir, t.inc)] } else { [] })
   let head = cli_hash.lines([
     t.cc,
-    string.join(t.cflags_compile, " "),
+    string.join(owner_flags(t), " "),
     OWNER_OPT,
     string.join(defs, " "),
     cli_toolchain.host(t),
@@ -218,7 +265,7 @@ pub fn runtime_obj(t: Toolchain, src: String, defs: [String]) : String / Env + F
   let obj = "#{dir}/#{cli_hash.digest([head, cli_hash.Bytes(src), ...headers])}.o"
   let part = "#{obj}.#{cli_sys.getpid()}"
   let argv = runtime_cc(t)
-    ++ t.cflags_compile
+    ++ owner_flags(t)
     ++ [OWNER_OPT, ...defs]
     ++ ["-I", t.inc_c, "-I", t.inc, "-c", src, "-o", part]
   if not made {
