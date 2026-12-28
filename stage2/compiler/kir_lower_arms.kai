@@ -1,6 +1,7 @@
 #[doc("Match-arm lowering helpers: scrutinee release, tail-call seeding, arm planning, guards and reuse of the scrutinee.")]
 
 import compiler.ast
+import compiler.ast_decl
 import compiler.ast_ids
 import compiler.ctor_num
 import compiler.marks
@@ -33,6 +34,16 @@ pub(pkg) fn match_scr_is_borrowed(scr: Expr) : Bool = match scr.kind {
     _ -> false
   }
   _ -> false
+}
+
+#[doc("The nominal type the scrutinee of a match has; `sym_none()` when none is known.")]
+pub(pkg) fn match_scr_type(scr: Expr) : SymId = match (scr.ty, scr.kind) {
+  (Some(t), _) -> rec_head_sym(t)
+  (None, ECall(callee, [inner])) -> match callee.kind {
+    EMark(MkBorrow) -> match_scr_type(inner)
+    _ -> sym_none()
+  }
+  _ -> sym_none()
 }
 
 # Match-exit drop of an owned scrutinee: decref `sd` in the continuation
@@ -379,33 +390,23 @@ pub(pkg) fn arms_have_arm_top(arms: [Arm], st: LowerSt) : Bool = match arms {
   }
 }
 
-#[doc("How a match finds its arm: by the place of the scrutinee's constructor in its type, counted from the type's first when the cell's byte cannot hold it, or by testing one constructor at a time, when the arms name those of several types.")]
+#[doc("How a match finds its arm: by the place of the scrutinee's constructor in its type, counted from the type's first when the cell's byte cannot hold it, or by testing one constructor at a time, when values of other types reach the match too.")]
 pub(pkg) type ArmSwitch = SwPlace(Option[String]) | SwCtor
 
-#[doc("How the match of `arms` finds its arm.")]
-pub(pkg) fn arms_switch(arms: [Arm], st: LowerSt) : ArmSwitch =
+#[doc("How the match of `arms` over a value of the type `t` finds its arm.")]
+pub(pkg) fn arms_switch(arms: [Arm], t: SymId, st: LowerSt) : ArmSwitch =
   match flat_map(arms, a => arm_ctor(a)) {
     [] -> SwPlace(None)
-    [c, ...rest] -> {
-      let owner = ctor_ix_owner(st.ctor_ix, c)
-      if all(rest, d => sym_same(ctor_ix_owner(st.ctor_ix, d), owner)) {
-        nums_switch(map([c, ...rest], d => ls_ctor_num(st, d)))
-      } else {
+    [c, ..._] ->
+      if not ctor_ix_sole(st.ctor_ix, t) {
         SwCtor
+      } else {
+        match ls_ctor_num(st, c) {
+          CnWide(_, _, first) -> SwPlace(Some(first))
+          _ -> SwPlace(None)
+        }
       }
-    }
   }
-
-fn nums_switch(nums: [CtorNum]) : ArmSwitch = match nums {
-  [CnWide(_, _, first), ...rest] ->
-    if all(rest, cnum_is_wide) { SwPlace(Some(first)) } else { SwCtor }
-  _ -> if any(nums, cnum_is_wide) { SwCtor } else { SwPlace(None) }
-}
-
-fn cnum_is_wide(c: CtorNum) : Bool = match c {
-  CnWide(_, _, _) -> true
-  _ -> false
-}
 
 fn arm_ctor(a: Arm) : [SymId] = match a {
   Arm(p, _, _) -> match arm_disc_pat(p).pkind {
@@ -672,7 +673,8 @@ pub(pkg) fn emit_arm_subtests_and_binds(
 ) : LowerSt / Console =
   bind_pattern_fields(p, scrv, pt_arm_subtests(p, scrv, body_lbl, fail_lbl, st))
 
-# Emit ONLY the pattern test for a guard-chain arm, routing a MISMATCH to
+# Emit ONLY the pattern test for a guard-chain arm over a value of the type
+# `t`, routing a MISMATCH to
 # the caller-supplied `fail_lbl` (the next arm's start). The bind + guard are
 # threaded by the caller after this returns. Opens a FRESH body label, seals
 # a `condbr (test) ? body : fail_lbl`, and returns `LMArm(st_at_body, _)` (the
@@ -682,6 +684,7 @@ pub(pkg) fn emit_arm_subtests_and_binds(
 pub(pkg) fn guard_emit_pat_test(
   p: Pattern,
   scrv: KVal,
+  t: SymId,
   fail_lbl: String,
   reuse_arm: Bool,
   st: LowerSt
@@ -689,7 +692,7 @@ pub(pkg) fn guard_emit_pat_test(
   match p.pkind {
     # An as-pattern emits the inner pattern's test (the binder is bound after,
     # by `bind_default_pattern`); `a @ A` tests the `A` tag, `a @ _` passes.
-    PAs(_, inner) -> guard_emit_pat_test(inner, scrv, fail_lbl, reuse_arm, st)
+    PAs(_, inner) -> guard_emit_pat_test(inner, scrv, t, fail_lbl, reuse_arm, st)
     # A list arm reuses the list-match cell walk, which takes the caller's
     # fail label directly. It binds head/tail/rest as it tests (the same
     # borrow-then-dup discipline as the unguarded chain: `lower_arm_rc`
@@ -703,7 +706,7 @@ pub(pkg) fn guard_emit_pat_test(
     _ -> if psub_is_discriminating(p) {
       match ls_fresh_label(st) {
         LSLabel(body_lbl, st1) ->
-          LMArm(reopen(pt_seal(p, scrv, PtTo(body_lbl, fail_lbl), st1), body_lbl), fail_lbl)
+          LMArm(reopen(pt_seal(p, scrv, t, PtTo(body_lbl, fail_lbl), st1), body_lbl), fail_lbl)
       }
     } else {
       guard_pat_passthrough(p, fail_lbl, st)

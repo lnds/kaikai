@@ -377,6 +377,7 @@ static inline __attribute__((always_inline)) KaiReuse kaix_drop_reuse_token(KaiV
 static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i);
 KaiValue *kaix_each_thunk(KaiValue *s, KaiValue **a, int n);
 const char *kaix_eff_label(const char **slot, const char *text);
+static inline __attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place);
 static inline KaiValue *kaix_enum_slot_box(int64_t slot);
 void kaix_env_set(void *env, int64_t j, KaiValue *v);
 KaiValue *kaix_eprint_thunk(KaiValue *s, KaiValue **a, int n);
@@ -501,6 +502,7 @@ static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b);
 void kaix_panic_no_impl(const char *proto, const char *op, int32_t head);
 KaiValue *kaix_panic_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_pbkdf2_hmac_sha256_thunk(KaiValue *s, KaiValue **a, int n);
+static inline __attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place);
 static inline KaiValue *kaix_pow_int(KaiValue *a, KaiValue *b);
 static inline __attribute__((always_inline)) KaiValue *kaix_prefetch(KaiValue *p);
 KaiValue *kaix_print_thunk(KaiValue *s, KaiValue **a, int n);
@@ -803,6 +805,7 @@ static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i) {
   if (token != kai_reuse_null) kai_decref(kai_var_slots(token)[i].ptr);
   return token;
 }
+static inline __attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place) {return ((const uint8_t *) &kai_var_slots(v)[i])[1] == place; }
 static inline KaiValue *kaix_enum_slot_box(int64_t slot) {return kai_enum_slot_box(slot); }
 static inline KaiValue *kaix_eq_raw(KaiValue *a, KaiValue *b) {return kai_bool(kai_op_eq(a, b)); }
 static inline KaiHandlerId kaix_ev_handler_id(void *ev) {return ((KaiHandlerId *) ev)[0]; }
@@ -884,6 +887,7 @@ static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b) {
     kai_decref(a); kai_decref(b);
     return kai_bool(r);
 }
+static inline __attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place) {return v->sub == place; }
 static inline KaiValue *kaix_pow_int(KaiValue *a, KaiValue *b) {return kai_op_pow_int(a, b); }
 static inline __attribute__((always_inline)) KaiValue *kaix_prefetch(KaiValue *p) {
   __builtin_prefetch(p, 0, 3);

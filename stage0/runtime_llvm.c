@@ -625,6 +625,12 @@ KaiValue *kaix_eq_raw(KaiValue *a, KaiValue *b) { return kai_bool(kai_op_eq(a, b
  * several types. Borrows `v`. */
 KaiValue *kaix_ctor_is(KaiValue *v, int32_t ctor) { return kai_bool(kai_ctor_word_of(v) == ctor); }
 
+/* Does the constructor of the cell `v`, or the one its enum slot `i` names, have
+ * that place in its type? Tells apart the constructors of one type only. The
+ * place is the second byte of the constructor's word. */
+__attribute__((always_inline)) int32_t kaix_place_is(KaiValue *v, int32_t place) { return v->sub == place; }
+__attribute__((always_inline)) int32_t kaix_enum_is(KaiValue *v, int32_t i, int32_t place) { return ((const uint8_t *) &kai_var_slots(v)[i])[1] == place; }
+
 /* Panic with a message. The LLVM match lowering calls this in the
    fall-through block of the last arm when no pattern matches, so the
    generated IR then drops into `unreachable`. Named distinctly from

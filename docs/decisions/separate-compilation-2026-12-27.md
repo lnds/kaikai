@@ -295,8 +295,11 @@ byte tells apart (244 beside the 12 reserved places) is matched by the
 program-wide number minus the type's first; the largest in the compiler and
 library has 98. Builtin constructors keep their fixed numbers.
 
-A `match` over a union may mix constructors of several types, whose places
-repeat. It compares the whole word, one constructor after another.
+Places repeat between types, so the static type of the value decides, never the
+arms. Where that type declares every constructor that can build the value, the
+`match` reads the place, in a cell or in an enum slot. Over a union of types it
+compares the whole word, one constructor after another, even when the arms name
+one component only. So it does where the type is not known.
 
 Measured on the red-black tree benchmark with the C backend at `-O2`: the
 constants defined in another object against constants the C compiler folds, and
@@ -310,6 +313,9 @@ the base compiler, nine alternating runs of each, three times:
 
 Reading the word costs no time that can be told from noise. The machine was not
 idle (load 4 to 10), so the columns are minima.
+
+The native backend on x86-64 runs the same program in 1 243.9 M instructions,
+against 1 241.0 M for 0.210.8 (callgrind).
 
 ### 5. Conventions, and what a body may change
 

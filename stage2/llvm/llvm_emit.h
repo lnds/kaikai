@@ -48,7 +48,8 @@ static void kai_llvm_settle_consts(LLVMModuleRef m) {
     LLVMValueRef f = LLVMGetNamedFunction(m, "_kai_unit_consts");
     for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g)) {
         const char *nm = LLVMGetValueName(g);
-        if (strncmp(nm, "_kaic_", 6) != 0 && strncmp(nm, "_kain_", 6) != 0 && strncmp(nm, "_kaih_", 6) != 0) continue;
+        if (strncmp(nm, "_kaiu_ctor_", 11) != 0 && strncmp(nm, "_kaiu_cell_", 11) != 0
+            && strncmp(nm, "_kaiu_head_", 11) != 0) continue;
         if (LLVMGetLinkage(g) == LLVMExternalLinkage) LLVMSetVisibility(g, LLVMHiddenVisibility);
         LLVMSetGlobalConstant(g, 1);
     }

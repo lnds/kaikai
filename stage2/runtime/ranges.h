@@ -192,7 +192,7 @@ static inline KaiValue *kai_nullary(int32_t ctor) {
     return (KaiValue *) &kai_ctors.cells[kai_ctor_number(ctor)];
 }
 
-/* An enum slot holds the word of a nullary constructor. */
+/* An enum slot holds the word of a nullary constructor, zero-extended. */
 #ifdef KAI_BOOT_COMPAT_CTOR_TAGS
 static inline KaiValue *kai_enum_slot_box(int64_t slot) { return (KaiValue *) &kai_ctors.cells[slot]; }
 #else
@@ -730,6 +730,6 @@ static inline double kai_take_real(KaiValue *v) {
 #ifdef KAI_BOOT_COMPAT_CTOR_TAGS
 static inline int64_t kai_take_enum(KaiValue *v) { return v->variant_tag; }
 #else
-static inline int64_t kai_take_enum(KaiValue *v) { return kai_ctor_word_of(v); }
+static inline int64_t kai_take_enum(KaiValue *v) { return (uint32_t) kai_ctor_word_of(v); }
 #endif
 

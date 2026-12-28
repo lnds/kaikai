@@ -16,16 +16,26 @@ import compiler.written
 pub(pkg) type CtorIx = {
   rows: NameIndex[VariantEntry],
   sibs: NameIndex[Int],
-  owners: NameIndex[SymId]
+  sole: NameIndex[SymId],
+  payloads: NameIndex[[TypeExpr]]
 }
 
-#[doc("The index over `variants`, the table registered from `decls`, whose declarations `tab` holds.")]
-pub(pkg) fn ctor_ix_build(variants: [VariantEntry], decls: [Decl], tab: SymTab) : CtorIx =
+#[doc("The index over `variants`, the table registered from `decls`, whose declarations `tab` holds. `unions` are the sums that list another type.")]
+pub(pkg) fn ctor_ix_build(
+  variants: [VariantEntry],
+  decls: [Decl],
+  tab: SymTab,
+  unions: [SymId]
+) : CtorIx {
+  let rows = cix_absorbed(decls, tab, cix_rows(builtin_variants(), cix_rows(variants, idx_empty())))
+  let sums = flat_map(decls, cix_sum)
   CtorIx {
-    rows: cix_absorbed(decls, tab, cix_rows(builtin_variants(), cix_rows(variants, idx_empty()))),
+    rows: rows,
     sibs: cix_sibs(decls, idx_empty()),
-    owners: ctor_owners(decls, tab)
+    sole: cix_sole(sums, CixSums { rows: rows, owners: ctor_owners(decls, tab), unions: unions }),
+    payloads: foldl(sums, idx_empty(), cix_payloads)
   }
+}
 
 #[doc("The row of the constructor `s`, or None when `s` is the id of no constructor the table lays out.")]
 pub(pkg) fn ctor_ix_row(ix: CtorIx, s: SymId) : Option[VariantEntry] =
@@ -49,8 +59,75 @@ pub(pkg) fn ctor_ix_siblings(ix: CtorIx, s: SymId) : Int =
     }
   }
 
-#[doc("The sum type the constructor `s` belongs to; `sym_none()` when no declared one has it.")]
-pub(pkg) fn ctor_ix_owner(ix: CtorIx, s: SymId) : SymId = ctor_owner(ix.owners, s)
+#[doc("True when the place of a constructor in the type `t` tells it from any other a value of `t` can be built by. False for a union, whose components number theirs apart, and for no type.")]
+pub(pkg) fn ctor_ix_sole(ix: CtorIx, t: SymId) : Bool =
+  core_ty_is(t, CtOption)
+    or core_ty_is(t, CtResult)
+    or (sym_raw(t) >= 0 and idx_chain_sym(ix.sole, t) != [])
+
+#[doc("The type the payload slot `i` of the constructor `s` is declared with; `sym_none()` when it names none, as a type parameter does.")]
+pub(pkg) fn ctor_ix_payload(ix: CtorIx, s: SymId, i: Int) : SymId =
+  if sym_raw(s) < 0 {
+    sym_none()
+  } else {
+    match idx_chain_sym(ix.payloads, s) {
+      [tys, ..._] -> cix_head(nth(tys, i))
+      [] -> sym_none()
+    }
+  }
+
+fn cix_head(te: Option[TypeExpr]) : SymId = match te {
+  Some(t) -> match t.tkind {
+    TyName(r, _) -> ref_sym(r)
+    _ -> sym_none()
+  }
+  None -> sym_none()
+}
+
+type CixSum = CixSum(SymId, [Variant])
+
+type CixSums = { rows: NameIndex[VariantEntry], owners: NameIndex[SymId], unions: [SymId] }
+
+fn cix_sum(d: Decl) : [CixSum] = match d {
+  DType(_, t, _, TBSum(vs), _, _, _, _, _, _) -> [CixSum(t, vs)]
+  _ -> []
+}
+
+fn cix_payloads(ix: NameIndex[[TypeExpr]], s: CixSum) : NameIndex[[TypeExpr]] = match s {
+  CixSum(_, vs) -> foldl(
+    vs,
+    ix,
+    (acc, v) => match v {
+      Var(c, tys, _, _) -> idx_prepend_sym(acc, c, tys)
+    }
+  )
+}
+
+fn cix_sole(sums: [CixSum], cx: CixSums) : NameIndex[SymId] = foldl(
+  sums,
+  idx_empty(),
+  (acc, s) => match s {
+    CixSum(t, vs) -> if cix_is_sole(t, vs, cx) { idx_prepend_sym(acc, t, t) } else { acc }
+  }
+)
+
+# A cell of a type too wide for the byte leaves it zero, so such a type must
+# have every constructor numbered that way.
+fn cix_is_sole(t: SymId, vs: [Variant], cx: CixSums) : Bool {
+  let nums = flat_map(
+    vs,
+    v => match v {
+      Var(c, _, _, _) -> map(idx_chain_sym(cx.rows, c), ctor_row_num)
+    }
+  )
+  (not any(cx.unions, u => sym_same(u, t)))
+    and all(vs, v => cix_owns(cx.owners, t, v))
+    and (all(nums, cnum_is_wide) or (not any(nums, cnum_is_wide)))
+}
+
+fn cix_owns(owners: NameIndex[SymId], t: SymId, v: Variant) : Bool = match v {
+  Var(c, _, _, _) -> sym_same(ctor_owner(owners, c), t)
+}
 
 fn cix_sibs(ds: [Decl], ix: NameIndex[Int]) : NameIndex[Int] = match ds {
   [] -> ix

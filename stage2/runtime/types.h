@@ -458,6 +458,9 @@ static inline int32_t kai_ctor_number(int32_t ctor) { return (int32_t) ((uint32_
 /* A nullary constructor is one immortal cell, all header. */
 typedef struct { int32_t rc; int32_t ctor; int64_t pad; } KaiNullary;
 #define KAI_NULLARY(ctor) { INT32_MAX, (ctor), 0 }
+/* The cell as an object of its own, as large as any value is read as: the
+ * sanitizers see the size of a global. */
+typedef union { KaiNullary head; KaiValue value; } KaiNullaryCell;
 
 /* What the runtime knows of each constructor, by its number in the program.
  * A shape packs the slot-kind mask (32 bits), the slot count (8) and whether

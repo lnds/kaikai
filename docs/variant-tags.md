@@ -19,14 +19,18 @@ A cell's 8-byte header holds the reference count and the **constructor's word**,
   12, since places 0 to 11 are those of the reserved constructors. It is what a
   `match` switches on.
 - The number is given where the program is linked. A module names it by a
-  constant the program unit defines: `_kaic_<home>__<name>` holds the word,
-  `_kain_<home>__<name>` is the cell of a constructor with no payload, and
-  `_kaih_<home>__<name>` is the head number of a record. No module's code
+  constant the program unit defines: `_kaiu_ctor_<home>__<name>` holds the word,
+  `_kaiu_cell_<home>__<name>` is the cell of a constructor with no payload, and
+  `_kaiu_head_<home>__<name>` is the head number of a record. No module's code
   depends on what else the program declares; `tools/unit-text-gate.py` checks it.
 - A type with more constructors than the byte tells apart is matched by the
   number minus that of the type's first constructor.
-- A `match` over a union whose components are several types compares words.
-- A payload slot of a type with no payload at all holds the word, not a pointer.
+- Places tell apart the constructors of one type only. A `match` uses them where
+  the static type of the value declares every constructor that can build it. Over
+  a union that lists other types, or where the type is not known (an element of a
+  list pattern, a slot declared with a type parameter), it compares words.
+- A payload slot of a type with no payload at all holds the word, not a pointer;
+  a pattern on it reads the place, the second byte of the word.
 
 The runtime finds the rest by number in `kai_ctors`, which the program hands
 over as it starts (`kaix_link_ctors`): slot kinds, slot count, whether some
@@ -130,7 +134,7 @@ and all three stages agree byte-for-byte:
 
 `KAI_USER_HEAD_TAG_BASE = 23`. Declared sum types and records are numbered from
 23 by the program unit. A module that stamps a record reads the number from the
-constant `_kaih_<home>__<name>`.
+constant `_kaiu_head_<home>__<name>`.
 
 ### Runtime derivation — `kai_head_tag(KaiValue *v)`
 
