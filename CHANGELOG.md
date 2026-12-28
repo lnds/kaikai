@@ -84,6 +84,17 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.211.1 (2026-12-27)
+
+### Fixed
+
+- **typer**: let a constructor imported by name outrank a picked type's
+- **native**: link held objects by file name, never by descriptor
+
+### Changed
+
+- **cache**: drop the cache of typed modules and limit the shared cache to 20 GB
+
 ## v0.211.0 (2026-12-27)
 
 ### Added
