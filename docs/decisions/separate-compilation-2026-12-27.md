@@ -101,7 +101,7 @@ at, a refinement alias or a unit is not visible in the value, and a type
 without an impl stops the program instead of the build.
 
 **Needs.** Generic code is rewritten, before unboxing, into code without type
-parameters that takes its *needs* as hidden borrowed parameters:
+parameters that takes its *needs* as hidden parameters:
 
 | Need | What is passed | Used by |
 |---|---|---|
@@ -525,17 +525,27 @@ halves are per unit, or it would store results that depend on the program.
 Stages 1 and 2 change what is generated; 3 and 4 only who generates it.
 Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 
-> **Status (2026-12-28):** stage 2 is three pull requests. The first is done:
-> exported signatures, impls and protocol operations state their protocols,
-> private functions infer them (`needs.kai`), a missing impl is an error at the
-> call that fixes the type, and `kai migrate` writes the missing bounds. It
-> changes no generated code, except that a parameter that gains a bound is
-> declared from then on, so its function is specialised like any other. Still to
-> come: dictionaries for the shared copy, with the removal of the run-time
-> dispatchers of generic bodies; then budgeted copies, `#[specialize]` and the
-> shared calls in `--explain`, with the removal of the `monomorph_*` worklist,
-> `closure_spec` and the leak check. Until then generics are monomorphised, as
-> `docs/design.md` and `docs/protocols.md` say.
+> **Status (2026-12-28):** stage 2 is three pull requests, and the first two are
+> done. The first: exported signatures, impls and protocol operations state their
+> protocols, private functions infer them (`needs.kai`), a missing impl is an
+> error at the call that fixes the type, and `kai migrate` writes the missing
+> bounds. The second: the shared copy of a generic function takes dictionaries
+> and units (`shared_copy.kai`, `dictionary.kai`), so no generic body looks an
+> impl up at run time and polymorphic recursion works. Still to come: budgeted
+> copies, `#[specialize]` and the shared calls in `--explain`, with the removal
+> of the `monomorph_*` worklist, `closure_spec` and the leak check. Until then
+> every use at known types has a specialised copy, as before.
+>
+> The second part differs from [the shared copy](#1-the-shared-copy-of-a-generic-function)
+> in three points. The hidden parameters are owned and not borrowed: a recursion
+> that builds a dictionary at each step would have to release it after the call,
+> which would no longer be a tail call. Every unit parameter is a need, used or
+> not. The key of `t` is not passed yet: a handler of a type parameter still
+> needs a specialised copy, so a growing recursion through one stays an error.
+>
+> The dispatchers that find an impl by a value's head remain for one caller: the
+> structural `==` and `<` of the runtime, when an `Eq` or `Ord` impl needs a
+> protocol other than those two of its type parameter.
 
 ### What each stage must prove
 
@@ -581,8 +591,8 @@ the link reads. The random-edit tool and its cases stay.
 The typed cache is gone already:
 [it cost more than it saved](typed-cache-removed-2026-12-27.md).
 
-`docs/design.md` and principle 2 of `CLAUDE.md` say "generics monomorphised", and
-`docs/protocols.md` says "no dictionary, no hidden parameter". Stage 2 corrects
+`docs/design.md` and principle 2 of `CLAUDE.md` said "generics monomorphised", and
+`docs/protocols.md` said "no dictionary, no hidden parameter". Stage 2 corrected
 all three.
 
 ## What it guarantees

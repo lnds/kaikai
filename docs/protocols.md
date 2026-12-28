@@ -104,8 +104,8 @@ fn main() : Unit / Stdout = {
 ```
 
 Impl ops use the full `fn name(params) : R = body` form. A polymorphic
-impl (`impl[t] ... for Tagged[t]`) is monomorphised per concrete
-instantiation, like any generic function.
+impl (`impl[t] ... for Tagged[t]`) is compiled like any generic function: a
+specialised copy for each known type, over one shared copy.
 
 ### Polymorphic impls with bounded type parameters
 
@@ -180,15 +180,43 @@ error: `twice` is exported and needs `Show` of its type parameter `t`; state it 
 A stated bound is checked at every call, whether or not the body calls the
 op: `count[t: Eq]` applied to a list of a type without `Eq` is rejected at
 the call that fixes the type. When the need was inferred, a note points at
-the operation that asks for it. Dispatch itself resolves per monomorphised
-instance: a bound is a check, and it changes no code.
+the operation that asks for it.
 
-**How dispatch resolves.** The monomorphiser specialises the impl
-once per concrete `T'` (e.g. `Int`, `String`, ...). Inside each
-specialisation the call to `show(x : T)` becomes `show(x : T')`,
-which the post-specialisation rewrite redirects to the matching
-`__pimpl_Show_<T'>_show` direct call. No dictionary, no hidden
-parameter — every dispatch is a direct call, preserving Tier 1 #2.
+**How dispatch resolves.** A use at a known type `T'` (`Int`, `String`,
+...) runs a copy specialised to it. Inside the copy the call to
+`show(x : T)` is `show(x : T')`, a direct call of `__pimpl_Show_<T'>_show`.
+
+Any other use runs the shared copy of the function: one body for every
+type, which takes what it needs as hidden parameters after its evidence
+frame and before its own.
+
+| Need | What is handed over |
+|---|---|
+| `P` for `t` | the dictionary of `P`: its operation when it has one, else the list of its operations in declared order |
+| unit `u` | its canonical text, as `unit_name` gives it |
+
+The dictionary of an impl closes over the dictionaries the impl needs, so
+the one for `[t]` is built from the one for `t`. The dictionary of a known
+type is built once. The hidden parameters are never written and appear in
+no type.
+
+The shared copy is what runs a generic function handed over as a value
+when it needs something of its types, and a recursion at a type that grows
+with each step:
+
+```kaikai
+fn nest[t: Show](x: t, n: Int) : String =
+  if n == 0 { show(x) } else { nest([x], n - 1) }
+
+fn main() : Unit / Stdout = Stdout.print(nest(7, 3))   # [[[7]]]
+```
+
+One such recursion is rejected: through a function that installs a handler
+of a type parameter, as `with State[t](x)` does. The handler is found by a
+label that names the type, so each step needs a copy of its own.
+
+The structural `==` and `<` the runtime does over a list or a record find
+an impl by the head of each value they reach.
 
 **Non-recursive polymorphic impls** (the body never dispatches a
 protocol op on `T`) do not need a bound and continue to work as
@@ -262,9 +290,8 @@ imported. No global registry.
 
 - **No constraint propagation**: a bound on a generic function
   (`fn sort[t : Ord](xs: [t]) : [t]`, as core declares it) is checked
-  against each concrete `t` the function is instantiated at, and the
-  op resolves to a direct call in that instance. No dictionary is
-  passed, and no constraint is inferred into an exported signature: a
+  against each type the function is used at. No constraint is
+  inferred into an exported signature: a
   caller that forwards its own type parameter states the bound, and one
   that wants another order passes a comparator:
 
@@ -318,14 +345,14 @@ For a call `op(x, ...)` where `op` is declared in `protocol P`:
    somewhere upstream — the resolver emits the conflicting modules.
 
 The lookup is `O(1)` hash by `(P, T)` key. No constraint propagation,
-no unification beyond what monomorphization already does.
+no unification beyond what inference already does.
 
 ### Runtime cost
 
-Generic code is monomorphised, so every call site sees a concrete type
-and the call is **direct** — a `__pimpl_<P>_<T>_<op>` function, no
-vtable, no dictionary, no dynamic registry. Same cost as a regular
-function call.
+Where the type is known, in ordinary code and in a specialised copy of
+generic code, the call is **direct**: a `__pimpl_<P>_<T>_<op>` function, at
+the cost of any other call. In the shared copy it goes through the
+dictionary, at the cost of calling a closure.
 
 ## Stdlib protocols
 
@@ -437,7 +464,7 @@ discarded.
 `Eq` has one definition: a type is `Eq` when it has an `impl Eq` (written
 or derived), or, failing that, when it is a record or sum type whose
 every field is `Eq`. `==`, `!=` and a `[T: Eq]` bound all ask that same
-question, decided per concrete type at monomorphisation. A written impl
+question of each type. A written impl
 overrides the structural rule, so `#[derive(Eq)]` stays valid and is
 redundant. A function type is not `Eq`, nor is a type that holds one
 unless it carries its own impl; `f == f` is a compile error.
@@ -534,8 +561,7 @@ fn main() : Unit / Stdout = {
 }
 ```
 
-The `u: Measure` parameter monomorphizes per unit at the call site;
-`unit_name` provides the symbol.
+`unit_name` provides the symbol of the unit `u` stands for.
 
 ### With refinements
 

@@ -1,0 +1,612 @@
+#[doc("""
+Dictionaries: what the shared copy of a generic function is handed for a protocol it needs of a type.
+
+The dictionary of a protocol with one operation is that operation, a function; of any other, the list of
+its operations in the order the protocol declares them. An operation of a generic impl closes over what
+the impl itself needs, so a dictionary serves its type with nothing else.
+
+A need that any of several protocols answers has the operations all of them declare.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.bounds
+import compiler.const_pattern
+import compiler.core_builtins
+import compiler.core_refs
+import compiler.emit_shared_proto
+import compiler.fnreg
+import compiler.impl_identity
+import compiler.infer_clause_holes
+import compiler.infer_env
+import compiler.infer_env_schemes
+import compiler.infer_index
+import compiler.infer_unit_tables
+import compiler.monomorph_mangle
+import compiler.monomorph_polys
+import compiler.monomorph_subst
+import compiler.needs
+import compiler.proto_ids
+import compiler.proto_resolve
+import compiler.protos_find_impl
+import compiler.protos_registry
+import compiler.symtab
+import compiler.type_home
+import compiler.type_text
+import compiler.written
+
+#[doc("A need of the function being compiled, or a unit parameter of it, and the hidden parameter that answers it.")]
+pub(pkg) type Held = HeldNeed(Need, LocalId) | HeldUnit(Int, LocalId)
+
+#[doc("Where a dictionary is built: what the function holds and the module it is in.")]
+pub(pkg) type DictScope = { held: [Held], mo: Option[String] }
+
+#[doc("What a dictionary is built from: what every shared copy is handed, the impl methods by id, the declarations minted so far and how many functions the declaration being compiled minted.")]
+pub(pkg) type DictCx = {
+  needs: NeedCx,
+  hidden: NameIndex[Hidden],
+  methods: NameIndex[Decl],
+  root: String,
+  made: Array[[(SymId, ConstInits)]],
+  minted: Array[Int]
+}
+
+#[doc("The hidden parameters of a function, in order: the needs, then the unit parameters.")]
+pub(pkg) type Hidden = { needs: [Need], units: [Int] }
+
+#[doc("What the shared copy of each function of `ds` is handed besides its parameters, for those handed anything. An extern shim is one function over boxed values and a dispatcher stands for its protocol, so neither is.")]
+pub(pkg) fn index_hidden(pn: ProgramNeeds, ds: [Decl]) : NameIndex[Hidden] = foldl(
+  ds,
+  idx_empty(),
+  (ix, d) => match d {
+    DFn(_, fid, tps, _, _, _, body, _, _, _, _, _) ->
+      if tps == [] or body_is_extern(body) or pid_is_disp(pn.cx.reg.ids, fnid_sym(fid)) {
+        ix
+      } else {
+        let h = Hidden { needs: needs_of(pn.cx, pn.table, d), units: tparam_id_split(tps).uvars }
+        if hides_nothing(h) { ix } else { idx_prepend_sym(ix, fnid_sym(fid), h) }
+      }
+    _ -> ix
+  }
+)
+
+#[doc("What the shared copy of the function `s` is handed besides its parameters.")]
+pub(pkg) fn hidden_of(cx: DictCx, s: SymId) : Hidden = match idx_chain_sym(cx.hidden, s) {
+  [h, ..._] -> h
+  [] -> Hidden { needs: [], units: [] }
+}
+
+#[doc("True when nothing is hidden.")]
+pub(pkg) fn hides_nothing(h: Hidden) : Bool = h.needs == [] and h.units == []
+
+#[doc("The id of the shared copy of `d`. The runtime calls an impl it finds by a value's head with the operands alone, so the copy of one that is handed more stands beside it.")]
+pub(pkg) fn shared_id(cx: DictCx, d: Decl) : SymId = match shared_row(cx, d) {
+  Some(row) -> nent_sym(row)
+  None -> poly_decl_sym(d)
+}
+
+#[doc("The table row of the shared copy of `d` when it stands beside the impl the runtime calls.")]
+pub(pkg) fn shared_row(cx: DictCx, d: Decl) : Option[NEnt] = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, mo) -> {
+    let s = fnid_sym(fid)
+    if found_by_head(cx, s) and (not hides_nothing(hidden_of(cx, poly_decl_sym(d)))) {
+      let name = written_text(decl_name(ps_tab(cx.needs.ps), s))
+      Some(NEnt(NCFn, "#{name}__shared", mo ?? cx.root, false, NmImpl))
+    } else {
+      None
+    }
+  }
+  _ -> None
+}
+
+fn found_by_head(cx: DictCx, s: SymId) : Bool = match pid_impl(cx.needs.reg.ids, s) {
+  Some(PIR(proto, _, _, _, _, _, _)) -> is_some(core_proto_of(proto))
+    and (not pid_is_walked(cx.needs.reg.ids, s))
+  None -> false
+}
+
+# ---- hidden arguments ----
+
+#[doc("The hidden arguments of a use of `d` at the types `tys` and units `units`, built at the position of `at`.")]
+pub(pkg) fn hidden_args(
+  cx: DictCx,
+  sc: DictScope,
+  d: Decl,
+  tys: [Ty],
+  units: [UnitExprT],
+  at: Expr
+) : [Expr] / Mutable {
+  let h = hidden_of(cx, poly_decl_sym(d))
+  let split = match d {
+    DFn(_, _, tps, _, _, _, _, _, _, _, _, _) -> tparam_id_split(tps)
+    _ -> TParamSplit { tvars: [], uvars: [] }
+  }
+  let us = collect_subst_units(h.units, zip_units(split.uvars, units))
+  [
+    ...map(h.needs, n => dict_of(cx, sc, n.protos, nth(tys, n.tparam) ?? TyNothing, at)),
+    ...map(us, u => unit_arg(sc, u, at))
+  ]
+}
+
+fn zip_units(ids: [Int], us: [UnitExprT]) : [SubstPairUnit] =
+  map(list.zip(ids, us), p => SUP(p.fst, p.snd))
+
+#[doc("The text of the unit `u`, from the unit parameters the function holds; empty for no unit or one no type settled.")]
+pub(pkg) fn unit_arg(sc: DictScope, u: UnitExprT, at: Expr) : Expr {
+  let t = unit_to_table(u)
+  match (t.syms, flat_map(t.vars, v => unit_factors(sc, v))) {
+    (_, []) -> text_at(unit_plain_text(UTable { ...t, vars: [] }), at)
+    ([], [(l, 1)]) -> with_ty(mk_local(l, at.line, at.col), TyString)
+    (syms, held) -> {
+      let known = map(
+        syms,
+        s => match s {
+          USE(name, n) -> [text_at(unit_text(USym(name)), at), int_at(n, at)]
+        }
+      )
+      let open =
+        map(held, v => [with_ty(mk_local(v.fst, at.line, at.col), TyString), int_at(v.snd, at)])
+      let factors = map(list.concat(list_append(known, open)), x => ElPlain(x))
+      at_ty(EIntrinsic(InUnitText, [at_ty(EList(factors), dict_ty(), at)]), TyString, at)
+    }
+  }
+}
+
+fn unit_factors(sc: DictScope, v: UVarEntry) : [(LocalId, Int)] = match v {
+  UVE(id, n) -> flat_map(
+    sc.held,
+    h => match h {
+      HeldUnit(u, l) -> if u == id { [(l, n)] } else { [] }
+      HeldNeed(_, _) -> []
+    }
+  )
+}
+
+fn unit_plain_text(t: UTable) : String =
+  if utable_is_one(t) { "" } else { inf_unit_canon_display(utable_to_tree(t)) }
+
+# ---- dictionaries ----
+
+#[doc("The operations a dictionary for any one of `protos` holds, in order.")]
+pub(pkg) fn dict_ops(cx: DictCx, protos: [SymId]) : [ProtoOpReg] = match protos {
+  [] -> []
+  [p, ...rest] -> filter(
+    ops_of(cx, p),
+    o => all(rest, q => any(ops_of(cx, q), x => same_op(x, o)))
+  )
+}
+
+fn ops_of(cx: DictCx, p: SymId) : [ProtoOpReg] = proto_scope_ops(cx.needs.reg.ops, p)
+
+fn same_op(a: ProtoOpReg, b: ProtoOpReg) : Bool = match (a, b) {
+  (POR(_, l, ps, _, _, _, _, _), POR(_, m, qs, _, _, _, _, _)) ->
+    written_text(l) == written_text(m) and list_length(ps) == list_length(qs)
+}
+
+#[doc("The dictionary of one of `protos` for the type `t`: the one the function holds when `t` is its type parameter, else the one of the impl that serves `t`. The dictionary of a known type is built once.")]
+pub(pkg) fn dict_of(
+  cx: DictCx,
+  sc: DictScope,
+  protos: [SymId],
+  t: Ty,
+  at: Expr
+) : Expr / Mutable = match t {
+  TyVarT(v) -> match held_need(sc, v, protos) {
+    Some((n, l)) -> repacked(cx, n.protos, protos, l, at)
+    None -> pack(map(dict_ops(cx, protos), o => op_unreached(cx, o, at)), at)
+  }
+  _ -> {
+    let ops = dict_ops(cx, protos)
+    let build = at1 => pack(map(ops, o => op_at(cx, sc, protos, o, t, at1)), at1)
+    if ty_concrete(t) and list_length(ops) != 1 {
+      once_dict(cx, sc, protos, t, build, at)
+    } else {
+      build(at)
+    }
+  }
+}
+
+fn pack(ops: [Expr], at: Expr) : Expr = match ops {
+  [op] -> op
+  _ -> at_ty(EList(map(ops, o => ElPlain(o))), dict_ty(), at)
+}
+
+fn dict_ty() : Ty = TyListT(TyAny)
+
+#[doc("The need the function holds that answers one of `protos` for its type variable `v`.")]
+pub(pkg) fn held_need(sc: DictScope, v: Int, protos: [SymId]) : Option[(Need, LocalId)] = find_map(
+  sc.held,
+  h => match h {
+    HeldNeed(n, l) -> if n.tparam == v and all(n.protos, p => sym_in(protos, p)) {
+      Some((n, l))
+    } else {
+      None
+    }
+    _ -> None
+  }
+)
+
+# A dictionary held for fewer protocols has more operations than one asked for any of several.
+fn repacked(cx: DictCx, held: [SymId], asked: [SymId], l: LocalId, at: Expr) : Expr {
+  let ops = dict_ops(cx, asked)
+  if list_length(ops) == list_length(dict_ops(cx, held)) {
+    with_ty(mk_local(l, at.line, at.col), dict_ty())
+  } else {
+    pack(map(ops, o => op_in(cx, held, o, l, TyAny, at)), at)
+  }
+}
+
+#[doc("The operation `o` of the dictionary for one of `protos` that `l` holds, as a value of type `ty`.")]
+pub(pkg) fn op_in(
+  cx: DictCx,
+  protos: [SymId],
+  o: ProtoOpReg,
+  l: LocalId,
+  ty: Ty,
+  at: Expr
+) : Expr = match dict_ops(cx, protos) {
+  [_] -> with_ty(mk_local(l, at.line, at.col), ty)
+  ops -> {
+    let b = binder_minted("__dict_op")
+    let slots = map(
+      ops,
+      x => mk_pat(if same_op(x, o) { PBind(b) } else { PWild }, at.line, at.col)
+    )
+    at_ty(
+      EMatch(with_ty(mk_local(l, at.line, at.col), dict_ty()), [
+        Arm(
+          mk_pat(PList(slots, None), at.line, at.col),
+          None,
+          with_ty(mk_local(b.id, at.line, at.col), ty)
+        )
+      ]),
+      ty,
+      at
+    )
+  }
+}
+
+# The dictionary of a known type, in a cell of the module that asks for it.
+fn once_dict(
+  cx: DictCx,
+  sc: DictScope,
+  protos: [SymId],
+  t: Ty,
+  build: (Expr) -> Expr / Mutable,
+  at: Expr
+) : Expr / Mutable {
+  let key = string_join(map(protos, p => int_to_string(sym_raw(p))), "_")
+  let cell = OnceCell {
+    name: mono_mangle_name(ps_tab(cx.needs.ps), "dict_#{key}", [t], []),
+    home: sc.mo ?? cx.root,
+    exported: false,
+    mo: sc.mo,
+    line: at.line,
+    col: at.col
+  }
+  let read = once_read(cell, with_ty(at, dict_ty()))
+  match read.kind {
+    ECall(getter, _) -> match getter.kind {
+      ESym(s, _) -> make_once(cx, s, () => {
+        let any_ty = mk_ty(TyName(ref_written("Any"), []), at.line, at.col)
+        let outer = array_get(cx.minted, 0)
+        array_set(cx.minted, 0, 0)
+        let fns = once_fns(cell, any_ty, build(at))
+        array_set(cx.minted, 0, outer)
+        fns
+      })
+      _ -> ()
+    }
+    _ -> ()
+  }
+  read
+}
+
+# Declare what `make` builds under the id `s`, unless it is declared already.
+fn make_once(cx: DictCx, s: SymId, make: () -> ConstInits / Mutable) : Unit / Mutable =
+  if not any(array_get(cx.made, 0), c => sym_same(c.fst, s)) {
+    let one = make()
+    array_set(cx.made, 0, [(s, one), ...array_get(cx.made, 0)])
+  }
+
+# ---- operations ----
+
+# The operation `o` at the type `t`: the method of the impl that serves it, else the compare the runtime does by structure.
+fn op_at(
+  cx: DictCx,
+  sc: DictScope,
+  protos: [SymId],
+  o: ProtoOpReg,
+  t: Ty,
+  at: Expr
+) : Expr / Mutable {
+  let label = op_text(o)
+  let found = ty_disp_head(t)
+    || (h => find_map(
+      protos,
+      p => {
+        let pool = impl_pool(cx.needs.reg, p, h)
+        match find_impl_homogeneous(pool, p, label, h) {
+          Some(i) -> Some(i)
+          None -> find_impl_for(pool, p, h, label)
+        }
+      }
+    ))
+  match found {
+    Some(i) -> method_value(cx, sc, o, i, t, at)
+    None ->
+      if sym_in(protos, core_proto_id(CpEq)) {
+        structural_eq(cx, t, at)
+      } else if sym_in(protos, core_proto_id(CpOrd)) {
+        structural_ord(cx, label, t, at)
+      } else if t == TyAny {
+        op_by_head(cx, sc, o, at)
+      } else {
+        op_unreached(cx, o, at)
+      }
+  }
+}
+
+fn op_text(o: ProtoOpReg) : String = match o {
+  POR(_, l, _, _, _, _, _, _) -> written_text(l)
+}
+
+fn op_arity(o: ProtoOpReg) : Int = match o {
+  POR(_, _, ps, _, _, _, _, _) -> list_length(ps)
+}
+
+#[doc("The dispatcher of the operation `o`.")]
+pub(pkg) fn op_dispatcher(cx: DictCx, o: ProtoOpReg) : Option[Decl] = match o {
+  POR(p, l, ps, _, _, _, _, _) -> pid_op_disp_at(
+    cx.needs.reg.ids,
+    p,
+    written_text(l),
+    list_length(ps)
+  )
+    || (s => head(idx_chain_sym(cx.needs.generics, s)))
+}
+
+# A need of an operation's own type parameter.
+type OpNeed = { param: TBinder, need: Need }
+
+# What the operation needs of its own type parameters: its caller hands it that before the arguments.
+fn op_needs(cx: DictCx, o: ProtoOpReg) : [OpNeed] = match op_dispatcher(cx, o) {
+  Some(d) -> {
+    let names = sig_type_names(d)
+    flat_map(
+      stated_needs(cx.needs, d),
+      n => match nth(names, n.tparam) {
+        Some(b) -> [OpNeed { param: b, need: n }]
+        None -> []
+      }
+    )
+  }
+  None -> []
+}
+
+# The method `i` as an operation of a dictionary for `t`.
+fn method_value(
+  cx: DictCx,
+  sc: DictScope,
+  o: ProtoOpReg,
+  i: ProtoImplReg,
+  t: Ty,
+  at: Expr
+) : Expr / Mutable = match idx_chain_sym(cx.methods, pir_sym(i)) {
+  [] -> panic("dictionary: the registry holds an impl method the program does not declare")
+  [d, ..._] -> {
+    let bound = match impl_target(cx.needs, i, d) {
+      Some(target) -> shape_bindings(target, t)
+      None -> SubstBindings { tvars: [], uvars: [] }
+    }
+    let ty = method_ty(d, SM(bound.tvars, bound.uvars))
+    let own = op_needs(cx, o)
+    if hides_nothing(hidden_of(cx, poly_decl_sym(d))) and own == [] {
+      with_ty(mk_sym(pir_sym(i), at.line, at.col), ty)
+    } else {
+      let dicts = map(own, _n => TyAny)
+      minted_fn(
+        cx,
+        dicts,
+        ty,
+        at,
+        ds => method_hidden(cx, sc, o, d, list.zip(own, ds), bound, at),
+        shared_id(cx, d)
+      )
+    }
+  }
+}
+
+fn method_ty(d: Decl, sm: SubstMap) : Ty = match fn_scheme_of_decl(d, [], tsh_none()) {
+  Some(Scheme(_, _, _, _, t)) -> subst_ty(t, sm)
+  None -> TyAny
+}
+
+# What the method `d` is handed: a dictionary the caller of the operation hands over when the need is of
+# the operation's own type parameter, else one of the part of the impl's type the parameter stands for.
+fn method_hidden(
+  cx: DictCx,
+  sc: DictScope,
+  o: ProtoOpReg,
+  d: Decl,
+  own: [(OpNeed, Expr)],
+  bound: SubstBindings,
+  at: Expr
+) : [Expr] / Mutable {
+  let names = sig_type_names(d)
+  let pairs = op_param_pairs(o, d)
+  let h = hidden_of(cx, poly_decl_sym(d))
+  let dicts = map(
+    h.needs,
+    n => {
+      let theirs = nth(names, n.tparam)
+        || (b => find(pairs, p => tlocal_eq(p.snd.id, b.id)))
+        || (p => find(
+          own,
+          w => tlocal_eq(w.fst.param.id, p.fst.id)
+            and all(w.fst.need.protos, q => sym_in(n.protos, q))
+        ))
+      match theirs {
+        Some((held, e)) -> match e.kind {
+          ELocal(l) -> repacked(cx, held.need.protos, n.protos, l, at)
+          _ -> e
+        }
+        None ->
+          dict_of(cx, sc, n.protos, subst_pairs_lookup_ty(bound.tvars, n.tparam) ?? TyNothing, at)
+      }
+    }
+  )
+  list_append(dicts, map(collect_subst_units(h.units, bound.uvars), u => unit_arg(sc, u, at)))
+}
+
+# ---- functions minted for a value position ----
+
+#[doc("The function of type `ty`, after parameters of the types `dicts`, that calls `f` with the hidden arguments `hide` builds from those parameters and then its own.")]
+pub(pkg) fn minted_fn(
+  cx: DictCx,
+  dicts: [Ty],
+  ty: Ty,
+  at: Expr,
+  hide: ([Expr]) -> [Expr] / Mutable,
+  f: SymId
+) : Expr / Mutable =
+  minted_call(cx, dicts, ty, at, hide, fty => with_ty(mk_sym(f, at.line, at.col), fty))
+
+#[doc("`minted_fn` on the callee `callee` makes for its whole type.")]
+pub(pkg) fn minted_call(
+  cx: DictCx,
+  dicts: [Ty],
+  ty: Ty,
+  at: Expr,
+  hide: ([Expr]) -> [Expr] / Mutable,
+  callee: (Ty) -> Expr
+) : Expr / Mutable = match ty {
+  TyFnT(ps, ret, row) -> {
+    let ds = minted_params("__dict_need", dicts, at)
+    let xs = minted_params("__dict_arg", ps, at)
+    let hidden = hide(map(ds, .snd))
+    let f = callee(TyFnT(list_append(map(hidden, _h => TyAny), ps), ret, row))
+    let body = at_ty(ECall(f, list_append(hidden, map(xs, .snd))), ret, at)
+    let whole = TyFnT(list_append(dicts, ps), ret, row)
+    lambda_at(cx, map(list_append(ds, xs), .fst), body, whole, at)
+  }
+  _ -> panic("dictionary: an operation is not a function")
+}
+
+fn minted_params(prefix: String, tys: [Ty], at: Expr) : [(Param, Expr)] = map(
+  enumerate(tys),
+  p => {
+    let b = binder_minted("#{prefix}_#{p.fst}")
+    (minted_param(b, at), with_ty(mk_local(b.id, at.line, at.col), p.snd))
+  }
+)
+
+#[doc("A parameter the compiler adds, typed as any value.")]
+pub(pkg) fn minted_param(b: Binder, at: Expr) : Param = Param {
+  binder: b,
+  ptype: Some(mk_ty(TyName(ref_written("Any"), []), at.line, at.col)),
+  pline: at.line,
+  pcol: at.col,
+  pborrow: false
+}
+
+fn structural_eq(cx: DictCx, t: Ty, at: Expr) : Expr / Mutable =
+  minted_body(
+    cx,
+    [t, t],
+    TyBool,
+    at,
+    xs => match xs {
+      [a, b] -> EBinop(BoEq, a, b)
+      _ -> EUnit
+    }
+  )
+
+# The runtime orders a value with no `cmp` of its own by `<`.
+fn structural_ord(cx: DictCx, label: String, t: Ty, at: Expr) : Expr / Mutable {
+  let less = (a, b) => at_ty(EBinop(BoLt, a, b), TyBool, at)
+  let pick = (first: (Expr, Expr) -> Expr) => minted_body(
+    cx,
+    [t, t],
+    t,
+    at,
+    xs => match xs {
+      [a, b] -> EIf(first(a, b), a, Some(b))
+      _ -> EUnit
+    }
+  )
+  match stdlib_proto_op_id_int(CpOrd, label) {
+    0 -> minted_body(
+      cx,
+      [t, t],
+      TyInt,
+      at,
+      xs => match xs {
+        [a, b] -> {
+          let rest = at_ty(EIf(less(b, a), int_at(1, at), Some(int_at(0, at))), TyInt, at)
+          EIf(less(a, b), int_at(0 - 1, at), Some(rest))
+        }
+        _ -> EUnit
+      }
+    )
+    1 -> pick(less)
+    _ -> pick((a, b) => less(b, a))
+  }
+}
+
+# The operation found at run time by the head of its receiver, for a compare the runtime starts: a
+# dispatcher of the module that asks for it.
+fn op_by_head(cx: DictCx, sc: DictScope, o: ProtoOpReg, at: Expr) : Expr / Mutable =
+  match op_dispatcher(cx, o) {
+    Some(DFn(_, fid, tps, ps, ret, row, body, l, c, nl, nc, _)) -> {
+      let name = "__by_head_#{sym_raw(fnid_sym(fid))}"
+      let entry = NEnt(NCFn, name, sc.mo ?? cx.root, false, NmHelper)
+      let s = nent_sym(entry)
+      let d = DFn(false, fnid_decl(s), tps, ps, ret, row, body, l, c, nl, nc, sc.mo)
+      make_once(cx, s, () => ConstInits { decls: [d], rows: [entry] })
+      with_ty(mk_sym(s, at.line, at.col), method_ty(d, subst_map_empty()))
+    }
+    _ -> op_unreached(cx, o, at)
+  }
+
+# No value has a type nothing settled, so only an operation that takes none can be reached.
+fn op_unreached(cx: DictCx, o: ProtoOpReg, at: Expr) : Expr / Mutable {
+  let own = map(op_needs(cx, o), _n => TyAny)
+  let args = list.repeat(TyAny, op_arity(o))
+  let text = "`#{op_text(o)}` reached a type that was never known"
+  minted_body(cx, list_append(own, args), TyAny, at, _xs => panic_at(text, TyAny, at).kind)
+}
+
+fn minted_body(
+  cx: DictCx,
+  ps: [Ty],
+  ret: Ty,
+  at: Expr,
+  body: ([Expr]) -> ExprKind
+) : Expr / Mutable {
+  let xs = minted_params("__dict_arg", ps, at)
+  let ty = TyFnT(ps, ret, row_empty())
+  lambda_at(cx, map(xs, .fst), at_ty(body(map(xs, .snd)), ret, at), ty, at)
+}
+
+# A lambda is named by its place, so each one minted takes a column of its own past those of any source line.
+fn lambda_at(cx: DictCx, ps: [Param], body: Expr, ty: Ty, at: Expr) : Expr / Mutable {
+  let n = array_get(cx.minted, 0)
+  array_set(cx.minted, 0, n + 1)
+  Expr { ...at_ty(ELambda(ps, body), ty, at), col: 1000000 + n }
+}
+
+#[doc("A panic with the message `text` where a value of type `ty` is expected.")]
+pub(pkg) fn panic_at(text: String, ty: Ty, at: Expr) : Expr {
+  let f = with_ty(builtin_mk(CbPanic, at.line, at.col), TyFnT([TyString], ty, row_empty()))
+  at_ty(ECall(f, [text_at(text, at)]), ty, at)
+}
+
+fn text_at(s: String, at: Expr) : Expr = at_ty(EStr("\"#{s}\"", false), TyString, at)
+
+fn int_at(n: Int, at: Expr) : Expr = at_ty(mk_int_synth(n), TyInt, at)
+
+#[doc("An expression the compiler adds at the position of `at`.")]
+pub(pkg) fn at_ty(k: ExprKind, ty: Ty, at: Expr) : Expr = with_ty(mk_expr(k, at.line, at.col), ty)

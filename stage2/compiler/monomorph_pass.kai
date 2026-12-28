@@ -20,7 +20,9 @@ import compiler.monomorph
 import compiler.monomorph_subst
 import compiler.monomorph_discover
 import compiler.monomorph_growth
+import compiler.shared_copy
 import compiler.monomorph_instances
+import compiler.needs
 import compiler.needs_unmet
 import compiler.diag
 import compiler.diag_file
@@ -35,18 +37,25 @@ import compiler.verdicts
 import compiler.effect_instance
 import compiler.fiber_cross
 
-#[doc("Result of the monomorphisation pass: the fully specialised decl list, the name each specialisation is emitted under, the leak records (empty = clean), and any fn protocol-bound violations found at concrete instantiations.")]
-pub(pkg) type MonoOutput = MonoOut([Decl], SpecNames, [MLeakRecord], [BoundViolation])
+#[doc("Result of the monomorphisation pass: the fully specialised decl list, the name each specialisation is emitted under, what each bound its parameters to, the leak records (empty = clean), and the instantiations that never end.")]
+pub(pkg) type MonoOutput
+  = MonoOut([Decl], SpecNames, [CopyBinding], [MLeakRecord], [BoundViolation])
 
-#[doc("Specialise every generic decl against the concrete instantiations the typer resolved (tp.insts), one spec per (declaration, tys, units) tuple: a spec is `FnId(<the generic's id>, <instance>)`, and the name it is emitted under rides in the returned table. Also returns the leak records and the fn-bound violations at concrete instantiations. The table of `ps` holds the row of every generic.")]
+#[doc("Specialise every generic decl against the concrete instantiations the typer resolved (tp.insts), whose needs are `pn`, one spec per (declaration, tys, units) tuple: a spec is `FnId(<the generic's id>, <instance>)`, and the name it is emitted under rides in the returned table. A call at a type that grows with each step of a recursion stays on the shared copy, unless a handler of that type is on the way: the handler's label names the type, which the shared copy does not know. The table of `ps` holds the row of every generic.")]
 pub(pkg) fn monomorphise(
   tp: TypedProgram,
+  pn: ProgramNeeds,
   reg: ProtocolReg,
   ps: PScope,
   target_mod: String
 ) : MonoOutput {
   let insts_ix = iix_build_mono(tp.insts)
-  let polys = collect_poly_fns(tp.decls, target_mod, reg.ids, instance_params(tp.decls, insts_ix))
+  let polys = collect_poly_fns(
+    tp.decls,
+    target_mod,
+    d => needs_of(pn.cx, pn.table, d) != [],
+    instance_params(tp.decls, insts_ix)
+  )
   # Protocol calls are retargeted after inference, so no inst names the impl:
   # those tuples are discovered by walking the bodies.
   let typer_tuples = collect_distinct_tuples(insts_ix, polys, [])
@@ -77,6 +86,7 @@ pub(pkg) fn monomorphise(
       MonoOut(
         list_append(rewritten, map(ordered, spec_decl_of)),
         spec_names_of(map(ordered, spec_name_row)),
+        map(ordered, spec_binding),
         leaks,
         viols
       )
@@ -84,19 +94,23 @@ pub(pkg) fn monomorphise(
   }
 }
 
-# A spec and the name it is emitted under.
-type Spec = Spec(Decl, String)
+# A spec, the name it is emitted under and what it bound the generic's parameters to.
+type Spec = Spec(Decl, String, SubstMap)
 
 fn spec_decl_of(sp: Spec) : Decl = match sp {
-  Spec(d, _) -> d
+  Spec(d, _, _) -> d
 }
 
 fn spec_emitted(sp: Spec) : String = match sp {
-  Spec(_, n) -> n
+  Spec(_, n, _) -> n
 }
 
 fn spec_name_row(sp: Spec) : SpecName = match sp {
-  Spec(d, n) -> SpecName(poly_decl_fid(d), written(n))
+  Spec(d, n, _) -> SpecName(poly_decl_fid(d), written(n))
+}
+
+fn spec_binding(sp: Spec) : CopyBinding = match sp {
+  Spec(d, _, sm) -> CopyBinding { copy: poly_decl_fid(d), bound: sm }
 }
 
 # Emit-stable spec order: sorted by emitted name, not worklist discovery
@@ -157,7 +171,7 @@ fn emit_spec(
       # generic) and every recursion bounces spec -> generic. With an
       # instance parameter a call the rewrite left is at another instance.
       let spec3 = if poly_instance_params(polys, mt_sym(mt)) == [] {
-        retarget_self_calls_decl(spec2)
+        retarget_self_calls_decl(spec2, e => calls_elsewhere(insts, polys, d, mt, sm, e))
       } else {
         spec2
       }
@@ -181,7 +195,7 @@ fn emit_spec(
           }
         _ -> []
       }
-      SEO(Spec(spec3, name), new_tuples, leaks)
+      SEO(Spec(spec3, name, sm), new_tuples, leaks)
     }
   }
 }
@@ -223,24 +237,20 @@ fn generate_specs_iter(
       )
       Some(d) -> {
         let chain1 = [t, ...chain]
-        let r = emit_spec(tab, d, t, insts, polys, all_tuples, reg, chain1)
-        match r {
+        match emit_spec(tab, d, t, insts, polys, all_tuples, reg, chain1) {
           SEO(spec, new_ts, new_leaks) -> {
-            let grown = growth_violations(tab, insts, polys, d, t, chain1, new_ts)
             let ok_ts = emittable(chain1, new_ts)
-            let next_worklist = list_append(rest, map(ok_ts, nt => WI(nt, chain1)))
-            let next_all = ts_add_all(all_tuples, ok_ts)
-            let next_leaks = prepend_leaks(new_leaks, leaks_acc)
+            let endless = endless_handlers(tab, insts, polys, d, t, chain1, new_ts)
             generate_specs_iter(
               tab,
               polys,
-              next_worklist,
+              list_append(rest, map(ok_ts, nt => WI(nt, chain1))),
               insts,
               [spec, ...specs_acc],
-              next_all,
-              next_leaks,
+              ts_add_all(all_tuples, ok_ts),
+              prepend_leaks(new_leaks, leaks_acc),
               reg,
-              list_append(list_reverse(grown), viols_acc)
+              list_append(list_reverse(endless), viols_acc)
             )
           }
         }
@@ -250,8 +260,8 @@ fn generate_specs_iter(
 }
 
 # A cycle that only an inherited instance parameter specialises stays on the
-# generic, silently: the program is valid with its calls left unspecialised.
-fn growth_violations(
+# shared copy, silently: the program is valid with its calls left there.
+fn endless_handlers(
   tab: SymTab,
   insts: InstIndex,
   polys: PolyIx,
@@ -262,15 +272,23 @@ fn growth_violations(
 ) : [BoundViolation] = flat_map(
   new_ts,
   nt => match growth_root(chain, nt) {
-    Some(root) ->
-      if any(growth_cycle(chain, root, nt), t => inherited_spec(polys, t)) {
-        []
-      } else {
+    Some(root) -> {
+      let cycle = growth_cycle(chain, root, nt)
+      if any(cycle, t => handles_param(polys, t))
+        and (not any(cycle, t => inherited_spec(polys, t))) {
         [growth_violation(tab, insts, d, req, root, nt)]
+      } else {
+        []
       }
+    }
     None -> []
   }
 )
+
+fn handles_param(polys: PolyIx, t: MonoTuple) : Bool = match lookup_poly_fn_sym(polys, mt_sym(t)) {
+  Some(d) -> handle_instance_tparams(d) != []
+  None -> false
+}
 
 fn prepend_leaks(xs: [MLeakRecord], acc: [MLeakRecord]) : [MLeakRecord] {
   match xs {
@@ -293,9 +311,10 @@ pub(pkg) type MonoFront = {
   verdict: Verdict
 }
 
-#[doc("Run the passes from the typed program through monomorphisation and report the bound, leak and dispatch errors found on the specialised decls.")]
+#[doc("Run the passes from the typed program, whose checked needs are `needs`, through monomorphisation and report the endless-instantiation, leak and dispatch errors found on the specialised decls.")]
 pub(pkg) fn mono_front(
   typed: TypedProgram,
+  needs: Option[ProgramNeeds],
   reg: ProtocolReg,
   ps: PScope,
   target_mod: String,
@@ -319,9 +338,13 @@ pub(pkg) fn mono_front(
   let ps1 = match ps {
     PScope(t, views, root) -> PScope(st_extend(t, closed.rows), views, root)
   }
-  match monomorphise(fwd, reg, ps1, target_mod) {
-    MonoOut(ds, specs, leaks, viols) -> {
-      let bounds = vd_render(map(viols, v => bound_diag(file, v)))
+  let pn = match needs {
+    Some(p) -> needs_with(p, drop(fwd.decls, list_length(fwd0.decls)), ps1)
+    None -> panic("specialisation: the needs of the program were never inferred")
+  }
+  match monomorphise(fwd, pn, reg, ps1, target_mod) {
+    MonoOut(ds, specs, bindings, leaks, viols) -> {
+      let endless = vd_render(map(viols, v => bound_diag(file, v)))
       let leaks_vd = vd_render(mono_leak_diags(file, leaks))
       # A dispatcher call left on a concrete receiver is a polymorphic
       # body instantiated at a type with no impl.
@@ -330,12 +353,13 @@ pub(pkg) fn mono_front(
       let crossings = vd_render(match ps1 {
         PScope(t, views, _) -> fiber_crossings(df, t, views, target_mod, roots, typed.decls, ds)
       })
+      let shared = share_copies(ds, pn, fwd.decls, bindings, target_mod)
       MonoFront {
         prog: fwd,
-        decls: canon_handle_instances(contest_strand_decls(ds, ps_tab(ps1), reg.ids)),
+        decls: canon_handle_instances(contest_strand_decls(shared.decls, ps_tab(ps1), reg.ids)),
         specs: specs,
-        rows: closed.rows,
-        verdict: vd_merge([bounds, leaks_vd, vd_render(dispatch), cmps, crossings])
+        rows: list_append(closed.rows, shared.rows),
+        verdict: vd_merge([endless, leaks_vd, vd_render(dispatch), cmps, crossings])
       }
     }
   }

@@ -941,6 +941,87 @@ static KaiValue *kai_core_string_length(KaiValue *s) {
     return r;
 }
 
+/* One unit of a product: a span of its name inside a factor's text, and its power. */
+typedef struct { const char *name; size_t len; int64_t pow; } KaiUnitAtom;
+
+static int kai_unit_atom_cmp(const KaiUnitAtom *a, const KaiUnitAtom *b) {
+    size_t n = a->len < b->len ? a->len : b->len;
+    int c = memcmp(a->name, b->name, n);
+    return c != 0 ? c : (a->len > b->len) - (a->len < b->len);
+}
+
+/* Merge one atom into the `n` sorted ones; returns their new count. */
+static size_t kai_unit_atom_add(KaiUnitAtom *as, size_t n, KaiUnitAtom u) {
+    size_t i = 0;
+    while (i < n && kai_unit_atom_cmp(&as[i], &u) < 0) i++;
+    if (i < n && kai_unit_atom_cmp(&as[i], &u) == 0) {
+        as[i].pow += u.pow;
+        if (as[i].pow != 0) return n;
+        memmove(&as[i], &as[i + 1], (n - i - 1) * sizeof(KaiUnitAtom));
+        return n - 1;
+    }
+    if (u.pow == 0) return n;
+    memmove(&as[i + 1], &as[i], (n - i) * sizeof(KaiUnitAtom));
+    as[i] = u;
+    return n + 1;
+}
+
+static size_t kai_unit_atom_put(char *out, const KaiUnitAtom *u) {
+    int64_t p = u->pow < 0 ? -u->pow : u->pow;
+    memcpy(out, u->name, u->len);
+    return p == 1 ? u->len : u->len + (size_t) sprintf(out + u->len, "^%lld", (long long) p);
+}
+
+/* The canonical text of a product of units, from the canonical text of each
+ * factor and its power, in turn: atoms sorted by name and powers merged, as
+ * the compiler spells a unit it knows. */
+static KaiValue *kai_unit_product(KaiValue *factors) {
+    size_t cap = 1, bytes = 0;
+    KAI_LIST_EACH(p, factors) {
+        KaiValue *t = p->as.cons.head;
+        if (!kai_is_ptr(t) || t->tag != KAI_STR) continue;
+        bytes += t->as.s.len;
+        cap += t->as.s.len;
+    }
+    KaiUnitAtom *as = (KaiUnitAtom *) malloc((cap + 1) * sizeof(KaiUnitAtom));
+    size_t n = 0;
+    KaiValue *text = NULL;
+    KAI_LIST_EACH(p, factors) {
+        KaiValue *h = p->as.cons.head;
+        if (kai_is_ptr(h) && h->tag == KAI_STR) { text = h; continue; }
+        const char *s = text->as.s.bytes, *end = s + text->as.s.len;
+        int64_t pow = kai_intf(h);
+        while (s < end) {
+            const char *e = s;
+            while (e < end && *e != ' ' && *e != '/') e++;
+            const char *hat = memchr(s, '^', (size_t) (e - s));
+            KaiUnitAtom u = { s, (size_t) ((hat ? hat : e) - s), pow };
+            if (hat) u.pow *= strtoll(hat + 1, NULL, 10);
+            if (!(u.len == 1 && *s == '1')) n = kai_unit_atom_add(as, n, u);
+            pow = e < end && *e == '/' ? -kai_intf(h) : kai_intf(h);
+            s = e + 1;
+        }
+    }
+    char *out = (char *) malloc(bytes + (n + 1) * 24);
+    size_t len = 0;
+    if (n > 1 && as[0].pow < 0 && as[1].pow > 0) {
+        KaiUnitAtom first = as[0];
+        as[0] = as[1];
+        as[1] = first;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (i == 0 && as[i].pow < 0) out[len++] = '1';
+        if (as[i].pow < 0) out[len++] = '/';
+        else if (i > 0) out[len++] = ' ';
+        len += kai_unit_atom_put(out + len, &as[i]);
+    }
+    KaiValue *v = kai_str_from_bytes(out, len);
+    free(out);
+    free(as);
+    kai_decref(factors);
+    return v;
+}
+
 static KaiValue *kai_core_string_concat(KaiValue *a, KaiValue *b) {
     KaiValue *r = kai_string_concat(a, b);
     if (a) kai_decref(a);
