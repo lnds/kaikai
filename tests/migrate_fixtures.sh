@@ -98,21 +98,43 @@ done
 
 # The bounds rule: migrate-bounds(input) == expected, a second run changes
 # nothing, and the result type-checks with no bound left to write.
-for input in "$ROOT"/examples/migrate/bounds/*.input.kai; do
-  name=$(basename "$input" .input.kai)
-  expected="${input%.input.kai}.expected.kai"
-  if "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$input" > "$tmp/out.kai" 2> "$tmp/err" \
-     && diff -u "$expected" "$tmp/out.kai" > "$tmp/diff" \
-     && "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$expected" 2> "$tmp/err" | diff -u "$expected" - > "$tmp/diff" \
-     && "$KAIC2" --path "$ROOT/stdlib" --check "$expected" > /dev/null 2> "$tmp/err"; then
-    echo "  OK   bounds/$name"
+bounds_case() {
+  if "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$2" > "$tmp/out.kai" 2> "$tmp/err" \
+     && diff -u "$3" "$tmp/out.kai" > "$tmp/diff" \
+     && "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$3" 2> "$tmp/err" | diff -u "$3" - > "$tmp/diff" \
+     && "$KAIC2" --path "$ROOT/stdlib" --check "$3" > /dev/null 2> "$tmp/err"; then
+    echo "  OK   bounds/$1"
     pass=$((pass + 1))
   else
-    echo "  FAIL bounds/$name:"
+    echo "  FAIL bounds/$1:"
     sed 's/^/      /' "$tmp/err" "$tmp/diff"
     fail=$((fail + 1))
   fi
+}
+
+for input in "$ROOT"/examples/migrate/bounds/*.input.kai; do
+  bounds_case "$(basename "$input" .input.kai)" "$input" "${input%.input.kai}.expected.kai"
 done
+
+# Source `kai fmt` would rewrite: an explicit `Type` gives way to the bound,
+# and a comment inside the list stays where it is.
+cat > "$tmp/unformatted.input.kai" <<'EOF'
+pub fn has[t: Type, u: Show](x: t, y: u) : Bool = x == x and y == y
+
+pub fn spread[
+  t, # the element, kept
+  u
+](x: t, y: u) : Int = hash(x)
+EOF
+cat > "$tmp/unformatted.expected.kai" <<'EOF'
+pub fn has[t: Eq, u: Show + Eq](x: t, y: u) : Bool = x == x and y == y
+
+pub fn spread[
+  t: Hash, # the element, kept
+  u
+](x: t, y: u) : Int = hash(x)
+EOF
+bounds_case unformatted "$tmp/unformatted.input.kai" "$tmp/unformatted.expected.kai"
 
 # The edition gate itself: the Result flip is a tongariki -> orongo
 # rewrite, so un-migrated Err-first source must pass through untouched
