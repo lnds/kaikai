@@ -96,6 +96,46 @@ for input in "$ROOT"/examples/migrate/*.input.kai; do
   pass=$((pass + 1))
 done
 
+# The bounds rule: migrate-bounds(input) == expected, a second run changes
+# nothing, and the result type-checks with no bound left to write.
+bounds_case() {
+  if "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$2" > "$tmp/out.kai" 2> "$tmp/err" \
+     && diff -u "$3" "$tmp/out.kai" > "$tmp/diff" \
+     && "$KAIC2" --path "$ROOT/stdlib" --migrate-bounds "$3" 2> "$tmp/err" | diff -u "$3" - > "$tmp/diff" \
+     && "$KAIC2" --path "$ROOT/stdlib" --check "$3" > /dev/null 2> "$tmp/err"; then
+    echo "  OK   bounds/$1"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL bounds/$1:"
+    sed 's/^/      /' "$tmp/err" "$tmp/diff"
+    fail=$((fail + 1))
+  fi
+}
+
+for input in "$ROOT"/examples/migrate/bounds/*.input.kai; do
+  bounds_case "$(basename "$input" .input.kai)" "$input" "${input%.input.kai}.expected.kai"
+done
+
+# Source `kai fmt` would rewrite: an explicit `Type` gives way to the bound,
+# and a comment inside the list stays where it is.
+cat > "$tmp/unformatted.input.kai" <<'EOF'
+pub fn has[t: Type, u: Show](x: t, y: u) : Bool = x == x and y == y
+
+pub fn spread[
+  t, # the element, kept
+  u
+](x: t, y: u) : Int = hash(x)
+EOF
+cat > "$tmp/unformatted.expected.kai" <<'EOF'
+pub fn has[t: Eq, u: Show + Eq](x: t, y: u) : Bool = x == x and y == y
+
+pub fn spread[
+  t: Hash, # the element, kept
+  u
+](x: t, y: u) : Int = hash(x)
+EOF
+bounds_case unformatted "$tmp/unformatted.input.kai" "$tmp/unformatted.expected.kai"
+
 # The edition gate itself: the Result flip is a tongariki -> orongo
 # rewrite, so un-migrated Err-first source must pass through untouched
 # when the declared edition is already orongo. Without this the flip
@@ -248,6 +288,43 @@ if ( cd "$hrp" && "$KAI" migrate main.kai > "$tmp/hr.out" 2>/dev/null ) \
 else
   echo "  FAIL hanga-roa-package — Result order changed:"
   sed 's/^/      /' "$tmp/diff"
+  fail=$((fail + 1))
+fi
+
+# A file is typed against its package's migrated files: `main` reads a constant
+# another file renames in the same run, and still gains its bound.
+bpkg="$tmp/bounds-pkg"
+mkdir -p "$bpkg"
+printf 'name = "repro"\nversion = "0.1.0"\nedition = "hanga-roa"\n' > "$bpkg/kai.toml"
+printf 'pub const limit : Int = 3\n\npub fn shown(x: a) : String = "#{x}"\n' > "$bpkg/lib.kai"
+cat > "$bpkg/main.kai" <<'EOF'
+import lib
+
+pub fn twice[t](x: t) : String = lib.shown(x) ++ lib.shown(x)
+
+fn main() : Unit / Stdout = Stdout.print(twice(lib.limit))
+EOF
+if ( cd "$bpkg" && "$KAI" migrate --write . > /dev/null 2> "$tmp/err" ) \
+   && grep -qF 'pub fn shown[a: Show](x: a)' "$bpkg/lib.kai" \
+   && grep -qF 'pub fn twice[t: Show](x: t)' "$bpkg/main.kai" \
+   && grep -qF 'twice(lib.LIMIT)' "$bpkg/main.kai"; then
+  echo "  OK   bounds-package (bounds follow the package's own rewrites)"
+  pass=$((pass + 1))
+else
+  echo "  FAIL bounds-package:"
+  sed 's/^/      /' "$tmp/err" "$bpkg/lib.kai" "$bpkg/main.kai"
+  fail=$((fail + 1))
+fi
+
+# A package already at the target edition still gains the bounds it lacks.
+printf 'pub fn shown(x: a) : String = "#{x}"\n' > "$bpkg/lib.kai"
+if ( cd "$bpkg" && "$KAI" migrate --write lib.kai > /dev/null 2> "$tmp/err" ) \
+   && grep -qF 'pub fn shown[a: Show](x: a)' "$bpkg/lib.kai"; then
+  echo "  OK   bounds-at-target-edition"
+  pass=$((pass + 1))
+else
+  echo "  FAIL bounds-at-target-edition:"
+  sed 's/^/      /' "$tmp/err" "$bpkg/lib.kai"
   fail=$((fail + 1))
 fi
 

@@ -1,0 +1,376 @@
+#[doc("""
+Protocol bounds on type parameters: each settled to the protocol it names, and those an operation states on its own type parameters carried to the methods that implement it.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_build
+import compiler.diag
+import compiler.diag_file
+import compiler.name_report
+import compiler.proto_resolve
+import compiler.protos_impls
+import compiler.protos_registry
+import compiler.symtab
+import compiler.type_text
+import compiler.util
+import compiler.written
+
+#[doc("What settling bounds reads: the scope they resolve in, the diagnostics' files, the module of the root file and the core modules.")]
+pub(pkg) type BoundCx = { ps: PScope, df: DiagFiles, target: String, cores: [String] }
+
+#[doc("Declarations whose bounds are settled, and the errors of the bounds that name no protocol.")]
+pub(pkg) type Settled = { decls: [Decl], diags: [Diagnostic] }
+
+# A core module's bounds stay as written: whoever reads one resolves it from there, and the module itself
+# is checked as a root. A protocol's are settled wherever it lives, since other modules' impls inherit them.
+#[doc("`ds` with every bound that resolves settled to the protocol it names from the module that writes it.")]
+pub(pkg) fn settle_bounds(cx: BoundCx, ds: [Decl]) : Settled {
+  let settled =
+    map(ds, d => if states_bounds(d) and settles(cx, d) { settle_decl(cx, d) } else { d })
+  Settled {
+    decls: settled,
+    diags: flat_map(
+      settled,
+      d => if states_bounds(d) and settles(cx, d) {
+        decl_diags(cx, d)
+      } else {
+        []
+      }
+    )
+  }
+}
+
+fn settles(cx: BoundCx, d: Decl) : Bool = match d {
+  DProtocol(_, _, _, _, _, _, _, _, _) -> true
+  DImpl(_, _, _, ms, _, _, _, _) -> in_user_module(cx, impl_home_of(ms))
+  DFn(_, _, _, _, _, _, _, _, _, _, _, mo) -> in_user_module(cx, mo)
+  _ -> true
+}
+
+fn in_user_module(cx: BoundCx, home: Option[String]) : Bool = match home {
+  None -> true
+  Some(m) -> not list_has(cx.cores, m)
+}
+
+fn states_bounds(d: Decl) : Bool = match d {
+  DFn(_, _, tps, _, _, _, _, _, _, _, _, _) -> any(tps, bounded)
+  DImpl(_, _, _, ms, _, _, tps, _) -> any(tps, bounded) or any(ms, states_bounds)
+  DProtocol(_, _, _, ops, _, _, _, _, _) -> any(ops, op_bounded)
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> states_bounds(inner)
+    None -> false
+  }
+}
+
+fn op_bounded(o: ProtoOp) : Bool = match o {
+  POp(_, tps, _, _, _, _) -> any(tps, bounded)
+}
+
+fn settle_decl(cx: BoundCx, d: Decl) : Decl = match d {
+  DFn(is_pub, f, tps, ps, ret, row, body, l, c, nl, nc, mo) ->
+    DFn(is_pub, f, settle_binders(cx, tps, mo), ps, ret, row, body, l, c, nl, nc, mo)
+  DImpl(p, args, target, ms, l, c, tps, isym) -> {
+    let from = impl_home_of(ms)
+    DImpl(
+      p,
+      args,
+      target,
+      map(ms, m => settle_decl(cx, m)),
+      l,
+      c,
+      settle_binders(cx, tps, from),
+      isym
+    )
+  }
+  DProtocol(is_pub, s, tps, ops, l, c, nl, nc, mo) ->
+    DProtocol(is_pub, s, tps, map(ops, o => settle_op(cx, o, mo)), l, c, nl, nc, mo)
+  _ -> match decl_transparent_inner(d) {
+    Some(_) -> decl_map_inner(d, x => settle_decl(cx, x))
+    None -> d
+  }
+}
+
+fn settle_op(cx: BoundCx, o: ProtoOp, from: Option[String]) : ProtoOp = match o {
+  POp(n, tps, ps, ret, l, c) -> POp(n, settle_binders(cx, tps, from), ps, ret, l, c)
+}
+
+fn bounded(b: TBinder) : Bool = b.bounds != []
+
+fn settle_binders(cx: BoundCx, tps: [TBinder], from: Option[String]) : [TBinder] =
+  map(
+    tps,
+    b => if bounded(b) {
+      TBinder { ...b, bounds: map(b.bounds, r => settle_ref(cx.ps, r, from)) }
+    } else {
+      b
+    }
+  )
+
+fn settle_ref(ps: PScope, r: DeclRef, from: Option[String]) : DeclRef {
+  let s = proto_ref_sym(ps, r, from)
+  if sym_raw(s) < 0 { r } else { DrSym(s) }
+}
+
+fn decl_diags(cx: BoundCx, d: Decl) : [Diagnostic] = match d {
+  DFn(_, _, tps, _, _, _, _, l, c, _, _, mo) -> binder_diags(cx, d, tps, mo, l, c)
+  DImpl(_, _, _, ms, l, c, tps, _) -> list_append(
+    binder_diags(cx, d, tps, impl_home_of(ms), l, c),
+    flat_map(
+      ms,
+      m => match m {
+        DFn(_, _, mtps, _, _, _, _, ml, mc, _, _, mo) ->
+          binder_diags(cx, d, drop(mtps, list_length(tps)), mo, ml, mc)
+        _ -> []
+      }
+    )
+  )
+  DProtocol(_, _, _, ops, _, _, _, _, mo) -> flat_map(
+    ops,
+    o => match o {
+      POp(_, tps, _, _, l, c) -> binder_diags(cx, d, tps, mo, l, c)
+    }
+  )
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> decl_diags(cx, inner)
+    None -> []
+  }
+}
+
+fn binder_diags(
+  cx: BoundCx,
+  d: Decl,
+  tps: [TBinder],
+  from: Option[String],
+  line: Int,
+  col: Int
+) : [Diagnostic] =
+  flat_map(tps, b => {
+    let l = if b.line > 0 { b.line } else { line }
+    let c = if b.line > 0 { b.col } else { col }
+    flat_map(b.bounds, r => ref_diags(cx, d, b, r, from, l, c))
+  })
+
+fn ref_diags(
+  cx: BoundCx,
+  d: Decl,
+  b: TBinder,
+  r: DeclRef,
+  from: Option[String],
+  line: Int,
+  col: Int
+) : [Diagnostic] = match r {
+  DrSym(_) -> []
+  DrWritten(_, _) -> unsettled_diags(cx, decl_diag_file(d, cx.df), b, r, from, line, col)
+}
+
+fn unsettled_diags(
+  cx: BoundCx,
+  file: String,
+  b: TBinder,
+  r: DeclRef,
+  from: Option[String],
+  line: Int,
+  col: Int
+) : [Diagnostic] {
+  let name = proto_ref_spell(ps_tab(cx.ps), r)
+  match proto_ref_res(cx.ps, r, from) {
+    PkHome(_) -> []
+    PkPrivate(m) ->
+      [
+        proto_err(
+          file,
+          line,
+          col,
+          "protocol `#{name}` is declared in module `#{m}` but is not `pub`"
+        )
+      ]
+    PkUnknown ->
+      [proto_err(file, line, col, "unknown protocol `#{name}` in the bound of `#{tb_text(b)}`")]
+    PkAmbiguous(homes) -> [
+      nr_ambiguous_diag(
+        file,
+        line,
+        col,
+        NCProtocol,
+        name,
+        map(homes, h => proto_home_name(h, cx.target)),
+        "",
+        []
+      )
+    ]
+  }
+}
+
+#[doc("The type parameters of a method paired with those of the operation it implements, read off the types both signatures give the same slot.")]
+pub(pkg) fn op_param_pairs(op: ProtoOpReg, method: Decl) : [(TBinder, TBinder)] = match op {
+  POR(_, _, _, _, _, _, _, []) -> []
+  POR(_, _, params, ret, _, _, _, op_tps) -> match method {
+    DFn(_, _, tps, mps, mret, _, _, _, _, _, _, _) -> {
+      let slots = list_append(
+        type_pairs(flat_map(params, param_type), flat_map(mps, param_type)),
+        type_pairs([ret], opt_list(mret))
+      )
+      flat_map(
+        op_tps,
+        b => match find(slots, s => tlocal_eq(s.fst, b.id)) {
+          Some(s) -> map(opt_list(tbs_find(tps, s.snd)), m => (b, m))
+          None -> []
+        }
+      )
+    }
+    _ -> []
+  }
+}
+
+fn param_type(p: Param) : [TypeExpr] = opt_list(p.ptype)
+
+fn opt_list(o: Option[a]) : [a] = match o {
+  Some(x) -> [x]
+  None -> []
+}
+
+fn type_pairs(ops: [TypeExpr], ms: [TypeExpr]) : [(TLocalId, TLocalId)] = match (ops, ms) {
+  ([o, ...orest], [m, ...mrest]) -> list_append(type_pair(o, m), type_pairs(orest, mrest))
+  _ -> []
+}
+
+fn type_pair(o: TypeExpr, m: TypeExpr) : [(TLocalId, TLocalId)] = match (o.tkind, m.tkind) {
+  (TyParam(a, _), TyParam(b, _)) -> [(a, b)]
+  (TyName(_, xs), TyName(_, ys)) -> type_pairs(xs, ys)
+  (TyList(x), TyList(y)) -> type_pair(x, y)
+  (TyFn(xs, x, _), TyFn(ys, y, _)) -> list_append(type_pairs(xs, ys), type_pair(x, y))
+  (TyDim(x, _), TyDim(y, _)) -> type_pair(x, y)
+  (TyRefine(x, _, _), TyRefine(y, _, _)) -> type_pair(x, y)
+  (TySurface(x), TySurface(y)) -> type_pairs(tysurface_children(x), tysurface_children(y))
+  _ -> []
+}
+
+#[doc("`ds` with each impl method bounded as the operation it implements, and an error for each bound a method states that its operation does not.")]
+pub(pkg) fn carry_op_bounds(cx: BoundCx, ops: [ProtoOpReg], ds: [Decl]) : Settled {
+  let stating = filter(ops, op_states_bounds)
+  Settled {
+    decls: match stating {
+      [] -> ds
+      _ -> map(ds, d => decl_map_inner(d, x => impl_carried(cx, stating, x)))
+    },
+    diags: flat_map(ds, d => impl_bound_diags(cx, ops, d))
+  }
+}
+
+fn op_states_bounds(op: ProtoOpReg) : Bool = match op {
+  POR(_, _, _, _, _, _, _, tps) -> any(tps, bounded)
+}
+
+fn impl_carried(cx: BoundCx, ops: [ProtoOpReg], d: Decl) : Decl = match d {
+  DImpl(p, args, target, ms, l, c, tps, isym) -> {
+    let own = proto_scope_ops(ops, proto_ref_sym(cx.ps, p, impl_home_of(ms)))
+    DImpl(p, args, target, map(ms, m => method_carried(cx, own, m)), l, c, tps, isym)
+  }
+  _ -> d
+}
+
+fn method_carried(cx: BoundCx, ops: [ProtoOpReg], m: Decl) : Decl = match method_op(cx, ops, m) {
+  Some(op) -> with_op_bounds(op, m)
+  None -> m
+}
+
+fn method_op(cx: BoundCx, ops: [ProtoOpReg], m: Decl) : Option[ProtoOpReg] = match m {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) ->
+    find_proto_op(ops, impl_method_op(ps_tab(cx.ps), fid))
+  _ -> None
+}
+
+fn impl_bound_diags(cx: BoundCx, ops: [ProtoOpReg], d: Decl) : [Diagnostic] = match d {
+  DImpl(p, _, _, ms, _, _, tps, _) ->
+    if any(ms, m => method_bounded(m, list_length(tps))) {
+      let psym = proto_ref_sym(cx.ps, p, impl_home_of(ms))
+      let own = proto_scope_ops(ops, psym)
+      let file = decl_diag_file(d, cx.df)
+      flat_map(
+        ms,
+        m => match method_op(cx, own, m) {
+          Some(op) -> op_bound_diags(cx, file, ref_text(ps_tab(cx.ps), DrSym(psym)), op, m)
+          None -> []
+        }
+      )
+    } else {
+      []
+    }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> impl_bound_diags(cx, ops, inner)
+    None -> []
+  }
+}
+
+# A method's own parameters follow those of its impl.
+fn method_bounded(m: Decl, outer: Int) : Bool = match m {
+  DFn(_, _, tps, _, _, _, _, _, _, _, _, _) -> any(drop(tps, outer), bounded)
+  _ -> false
+}
+
+fn with_op_bounds(op: ProtoOpReg, method: Decl) : Decl = match op {
+  POR(_, _, _, _, _, _, _, op_tps) -> match method {
+    DFn(p, f, tps, ps, ret, row, body, l, c, nl, nc, mo) ->
+      if any(op_tps, bounded) {
+        let pairs = op_param_pairs(op, method)
+        DFn(p, f, map(tps, b => bound_as(b, pairs)), ps, ret, row, body, l, c, nl, nc, mo)
+      } else {
+        method
+      }
+    _ -> method
+  }
+}
+
+fn bound_as(b: TBinder, pairs: [(TBinder, TBinder)]) : TBinder =
+  match find(pairs, p => tlocal_eq(p.snd.id, b.id)) {
+    Some(p) -> TBinder { ...b, bounds: refs_union(b.bounds, p.fst.bounds) }
+    None -> b
+  }
+
+#[doc("`a` followed by the bounds of `b` it lacks.")]
+pub(pkg) fn refs_union(a: [DeclRef], b: [DeclRef]) : [DeclRef] =
+  list_append(a, filter(b, r => not any(a, x => same_bound(x, r))))
+
+fn same_bound(a: DeclRef, b: DeclRef) : Bool = match (a, b) {
+  (DrSym(x), DrSym(y)) -> sym_same(x, y)
+  _ -> false
+}
+
+# A caller holding only the protocol could not know what the operation does not state.
+fn op_bound_diags(
+  cx: BoundCx,
+  file: String,
+  pname: String,
+  op: ProtoOpReg,
+  method: Decl
+) : [Diagnostic] = match (op, method) {
+  (POR(_, label, _, _, _, _, _, _), DFn(_, _, _, _, _, _, _, line, col, _, _, _)) ->
+    flat_map(op_param_pairs(op, method), p => {
+      let extra = filter(p.snd.bounds, r => not any(p.fst.bounds, x => same_bound(x, r)))
+      match extra {
+        [] -> []
+        _ -> [
+          proto_err(
+            file,
+            line,
+            col,
+            op_bound_text(
+              written_text(label),
+              pname,
+              p.fst,
+              map(extra, r => ref_text(ps_tab(cx.ps), r))
+            )
+          )
+        ]
+      }
+    })
+  _ -> []
+}
+
+#[doc("The error text of an impl method that needs `protos` of the type parameter `b` of the operation `op` of the protocol `pname`, which does not state them.")]
+pub(pkg) fn op_bound_text(op: String, pname: String, b: TBinder, protos: [String]) : String {
+  let needs = join_with(protos, " + ")
+  "this impl of `#{op}` needs `#{needs}` of the operation's type parameter `#{tb_text(b)}`; state it in protocol `#{pname}`: `#{op}[#{tb_text(b)}: #{needs}]`"
+}

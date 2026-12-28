@@ -9,11 +9,8 @@ import compiler.ast_ids
 import compiler.written
 import compiler.symtab
 import compiler.spec_names
-import compiler.fn_index
 import compiler.monomorph_mangle
 import compiler.protos_derive_check
-import compiler.core_refs
-import compiler.impl_identity
 import compiler.util
 import compiler.diag_type_text
 import compiler.monomorph_polys
@@ -24,6 +21,7 @@ import compiler.monomorph_subst
 import compiler.monomorph_discover
 import compiler.monomorph_growth
 import compiler.monomorph_instances
+import compiler.needs_unmet
 import compiler.diag
 import compiler.diag_file
 import compiler.infer_state
@@ -44,7 +42,6 @@ pub(pkg) type MonoOutput = MonoOut([Decl], SpecNames, [MLeakRecord], [BoundViola
 pub(pkg) fn monomorphise(
   tp: TypedProgram,
   reg: ProtocolReg,
-  fn_bounds: [SymBounds],
   ps: PScope,
   target_mod: String
 ) : MonoOutput {
@@ -75,25 +72,7 @@ pub(pkg) fn monomorphise(
       []
     )
   match r {
-    GenSpecsOut(specs, all_items, leaks, op_viols) -> {
-      # Every concrete instantiation (direct + transitive) surfaces as a
-      # tuple in `all_items`; check each against the callee's declared
-      # bounds. A tuple whose type-kind slot is still a tyvar never
-      # reaches here (it isn't concrete), so a generic caller forwarding
-      # its own tparam defers to its own instantiation — no constraint
-      # propagation.
-      let viols = list_append(
-        check_fn_bounds(
-          all_items,
-          fn_bounds,
-          insts_ix,
-          polys,
-          reg,
-          mono_eq_env(ps, reg, tp.decls),
-          []
-        ),
-        op_viols
-      )
+    GenSpecsOut(specs, leaks, viols) -> {
       let ordered = spec_sort(specs)
       MonoOut(
         list_append(rewritten, map(ordered, spec_decl_of)),
@@ -135,14 +114,14 @@ fn spec_insert(d: Spec, sorted: [Spec]) : [Spec] = match sorted {
     }
 }
 
-type GenSpecsResult = GenSpecsOut([Spec], [MonoTuple], [MLeakRecord], [BoundViolation])
+type GenSpecsResult = GenSpecsOut([Spec], [MLeakRecord], [BoundViolation])
 
 # Per-spec body emission: build SubstMap, substitute the body, run
 # the call-site rewrite walker with the substitution map applied
 # inline at each call site (so internal polymorphic-flow-through
 # calls retarget to their specs), and return the rewritten DFn
 # alongside the list of newly-discovered tuples.
-type SpecEmitOut = SEO(Spec, [MonoTuple], [MLeakRecord], [BoundViolation])
+type SpecEmitOut = SEO(Spec, [MonoTuple], [MLeakRecord])
 
 fn emit_spec(
   tab: SymTab,
@@ -202,7 +181,7 @@ fn emit_spec(
           }
         _ -> []
       }
-      SEO(Spec(spec3, name), new_tuples, leaks, spec_body_violations(tab, d, mt, spec3, insts))
+      SEO(Spec(spec3, name), new_tuples, leaks)
     }
   }
 }
@@ -227,7 +206,6 @@ fn generate_specs_iter(
   match worklist {
     [] -> GenSpecsOut(
       list_reverse(specs_acc),
-      all_tuples.items,
       list_reverse(leaks_acc),
       list_reverse(viols_acc)
     )
@@ -247,7 +225,7 @@ fn generate_specs_iter(
         let chain1 = [t, ...chain]
         let r = emit_spec(tab, d, t, insts, polys, all_tuples, reg, chain1)
         match r {
-          SEO(spec, new_ts, new_leaks, new_viols) -> {
+          SEO(spec, new_ts, new_leaks) -> {
             let grown = growth_violations(tab, insts, polys, d, t, chain1, new_ts)
             let ok_ts = emittable(chain1, new_ts)
             let next_worklist = list_append(rest, map(ok_ts, nt => WI(nt, chain1)))
@@ -262,7 +240,7 @@ fn generate_specs_iter(
               next_all,
               next_leaks,
               reg,
-              list_append(list_reverse(list_append(new_viols, grown)), viols_acc)
+              list_append(list_reverse(grown), viols_acc)
             )
           }
         }
@@ -294,18 +272,6 @@ fn growth_violations(
   }
 )
 
-fn spec_body_violations(
-  tab: SymTab,
-  d: Decl,
-  mt: MonoTuple,
-  spec: Decl,
-  insts: InstIndex
-) : [BoundViolation] = match spec {
-  DFn(_, _, _, _, _, _, body, _, _, _, _, _) ->
-    spec_op_violations(tab, mt_sym(mt), body, mono_inst_loc(insts, d, mt))
-  _ -> []
-}
-
 fn prepend_leaks(xs: [MLeakRecord], acc: [MLeakRecord]) : [MLeakRecord] {
   match xs {
     [] -> acc
@@ -331,7 +297,6 @@ pub(pkg) type MonoFront = {
 pub(pkg) fn mono_front(
   typed: TypedProgram,
   reg: ProtocolReg,
-  fn_bounds: [SymBounds],
   ps: PScope,
   target_mod: String,
   file: String,
@@ -354,15 +319,14 @@ pub(pkg) fn mono_front(
   let ps1 = match ps {
     PScope(t, views, root) -> PScope(st_extend(t, closed.rows), views, root)
   }
-  match monomorphise(fwd, reg, fn_bounds, ps1, target_mod) {
+  match monomorphise(fwd, reg, ps1, target_mod) {
     MonoOut(ds, specs, leaks, viols) -> {
       let bounds = vd_render(map(viols, v => bound_diag(file, v)))
       let leaks_vd = vd_render(mono_leak_diags(file, leaks))
-      let op_warns = vd_render(unbounded_op_diags(typed.decls, fn_bounds, target_mod, df))
       # A dispatcher call left on a concrete receiver is a polymorphic
       # body instantiated at a type with no impl.
       let dispatch = dispatch_diags_at_user_sites(ds, ps_tab(ps1), reg, df, file, plan)
-      let cmps = vd_render(cmp_diags(mono_eq_env(ps1, reg, ds), ds, df, ps_tab(ps1), []))
+      let cmps = vd_render(cmp_diags(reg_eq_env(ps1, reg, ds), ds, df, ps_tab(ps1), []))
       let crossings = vd_render(match ps1 {
         PScope(t, views, _) -> fiber_crossings(df, t, views, target_mod, roots, typed.decls, ds)
       })
@@ -371,19 +335,11 @@ pub(pkg) fn mono_front(
         decls: canon_handle_instances(contest_strand_decls(ds, ps_tab(ps1), reg.ids)),
         specs: specs,
         rows: closed.rows,
-        verdict: vd_merge([bounds, leaks_vd, op_warns, vd_render(dispatch), cmps, crossings])
+        verdict: vd_merge([bounds, leaks_vd, vd_render(dispatch), cmps, crossings])
       }
     }
   }
 }
-
-fn mono_eq_env(ps: PScope, reg: ProtocolReg, ds: [Decl]) : EqEnv =
-  eq_env_of(
-    ps,
-    s => prc_reg_has_impl(reg, core_proto_id(CpEq), DhSym(s)),
-    s => prc_reg_has_impl(reg, core_proto_id(CpOrd), DhSym(s)),
-    ds
-  )
 
 fn cmp_diags(env: EqEnv, ds: [Decl], df: DiagFiles, tab: SymTab, acc: [Diagnostic]) : [Diagnostic] =
   match ds {
@@ -419,22 +375,6 @@ fn cmp_diag(file: String, tab: SymTab, s: CmpSite) : Diagnostic = match s {
     mk_diag(SevError, file, line, col, msg, [])
   }
 }
-
-fn unbounded_op_diags(
-  ds: [Decl],
-  fn_bounds: [SymBounds],
-  target_mod: String,
-  df: DiagFiles
-) : [Diagnostic] =
-  flat_map(ds, d => {
-    let file = decl_diag_file(d, df)
-    map(
-      unbounded_op_warnings(d, fn_bounds, target_mod),
-      w => match w {
-        OpWarn(msg, l, c) -> mk_diag(SevWarning, file, l, c, msg, [])
-      }
-    )
-  })
 
 fn bound_diag(file: String, v: BoundViolation) : Diagnostic = match v {
   BV(msg, line, col) -> mk_diag(SevError, file, line, col, msg, [])

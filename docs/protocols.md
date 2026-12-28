@@ -142,20 +142,46 @@ impl[t : Show + Eq] Show for Bag[t] {
 fn main() : Unit / Stdout = Stdout.print(show(Bag { items: [4, 4] }))
 ```
 
-**Where bounds are allowed.** Protocol bounds appear on **impl-site**
-type parameters (`impl[t : Eq] ... for ...`) and on
-**free-fn** type parameters (`fn dedup[t : Eq](xs : [t])`,
-`fn sum[t : Numeric](xs : [t])` — the stdlib aggregates use this).
-They do **not** appear on `type`/record declarations: `type M[t : Add]`
-is a parse error ("type-parameter kind must be `Type` or `Measure`").
-The line that keeps single-dispatch protocols clear of Haskell
-typeclasses / HKT / constraint propagation (Tier 1 #3) is *how* the
-bound is honoured, not *where* it may be written: dispatch resolves
-per monomorphised instance, never by a constraint that travels with
-the signature. A free-fn bound is checked against every concrete type
-the function is instantiated at, whether or not the body calls the op:
-`count[t : Eq]` applied to a list of a type without `Eq` is rejected,
-even when the call reaches it through an unbounded generic caller.
+**Where bounds are allowed.** On **impl-site** type parameters
+(`impl[t: Eq] ... for ...`), on **function** type parameters
+(`fn dedup[t: Eq](xs: [t])`) and on the type parameters of a **protocol
+operation** (`put[a: Show](sink: Self, x: a) : String`). They do **not**
+appear on `type`/record declarations: `type M[t: Add]` is a parse error
+("type-parameter kind must be `Type` or `Measure`"). A protocol two
+modules export is named with its module: `[t: shapes.Show]`.
+
+**Where bounds are required.** A signature states every protocol its body
+needs of a type parameter, by the rule effect rows follow: written where
+others read it, inferred where nobody does.
+
+- A `pub` or `pub(pkg)` function and an `impl` state them. The body needs
+  a protocol when it applies one of its operations to a value typed by the
+  parameter, when it uses `==` (`Eq`), `<` (`Ord`) or an arithmetic
+  operator on one, or when it calls a function that needs it.
+- A private function's are inferred, through calls and mutual recursion.
+  It may state them too.
+- An operation states what its impls may need of the operation's own type
+  parameters. Each impl method inherits those bounds; one that needs more
+  is an error naming the bound to add to the protocol, since a caller that
+  holds only the protocol could not know it.
+
+A missing bound is an error that shows it, and `kai migrate` writes it:
+
+```kaikai-neg
+pub fn twice[t](x: t) : String = show(x) ++ show(x)
+
+fn main() : Unit = ()
+```
+
+```
+error: `twice` is exported and needs `Show` of its type parameter `t`; state it in the signature: `[t: Show]`
+```
+
+A stated bound is checked at every call, whether or not the body calls the
+op: `count[t: Eq]` applied to a list of a type without `Eq` is rejected at
+the call that fixes the type. When the need was inferred, a note points at
+the operation that asks for it. Dispatch itself resolves per monomorphised
+instance: a bound is a check, and it changes no code.
 
 **How dispatch resolves.** The monomorphiser specialises the impl
 once per concrete `T'` (e.g. `Int`, `String`, ...). Inside each
@@ -163,13 +189,6 @@ specialisation the call to `show(x : T)` becomes `show(x : T')`,
 which the post-specialisation rewrite redirects to the matching
 `__pimpl_Show_<T'>_show` direct call. No dictionary, no hidden
 parameter — every dispatch is a direct call, preserving Tier 1 #2.
-
-**When the bound is missing.** A polymorphic impl whose body recurses
-on the type variable but does NOT carry the corresponding bound is
-accepted by the parser; the post-monomorphisation dispatch validator
-then reports a typed compile-time error pointing at the offending
-`show(x)` call inside the impl body for any concrete `T'` without
-the required impl.
 
 **Non-recursive polymorphic impls** (the body never dispatches a
 protocol op on `T`) do not need a bound and continue to work as
@@ -245,8 +264,9 @@ imported. No global registry.
   (`fn sort[t : Ord](xs: [t]) : [t]`, as core declares it) is checked
   against each concrete `t` the function is instantiated at, and the
   op resolves to a direct call in that instance. No dictionary is
-  passed and no constraint is inferred into a caller's signature;
-  a caller that wants another order passes a comparator:
+  passed, and no constraint is inferred into an exported signature: a
+  caller that forwards its own type parameter states the bound, and one
+  that wants another order passes a comparator:
 
   ```kaikai
   #[derive(Ord)]

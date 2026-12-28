@@ -216,6 +216,15 @@ assembled from one list rather than reconstructed from git.
   in their declaration; a legacy sibling module parses as written during
   the run.
 
+- **Protocols are stated in exported signatures.** A `pub` or `pub(pkg)`
+  function, an `impl` and a protocol operation state every protocol their
+  bodies need of a type parameter; private functions infer them. `pub fn
+  dbl[t](x: t) : String = show(x) ++ show(x)` compiled before and is an
+  error now: it is written `[t: Show]`. `==` needs `Eq` and `<` needs
+  `Ord`, so a collection operation states them on its key. Migration:
+  `kai migrate --write` writes every missing bound, in a package of any
+  edition; a file that does not type-check is reported as `manual:`.
+
 - **Core helpers superseded by surface features** (audit in the
   closed issue #1807; scheduled, not yet removed). Seven core helpers
   remain callable although their replacement shipped:
@@ -378,6 +387,8 @@ the migration leaves diagnostics that explain what to fix.
   swapped, only when the source edition is `tongariki`, whose `Result`
   is Err-first. Hanga Roa's `Result` is already Ok-first
   (`Result[t, e]`), so a `hanga-roa` source keeps its annotations;
+- the protocol bounds an exported signature lacks, read from the typed
+  program once the package's own files are rewritten;
 - `array.from` / `array.copy` with a `default` argument → reported as
   `manual:`.
 
