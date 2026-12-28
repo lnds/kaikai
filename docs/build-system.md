@@ -96,6 +96,38 @@ native-modular, whose kaic2 stderr it otherwise captures to a file and
 only surfaces on failure — the stats line is re-emitted to the user's
 stderr on success too so it is never silently swallowed there.
 
+### The prepared files of a release
+
+A release tarball carries, in `share/kaikai/prepared/`, what every user's
+first build would otherwise make: the runtime owner object, the parsed core
+blobs, and the native core objects of the profiles whose keys differ (`build`,
+`build --release`, `run`, `test`, `bench`, `check`). `--debug` and the C
+backend need only the first two. `scripts/build-release.sh` makes them with
+`kai __prepare`, which runs those commands on a sample with an empty cache and
+collects what the cache then holds. A checkout has none.
+
+- **Used whole or not at all.** `MANIFEST` lists each file with its digest and
+  ends with a seal over that list and `kaic2`'s digest. A file damaged,
+  swapped, missing or added, or another `kaic2`, breaks it, and `kai` makes its
+  own as without the set (`tools/kai/cli_prepared.kai`). The digests are kept
+  in the shared cache under each file's state, so only the first build reads
+  the files.
+- **Found by content.** The core entries are read by `kaic2` through
+  `--prepared-dir`, before the cache, under the toolchain id they were made
+  with (`--prepared-id`); every other part of their keys is content. The
+  runtime object's name is a digest of its sources, flags and target. It
+  stands for the default C compile only: with `$CC`, a `$CFLAGS` that changes
+  the flags, or a variable that steers the compiler (`SDKROOT`, `CPATH`,
+  `MACOSX_DEPLOYMENT_TARGET`, …) the object is compiled as without it.
+- **Good on every machine of the platform.** The program functions take the
+  runtime bitcode's `target-cpu`, not the build machine's; the objects hold no
+  path; and Mach-O objects are emitted for the oldest macOS a release supports.
+- **Never written.** No recency mark and no trim touches the set, so it works
+  from a read-only install, and with a cache that cannot be written.
+
+Gate: `tests/prepared_files.sh [<prefix>]`, which also prints the first-build
+time. The release runs it on the prefix it is about to pack.
+
 ### Cache lifetime — recency, trim, `kai clean`
 
 The shared caches under `~/Library/Caches/kai` (`$XDG_CACHE_HOME/kai`,

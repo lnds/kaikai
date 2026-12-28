@@ -89,6 +89,12 @@ A release publishes one tarball per platform: `darwin-arm64`,
 `linux-x86_64` and `linux-aarch64`. `install.sh` and `kai upgrade` pick
 the one `uname` names and refuse any other platform with a message.
 
+A tarball carries the runtime and the core stdlib already compiled for its
+platform (`share/kaikai/prepared/`), so the first build after an install, an
+upgrade or in a fresh container costs about what a later one does. `kai` checks
+those files and compiles its own when they are damaged, or when `$CC`,
+`$CFLAGS` or the compiler's environment ask for others.
+
 The Linux tarballs are built on a current distribution, and their
 binaries bind that distribution's system libraries. The release build
 reads the newest glibc and libstdc++ symbol versions they bind and ships

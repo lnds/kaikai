@@ -8,13 +8,15 @@
 # construct a download URL. If the two derivations disagree by one
 # character the release still succeeds and every download 404s.
 #
-# Three properties are checked, all against the live shipped code:
+# Four properties are checked, all against the live shipped code:
 #   1. every matrix entry in release.yml is a platform the installer
 #      and `kai upgrade` accept, and both derive the matrix's own
 #      os_name-arch spelling from that platform's uname output;
 #   2. build-release.sh accepts each matrix platform;
 #   3. an unpublished platform is REJECTED by both consumers, so a
-#      user on it gets a diagnostic instead of a 404.
+#      user on it gets a diagnostic instead of a 404;
+#   4. the compiler emits Mach-O objects for the oldest macOS release.yml
+#      builds for, so the shipped core objects link there without a warning.
 
 set -eu
 
@@ -40,6 +42,12 @@ uname_for() {
     *) return 1 ;;
   esac
 }
+
+# ---- the oldest macOS ---------------------------------------------------
+target="$(sed -n 's/^ *MACOSX_DEPLOYMENT_TARGET: *"\([0-9.]*\)" *$/\1/p' "$WORKFLOW")"
+oldest="$(sed -n 's/^#define KAI_LLVM_MACOS_OLDEST "\([0-9.]*\)" *$/\1/p' "$ROOT/stage2/llvm/llvm_ctx.h")"
+[ -n "$target" ] && [ "$oldest" = "$target.0" ] \
+  || fail "release.yml builds for macOS '$target' and stage2/llvm/llvm_ctx.h emits for '$oldest'"
 
 # ---- extract the matrix platforms from release.yml -------------------
 # The build job's matrix lists os_name/arch pairs; pair them positionally.
