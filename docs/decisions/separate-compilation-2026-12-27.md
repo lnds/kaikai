@@ -514,8 +514,7 @@ and nothing in this table lengthens it. The heavy proofs run once a day on
 `main`: the corpus with no budget and with no limit, the random edits against
 clean builds, the runs at several thread counts, and the unrelated-module
 changes of stage 1. A pull request runs a short sample of the one it touches, a
-minute at most. A failure of the daily run is fixed before the next stage
-starts.
+minute at most.
 
 | Stage | Gate |
 |---|---|
