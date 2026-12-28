@@ -18,7 +18,7 @@
 typedef struct {
     int         signo;
     const char *name;
-    int32_t     tag;       /* atom-style variant tag, docs/variant-tags.md */
+    int32_t     number;    /* the constructor's reserved number */
 } KaiSignalEntry;
 
 static const KaiSignalEntry kai_signal_entries[] = {
@@ -44,7 +44,7 @@ static int _kai_signal_from_variant(KaiValue *sig_v) {
 static KaiValue *_kai_signal_to_variant(int signo) {
     for (const KaiSignalEntry *e = kai_signal_entries; e->name; ++e) {
         if (e->signo == signo) {
-            return kai_variant_u(e->tag, e->name, 0, 0, NULL);
+            return kai_nullary(KAI_CTOR_FIXED(e->number));
         }
     }
     return NULL;
@@ -223,17 +223,17 @@ static int _kai_process_record_pid(KaiValue *v) {
  * walker from decref-ing the raw int as a pointer. */
 static KaiValue *_kai_process_make_exit_exited(int code) {
     KaiVarSlot s; s.i64 = (int64_t) code;
-    return kai_variant_u(9, "Exited", 1, KAI_VAR_SLOT_INT, &s);
+    return kai_variant_u(KAI_CTOR_EXITED, 1, &s);
 }
 
 static KaiValue *_kai_process_make_exit_signaled(int signo) {
     KaiVarSlot s; s.i64 = (int64_t) signo;
-    return kai_variant_u(10, "Signaled", 1, KAI_VAR_SLOT_INT, &s);
+    return kai_variant_u(KAI_CTOR_SIGNALED, 1, &s);
 }
 
 static KaiValue *_kai_process_err_msg(KaiCont *k, const char *msg) {
     KaiValue *m = kai_str(msg);
-    KaiValue *err = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
+    KaiValue *err = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = m}});
     return kai_cont_resume(k, err);
 }
 
@@ -248,7 +248,7 @@ static KaiValue *_kai_process_err_pid(KaiCont *k, int pid, int err) {
 }
 
 static KaiValue *_kai_process_ok(KaiCont *k, KaiValue *payload) {
-    KaiValue *ok = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = payload}});
+    KaiValue *ok = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = payload}});
     return kai_cont_resume(k, ok);
 }
 

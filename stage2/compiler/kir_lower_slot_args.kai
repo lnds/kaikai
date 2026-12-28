@@ -3,6 +3,7 @@
 import compiler.ast
 import compiler.ast_ids
 import compiler.ctor_ix
+import compiler.ctor_num
 import compiler.emit_shared_syms
 import compiler.kir
 import compiler.kir_lower
@@ -28,7 +29,7 @@ pub(pkg) fn lower_kinds_vals(
   }
 }
 
-#[doc("`e` lowered at slot kind `k`: raw for an Int slot, a tag immediate for a nullary enum constructor.")]
+#[doc("`e` lowered at slot kind `k`: raw for an Int slot, a nullary enum constructor as its word.")]
 pub(pkg) fn lower_at_kind(e: Expr, k: Int, st: LowerSt) : LRes / Console =
   if k == 1 {
     lower_expr_raw_at(e, SInt64, st)
@@ -38,18 +39,12 @@ pub(pkg) fn lower_at_kind(e: Expr, k: Int, st: LowerSt) : LRes / Console =
     lower_expr(e, st)
   }
 
-# An enum-slot ctor arg. A NULLARY user ctor lowers to its tag immediate
-# (`KIntV`); everything else lowers boxed (the emitter's `kaix_take_enum`
-# reads whatever tag it carries).
+# An enum-slot ctor arg. A nullary ctor lowers to its word; everything else
+# lowers boxed (the emitter's `kaix_take_enum` reads the word it carries).
 pub(pkg) fn lower_enum_slot_arg(e: Expr, st: LowerSt) : LRes / Console = match e.kind {
   ESym(s, _) -> match ctor_ix_row(st.ctor_ix, s) {
-    Some(EV(ar, _, tag, _)) ->
-      if ar == 0 and tag >= user_variant_tag_base() {
-        LRes(KIntV(tag), st)
-      } else {
-        lower_expr(e, st)
-      }
-    None -> lower_expr(e, st)
+    Some(EV(0, _, num, _)) -> LRes(KCtorV(num), st)
+    _ -> lower_expr(e, st)
   }
   _ -> lower_expr(e, st)
 }
@@ -75,13 +70,24 @@ pub(pkg) fn flat_host(st: LowerSt, cargs: [Expr]) : Option[Int] =
   flat_host_slot(st.rnested.subs, st.rnested.kinds, cargs, e => is_some(donor_ctor(e, true, st)))
 
 # The plan is read before any arg lowers: a match inside an arg re-sets it.
-#[doc("The in-place move of a rebuild of tag `tag` from `cargs` over the arm's unique scrutinee; read before any arg lowers.")]
-pub(pkg) fn move_kind(st: LowerSt, cargs: [Expr], tag: Int) : KReuseKind =
-  RkVariantMove(move_kept(st, cargs), st.rnested.tag >= 0 and st.rnested.tag == tag)
+#[doc("The in-place move of a rebuild of the constructor `num` from `cargs` over the arm's unique scrutinee; read before any arg lowers.")]
+pub(pkg) fn move_kind(st: LowerSt, cargs: [Expr], num: CtorNum) : KReuseKind =
+  RkVariantMove(move_kept(st, cargs), plan_rebuilds(st, num))
+
+# Whether the rebuild is of the constructor the arm's pattern took apart.
+fn plan_rebuilds(st: LowerSt, num: CtorNum) : Bool = match st.rnested.num {
+  Some(n) -> cnum_same(n, num)
+  None -> false
+}
 
 #[doc("The flat fork's move: a held arm takes its slots, so none is kept.")]
-pub(pkg) fn fork_move_kind(held: Bool, cargs: [Expr], tag: Int, st: LowerSt) : KReuseKind =
-  if held { RkVariantMove([], st.rnested.tag == tag) } else { move_kind(st, cargs, tag) }
+pub(pkg) fn fork_move_kind(
+  held: Bool,
+  cargs: [Expr],
+  num: CtorNum,
+  st: LowerSt
+) : KReuseKind =
+  if held { RkVariantMove([], plan_rebuilds(st, num)) } else { move_kind(st, cargs, num) }
 
 pub(pkg) fn move_kept(st: LowerSt, cargs: [Expr]) : [Int] =
   pat_kept_slots(st.rnested.subs, st.rnested.kinds, cargs, 0 - 1)
@@ -98,14 +104,14 @@ pub(pkg) fn lower_flat_hosted(
 ) : LRes / Console {
   let rk = match nth(cargs, j) {
     Some(e) -> match (e.kind, donor_ctor(e, true, st)) {
-      (ECall(_, cas), Some(c2)) -> move_kind(st, cas, c2.tag)
+      (ECall(_, cas), Some(c2)) -> move_kind(st, cas, c2.num)
       _ -> RkVariantMove([], false)
     }
     None -> RkVariantMove([], false)
   }
   match lower_flat_host_args(cargs, c.kinds, j, (donor, rk), 0, st, []) {
     LResMany(avs, st1) ->
-      bind_op(st1, KConReuse(RkDonorVariant, KUnitV, c.name, c.tag, typed_inits(avs, c)), pos)
+      bind_op(st1, KConReuse(RkDonorVariant, KUnitV, c.name, c.num, typed_inits(avs, c)), pos)
   }
 }
 
@@ -132,7 +138,7 @@ fn lower_moved_sub(e: Expr, mv: (KVal, KReuseKind), st: LowerSt) : LRes / Consol
     (ECall(_, cas), Some(c2), (donor, rk)) -> match lower_kinds_vals(cas, c2.kinds, 0, st, []) {
       LResMany(avs, st1) -> bind_op(
         st1,
-        KConReuse(rk, donor, c2.name, c2.tag, typed_inits(avs, c2)),
+        KConReuse(rk, donor, c2.name, c2.num, typed_inits(avs, c2)),
         kpos_of(e)
       )
     }

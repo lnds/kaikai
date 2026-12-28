@@ -52,7 +52,7 @@ check() {
   fi
 }
 
-check "$ROOT/examples/effects/two_instances_through_call.kai" "Cell"
+check "$ROOT/examples/effects/two_instances_through_call.kai" "Cell__two_instances_through_call"
 
 if [ "$FAIL" -ne 0 ]; then
   echo "KAI_EVIDENCE_FRAME_ONLY gate: FAILED"

@@ -34,11 +34,13 @@ import compiler.emit_native_fn
 import compiler.emit_native_ops_calls.{nemit_declare_thunk}
 import compiler.emit_native_proto
 import compiler.emit_native_term
+import compiler.emit_native_unit
+import compiler.emit_shared_proto
 import compiler.emit_shared_syms
 import compiler.fn_index
-import compiler.fnreg
 import compiler.kir
 import compiler.modules_paths
+import compiler.program_unit
 import compiler.util
 
 # True when the build mode runs a synthetic runner driver instead of the
@@ -180,8 +182,7 @@ pub fn nemit_entry_defaults(kp: KProgram, bmode: BuildMode) : [KDefault] =
 pub fn build_native_object(
   kp: KProgram,
   decls: [Decl],
-  variants: [VariantEntry],
-  fns: [EFn],
+  pu: ProgramUnit,
   bmode: BuildMode,
   out_path: String,
   src_path: String
@@ -192,8 +193,7 @@ pub fn build_native_object(
     ctx,
     kp,
     decls,
-    variants,
-    fns,
+    pu,
     bmode,
     src_path,
     kp.fns,
@@ -224,8 +224,7 @@ pub fn nemit_build_module(
   ctx: Handle,
   kp: KProgram,
   decls: [Decl],
-  variants: [VariantEntry],
-  fns: [EFn],
+  pu: ProgramUnit,
   bmode: BuildMode,
   src_path: String,
   define_fns: [KFn],
@@ -236,12 +235,8 @@ pub fn nemit_build_module(
   # byte-identical.
   ndi_enable(ctx, src_path)
   ndi_debug_marker(ctx)
-  let impls =
-    if nmod_owns_singletons(role) { Some(nproto_impls(decls, kp.ids, fns)) } else { None }
-  let owned = match impls {
-    Some(t) -> nemit_owned_syms(kp, t, bmode)
-    None -> []
-  }
+  let owns = nmod_owns_singletons(role)
+  let owned = if owns { nemit_owned_syms(kp, pu, bmode) } else { [] }
   let named = ndecl_reached(kp, env, define_fns, owned)
   # Register the per-fn evidence-frame ABI under each fn's symbol, so
   # signature / call / perform resolve the same slots without threading.
@@ -255,6 +250,7 @@ pub fn nemit_build_module(
       free_fns: env.free_fns
     }
   )
+  nunit_define(ctx, pu, role)
   # The default-evidence globals: the owner DEFINES them, a leaf declares them
   # as an external so its `perform` site resolves the node the owner supplies.
   # Whole-program keeps internal linkage; modular root uses external so the
@@ -279,27 +275,24 @@ pub fn nemit_build_module(
     },
     env.fx
   )
-  match impls {
-    Some(t) -> {
-      native_build_runtime_hooks(
-        ctx,
-        kp,
-        nemit_entry_defaults(kp, bmode),
-        decls,
-        variants,
-        t,
-        nadapters_for(role, define_fns)
-      )
-      nemit_build_runner_driver(ctx, kp.runners, bmode)
-      nemit_exports(ctx, kp.exports)
-    }
-    None -> ()
+  if owns {
+    native_build_runtime_hooks(
+      ctx,
+      kp,
+      nemit_entry_defaults(kp, bmode),
+      pu,
+      nadapters_for(role, define_fns)
+    )
+    nemit_build_runner_driver(ctx, kp.runners, bmode)
+    nemit_exports(ctx, kp.exports)
+  } else {
+    ()
   }
   # The split core's share of the P3 boxed adapters (the split root registers
   # every row and resolves these extern).
   let _a = match role {
     NModSplitCore ->
-      nproto_emit_adapters_of(ctx, decls, kp.tab, kp.ids, fns, nemit_decls_of(define_fns))
+      nproto_emit_adapters_of(ctx, pu, nemit_decls_of(define_fns))
     _ -> ()
   }
   # Resolve DWARF temporaries before verify (a no-op when DI is off).
@@ -318,9 +311,9 @@ fn nemit_decls_of(fns: [KFn]) : [FnId] = map(fns, kfn_fid)
 
 # The fns the owner of the singletons names outside any body: the impls its
 # table registers, the ops of the defaults it installs, the runners it drives.
-fn nemit_owned_syms(kp: KProgram, impls: NImpls, bmode: BuildMode) : [String] =
+fn nemit_owned_syms(kp: KProgram, pu: ProgramUnit, bmode: BuildMode) : [String] =
   concat([
-    nproto_impl_syms(impls),
+    map(pu.impls, im => pimpl_csym(pu.fx, im.row)),
     flat_map(nemit_entry_defaults(kp, bmode), ndef_op_syms),
     if nemit_is_runner_mode(bmode) { map(kp.runners, .sym) } else { [] }
   ])
@@ -418,22 +411,19 @@ fn nemit_walk_fns(
 # `kai_main`: `kai_main_install_defaults`, `kai_main_teardown_defaults`,
 # `_kai_proto_init_llvm`.
 #
-# `_kai_proto_init_llvm` fills the protocol impl table; without it
-# `kai_lookup_impl` returns NULL and every dispatch panics "no impl". The
-# `decls` / `variants` are the post-perceus AST tables the driver builds for
-# the KIR lowering.
+# `_kai_proto_init_llvm` links the constructor table and fills the protocol
+# impl table; without it `kai_lookup_impl` returns NULL and every dispatch
+# panics "no impl".
 fn native_build_runtime_hooks(
   ctx: Handle,
   kp: KProgram,
   defaults: [KDefault],
-  decls: [Decl],
-  variants: [VariantEntry],
-  impls: NImpls,
+  pu: ProgramUnit,
   adapters: NAdapters
 ) : Unit / Console {
   nemit_build_install_defaults(ctx, kp.tab, defaults)
   nemit_build_teardown_defaults(ctx)
-  nproto_build_init(ctx, decls, kp.tab, impls, variants, adapters, kp.reuse_tags)
+  nproto_build_init(ctx, pu, adapters)
 }
 
 # Derive the object-file path from the source path: `foo.kai` -> `foo.o`.

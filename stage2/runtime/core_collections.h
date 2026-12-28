@@ -577,7 +577,7 @@ static KaiValue *kai_seq_filter_step(KaiValue *s, KaiValue **preds, KaiValue *ow
     for (;;) {
         if (own != NULL) s = kai_seq_filter_absorb(own, s);
         KaiValue *step = kai_seq_deep(uf) ? kai_seq_force_far(s, &held[1]) : kai_seq_force(s);
-        if (step->var_n_args == 0) {
+        if (kai_var_n(step) == 0) {
             kai_unw_pop(uf);
             if (own != NULL) kai_decref(own);
             return step;
@@ -610,8 +610,7 @@ static KaiValue *kai_seq_filter_step(KaiValue *s, KaiValue **preds, KaiValue *ow
             return step;
         }
         KaiValue *cons = kai_alloc_var(2);
-        cons->variant_tag = step->variant_tag;
-        cons->var_n_args = 2;
+        kai_ctor_set(cons, kai_ctor_word_of(step));
         kai_var_slots(cons)[0] = kai_var_slots(step)[0];
         if (boxed) kai_incref(kai_var_slots(cons)[0].ptr);
         kai_var_slots(cons)[1].ptr = rest;
@@ -675,8 +674,8 @@ static void kai_seq_unravel(KaiValue *s) {
         KaiValue *held = s->as.seq.slot;
         KaiValue *rest = NULL;
         if (s->variant_tag == KAI_SEQ_DONE && kai_is_ptr(held) && held->tag == KAI_VARIANT
-            && held->var_n_args > 0) {
-            int last = held->var_n_args - 1;
+            && kai_var_n(held) > 0) {
+            int last = kai_var_n(held) - 1;
             uint32_t mask = kai_slot_mask_of(held->variant_tag);
             if (mask == 0 || kai_var_slot_kind(mask, last) == KAI_VAR_SLOT_PTR) {
                 rest = kai_incref(kai_var_slots(held)[last].ptr);
@@ -764,10 +763,9 @@ static void kai_pin_children(KaiValue *v, KaiPinLog *log) {
                     kai_pin_add(kai_rec_slots(v)[i].ptr, log);
             return;
         case KAI_VARIANT: {
-            int n = v->var_n_args;
-            uint32_t mask = n > 0 ? kai_slot_mask_of(v->variant_tag) : 0;
-            for (int i = 0; i < n; ++i)
-                if (kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR)
+            uint64_t shape = kai_ctor_shape(v->variant_tag);
+            for (int i = 0; i < kai_shape_n(shape); ++i)
+                if (kai_var_slot_kind((uint32_t) shape, i) == KAI_VAR_SLOT_PTR)
                     kai_pin_add(kai_var_slots(v)[i].ptr, log);
             return;
         }

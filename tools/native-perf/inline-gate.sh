@@ -127,19 +127,19 @@ fi
 
 # Variant fast-path gate: a primitive-slot ctor (RBNode's Int keys) must carry
 # a non-zero i64 mask in the KIR, so construction routes through the typed
-# masked entry instead of the cold `kai_variant_u` (per-call name/mask register
-# + immortal-args hash scan). The masked entry is alwaysinline'd into the hot
-# loop, so the binary shows no call to count — the KIR text is the observable:
-# a mask regression (ls_ctor_mask / the registration) prints `m0` here.
+# masked entry instead of the cold `kai_variant_u` (its immortal-args hash
+# scan). The masked entry is alwaysinline'd into the hot loop, so the binary
+# shows no call to count — the KIR text is the observable: a mask regression
+# (ls_ctor_mask) prints `m0` here.
 KAIC2="$ROOT/stage2/kaic2"
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 MASKED_CON="$("$KAIC2" $EDITION_FLAG --path "$ROOT/stdlib" --emit=kir "$SRC" 2>/dev/null \
-  | grep -cE 'con RBNode #[0-9]+ m[1-9][0-9]*' || true)"
+  | grep -cE 'con RBNode #[^ ]+ m[1-9][0-9]*' || true)"
 echo "native-perf/inline-gate: masked RBNode ctors in KIR = $MASKED_CON (expect > 0)"
 if [ "$MASKED_CON" -eq 0 ]; then
   echo "::error::native-perf/inline-gate FAIL — RBNode constructs with mask 0;"
   echo "  primitive-slot ctors reverted to the cold all-pointer path (see"
-  echo "  nemit_con / ls_ctor_mask / nproto_register_payload_ctors)."
+  echo "  nemit_con / ls_ctor_mask)."
   exit 1
 fi
 echo "native-perf/inline-gate OK — primitive-slot ctors carry the i64 mask."

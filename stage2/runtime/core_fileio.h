@@ -26,11 +26,11 @@ static int _kai_file_handle_fd(KaiValue *v) {
 
 static KaiValue *_kai_file_err(const char *msg) {
     KaiValue *m = kai_str(msg);
-    return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = m}});
+    return kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = m}});
 }
 
 static KaiValue *_kai_file_ok(KaiValue *payload) {
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = payload}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = payload}});
 }
 
 /* open_read(path) -> Result[FileHandle, String]. Opens `path` read-only
@@ -171,13 +171,13 @@ static KaiValue *kai_core_file_delete(KaiValue *path) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_delete: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
         if (unlink(pbuf) == 0) {
             KaiValue *u = kai_unit();
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
         } else {
             r = _kai_fs_path_err(path, kai_errno());
         }
@@ -193,10 +193,10 @@ static KaiValue *kai_core_file_rename(KaiValue *from, KaiValue *to) {
     int bad;
     if (!from || from->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_rename: from is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!to || to->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_rename: to is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(from, fbuf, sizeof(fbuf))) != 0) {
         r = _kai_fs_path_err(from, bad);
     } else if ((bad = kai_str_to_cstr(to, tbuf, sizeof(tbuf))) != 0) {
@@ -204,7 +204,7 @@ static KaiValue *kai_core_file_rename(KaiValue *from, KaiValue *to) {
     } else {
         if (rename(fbuf, tbuf) == 0) {
             KaiValue *u = kai_unit();
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
         } else {
             r = _kai_fs_path_err(from, kai_errno());
         }
@@ -223,7 +223,7 @@ static KaiValue *kai_core_file_read_bytes(KaiValue *path) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_read_bytes: argument is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -268,7 +268,7 @@ static KaiValue *kai_core_file_read_bytes(KaiValue *path) {
                     arr->as.arr.cap = got > 0 ? (int64_t) got : 1;
                     arr->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) arr->as.arr.cap * sizeof(KaiValue *));
                     for (size_t i = 0; i < got; ++i) arr->as.arr.items[i] = kai_byte(buf[i]);
-                    r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = arr}});
+                    r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = arr}});
                 }
                 free(buf);
             }
@@ -284,10 +284,10 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_write_bytes: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!bytes || bytes->tag != KAI_ARRAY) {
         KaiValue *msg = kai_str("file_write_bytes: buffer is not an Array");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -318,7 +318,7 @@ static KaiValue *kai_core_file_write_bytes(KaiValue *path, KaiValue *bytes) {
                 r = _kai_fs_path_err(path, werr);
             } else {
                 KaiValue *u = kai_unit();
-                r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+                r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
             }
         }
     }
@@ -387,13 +387,13 @@ static KaiValue *kai_core_dir_create_dir(KaiValue *path) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("dir_create_dir: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
         if (mkdir(pbuf, KAI_DIR_MODE) == 0) {
             KaiValue *u = kai_unit();
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
         } else {
             r = _kai_fs_path_err(path, kai_errno());
         }
@@ -408,13 +408,13 @@ static KaiValue *kai_core_dir_remove_dir(KaiValue *path) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("dir_remove_dir: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
         if (rmdir(pbuf) == 0) {
             KaiValue *u = kai_unit();
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
         } else {
             r = _kai_fs_path_err(path, kai_errno());
         }
@@ -432,7 +432,7 @@ static KaiValue *_kai_fs_metadata(const char *op, KaiValue *path, int follow) {
     if (!path || path->tag != KAI_STR) {
         char m[64];
         snprintf(m, sizeof(m), "%s: path is not a String", op);
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str(m)}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = kai_str(m)}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -454,7 +454,7 @@ static KaiValue *_kai_fs_metadata(const char *op, KaiValue *path, int follow) {
             l = kai_cons(kai_int(ns), l);
             l = kai_cons(kai_int(sec), l);
             l = kai_cons(kai_int((int64_t) st.st_size), l);
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = l}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = l}});
         }
     }
     if (path) kai_decref(path);
@@ -506,7 +506,7 @@ static KaiValue *_kai_fs_with_mode(KaiValue *path, KaiValue *content, KaiValue *
     if (content) err = _kai_fs_create_new(cpath, content->as.s.bytes, content->as.s.len, (int) m);
     else err = _kai_fs_set_mode(cpath, (int) m);
     if (err) return _kai_fs_path_err(path, err);
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = kai_unit()}});
 }
 
 static KaiValue *kai_core_file_create_new(KaiValue *path, KaiValue *content, KaiValue *mode) {
@@ -539,7 +539,7 @@ static KaiValue *kai_core_file_canonicalize(KaiValue *path) {
     char pbuf[KAI_PATH_BUF];
     int bad;
     if (!path || path->tag != KAI_STR) {
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str("file_canonicalize: path is not a String")}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = kai_str("file_canonicalize: path is not a String")}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -547,7 +547,7 @@ static KaiValue *kai_core_file_canonicalize(KaiValue *path) {
         if (!real) {
             r = _kai_fs_path_err(path, kai_errno());
         } else {
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_str_dyn(real)}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = kai_str_dyn(real)}});
             free(real);
         }
     }
@@ -591,7 +591,7 @@ static KaiValue *kai_core_dir_list_entries(KaiValue *path) {
     char pbuf[KAI_PATH_BUF];
     int bad;
     if (!path || path->tag != KAI_STR) {
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = kai_str("dir_list_entries: path is not a String")}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = kai_str("dir_list_entries: path is not a String")}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -626,7 +626,7 @@ static KaiValue *kai_core_dir_list_entries(KaiValue *path) {
                 free(ents[i]);
             }
             free(ents);
-            r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = acc}});
+            r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = acc}});
         }
     }
     if (path) kai_decref(path);
@@ -637,7 +637,7 @@ static KaiValue *kai_core_dir_current_dir(void) {
     char buf[KAI_PATH_BUF];
     if (getcwd(buf, sizeof(buf)) == NULL) return _kai_fs_err("", 0, kai_errno());
     KaiValue *s = kai_str_dyn(buf);
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = s}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = s}});
 }
 
 static KaiValue *kai_core_dir_temp_dir(void) {
@@ -843,12 +843,12 @@ static KaiValue *kai_core_read_line(void) {
             if (n > 0) break;
             free(buf);
             KaiValue *msg = kai_str("read_line: end of input");
-            return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+            return kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
         }
     }
     KaiValue *s = kai_str_from_bytes(buf, n);
     free(buf);
-    return kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = s}});
+    return kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = s}});
 }
 
 /* Byte-oriented stdin read: up to `n` raw bytes, newlines included. At the

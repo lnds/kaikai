@@ -21,7 +21,7 @@ kai: $(BIN)
 $(BIN): $(SRCS) cli_sys.c cli_io.c cli_cache.c cli_budget.c $(KAIC2) $(ROOT)/stage0/runtime_llvm.c $(wildcard $(ROOT)/stage2/runtime/*.h)
 	@mkdir -p build $(ROOT)/bin
 	KAIKAI_STDLIB_PATH=$(STDLIB) $(KAIC2) --edition $(EDITION) --path $(CURDIR) --path $(STDLIB) main.kai > build/kai.c
-	$(CC) $(CLI_CFLAGS) $(RT_INC) -c build/kai.c -o build/kai.o
+	$(CC) $(CLI_CFLAGS) $(RT_INC) $$($(ROOT)/tools/kaic-boot.sh compat-flags build/kai.c) -c build/kai.c -o build/kai.o
 	$(CC) $(CLI_CFLAGS) -c cli_sys.c -o build/cli_sys.o
 	$(CC) $(CLI_CFLAGS) -c cli_io.c -o build/cli_io.o
 	$(CC) $(CLI_CFLAGS) -c cli_cache.c -o build/cli_cache.o

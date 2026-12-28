@@ -158,10 +158,10 @@ static const char *kai_ffi_name(const char *s, size_t n) {
 }
 
 static KaiValue *kai_ffi_some(KaiValue *v) {
-    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+    return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = v}});
 }
 
-static KaiValue *kai_ffi_none(void) { return kai_variant_u(1, "None", 0, 0, NULL); }
+static KaiValue *kai_ffi_none(void) { return kai_nullary(KAI_CTOR_NONE); }
 
 static KaiValue *kai_ffi_load(const char *d, const void *slot, const char *sym);
 

@@ -1,0 +1,215 @@
+#[doc("""
+Op-name collisions: a perform that the by-name walk of the handlers would
+settle on another effect with an op of the same name.
+
+A function is judged by its own row and its own handlers, never by what the
+rest of the program handles:
+
+  - cross-effect: something that performs `E` runs under a handler this
+    function installs for an effect sharing an op name with `E`, while `E` is
+    neither in the function's row, nor handled around the call, nor given a
+    default.
+  - cross-instance: an op called through an alias loses its tag crossing a
+    clause or lambda boundary while the function handles another instance of
+    the effect. A cell alias keeps its tag, so it never lands here.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_types
+import compiler.evidence_scan
+import compiler.expr_positions
+import compiler.infer_state
+import compiler.loop_lower
+import compiler.symtab
+import compiler.written
+
+#[doc("One collision: the function it is found in, the op and the effects that share it, the effect performed, the one whose handler would answer, the alias when an instance was named, and the place.")]
+pub(pkg) type OpCollision = {
+  owner: FnId,
+  op: String,
+  shared: [SymId],
+  performed: SymId,
+  bound: SymId,
+  alias: Option[LocalId],
+  line: Int,
+  col: Int,
+  file: String
+}
+
+#[doc("The collisions of `decls`, whose ops the typer settled as `ors` records. `file_of` names the file a declaration is reported in.")]
+pub(pkg) fn op_collisions(
+  ors: [OpResolution],
+  decls: [Decl],
+  file_of: (Decl) -> String
+) : [OpCollision] {
+  let effs = oc_effects(decls, [])
+  list_append(
+    flat_map(ors, o => oc_cross_instance(o, decls)),
+    flat_map(decls, d => oc_decl(d, effs, file_of))
+  )
+}
+
+# --- cross-instance --------------------------------------------------------
+
+fn oc_cross_instance(o: OpResolution, decls: [Decl]) : [OpCollision] = match o {
+  OPR(owner, op, cands, chosen, Some(a), false, line, col, file) ->
+    if list_length(cands) >= 2
+      and obl_eff_instance_count(oc_owner_handles(decls, owner), chosen) >= 2 {
+      [
+        OpCollision {
+          owner: owner,
+          op: written_text(op),
+          shared: cands,
+          performed: chosen,
+          bound: chosen,
+          alias: Some(a),
+          line: line,
+          col: col,
+          file: file
+        }
+      ]
+    } else {
+      []
+    }
+  _ -> []
+}
+
+# The bodies an op filed under `owner` can sit in are that declaration's; a
+# test's, bench's or check's are filed under the entry.
+fn oc_owner_handles(decls: [Decl], owner: FnId) : Handles =
+  obl_handles(filter(decls, d => oc_files_under(d, owner)))
+
+fn oc_files_under(d: Decl, owner: FnId) : Bool = match decl_transparent_inner(d) {
+  Some(inner) -> oc_files_under(inner, owner)
+  None -> match d {
+    DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> fnid_eq(fid, owner)
+    DConst(_, s, _, _, _, _, _, _, _) -> fnid_eq(fnid_decl(s), owner)
+    DTest(_, _, _, _, _) -> true
+    DBench(_, _, _, _, _) -> true
+    DCheck(_, _, _, _, _, _) -> true
+    _ -> false
+  }
+}
+
+# --- cross-effect ----------------------------------------------------------
+
+# A declared effect: its ops, and whether it has a default handler.
+type OcEffect = { sym: SymId, ops: [String], defaulted: Bool }
+
+fn oc_effects(ds: [Decl], acc: [OcEffect]) : [OcEffect] = match ds {
+  [] -> list_reverse(acc)
+  [d, ...rest] -> match decl_transparent_inner(d) {
+    Some(inner) -> oc_effects([inner, ...rest], acc)
+    None -> match d {
+      DEffect(_, s, _, ops, defblk, _, _, _, _, _) ->
+        oc_effects(rest, [
+          OcEffect { sym: s, ops: map(ops, oc_op_name), defaulted: is_some(defblk) },
+          ...acc
+        ])
+      _ -> oc_effects(rest, acc)
+    }
+  }
+}
+
+fn oc_op_name(o: EffectOp) : String = match o {
+  EffOp(n, _, _, _, _, _) -> n
+}
+
+type OcCx = { effs: [OcEffect], owner: FnId, row: RowExpr, file: String }
+
+fn oc_decl(d: Decl, effs: [OcEffect], file_of: (Decl) -> String) : [OpCollision] =
+  match decl_transparent_inner(d) {
+    Some(inner) -> oc_decl(inner, effs, file_of)
+    None -> match d {
+      DFn(_, fid, _, _, _, row, body, _, _, _, _, _) ->
+        if oc_installs(body) {
+          oc_expr(body, [], OcCx { effs: effs, owner: fid, row: row, file: file_of(d) }, [])
+        } else {
+          []
+        }
+      _ -> []
+    }
+  }
+
+fn oc_installs(body: Expr) : Bool = xp_exists(
+  body,
+  false,
+  e => match e.kind {
+    EHandle(_, _, _, _, _, _, _) -> true
+    _ -> false
+  }
+)
+
+# `around` are the effects handled around `e`, innermost first. A lambda runs
+# under its caller's handlers, a clause outside its own handle.
+fn oc_expr(e: Expr, around: [SymId], cx: OcCx, acc: [OpCollision]) : [OpCollision] = match e.kind {
+  ELambda(_, _) -> acc
+  EHandle(body, head, _, init, _, clauses, ret) -> {
+    let inside = oc_expr(body, [ref_sym(head), ...around], cx, acc)
+    let outside = [
+      ...oc_opt(init),
+      ...map(clauses, oc_clause_body),
+      ...oc_opt(map(ret, oc_return_body))
+    ]
+    oc_all(outside, around, cx, inside)
+  }
+  EIntrinsic(i, xs) if is_loop_intrinsic(i) -> oc_all(map(xs, loop_arg_body), around, cx, acc)
+  _ -> oc_all(xp_children(e), around, cx, list_append(oc_call(e, around, cx), acc))
+}
+
+fn oc_all(es: [Expr], around: [SymId], cx: OcCx, acc: [OpCollision]) : [OpCollision] =
+  foldl(es, acc, (a, e) => oc_expr(e, around, cx, a))
+
+fn oc_opt(o: Option[Expr]) : [Expr] = match o {
+  Some(e) -> [e]
+  None -> []
+}
+
+fn oc_clause_body(c: HClause) : Expr = match c {
+  HC(_, _, b, _, _) -> b
+}
+
+fn oc_return_body(r: HReturn) : Expr = match r {
+  HR(_, b, _, _) -> b
+}
+
+fn oc_call(e: Expr, around: [SymId], cx: OcCx) : [OpCollision] = match (e.kind, around) {
+  (_, []) -> []
+  (ECall(f, _), _) -> match f.ty {
+    Some(TyFnT(_, _, row)) -> flat_map(row.labels, l => oc_label(l.sym, e, around, cx))
+    _ -> []
+  }
+  _ -> []
+}
+
+fn oc_label(eff: SymId, e: Expr, around: [SymId], cx: OcCx) : [OpCollision] =
+  if effect_among(around, eff) or obl_row_names(cx.row, eff) {
+    []
+  } else {
+    match find(cx.effs, x => sym_same(x.sym, eff)) {
+      Some(x) if not x.defaulted -> flat_map(x.ops, op => oc_op(op, eff, e, around, cx))
+      _ -> []
+    }
+  }
+
+fn oc_op(op: String, eff: SymId, e: Expr, around: [SymId], cx: OcCx) : [OpCollision] {
+  let sharing = map(filter(cx.effs, x => any(x.ops, o => o == op)), .sym)
+  match find(around, h => effect_among(sharing, h)) {
+    Some(h) -> [
+      OpCollision {
+        owner: cx.owner,
+        op: op,
+        shared: [eff, h, ...filter(sharing, s => (not sym_same(s, eff)) and (not sym_same(s, h)))],
+        performed: eff,
+        bound: h,
+        alias: None,
+        line: e.line,
+        col: e.col,
+        file: cx.file
+      }
+    ]
+    None -> []
+  }
+}

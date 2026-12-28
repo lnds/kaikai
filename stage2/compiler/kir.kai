@@ -32,6 +32,7 @@
 
 import compiler.ast
 import compiler.ast_ids
+import compiler.ctor_num
 import compiler.written
 import compiler.symtab
 import compiler.spec_names
@@ -109,14 +110,15 @@ pub type KVal
   # 2^63 survives to the LLVM constant emitter, which parses it into the
   # iN constant. Mirrors the AST `EFixed`.
   | KFixedV(String, Ty)
+  | KCtorV(CtorNum)  # a constructor's word, as a raw Int: what an enum slot holds
 
 # --- Constructor field initialisers -------------------------------------
 
 # How one constructor slot is initialised, decided once in AST→KIR from the
 # ctor's declared payload kinds (the full `variant_slot_mask`); the emitter
 # never re-derives it. `SIInt64` stores the raw i64 word, `SIReal` the raw
-# f64 bits (a heap box is consumed at the border), `SIEnum` the immediate
-# variant_tag of the nullary enum value; `SIBoxed` stores the pointer word.
+# f64 bits (a heap box is consumed at the border), `SIEnum` the word of the
+# nullary constructor; `SIBoxed` stores the pointer word.
 pub type KSlotInit = SIBoxed(KVal) | SIInt64(KVal) | SIReal(KVal) | SIEnum(KVal)
 
 #[doc("The payload kind a slot init stores: 0 boxed, 1 Int, 2 Real, 3 enum.")]
@@ -222,7 +224,7 @@ pub type PrimOp
   | KpFieldUntakeAt  # release the cell's own reference to a field its binder holds, when the cell is unique
   | KpStateTake  # the handler state, moved out of the clause's slot
   | KpEqRaw  # literal-pattern equality, borrowing both operands
-  | KpTagEq  # variant tag test against a constant tag
+  | KpCtorIs  # whether a variant cell was built by a constructor, given as its word
   | KpNil
   | KpCons
   | KpArenaCons  # cons cell bump-allocated in the ambient region
@@ -273,10 +275,10 @@ pub type KOp
   | KCallIndirect(KVal, [KVal])  # closure / function value
   | KCallIndirectBorrow(KVal, [KVal])  # borrowing indirect call: invokes without consuming the closure
   | KPrim(PrimOp, [KVal])  # a primitive: an operator helper, a raw instruction, a runtime entry
-  | KCon(String, Int, Int, [KSlotInit], Bool)  # constructor: ctor name, tag, slot mask, slot inits, in-region (bump-allocate in the ambient arena)
-  | KRecord([KFieldInit], Bool, Int)  # record literal: (field name, value) pairs, in-region, head tag (0 = none)
-  | KConReuse(KReuseKind, KVal, String, Int, [KSlotInit])  # variant/cons reuse-in-place: kind, donor, ctor, tag, inits (from __perceus_reuse_{variant,cons})
-  | KRecordReuse(KVal, [KFieldInit], Int, Int)  # record reuse-in-place: donor, fields, kept-binder mask, head tag (0 = none)
+  | KCon(String, CtorNum, Int, [KSlotInit], Bool)  # constructor: ctor name, number, slot mask, slot inits, in-region (bump-allocate in the ambient arena)
+  | KRecord([KFieldInit], Bool, HeadNum)  # record literal: (field name, value) pairs, in-region, head
+  | KConReuse(KReuseKind, KVal, String, CtorNum, [KSlotInit])  # variant/cons reuse-in-place: kind, donor, ctor, number, inits (from __perceus_reuse_{variant,cons})
+  | KRecordReuse(KVal, [KFieldInit], Int, HeadNum)  # record reuse-in-place: donor, fields, kept-binder mask, head
   | KTokenSteal(KVal, Int)  # capture a cell as a reuse token: cell atom, rebuild arity (= kaix_drop_reuse_token; null when shared/mismatch)
   | KProj(KVal, Int)  # read slot i of a value (= kai_variant_at)
   # A `KProj` whose slot is a compile-time-known BOXED pointer (kind-0, the
@@ -295,7 +297,7 @@ pub type KOp
   # Same owned-view result and RC shape as the dynamic read; a mixed-writer
   # ctor (sentinel kind) stays `KProj`.
   | KProjKind(KVal, Int, Int)  # read typed slot i at its static kind (native fast path)
-  | KTagOf(KVal)  # read the variant tag (scrutinee for KSwitch)
+  | KTagOf(KVal, Option[String])  # the place in its type of a cell's constructor (scrutinee for KSwitch): the cell's byte, or its number less that of the type's first constructor, by stem
   | KClosure(String, Int, [KVal])  # thunk sym + arity + precomputed captures (what fv_* resolves today)
   | KPerform(SymId, [Ty], String, KVia, [KVal])  # effect, the instance's type arguments, op label, evidence route, args (raises to handler)
   | KSetjmp(String, String)  # set a handler landing pad: effect, install-site sym; yields i32 (0 = body path, !=0 = longjmp return)
@@ -326,7 +328,7 @@ pub type KRCOp
   | KIncrefIfShared(KVal, KVal)  # incref the child only when the donor of a variant reuse arm is shared (donor, child)
   | KArmTopReuse(KVal, Int, [String], [Int])  # capture the consumed scrutinee as the arm-top reuse token `_arm_ru` (donor, rebuild arity, ptr-binder names to incref when the donor is shared, pointer slots no binder takes — released when the donor is unique)
   | KArmTokenFree  # free `_arm_ru` if a non-step arm tail left it unconsumed
-  | KArmTake(KVal, [KVal], Int)  # take a flat arm's scrutinee apart (cell, pointer binders, mask of the pointer slots no binder took)
+  | KArmTake(KVal, [KVal], Int, Int)  # take a flat arm's scrutinee apart (cell, pointer binders, slot count, mask of the pointer slots no binder took)
 
 # --- Statements: ordered, inside a block --------------------------------
 
@@ -370,8 +372,8 @@ pub type KStmt
 # which old params drop INSIDE the re-loop.
 pub type KAssign = KAsg(Int, KVal)
 
-#[doc("The cell a modulo-cons step builds: the builtin cons, carrying the spelling the dump prints, or a user variant by constructor name.")]
-pub type KSpine = KSpineCons(String) | KSpineCtor(String)
+#[doc("The cell a modulo-cons step builds: the builtin cons, carrying the spelling the dump prints, or a user variant by constructor name and number.")]
+pub type KSpine = KSpineCons(String) | KSpineCtor(String, CtorNum)
 
 # `KTrmcStep` is the modulo-cons site (`MkTrmcStep`); `KTrmcApply` is the
 # terminal leaf plug (`MkTrmcApply`).
@@ -379,10 +381,10 @@ pub type KTerm
   = KRet(KVal, KPos)
   | KBr(String, KPos)  # unconditional branch to a label
   | KCondBr(KVal, String, String, KPos)  # cond, then-label, else-label
-  | KSwitch(KVal, [KCase], String, KPos)  # switch on a tag atom, cases, default label
+  | KSwitch(KVal, [KCase], String, KPos)  # switch on a constructor's place, cases, default label
   | KTcrecGoto(String, [KAssign], DropSet, KPos)  # from __kai_tcrec: loop label, reloop assigns, released params
-  | KTrmcStep(String, Int, KSpine, Int, Int, DropSet, [KVal], [KAssign], Bool, Option[[Int]], KPos)
-  # from __kai_trmc: loop label, hole slot, spine, ctor tag,
+  | KTrmcStep(String, Int, KSpine, Int, DropSet, [KVal], [KAssign], Bool, Option[[Int]], KPos)
+  # from __kai_trmc: loop label, hole slot, spine,
   # slot_mask (the full variant_slot_mask of the ctor — the
   # native spine step lays each slot at its kind),
   # drops, head_vals (non-hole ctor args, build the cell),
@@ -391,16 +393,13 @@ pub type KTerm
   # its fresh cell in the arena — the token is always null there),
   # kept (Some(mask) when the step rebuilds the arm-top donor's own
   # ctor: the slots the unique token already holds the word of).
-  # The tag is the variant ctor tag (resolved at lower time, as
-  # KCon carries it); -1 for the builtin-cons spine
-  # (`KSpineCons`), whose backend path needs no tag. The
-  # self-call is NEVER lowered as a value — it is the
+  # The self-call is NEVER lowered as a value — it is the
   # back-edge, mirroring KTcrecGoto. See lower_trmc_step.
   | KTrmcApply(KVal, KPos)  # from __kai_trmc_apply: plug leaf into open cctx hole
   | KUnreachable(KPos)
 
 pub type KCase
-  = KC(Int, String)  # tag value → target label
+  = KC(Int, String)  # a constructor's place in its type → target label
 
 # --- Blocks and functions -----------------------------------------------
 
@@ -605,7 +604,7 @@ pub fn kfn_with_blocks(f: KFn, bs: [KBlock]) : KFn =
 
 # --- Type declarations --------------------------------------------------
 
-pub type KCtor = { name: String, tag: Int, slots: [KSlot] }
+pub type KCtor = { name: String, num: CtorNum, slots: [KSlot] }
 
 pub type KField = { fname: String, fslot: KSlot }
 
@@ -641,7 +640,8 @@ pub type KRegion
 # `tab` is the symbol table the program's ids index: a dump or an emitter
 # spells a declaration's name from it. `reg` is the function registry by
 # declaration, which a function's symbol is spelled from. `ids` says which
-# functions the protocol lowering generated.
+# functions the protocol lowering generated. `reuse_ctors` are the
+# constructors some function rebuilds in place.
 pub type KProgram = {
   types: [KTypeDecl],
   fns: [KFn],
@@ -658,7 +658,7 @@ pub type KProgram = {
   specs: SpecNames,
   reg: NameIndex[EFn],
   ids: ProtoIds,
-  reuse_tags: [Int]
+  reuse_ctors: [CtorNum]
 }
 
 # One `extern "C" fn` with a body: `sym` is the fn's emitted symbol, whose

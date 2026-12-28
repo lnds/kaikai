@@ -94,25 +94,21 @@ typedef KaiValue *KaiReuse;
  *     node, so the emit does not dup them.
  *   - SHARED (rc > 1): NON-recursive `rc--` and return null (fresh alloc). The
  *     cell keeps its children; the emit dups the ones it keeps.
- *   - Mismatch (`n` is the rebuild arity, n_args != n; a recogniser bug):
- *     the same non-recursive decrement, no token.
+ *
+ * The pattern the arm matched proves the cell has the `n` slots of the
+ * capture; the traced build counts one that has not.
  *
  * The decrement must never cascade: the children are borrow-bound and about to
  * be used. */
 /* Only Fiber and Pid cells are atomic, never a variant, so the plain
  * decrements below cannot meet an atomic count. */
 static inline KaiReuse kai_drop_reuse_token(KaiValue *v, int n) {
-    if (v == NULL || kai_is_value(v) || v->tag != KAI_VARIANT ||
-        v->var_n_args != n) {
-        if (v != NULL && !kai_is_value(v) && v->tag == KAI_VARIANT &&
-            v->rc != INT32_MAX) {
-            v->rc -= 1;   /* non-recursive: children are borrow-bound, not ours */
-        }
+    if (v == NULL || kai_is_value(v) || v->tag != KAI_VARIANT) return kai_reuse_null;
 #ifdef KAI_TRACE_RC
-        kai_rc_tok_null_mismatch++;
+    if (kai_var_n(v) != n) kai_rc_tok_null_mismatch++;
+#else
+    (void) n;
 #endif
-        return kai_reuse_null;
-    }
     if (kai_check_unique(v)) {
         /* sole owner: hand back the shell. Children MOVE into the rebuild
          * (borrow binds become the owners). kai_variant_at overwrites next. */
@@ -132,29 +128,33 @@ static inline KaiReuse kai_drop_reuse_token(KaiValue *v, int n) {
 /* Write a variant ctor into a donated cell IN PLACE (no malloc), else alloc
  * fresh. Move semantics: the donor's old slots are NOT decref'd (the emitter
  * moved them into `slots[]` or dup'd them before donating), since releasing
- * them 1:1 double-frees on non-bijective rebuilds. Reuse requires
- * var_n_args == n; the slot words are overwritten, the cell retagged and rc
+ * them 1:1 double-frees on non-bijective rebuilds. Reuse requires a cell
+ * of n slots; the slot words are overwritten, the cell retagged and rc
  * reset to 1. */
 static inline void kai_reuse_free(KaiReuse at);
 
+/* `at` is null or a cell of n slots. A constructor rebuilt in place is never
+ * interned, so the fresh cell skips the lookup. */
+static inline KaiValue *kai_variant_into(KaiReuse at, int32_t ctor, int n, KaiVarSlot *slots) {
+    if (at == NULL) return kai_variant_u_fast(ctor, n, slots);
+    for (int i = 0; i < n; ++i) kai_var_slots(at)[i] = slots[i];
+    kai_ctor_set(at, ctor);
+    /* The reuse counter is gated to keep the untraced path store-only. */
+    at->rc = 1;
+#ifdef KAI_TRACE_RC
+    kai_rc_count_reuse();
+#endif
+    return at;
+}
+
 /* A token whose arity cannot host the rebuild is still owned here: every
  * caller nulls its copy before the call, so it is freed, never dropped. */
-static inline KaiValue *kai_variant_at(KaiReuse at, int32_t tag,
-                                       const char *name, int n, uint32_t mask,
-                                       KaiVarSlot *slots) {
-    if (at != NULL && at->tag == KAI_VARIANT && at->var_n_args == n) {
-        for (int i = 0; i < n; ++i) kai_var_slots(at)[i] = slots[i];
-        at->variant_tag = tag;
-        /* A reuse target's slot mask is already registered for its tag. The
-         * reuse counter is gated to keep the untraced path store-only. */
-        at->rc = 1;
-#ifdef KAI_TRACE_RC
-        kai_rc_count_reuse();
-#endif
-        return at;
+static inline KaiValue *kai_variant_at(KaiReuse at, int32_t ctor, int n, KaiVarSlot *slots) {
+    if (at != NULL && kai_var_n(at) != n) {
+        kai_reuse_free(at);
+        at = NULL;
     }
-    kai_reuse_free(at);
-    return kai_variant_u(tag, name, n, mask, slots);
+    return kai_variant_into(at, ctor, n, slots);
 }
 
 /* Drop an unconsumed reuse token: a UNIQUE shell taken at the arm top whose
@@ -163,13 +163,11 @@ static inline KaiValue *kai_variant_at(KaiReuse at, int32_t tag,
  *
  * CRITICAL: free ONLY the cell, never cascade into the children, which the
  * body still uses. A null token is a no-op. */
-static inline void kai_reuse_free(KaiReuse at) {
+static inline void kai_token_free(KaiReuse at, int n) {
     if (at == NULL) return;
-    if (kai_is_value(at) || at->tag != KAI_VARIANT) return;
     /* Recycle the block directly, skipping kai_free_value's child-decref loop.
-     * The slot mask is per tag, not per node, so it must not be altered to
-     * suppress the loop. The free counters are mirrored here. */
-    kai_var_block_free(at, at->var_n_args);
+     * The free counters are mirrored here. */
+    kai_var_block_free(at, n);
     kai_rc_count_free();
 #ifdef KAI_TRACE_RC
     kai_rc_reuse_free_total++;
@@ -178,28 +176,34 @@ static inline void kai_reuse_free(KaiReuse at) {
 #endif
 }
 
+/* The same for a token whose slot count the caller does not know. */
+static inline void kai_reuse_free(KaiReuse at) {
+    if (at == NULL || kai_is_value(at) || at->tag != KAI_VARIANT) return;
+    kai_token_free(at, kai_var_n(at));
+}
+
 /* A flat arm takes apart the variant cell its pattern matched. A sole owner
  * hands its children to the arm's binders: the pointer slots in `unbound`,
  * which no binder took, are released, and the shell is freed with no
  * cascade. A shared cell loses one reference and returns 0: the caller then
  * dups the children it bound. The unique half stays out of line, so an
  * arm's prologue is a refcount test. */
-__attribute__((noinline)) KAI_RT_SHARED void kai_arm_take_shell(KaiValue *v, uint32_t unbound) {
+__attribute__((noinline)) KAI_RT_SHARED void kai_arm_take_shell(KaiValue *v, uint32_t unbound, int n) {
     for (int i = 0; unbound != 0; ++i, unbound >>= 1) {
         if (unbound & 1u) kai_decref(kai_var_slots(v)[i].ptr);
     }
-    kai_var_block_free(v, v->var_n_args);
+    kai_var_block_free(v, n);
     kai_rc_count_free();
 #ifdef KAI_TRACE_RC
     kai_rc_free_by_tag[(int) KAI_VARIANT]++;
 #endif
 }
 
-static inline int kai_arm_take(KaiValue *v, uint32_t unbound) {
+static inline int kai_arm_take(KaiValue *v, uint32_t unbound, int n) {
     if (kai_check_unique(v)) {
-        if (unbound != 0) { kai_arm_take_shell(v, unbound); return 1; }
+        if (unbound != 0) { kai_arm_take_shell(v, unbound, n); return 1; }
         /* Every slot went to a binder: the shell frees with no cascade. */
-        kai_var_block_free(v, v->var_n_args);
+        kai_var_block_free(v, n);
         kai_rc_count_free();
 #ifdef KAI_TRACE_RC
         kai_rc_free_by_tag[(int) KAI_VARIANT]++;
@@ -228,11 +232,10 @@ static inline int kai_arm_take(KaiValue *v, uint32_t unbound) {
  * insert reuses the cells it walked instead of paired free+alloc,
  * approaching Koka's in-place cost. Koka's unique gate is rc==0;
  * kaikai's is rc==1 (kai_check_unique). */
-__attribute__((always_inline)) static inline KaiValue *kai_variant_reuse_at(KaiValue *_scr, int32_t tag,
-                                                                            const char *name, int n,
-                                                                            uint32_t mask, KaiVarSlot *slots) {
+__attribute__((always_inline)) static inline KaiValue *kai_variant_reuse_at(KaiValue *_scr, int32_t ctor, int n,
+                                                                            KaiVarSlot *slots) {
     if (_scr != NULL && !kai_is_value(_scr) && _scr->tag == KAI_VARIANT &&
-        _scr->var_n_args == n && kai_check_unique(_scr)) {
+        kai_var_n(_scr) == n && kai_check_unique(_scr)) {
         /* A donor pointer slot the rebuild does not re-embed still holds
          * the cell's claim on the old child; pay it here or it leaks
          * (the wildcard-slot rebuild `MErr(_, _) -> MVal(99, [1])`). An
@@ -250,12 +253,11 @@ __attribute__((always_inline)) static inline KaiValue *kai_variant_reuse_at(KaiV
             kai_var_slots(_scr)[i] = slots[i];
             if (old_ptr != NULL && old_ptr != slots[i].ptr) kai_decref(old_ptr);
         }
-        _scr->variant_tag = tag;
-        kai_slotmask_register(_scr->variant_tag, mask);
+        kai_ctor_set(_scr, ctor);
         kai_rc_count_reuse();
         return kai_incref(_scr);   /* survive the match-exit kai_decref(_scr) */
     }
-    return kai_variant_u(tag, name, n, mask, slots);
+    return kai_variant_u(ctor, n, slots);
 }
 
 /* Allocate an array of `len` slots, each initialised to `init`

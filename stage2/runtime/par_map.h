@@ -40,7 +40,7 @@ static void kai_freeze(KaiFreezeStack *st, KaiValue *root) {
                 kai_freeze_push(st, v->as.cons.head);
                 break;
             case KAI_VARIANT:
-                kai_freeze_slots(st, kai_var_slots(v), v->var_n_args, kai_slot_mask_of(v->variant_tag));
+                kai_freeze_slots(st, kai_var_slots(v), kai_var_n(v), kai_slot_mask_of(v->variant_tag));
                 break;
             case KAI_RECORD:
                 kai_freeze_slots(st, kai_rec_slots(v), kai_rec_n(v), v->as.rec.slot_mask);

@@ -1,13 +1,15 @@
-# C symbol spelling, variant slot kinds and masks, builtin variant rows and constructor tag assignment.
+# C symbol spelling, variant slot kinds and masks, and the constructor rows.
 
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.core_types
+import compiler.ctor_num
 import compiler.enc_unit
 import compiler.fn_index
 import compiler.fnreg
 import compiler.spec_names
+import compiler.infer_index
 import compiler.symtab
 import compiler.type_home
 import compiler.util
@@ -21,8 +23,8 @@ pub type BuildMode = BMBuild | BMTest | BMBench | BMCheck
 # The slot kinds are resolved once, from the declaring module, so every
 # consumer reads the same layout verdict instead of re-reading a payload
 # type name that a homonym elsewhere could shadow.
-#[doc("Emit-side variant table entry: arity, payload slot kinds, head tag, and the constructor it lays out. The id is what a row is found by; `ctor_cell_name` spells the constructor where a cell is emitted.")]
-pub type VariantEntry = EV(Int, [Int], Int, SymId)
+#[doc("Emit-side variant table entry: arity, payload slot kinds, number, and the constructor it lays out. The id is what a row is found by; `ctor_cell_name` spells the constructor where a cell is emitted.")]
+pub type VariantEntry = EV(Int, [Int], CtorNum, SymId)
 
 # A `test` / `bench` / `check` block has no name to derive a symbol from,
 # so its runner is keyed on the declaring module plus its source position:
@@ -164,10 +166,9 @@ pub(pkg) type BuiltinRow = { name: String, row: VariantEntry, head: RtHead, ever
 #[doc("The fixed table of built-in variant constructors (Option/Result/etc.) every emit run seeds.")]
 pub fn builtin_variants() : [VariantEntry] = map(builtin_rows(), .row)
 
-# The tags are reserved (docs/variant-tags.md) and the runtime builds
-# these cells itself, so producer and matcher agree by construction.
-# Some/Ok/Err wrap an arbitrary boxed value: no typed slot. Exited and
-# Signaled carry a raw Int slot, as the runtime writes them.
+# The numbers are reserved (docs/variant-tags.md): the runtime builds these
+# cells too. Some/Ok/Err wrap an arbitrary boxed value: no typed slot. Exited
+# and Signaled carry a raw Int slot, as the runtime writes them.
 fn builtin_rows() : [BuiltinRow] =
   [
     core_row("Some", 1, 0, RhOption),
@@ -189,7 +190,7 @@ fn builtin_rows() : [BuiltinRow] =
 fn core_row(name: String, arity: Int, tag: Int, head: RtHead) : BuiltinRow =
   BuiltinRow {
     name: name,
-    row: EV(arity, [], tag, sym_derive(NCCtor, name, core_type_home())),
+    row: EV(arity, [], CnFixed(tag), sym_derive(NCCtor, name, core_type_home())),
     head: head,
     everywhere: true
   }
@@ -199,7 +200,7 @@ fn core_row(name: String, arity: Int, tag: Int, head: RtHead) : BuiltinRow =
 fn os_row(name: String, kinds: [Int], tag: Int, head: RtHead) : BuiltinRow =
   BuiltinRow {
     name: name,
-    row: EV(list_length(kinds), kinds, tag, sym_derive(NCCtor, name, os_module_home())),
+    row: EV(list_length(kinds), kinds, CnFixed(tag), sym_derive(NCCtor, name, os_module_home())),
     head: head,
     everywhere: false
   }
@@ -240,32 +241,7 @@ fn suv_absorbed(tab: SymTab, c: SymId) : Bool = match variant_absorber(tab, c) {
   None -> false
 }
 
-#[doc("First tag assigned to a user-declared variant. Mirrors KAI_USER_VARIANT_TAG_BASE in stage0/emit.c and user_variant_tag_base() in stage1/compiler.kai.")]
-pub fn user_variant_tag_base() : Int = 12
-
-# User tags are key-hashed, not declaration-ordered: slot = base +
-# FNV(key) mod range, linear probe on collision, keys inserted in sorted
-# order. A constructor's tag is a function of the program's SET of keys —
-# adding or moving a type in one module cannot renumber the tags baked
-# into other modules' emitted code. Range is the uint16 tag space above
-# the reserved builtins.
-fn user_variant_tag_range() : Int = 65524
-
-# The hash key and the sort key are the same string, which is what keeps
-# probe order independent of traversal order.
-#
-# The key carries the declaring module, so two modules declaring one
-# ctor name get two tags and never read each other's payload layout.
-# Both sides of a match agree on it because `tag_tycon_modules` stamps
-# an unqualified arm with its scrutinee's home before emit; a ctor whose
-# type has no home keys on the bare name.
-# Text on purpose: the tag hash must be stable across programs, which a per-compilation SymId is not.
-fn evar_key(home: Option[String], ctor: String) : String = match home {
-  None -> ctor
-  Some(m) -> concat_all([m, "::", ctor])
-}
-
-#[doc("The most user variant constructors one program may declare: the tag probe needs headroom in the uint16 range.")]
+#[doc("The most user variant constructors one program may declare: a cell holds its constructor's number in 16 bits.")]
 pub fn variant_ctor_limit() : Int = 60000
 
 #[doc("The number of user variant constructors the program declares when it exceeds `variant_ctor_limit`, else 0.")]
@@ -290,69 +266,113 @@ fn suv_own_ctors(vs: [Variant], home: Option[String], tab: SymTab, acc: Int) : I
     suv_own_ctors(rest, home, tab, if suv_absorbed(tab, c) { acc } else { acc + 1 })
 }
 
-# The name the runtime tag hashes and the emitted cell carries.
+# The name the constructor is shown by at run time.
 fn suv_ctor_text(tab: SymTab, c: SymId) : String = written_text(sym_name(tab, c))
 
-#[doc("Register a declaration's variant constructors into the EVar table with stable name-keyed tags. `tab` names each constructor.")]
-pub fn register_variants(decls: [Decl], tab: SymTab) : [VariantEntry] {
-  let pending = suv_sorted_unique(suv_pending_decls(decls, tab, type_home_table(decls, tab), []))
-  # The front-end rejects a program past the limit (`variant_ctor_excess`).
-  if list_length(pending) > variant_ctor_limit() {
-    panic("too many variant constructors for the uint16 tag space")
+#[doc("The row of every constructor of the program: the fixed ones, then those `decls` declare, in order. `tab` names each constructor.")]
+pub fn register_variants(decls: [Decl], tab: SymTab) : [VariantEntry] =
+  list_append(
+    builtin_variants(),
+    list_reverse(
+      suv_decls(
+        decls,
+        SuvCx { tab: tab, hs: type_home_table(decls, tab), owners: ctor_owners(decls, tab) },
+        suv_none()
+      ).rows
+    )
+  )
+
+#[doc("The sum type each constructor of `decls` belongs to. A union lists a type of one constructor by that constructor, so two declarations may name it: the type spelled like it is its own.")]
+pub fn ctor_owners(decls: [Decl], tab: SymTab) : NameIndex[SymId] =
+  co_decls(decls, tab, idx_empty())
+
+#[doc("The type `owners` gives the constructor `c`; `sym_none()` when it holds none.")]
+pub fn ctor_owner(owners: NameIndex[SymId], c: SymId) : SymId =
+  if sym_raw(c) < 0 {
+    sym_none()
   } else {
-    suv_assign(pending, [], builtin_variants())
-  }
-}
-
-# A constructor awaiting its tag, under the key the tag hashes.
-type SuvPending = { key: String, row: VariantEntry }
-
-# Collect user ctors newest-first, each keyed by the module that declares
-# it and its name. Tags are assigned later.
-fn suv_pending_decls(ds: [Decl], tab: SymTab, hs: TyHomeTab, acc: [SuvPending]) : [SuvPending] {
-  match ds {
-    [] -> acc
-    [d, ...rest] -> match d {
-      DType(_, _, _, body, _, _, _, _, mo, _) -> match body {
-        TBSum(vs) -> suv_pending_decls(rest, tab, hs, suv_pending_vs(vs, mo, tab, hs, acc))
-        _ -> suv_pending_decls(rest, tab, hs, acc)
-      }
-      _ -> suv_pending_decls(rest, tab, hs, acc)
+    match idx_chain_sym(owners, c) {
+      [t, ..._] -> t
+      [] -> sym_none()
     }
   }
+
+fn co_decls(ds: [Decl], tab: SymTab, ix: NameIndex[SymId]) : NameIndex[SymId] = match ds {
+  [] -> ix
+  [DType(_, t, _, TBSum(vs), _, _, _, _, _, _), ...rest] ->
+    co_decls(rest, tab, co_variants(vs, t, tab, ix))
+  [_, ...rest] -> co_decls(rest, tab, ix)
 }
 
-fn suv_pending_vs(
-  vs: [Variant],
-  home: Option[String],
-  tab: SymTab,
-  hs: TyHomeTab,
-  acc: [SuvPending]
-) : [SuvPending] {
+fn co_variants(vs: [Variant], t: SymId, tab: SymTab, ix: NameIndex[SymId]) : NameIndex[SymId] =
   match vs {
-    [] -> acc
-    [v, ...rest] -> match v {
-      Var(c, tys, _, _) -> {
-        if suv_absorbed(tab, c) {
-          suv_pending_vs(rest, home, tab, hs, acc)
-        } else {
-          let ks = payload_slot_kinds(hs, tys)
-          suv_pending_vs(rest, home, tab, hs, [
-            SuvPending {
-              key: evar_key(home, suv_ctor_text(tab, c)),
-              row: EV(list_length(tys), ks, 0, c)
-            },
-            ...acc
-          ])
+    [] -> ix
+    [Var(c, _, _, _), ...rest] -> co_variants(rest, t, tab, match idx_chain_sym(ix, c) {
+      [_, ..._] if not co_spelled_alike(tab, t, c) -> ix
+      _ -> idx_prepend_sym(ix, c, t)
+    })
+  }
+
+fn co_spelled_alike(tab: SymTab, t: SymId, c: SymId) : Bool =
+  sym_same_owner(tab, t, c) and suv_ctor_text(tab, t) == suv_ctor_text(tab, c)
+
+type SuvCx = { tab: SymTab, hs: TyHomeTab, owners: NameIndex[SymId] }
+
+# The rows so far, newest first, and the constructors they lay out.
+type SuvRows = { rows: [VariantEntry], seen: NameIndex[SymId] }
+
+fn suv_none() : SuvRows = SuvRows { rows: [], seen: idx_empty() }
+
+fn suv_decls(ds: [Decl], cx: SuvCx, acc: SuvRows) : SuvRows = match ds {
+  [] -> acc
+  [DType(_, t, _, TBSum(vs), _, _, _, _, _, _), ...rest] ->
+    suv_decls(rest, cx, match filter(vs, v => suv_lays_out(cx, t, suv_sym(v))) {
+      [] -> acc
+      [v, ...more] -> suv_type([v, ...more], 0, suv_sym(v), 1 + list_length(more), cx, acc)
+    })
+  [_, ...rest] -> suv_decls(rest, cx, acc)
+}
+
+# Whether the constructor `c` that `t` lists takes a row of its own there.
+fn suv_lays_out(cx: SuvCx, t: SymId, c: SymId) : Bool =
+  sym_same(ctor_owner(cx.owners, c), t) and (not suv_absorbed(cx.tab, c))
+
+fn suv_sym(v: Variant) : SymId = match v {
+  Var(c, _, _, _) -> c
+}
+
+# The constructors a type lays out, from the one at
+# `place` of its `n`. A core declaration arrives twice: its first row stands.
+fn suv_type(
+  vs: [Variant],
+  place: Int,
+  first: SymId,
+  n: Int,
+  cx: SuvCx,
+  acc: SuvRows
+) : SuvRows = match vs {
+  [] -> acc
+  [Var(c, tys, _, _), ...rest] ->
+    suv_type(
+      rest,
+      place + 1,
+      first,
+      n,
+      cx,
+      match idx_chain_sym(acc.seen, c) {
+        [_, ..._] -> acc
+        [] -> {
+          let num = ctor_num_linked(decl_stem(cx.tab, c), decl_stem(cx.tab, first), place, n)
+          SuvRows {
+            rows: [EV(list_length(tys), payload_slot_kinds(cx.hs, tys), num, c), ...acc.rows],
+            seen: idx_prepend_sym(acc.seen, c, c)
+          }
         }
       }
-    }
-  }
+    )
 }
 
-# A builtin row has two writers on native: the runtime mints raw slots and a
-# program builds boxed ones. Its constructor has no raw slot here, for the
-# read-side seeding and the write-side permit alike. Every other constructor
+# A constructor a fixed row lays out binds its slots boxed. Every other one
 # takes the slot kinds `register_variants` lays its row out with.
 #[doc("The kind-1 Int-slot flags of every constructor by its id, in slot order: the ones `decls` declare, then the ones only the runtime builds. A constructor a builtin row lays out has none.")]
 pub fn build_ctor_int_slots(decls: [Decl], tab: SymTab) : CtorIntIx =
@@ -383,51 +403,6 @@ fn cis_own(
       if suv_absorbed(tab, c) { [] } else { map(payload_slot_kinds(hs, tys), k => k == 1) }
     cis_own(rest, home, tab, hs, [CIS(c, flags), ...acc])
   }
-}
-
-# Sorted by the hash key, so probe order is independent of traversal
-# order. The sort is stable, so a constructor seen twice keeps its first
-# declaration's arity and payload.
-fn suv_sorted_unique(newest_first: [SuvPending]) : [SuvPending] =
-  suv_unique(sort_by(list_reverse(newest_first), suv_cmp), [])
-
-fn suv_cmp(a: SuvPending, b: SuvPending) : Int =
-  if string_lt(a.key, b.key) { 0 - 1 } else if a.key == b.key { 0 } else { 1 }
-
-fn suv_unique(vs: [SuvPending], acc: [SuvPending]) : [SuvPending] = match (vs, acc) {
-  ([], _) -> list_reverse(acc)
-  ([v, ...rest], [prev, ..._]) ->
-    suv_unique(rest, if sym_same(evar_sym(prev.row), evar_sym(v.row)) { acc } else { [v, ...acc] })
-  ([v, ...rest], []) -> suv_unique(rest, [v])
-}
-
-fn suv_assign(vs: [SuvPending], used: [Int], acc: [VariantEntry]) : [VariantEntry] = match vs {
-  [] -> acc
-  [v, ...rest] -> match v.row {
-    EV(ar, tys, _, c) -> {
-      let t = suv_slot(v.key, used)
-      suv_assign(rest, [t, ...used], [EV(ar, tys, t, c), ...acc])
-    }
-  }
-}
-
-fn suv_slot(key: String, used: [Int]) : Int {
-  let h = string_hash(key)
-  let n = user_variant_tag_range()
-  suv_probe(user_variant_tag_base() + (h % n + n) % n, used)
-}
-
-fn suv_probe(slot: Int, used: [Int]) : Int {
-  if suv_taken(slot, used) {
-    suv_probe(if slot >= 65535 { user_variant_tag_base() } else { slot + 1 }, used)
-  } else {
-    slot
-  }
-}
-
-fn suv_taken(s: Int, used: [Int]) : Bool = match used {
-  [] -> false
-  [h, ...rest] -> if h == s { true } else { suv_taken(s, rest) }
 }
 
 #[doc("The constructor a row lays out.")]

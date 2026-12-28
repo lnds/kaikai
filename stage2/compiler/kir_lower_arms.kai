@@ -2,6 +2,7 @@
 
 import compiler.ast
 import compiler.ast_ids
+import compiler.ctor_num
 import compiler.marks
 import compiler.util
 import compiler.kir
@@ -378,27 +379,76 @@ pub(pkg) fn arms_have_arm_top(arms: [Arm], st: LowerSt) : Bool = match arms {
   }
 }
 
-# One switch case per DISTINCT variant tag, in first-appearance order.
-# Non-variant arms (tag -1, e.g. a wildcard `_`) get NO case — they are the
-# default block (`lower_default_arm`). A tag SHARED by several arms
-# (`Exited(0)` / `Exited(_)`) gets ONE case whose block holds a sub-fail-
-# chain (`lower_variant_groups`); emitting a case per arm would create the
-# duplicate i32 switch entry LLVM rejects (the `Duplicate integer as switch
-# case` native-parity family). The case label is the GROUP block; each
-# group's arms are recovered by tag in `lower_variant_groups`.
-pub(pkg) fn plan_arms(tagged: [(Int, Arm)], st: LowerSt, acc: [KCase]) : ArmPlan / Console =
-  match tagged {
-    [] -> ArmPlan(list_reverse(acc), st)
-    [(tag, _), ...rest] ->
-      if tag < 0 or kcase_has_tag(acc, tag) {
-        plan_arms(rest, st, acc)
+#[doc("How a match finds its arm: by the place of the scrutinee's constructor in its type, counted from the type's first when the cell's byte cannot hold it, or by testing one constructor at a time, when the arms name those of several types.")]
+pub(pkg) type ArmSwitch = SwPlace(Option[String]) | SwCtor
+
+#[doc("How the match of `arms` finds its arm.")]
+pub(pkg) fn arms_switch(arms: [Arm], st: LowerSt) : ArmSwitch =
+  match flat_map(arms, a => arm_ctor(a)) {
+    [] -> SwPlace(None)
+    [c, ...rest] -> {
+      let owner = ctor_ix_owner(st.ctor_ix, c)
+      if all(rest, d => sym_same(ctor_ix_owner(st.ctor_ix, d), owner)) {
+        nums_switch(map([c, ...rest], d => ls_ctor_num(st, d)))
       } else {
-        match ls_fresh_label(st) {
-          LSLabel(lbl, st1) ->
-            plan_arms(rest, st1, [KC(tag, lbl), ...acc])
-        }
+        SwCtor
       }
+    }
   }
+
+fn nums_switch(nums: [CtorNum]) : ArmSwitch = match nums {
+  [CnWide(_, _, first), ...rest] ->
+    if all(rest, cnum_is_wide) { SwPlace(Some(first)) } else { SwCtor }
+  _ -> if any(nums, cnum_is_wide) { SwCtor } else { SwPlace(None) }
+}
+
+fn cnum_is_wide(c: CtorNum) : Bool = match c {
+  CnWide(_, _, _) -> true
+  _ -> false
+}
+
+fn arm_ctor(a: Arm) : [SymId] = match a {
+  Arm(p, _, _) -> match arm_disc_pat(p).pkind {
+    PVariant(r, _) -> [ref_sym(r)]
+    PVariantRecord(r, _) -> [ref_sym(r)]
+    _ -> []
+  }
+}
+
+# One case per DISTINCT constructor, in first-appearance order. An arm that
+# names none (e.g. a wildcard `_`) gets NO case — it is the default block
+# (`lower_default_arm`). A constructor SHARED by several arms (`Exited(0)` /
+# `Exited(_)`) gets ONE case whose block holds a sub-fail-chain
+# (`lower_variant_groups`): a case per arm would be the duplicate switch entry
+# LLVM rejects.
+pub(pkg) fn plan_arms(
+  numbered: [(Option[CtorNum], Arm)],
+  st: LowerSt,
+  acc: [ArmCase]
+) : ArmPlan / Console = match numbered {
+  [] -> ArmPlan(list_reverse(acc), st)
+  [(None, _), ...rest] -> plan_arms(rest, st, acc)
+  [(Some(num), _), ...rest] ->
+    if any(acc, c => case_is_of(c, num)) {
+      plan_arms(rest, st, acc)
+    } else {
+      match ls_fresh_label(st) {
+        LSLabel(lbl, st1) -> plan_arms(rest, st1, [ArmCase(num, lbl), ...acc])
+      }
+    }
+}
+
+fn case_is_of(c: ArmCase, num: CtorNum) : Bool = match c {
+  ArmCase(n, _) -> cnum_same(n, num)
+}
+
+#[doc("The switch cases of a match that finds its arm by place.")]
+pub(pkg) fn place_cases(cases: [ArmCase]) : [KCase] = map(
+  cases,
+  c => match c {
+    ArmCase(num, lbl) -> KC(cnum_place(num), lbl)
+  }
+)
 
 # A switch whose cases name every constructor of the scrutinee's type sends
 # the default to its last case: no value of the type reaches it, and the
@@ -418,12 +468,6 @@ fn first_variant_ctor(arms: [Arm]) : Option[SymId] = match arms {
     PVariantRecord(r, _) -> Some(ref_sym(r))
     _ -> first_variant_ctor(rest)
   }
-}
-
-# Has a switch case for `tag` already been planned? (dedup of a shared tag).
-fn kcase_has_tag(cases: [KCase], tag: Int) : Bool = match cases {
-  [] -> false
-  [KC(t, _), ...rest] -> if t == tag { true } else { kcase_has_tag(rest, tag) }
 }
 
 # A match that no arm matched panics, as the C backend does: the typer does
@@ -481,12 +525,11 @@ fn arm_is_default(p: Pattern) : Bool = match arm_disc_pat(p).pkind {
   _ -> true
 }
 
-# The variant tag an arm matches. Non-variant patterns carry tag -1 so
-# `plan_arms` routes them to the default path instead of a switch case.
-pub(pkg) fn arm_tag(p: Pattern, st: LowerSt) : Int = match arm_disc_pat(p).pkind {
-  PVariant(r, _) -> kcr_tag(kcr_of_pat(st, r))
-  PVariantRecord(r, _) -> kcr_tag(kcr_of_pat(st, r))
-  _ -> 0 - 1
+#[doc("The number of the constructor an arm matches; None sends the arm to the default path instead of a case.")]
+pub(pkg) fn arm_num(p: Pattern, st: LowerSt) : Option[CtorNum] = match arm_disc_pat(p).pkind {
+  PVariant(r, _) -> Some(kcr_num(kcr_of_pat(st, r)))
+  PVariantRecord(r, _) -> Some(kcr_num(kcr_of_pat(st, r)))
+  _ -> None
 }
 
 # Whether the arm rebuilds in place. Under a live region nothing does: a ctor
@@ -590,8 +633,9 @@ pub(pkg) fn lower_arm_rc(
     }
     None -> match arm_scr_release(owned, guarded, p, body, st) {
       ScrTaken -> match arm_take_plan(p, st.ctor_ix) {
-        ArmTake(bs, _, mask) -> {
-          let st1 = ls_emit(st, KRC(KArmTake(KVar(sd), arm_take_regs(bs, st), mask), kpos_of(body)))
+        ArmTake(bs, n, mask) -> {
+          let st1 =
+            ls_emit(st, KRC(KArmTake(KVar(sd), arm_take_regs(bs, st), n, mask), kpos_of(body)))
           set_reuse_gc_for_arm(p, body, ls_emit(st1, KStore(sd, kv_settled(), kpos_of(body))))
         }
       }
@@ -611,10 +655,10 @@ fn nested_alias_binders(all: [LocalId], direct: [LocalId]) : [LocalId] = match a
 }
 
 # The arms whose top-level tag is `tag`, in source order.
-pub(pkg) fn arms_with_tag(arms: [(Int, Arm)], tag: Int) : [Arm] = match arms {
+pub(pkg) fn arms_of_ctor(arms: [(Option[CtorNum], Arm)], num: CtorNum) : [Arm] = match arms {
   [] -> []
-  [(t, a), ...rest] ->
-    if t == tag { [a, ...arms_with_tag(rest, tag)] } else { arms_with_tag(rest, tag) }
+  [(Some(n), a), ...rest] if cnum_same(n, num) -> [a, ...arms_of_ctor(rest, num)]
+  [_, ...rest] -> arms_of_ctor(rest, num)
 }
 
 # A discriminating variant arm: its payload tests route a miss to

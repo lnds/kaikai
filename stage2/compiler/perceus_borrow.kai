@@ -6,6 +6,7 @@ import compiler.ast
 import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.fn_iface
 import compiler.fnreg
 import compiler.ast_map
 import compiler.expr_positions
@@ -769,55 +770,15 @@ pub(pkg) fn pcs_build_consume_map(decls: [Decl], acc: ConsumeIndex, tab: SymTab)
     [d, ...rest] -> pcs_build_consume_map(rest, pcs_consume_entry_of(d, acc, tab), tab)
   }
 
-fn pcs_consume_entry_of(d: Decl, acc: ConsumeIndex, tab: SymTab) : ConsumeIndex = match d {
-  DFn(is_pub, fsym, _, params, _, _, body, _, _, _, _, _) -> {
-    let pnames = map(params, .binder)
-    # An FFI shim's body is opaque to the consuming-use walk, so a normal
-    # scan finds nothing consumed. The shim decrefs every boxed input, so
-    # mark each (a Unit param carries no boxed value and is skipped); else
-    # a value passed to two shim calls is double-freed.
-    let positions = if body_has_raw_entry(body) {
-      []
-    } else if body_is_extern(body) {
-      pcs_ffi_consumed_positions(params, 0)
-    } else if is_pub {
-      pcs_owned_positions(params, 0)
-    } else {
-      pcs_consumed_positions(pnames, body, 0, tab)
-    }
-    cix_add(acc, CE(fsym, positions))
+# What a private function takes is read off its body: a slot its body only
+# reads is not one a caller may move a value into.
+fn pcs_consume_entry_of(d: Decl, acc: ConsumeIndex, tab: SymTab) : ConsumeIndex =
+  match (d, fn_sig_of(d, sym_none())) {
+    (_, Some(s)) if fn_sig_settles(s) -> cix_add(acc, CE(s.id, fn_taken_slots(s)))
+    (DFn(_, fsym, _, params, _, _, body, _, _, _, _, _), _) ->
+      cix_add(acc, CE(fsym, pcs_consumed_positions(map(params, .binder), body, 0, tab)))
+    _ -> acc
   }
-  _ -> acc
-}
-
-# The callee owns every slot an exported signature does not write with `^`.
-fn pcs_owned_positions(params: [Param], i: Int) : [Int] = match params {
-  [] -> []
-  [p, ...rest] ->
-    if p.pborrow {
-      pcs_owned_positions(rest, i + 1)
-    } else {
-      [i, ...pcs_owned_positions(rest, i + 1)]
-    }
-}
-
-fn pcs_ffi_consumed_positions(params: [Param], i: Int) : [Int] = match params {
-  [] -> []
-  [p, ...rest] ->
-    if pcs_param_is_unit(p) {
-      pcs_ffi_consumed_positions(rest, i + 1)
-    } else {
-      [i, ...pcs_ffi_consumed_positions(rest, i + 1)]
-    }
-}
-
-fn pcs_param_is_unit(p: Param) : Bool = match p.ptype {
-  Some(t) -> match resolve_ty(t) {
-    TyUnit -> true
-    _ -> false
-  }
-  None -> false
-}
 
 fn pcs_consumed_positions(pnames: [Binder], body: Expr, i: Int, tab: SymTab) : [Int] =
   match pnames {

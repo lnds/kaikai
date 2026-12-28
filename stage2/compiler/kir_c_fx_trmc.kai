@@ -3,10 +3,13 @@
 import compiler.ast_ids
 import compiler.emit_native_fn
 import compiler.emit_shared_syms
+import compiler.ctor_num
 import compiler.kir
 import compiler.kir_c_core
 import compiler.tcrec_plan
 import compiler.util
+import compiler.token_arity
+import compiler.kir_c_ops_util
 
 fn kfx_armru() : String = kc_reg(kir_armru_reg())
 
@@ -50,11 +53,11 @@ pub fn kcx_rc(cx: KcCx, rc: KRCOp) : String = match rc {
       kfx_drop_slots(us)
     ])
   KArmTokenFree ->
-    concat_all(["    kaix_reuse_free(", kfx_armru(), ");\n    ", kfx_armru(), " = NULL;\n"])
-  KArmTake(d, bs, m) ->
+    concat_all(["    ", kfx_free_armru(cx), ";\n    ", kfx_armru(), " = NULL;\n"])
+  KArmTake(d, bs, k, m) ->
     concat_all([
       "    {\n        int32_t took_ = ",
-      kc_call("kaix_arm_take", [kc_atom(cx, d), kc_int_lit(m)]),
+      kc_call("kaix_arm_take", [kc_atom(cx, d), kc_int_lit(m), kc_int_lit(k)]),
       ";\n",
       kfx_share_lines(cx, bs),
       "    }\n"
@@ -146,15 +149,17 @@ fn kfx_extend(node: String, hole: String) : String =
     ";\n"
   ])
 
+fn kfx_free_armru(cx: KcCx) : String = kc_token_free(cx, kir_armru_reg(), kfx_armru())
+
 fn kfx_cons_step(cx: KcCx, heads: [KVal], in_region: Bool) : String {
   let head = match heads {
     [h] -> kc_atom(cx, h)
     _ -> "kaix_unit()"
   }
   concat_all([
-    "        kaix_reuse_free(",
-    kfx_armru(),
-    ");\n        ",
+    "        ",
+    kfx_free_armru(cx),
+    ";\n        ",
     kfx_armru(),
     " = NULL;\n",
     "        KaiValue *n_ = ",
@@ -174,7 +179,7 @@ fn kfx_slot_value(cx: KcCx, v: KVal, kind: Int) : String = match trmc_slot_class
     _ -> kc_call("kaix_take_real", [kc_atom(cx, v)])
   }
   SlotEnum -> match v {
-    KIntV(t) -> kc_int_lit(t)
+    KCtorV(num) -> kc_ctor_word(num)
     _ -> kc_call("kaix_take_enum", [kc_atom(cx, v)])
   }
   SlotPtr -> kc_atom(cx, v)
@@ -218,8 +223,7 @@ fn kfx_slot_lines(
 fn kfx_variant_build(
   cx: KcCx,
   hole: Int,
-  name: String,
-  tag: Int,
+  num: CtorNum,
   mask: Int,
   heads: [KVal],
   in_region: Bool
@@ -232,17 +236,12 @@ fn kfx_variant_build(
     concat_all(["        s_[0].ptr = ", kfx_armru(), ";\n        ", kfx_armru(), " = NULL;\n"])
   }
   let call = if in_region {
-    kc_call(
-      "kaix_arena_variant_masked",
-      [int_to_string(tag), kc_cstr(name), int_to_string(n), "s_"]
-    )
+    kc_call("kaix_arena_variant", [kc_ctor_word(num), int_to_string(n), "s_"])
   } else {
-    kc_call("kaix_variant_at_argv_i64", [
-      int_to_string(tag),
-      kc_cstr(name),
-      int_to_string(n + 1),
-      "s_"
-    ])
+    kc_call(
+      kc_into_sym(token_arity_of(cx.toks, kir_armru_reg()), n),
+      [kc_ctor_word(num), int_to_string(n + 1), "s_"]
+    )
   }
   concat_all([
     "        KaiVarSlot s_[",
@@ -264,13 +263,12 @@ fn kfx_step_build(
   cx: KcCx,
   hole: Int,
   spine: KSpine,
-  tag: Int,
   mask: Int,
   heads: [KVal],
   in_region: Bool
 ) : String = match spine {
   KSpineCons(_) -> kfx_cons_step(cx, heads, in_region)
-  KSpineCtor(name) -> kfx_variant_build(cx, hole, name, tag, mask, heads, in_region)
+  KSpineCtor(_, num) -> kfx_variant_build(cx, hole, num, mask, heads, in_region)
 }
 
 fn kfx_trmc_step(
@@ -279,7 +277,6 @@ fn kfx_trmc_step(
   loop_label: String,
   hole: Int,
   spine: KSpine,
-  tag: Int,
   mask: Int,
   drops: DropSet,
   heads: [KVal],
@@ -288,7 +285,7 @@ fn kfx_trmc_step(
 ) : String =
   concat_all([
     "    {\n",
-    kfx_step_build(cx, hole, spine, tag, mask, heads, in_region),
+    kfx_step_build(cx, hole, spine, mask, heads, in_region),
     kfx_temps(cx, f.params, asg),
     kfx_drops(cx, f.params, asg, drops),
     kfx_stores(f.params, asg),
@@ -305,9 +302,9 @@ fn kfx_trmc_apply(cx: KcCx, f: KFn, leaf: KVal) : String =
       [kc_reg("_kai_acc_res"), kc_reg("_kai_acc_hole"), kc_atom(cx, leaf)]
     ),
     ";\n",
-    "        kaix_reuse_free(",
-    kfx_armru(),
-    ");\n        ",
+    "        ",
+    kfx_free_armru(cx),
+    ";\n        ",
     kfx_armru(),
     " = NULL;\n",
     if f.donor {
@@ -328,8 +325,8 @@ fn kfx_trmc_apply(cx: KcCx, f: KFn, leaf: KVal) : String =
 pub fn kcx_term(cx: KcCx, t: KTerm) : String = match nfnx_by_sym(cx.fx, cx.cur) {
   None -> concat_all(["    ", kc_unsupported("TRMC terminator outside a known fn"), ";\n"])
   Some(f) -> match t {
-    KTrmcStep(l, hole, spine, tag, mask, drops, heads, asg, in_region, _, _) ->
-      kfx_trmc_step(cx, f, l, hole, spine, tag, mask, drops, heads, asg, in_region)
+    KTrmcStep(l, hole, spine, mask, drops, heads, asg, in_region, _, _) ->
+      kfx_trmc_step(cx, f, l, hole, spine, mask, drops, heads, asg, in_region)
     KTrmcApply(leaf, _) -> kfx_trmc_apply(cx, f, leaf)
     _ -> concat_all(["    ", kc_unsupported("not a TRMC terminator"), ";\n"])
   }

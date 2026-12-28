@@ -122,50 +122,6 @@ enum { KAI_SEQ_THUNK = 0, KAI_SEQ_RUNNING = 1, KAI_SEQ_DONE = 2,
 #define KAI_OP_ORD_MAX          2
 #define KAI_OP_EQ_EQ            0
 
-/* Variant-tag -> head-type-tag map. Set once at startup by codegen-
- * emitted main via kai_register_variant_heads(table, len). Until set,
- * the bootstrap table covers the 12 reserved builtin variants
- * (Some/None -> Option, Ok/Err -> Result, Sig* -> Signal,
- * Exited/Signaled -> ProcessExit). */
-static const int32_t kai_variant_to_head_bootstrap[12] = {
-    /* 0  */ KAI_HEAD_OPTION,        /* Some  */
-    /* 1  */ KAI_HEAD_OPTION,        /* None  */
-    /* 2  */ KAI_HEAD_RESULT,        /* Ok    */
-    /* 3  */ KAI_HEAD_RESULT,        /* Err   */
-    /* 4  */ KAI_HEAD_SIGNAL,        /* SigInt  */
-    /* 5  */ KAI_HEAD_SIGNAL,        /* SigTerm */
-    /* 6  */ KAI_HEAD_SIGNAL,        /* SigHup  */
-    /* 7  */ KAI_HEAD_SIGNAL,        /* SigUsr1 */
-    /* 8  */ KAI_HEAD_SIGNAL,        /* SigUsr2 */
-    /* 9  */ KAI_HEAD_PROCESS_EXIT,  /* Exited   */
-    /* 10 */ KAI_HEAD_PROCESS_EXIT,  /* Signaled */
-    /* 11 */ KAI_HEAD_SIGNAL,        /* SigWinch */
-};
-
-/* Tag-keyed runtime metadata (variant->head map, impl table, name/mask
- * tables, caches below) is process-global by design: a variant built in
- * one translation unit is walked, freed, and dispatched in another.
- * Under KAI_SEPARATE_COMPILATION each table therefore gets one shared
- * copy (extern everywhere, defined by the KAI_RUNTIME_OWNER TU), like
- * the RC free-list pools. A per-TU copy is not just waste: the reader
- * TU would see an empty table and free through the wrong slot mask. */
-#if defined(KAI_SEPARATE_COMPILATION)
-extern const int32_t *kai_variant_to_head;
-extern int32_t        kai_variant_to_head_len;
-#  if defined(KAI_RUNTIME_OWNER)
-const int32_t *kai_variant_to_head     = kai_variant_to_head_bootstrap;
-int32_t        kai_variant_to_head_len = 12;
-#  endif
-#else
-static const int32_t *kai_variant_to_head     = kai_variant_to_head_bootstrap;
-static int32_t        kai_variant_to_head_len = 12;
-#endif
-
-static inline void kai_register_variant_heads(const int32_t *tbl, int32_t len) {
-    kai_variant_to_head     = tbl;
-    kai_variant_to_head_len = len;
-}
-
 /* Impl-table entry — emitted by codegen as a static const array, then
  * loaded into the runtime hashmap at startup by kai_register_impls. */
 typedef struct {
@@ -316,11 +272,10 @@ typedef union {
  *   0 = pointer (KaiValue *)
  *   1 = Int (int64_t, .i64)
  *   2 = Real (double, .r)
- *   3 = Enum (int64_t variant_tag, .i64) — a nullary ctor of an
- *       all-nullary sum type stored as its immediate tag instead of a
- *       pointer to its interned singleton. Distinct from INT so the
- *       read-back path knows the i64 is a variant tag to re-intern
- *       (kai_enum_slot_box), not a raw integer to box (kai_int).
+ *   3 = Enum (.i64) — a nullary constructor of an all-nullary sum stored
+ *       as its constructor word instead of a pointer to its cell. Distinct
+ *       from INT so the read-back path yields that cell (kai_enum_slot_box),
+ *       not a boxed integer (kai_int).
  * Variants with >16 slots fall back to mask=0 (all pointer) since the
  * encoding exhausts the 32-bit mask. */
 #define KAI_VAR_SLOT_PTR  0u
@@ -338,13 +293,14 @@ struct KaiValue {
     /* 8-byte header:
      *   rc          (4) — reference count
      *   tag         (1) — the KaiTag; < 256 tags
-     *   var_n_args  (1) — slot count for a variant; ≤ 255 slots
-     *   variant_tag (2) — constructor discriminant
-     * The per-slot kind mask and the variant name are not per node: they live
-     * in tag-keyed tables (kai_slot_mask_of). */
+     *   sub         (1) — a variant's constructor among those of its type,
+     *                     what a `match` reads; a record's slot count
+     *   variant_tag (2) — a variant's constructor among those of the program
+     * A variant's slot count, slot kinds, name and head are not per node:
+     * they live in the table the program unit defines (KaiCtorTable). */
     int32_t  rc;
     uint8_t  tag;
-    uint8_t  var_n_args;
+    uint8_t  sub;
     uint16_t variant_tag;
 #ifdef KAI_TRACE_RC
     /* Call-site attribution: captured at kai_alloc as
@@ -469,30 +425,65 @@ struct KaiValue {
      * struct — is a GNU extension Linux clang rejects under -std=c99. */
 };
 
-/* The native emitter writes a nullary variant's immortal cell as the bytes
- * `ff ff ff 7f 09 00 <variant_tag LE>`: these pin that layout. */
+/* The upper half of a variant cell's header: the tag, the constructor's
+ * number in its type and its number in the program. A module names a
+ * constructor by the constant that holds this word, defined where the program
+ * is linked, and builds a cell by storing it whole. */
+#define KAI_CTOR_WORD(sub, number) \
+    ((int32_t) ((uint32_t) KAI_VARIANT | (uint32_t) (sub) << 8 | (uint32_t) (number) << 16))
 _Static_assert(offsetof(KaiValue, rc) == 0 && offsetof(KaiValue, tag) == 4
-               && offsetof(KaiValue, var_n_args) == 5
-               && offsetof(KaiValue, variant_tag) == 6 && KAI_VARIANT == 9,
-               "nullary variant cell layout");
+               && offsetof(KaiValue, sub) == 5
+               && offsetof(KaiValue, variant_tag) == 6,
+               "constructor word layout");
 
-/* A nullary ctor as a link-time constant immortal cell: the optimiser sees
- * its header, so a tag test or an RC drop on it folds away. */
-#define KAI_NULLARY_CELL(vtag) \
-    ({ static const KaiValue c_ = { .rc = INT32_MAX, .tag = KAI_VARIANT, \
-                                    .variant_tag = (vtag) }; \
-       (KaiValue *) &c_; })
+/* The constructors the runtime builds itself; their numbers are reserved in
+ * every program. */
+#define KAI_CTOR_FIXED(n) KAI_CTOR_WORD(n, n)
+enum { KAI_CTOR_FIXED_COUNT = 12 };
+#define KAI_CTOR_SOME     KAI_CTOR_FIXED(0)
+#define KAI_CTOR_NONE     KAI_CTOR_FIXED(1)
+#define KAI_CTOR_OK       KAI_CTOR_FIXED(2)
+#define KAI_CTOR_ERR      KAI_CTOR_FIXED(3)
+#define KAI_CTOR_EXITED   KAI_CTOR_FIXED(9)
+#define KAI_CTOR_SIGNALED KAI_CTOR_FIXED(10)
+
+static inline int32_t kai_ctor_word_of(const KaiValue *v) {
+    int32_t w;
+    memcpy(&w, &v->tag, sizeof w);
+    return w;
+}
+static inline void kai_ctor_set(KaiValue *v, int32_t ctor) { memcpy(&v->tag, &ctor, sizeof ctor); }
+static inline int32_t kai_ctor_number(int32_t ctor) { return (int32_t) ((uint32_t) ctor >> 16); }
+
+/* A nullary constructor is one immortal cell, all header. */
+typedef struct { int32_t rc; int32_t ctor; int64_t pad; } KaiNullary;
+#define KAI_NULLARY(ctor) { INT32_MAX, (ctor), 0 }
+
+/* What the runtime knows of each constructor, by its number in the program.
+ * A shape packs the slot-kind mask (32 bits), the slot count (8) and whether
+ * the program rebuilds cells of it in place (1). `cells` holds the header of
+ * a nullary one. */
+#define KAI_SHAPE(mask, n, reusable) \
+    ((uint64_t) (uint32_t) (mask) | (uint64_t) (n) << 32 | (uint64_t) (reusable) << 40)
+typedef struct {
+    int32_t           n;
+    const uint64_t   *shapes;
+    const KaiNullary *cells;
+    const int32_t    *heads;
+    const uint32_t   *names_at;
+    const char       *names;
+} KaiCtorTable;
 
 /* Variant slots for a KAI_VARIANT node: `&v->as` cast to `KaiVarSlot *` IS the
  * slot array (the slots overlap the union at offset 0). */
 #define kai_var_slots(v) ((KaiVarSlot *) (&(v)->as))
 
 /* A KAI_RECORD cell is one block: the two-slot `as.rec` prefix, then the
- * fields as variant-style slots. `var_n_args` counts prefix + fields, so the
+ * fields as variant-style slots. `sub` counts prefix + fields, so the
  * variant block pool sizes and recycles it unchanged. */
 #define KAI_REC_PREFIX_SLOTS 2
 #define KAI_REC_MAX_FIELDS   (255 - KAI_REC_PREFIX_SLOTS)
-#define kai_rec_n(v)     ((int) (v)->var_n_args - KAI_REC_PREFIX_SLOTS)
+#define kai_rec_n(v)     ((int) (v)->sub - KAI_REC_PREFIX_SLOTS)
 #define kai_rec_slots(v) (kai_var_slots(v) + KAI_REC_PREFIX_SLOTS)
 
 /* ---------- Vec[T] element-storage metadata ---------- */
@@ -590,6 +581,55 @@ static inline int kai_int_fits_immediate(int64_t n) {
     return n >= KAI_SMALLINT_MIN && n <= KAI_SMALLINT_MAX;
 }
 
+/* ---------- the constructor table ---------- */
+
+/* The constructors every program has, for a program that links no other. */
+static const uint64_t kai_fixed_shapes[KAI_CTOR_FIXED_COUNT] = {
+    KAI_SHAPE(0, 1, 0), KAI_SHAPE(0, 0, 0), KAI_SHAPE(0, 1, 0), KAI_SHAPE(0, 1, 0),
+    0, 0, 0, 0, 0,
+    KAI_SHAPE(KAI_VAR_SLOT_INT, 1, 0), KAI_SHAPE(KAI_VAR_SLOT_INT, 1, 0), 0,
+};
+#define KAI_FIXED_CELL(n) KAI_NULLARY(KAI_CTOR_FIXED(n))
+static const KaiNullary kai_fixed_cells[KAI_CTOR_FIXED_COUNT] = {
+    KAI_FIXED_CELL(0), KAI_FIXED_CELL(1), KAI_FIXED_CELL(2),  KAI_FIXED_CELL(3),
+    KAI_FIXED_CELL(4), KAI_FIXED_CELL(5), KAI_FIXED_CELL(6),  KAI_FIXED_CELL(7),
+    KAI_FIXED_CELL(8), KAI_FIXED_CELL(9), KAI_FIXED_CELL(10), KAI_FIXED_CELL(11),
+};
+static const int32_t kai_fixed_heads[KAI_CTOR_FIXED_COUNT] = {
+    KAI_HEAD_OPTION, KAI_HEAD_OPTION, KAI_HEAD_RESULT, KAI_HEAD_RESULT,
+    KAI_HEAD_SIGNAL, KAI_HEAD_SIGNAL, KAI_HEAD_SIGNAL, KAI_HEAD_SIGNAL, KAI_HEAD_SIGNAL,
+    KAI_HEAD_PROCESS_EXIT, KAI_HEAD_PROCESS_EXIT, KAI_HEAD_SIGNAL,
+};
+static const uint32_t kai_fixed_names_at[KAI_CTOR_FIXED_COUNT] = {
+    0, 5, 10, 13, 17, 24, 32, 39, 47, 55, 62, 71,
+};
+static const char kai_fixed_names[] =
+    "Some\0None\0Ok\0Err\0SigInt\0SigTerm\0SigHup\0SigUsr1\0SigUsr2\0Exited\0Signaled\0SigWinch";
+#define KAI_FIXED_CTORS { KAI_CTOR_FIXED_COUNT, kai_fixed_shapes, kai_fixed_cells, \
+                          kai_fixed_heads, kai_fixed_names_at, kai_fixed_names }
+
+/* One table per process: a cell built in one translation unit is walked,
+ * freed and dispatched in another. The program sets it before anything runs. */
+#if defined(KAI_SEPARATE_COMPILATION)
+extern KaiCtorTable kai_ctors;
+#  if defined(KAI_RUNTIME_OWNER)
+KaiCtorTable kai_ctors = KAI_FIXED_CTORS;
+#  endif
+#else
+static KaiCtorTable kai_ctors = KAI_FIXED_CTORS;
+#endif
+
+static inline uint64_t kai_ctor_shape(int32_t number) { return kai_ctors.shapes[number]; }
+static inline uint32_t kai_slot_mask_of(int32_t number) { return (uint32_t) kai_ctor_shape(number); }
+static inline int kai_shape_n(uint64_t shape) { return (int) (shape >> 32 & 255); }
+static inline int kai_ctor_n(int32_t number) { return kai_shape_n(kai_ctor_shape(number)); }
+static inline int kai_ctor_is_reusable(int32_t number) { return (int) (kai_ctor_shape(number) >> 40 & 1); }
+static inline const char *kai_variant_name_of(int32_t number) {
+    return kai_ctors.names + kai_ctors.names_at[number];
+}
+/* The payload slots of a variant cell. */
+#define kai_var_n(v) kai_ctor_n((v)->variant_tag)
+
 /* ---------- head-type tag derivation ---------- */
 
 /* kai_head_tag — single-dispatch protocol dispatch key for any value.
@@ -608,13 +648,7 @@ KAI_RT_SHARED_INLINE int32_t kai_head_tag(KaiValue *v) {
         case KAI_CONS:    return KAI_HEAD_LIST;
         case KAI_RANGE:   return KAI_HEAD_LIST;
         case KAI_RECORD:  return v->as.rec.head_type_tag;
-        case KAI_VARIANT: {
-            int32_t vt = v->variant_tag;
-            if (vt < kai_variant_to_head_len) {
-                return kai_variant_to_head[vt];
-            }
-            return KAI_HEAD_ANON;
-        }
+        case KAI_VARIANT: return kai_ctors.heads[v->variant_tag];
         case KAI_CLOSURE: return KAI_HEAD_CLOSURE;
         case KAI_ARRAY:   return KAI_HEAD_ARRAY;
         case KAI_VEC:     return KAI_HEAD_VEC;

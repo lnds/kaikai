@@ -1,8 +1,7 @@
-#[doc("KIR to C printer: the protocol impl tables, the boxed adapters of raw impls and the registration of variants.")]
+#[doc("KIR to C printer: the protocol impl tables, the boxed adapters of raw impls and the program unit.")]
 
 import compiler.ast
-import compiler.ast_decl
-import compiler.ast_ids
+import compiler.ctor_num
 import compiler.emit_shared_proto
 import compiler.emit_shared_syms
 import compiler.fn_index
@@ -10,8 +9,8 @@ import compiler.fnreg
 import compiler.infer_index
 import compiler.kir_c_core
 import compiler.kir
-import compiler.rec_stamp
-import compiler.symtab
+import compiler.kir_linked
+import compiler.program_unit
 import compiler.util
 
 fn kcp_strip(t: Ty) : Ty = match t {
@@ -125,97 +124,76 @@ fn kcp_row_prelude(fx: FnIndex, declared: NameIndex[String], pr: PimplRow) : Str
   }
 }
 
-fn kcp_row_register(fx: FnIndex, decls: [Decl], pr: PimplRow) : String = match pr {
-  PR(_, p, t, _, _, op, _) ->
+fn kcp_row_register(fx: FnIndex, im: PuImpl) : String = match im.row {
+  PR(_, p, _, _, _, op, _) ->
     concat_all([
       "    ",
       kc_call("kaix_register_one_impl", [
         int_to_string(stdlib_proto_id_int(p)),
         int_to_string(op),
-        int_to_string(impl_head_tag(t, decls)),
-        cat2("(void *)", kcp_row_sym(fx, pr))
+        int_to_string(im.head),
+        cat2("(void *)", kcp_row_sym(fx, im.row))
       ]),
       ";\n"
     ])
 }
 
-fn kcp_variant_heads(v2h: [Int]) : [String] = match v2h {
-  [tag, head, ...rest] ->
-    [
-      concat_all([
-        "    ",
-        kc_call("kaix_register_one_variant_head", [int_to_string(tag), int_to_string(head)]),
-        ";\n"
-      ]),
-      ...kcp_variant_heads(rest)
-    ]
-  _ -> []
-}
+#[doc("The adapters and prototypes of the impl rows and `_kai_proto_init_llvm`, which links the constructor table and registers the impls. `declared` indexes the symbols the program defines.")]
+pub fn kc_proto_section(pu: ProgramUnit, declared: NameIndex[String]) : String =
+  concat_all([
+    concat_all(map(pu.impls, im => kcp_row_prelude(pu.fx, declared, im.row))),
+    kcp_table(pu.ctors),
+    "void _kai_proto_init_llvm(void) {\n    kaix_link_ctors(",
+    int_to_string(list_length(pu.ctors)),
+    ", kc_shapes, kc_cells, kc_heads, kc_names_at, kc_names);\n",
+    concat_all(map(pu.impls, im => kcp_row_register(pu.fx, im))),
+    "}\n"
+  ])
 
-fn kcp_payload_ctor(tab: SymTab, v: VariantEntry) : String = match v {
-  EV(_, ks, tag, c) -> {
-    let mask = variant_slot_mask(ks)
-    if tag >= user_variant_tag_base() and mask != 0 {
-      concat_all([
-        "    ",
-        kc_call("kaix_register_one_payload_ctor", [
-          int_to_string(tag),
-          kc_cstr(ctor_cell_name(tab, c)),
-          int_to_string(mask)
-        ]),
-        ";\n"
-      ])
-    } else {
-      ""
-    }
-  }
-}
+fn kcp_table(cs: [PuCtor]) : String = concat_all([
+  kcp_array("uint64_t kc_shapes", map(cs, c => cat2(int_to_string(pu_shape(c)), "ULL"))),
+  kcp_array("KaiNullary kc_cells", map(cs, c => kc_call("KAI_NULLARY", [int_to_string(c.word)]))),
+  kcp_array("int32_t kc_heads", map(cs, c => int_to_string(c.head))),
+  kcp_array("uint32_t kc_names_at", map(pu_name_offsets(cs), int_to_string)),
+  "static const char kc_names[] =",
+  concat_all(map(cs, c => cat2("\n  ", kc_cstr(cat2(c.name, "\0"))))),
+  ";\n"
+])
 
-fn kcp_seed_nullary(tab: SymTab, v: VariantEntry) : String = match v {
-  EV(ar, _, tag, c) ->
-    if ar == 0 and tag >= user_variant_tag_base() {
-      concat_all([
-        "    ",
-        kc_call("kaix_seed_nullary", [int_to_string(tag), kc_cstr(ctor_cell_name(tab, c))]),
-        ";\n"
-      ])
-    } else {
-      ""
-    }
-}
+fn kcp_array(decl: String, items: [String]) : String =
+  concat_all(["static const ", decl, "[] = {", string_join(items, ", "), "};\n"])
 
-fn kcp_reusable_tag(tag: Int) : String =
-  concat_all(["    ", kc_call("kaix_register_one_reusable_tag", [int_to_string(tag)]), ";\n"])
-
-#[doc("The adapters and prototypes of the impl rows and `_kai_proto_init_llvm`, which registers the variant heads, the impls, the payload ctors, the reusable tags and the nullary singletons. `declared` indexes the symbols the program defines.")]
-pub fn kc_proto_section(
-  decls: [Decl],
-  tab: SymTab,
-  ids: ProtoIds,
-  variants: [VariantEntry],
-  fns: [EFn],
-  reuse_tags: [Int],
-  declared: NameIndex[String]
-) : String {
-  let fx = fnx_build(fns)
-  let rows = filter(
-    collect_pimpl_rows(decls, fx, ids, []),
-    pr => match pr {
-      PR(_, _, t, _, _, _, _) -> impl_head_tag(t, decls) >= 0
-    }
-  )
+#[doc("The definitions of the program unit's constants, each after `linkage`: every constructor's word and every nullary one's cell, and the records' heads.")]
+pub fn kc_linked_defs(pu: ProgramUnit, linkage: String) : String =
   concat_all(
     list_append(
-      map(rows, pr => kcp_row_prelude(fx, declared, pr)),
-      [
-        "void _kai_proto_init_llvm(void) {\n",
-        concat_all(kcp_variant_heads(collect_variant_to_head(variants, decls))),
-        concat_all(map(rows, pr => kcp_row_register(fx, decls, pr))),
-        concat_all(map(variants, v => kcp_payload_ctor(tab, v))),
-        concat_all(map(reuse_tags, kcp_reusable_tag)),
-        concat_all(map(variants, v => kcp_seed_nullary(tab, v))),
-        "}\n"
-      ]
+      map(pu.ctors, c => kcp_ctor_defs(c, linkage)),
+      map(
+        pu.heads,
+        h => kcp_int_def(linkage, head_num_sym(h.stem), h.head)
+      )
     )
   )
+
+fn kcp_ctor_defs(c: PuCtor, linkage: String) : String = match c.stem {
+  None -> ""
+  Some(s) if c.slots == 0 -> concat_all([
+    kcp_int_def(linkage, ctor_word_sym(s), c.word),
+    linkage,
+    "const KaiNullary ",
+    ctor_cell_sym(s),
+    " = KAI_NULLARY(",
+    int_to_string(c.word),
+    ");\n"
+  ])
+  Some(s) -> kcp_int_def(linkage, ctor_word_sym(s), c.word)
+}
+
+fn kcp_int_def(linkage: String, sym: String, n: Int) : String =
+  concat_all([linkage, "const int32_t ", sym, " = ", int_to_string(n), ";\n"])
+
+#[doc("The declaration through which a module reads the constant `l` of the program unit.")]
+pub fn kc_linked_decl(l: Linked) : String = match l {
+  LkCell(_) -> concat_all(["extern KC_LINKED const KaiNullary ", linked_sym(l), ";\n"])
+  _ -> concat_all(["extern KC_LINKED const int32_t ", linked_sym(l), ";\n"])
 }

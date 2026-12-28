@@ -634,10 +634,10 @@ KAI_SCHED_FN KaiValue *kai_core_mailbox_recv_timeout(KaiValue *pid, KaiValue *ti
         pid->as.mb, kai_time_real_wait_ns(ns < 0 ? 0 : (uint64_t) ns));
     kai_decref(pid);
     if (msg) {
-        return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = msg}});
     }
     kai_cancel_deliver(kai_current_fiber());
-    return kai_variant_u(1, "None", 0, 0, NULL);
+    return kai_nullary(KAI_CTOR_NONE);
 }
 #endif
 
@@ -680,7 +680,7 @@ static KaiValue *_kai_os_err_text(const char *subject, size_t slen, int err) {
 
 static KaiValue *_kai_fs_err(const char *path, size_t plen, int err) {
     KaiValue *msg = _kai_os_err_text(path, plen, err);
-    return kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+    return kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
 }
 
 static KaiValue *_kai_fs_path_err(KaiValue *path, int err) {
@@ -710,7 +710,7 @@ static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("read_file: argument is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -750,7 +750,7 @@ static KAI_RC_NOINLINE KaiValue *kai_core_read_file(KaiValue *path) {
                     kai_decref(v);
                     r = _kai_fs_path_err(path, err);
                 } else {
-                    r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = v}});
+                    r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = v}});
                 }
             }
         }
@@ -765,10 +765,10 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("write_file: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!content || content->tag != KAI_STR) {
         KaiValue *msg = kai_str("write_file: content is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -781,7 +781,7 @@ static KaiValue *kai_core_write_file(KaiValue *path, KaiValue *content) {
                 r = _kai_fs_path_err(path, err);
             } else {
                 KaiValue *u = kai_unit();
-                r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = u}});
+                r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = u}});
             }
         }
     }
@@ -814,10 +814,10 @@ static KaiValue *kai_core_file_append(KaiValue *path, KaiValue *content) {
     int bad;
     if (!path || path->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_append: path is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if (!content || content->tag != KAI_STR) {
         KaiValue *msg = kai_str("file_append: content is not a String");
-        r = kai_variant_u(3, "Err", 1, 0, (KaiVarSlot[]){{.ptr = msg}});
+        r = kai_variant_u(KAI_CTOR_ERR, 1, (KaiVarSlot[]){{.ptr = msg}});
     } else if ((bad = kai_str_to_cstr(path, pbuf, sizeof(pbuf))) != 0) {
         r = _kai_fs_path_err(path, bad);
     } else {
@@ -830,7 +830,7 @@ static KaiValue *kai_core_file_append(KaiValue *path, KaiValue *content) {
             if (werr) {
                 r = _kai_fs_path_err(path, werr);
             } else {
-                r = kai_variant_u(2, "Ok", 1, 0, (KaiVarSlot[]){{.ptr = kai_unit()}});
+                r = kai_variant_u(KAI_CTOR_OK, 1, (KaiVarSlot[]){{.ptr = kai_unit()}});
             }
         }
     }

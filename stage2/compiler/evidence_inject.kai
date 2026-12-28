@@ -2,12 +2,12 @@
 #
 # Consumes the obligation model (`evidence.kai`) for:
 #
-#   1. The op-name COLLISION diagnostic: an op resolution whose by-name
-#      walk mis-binds the evidence (`obl_is_collision`) is a compile error
+#   1. The op-name COLLISION diagnostic (`op_collision.kai`), a compile error
 #      at the call site.
 #
 #   2. The `--dump=evidence-arity` histogram.
 
+import compiler.diag_file
 import compiler.util
 import compiler.ast
 import compiler.ast_build
@@ -22,76 +22,63 @@ import compiler.infer_state
 import compiler.infer_head_dispatch
 import compiler.diag_type_text
 import compiler.infer_program
+import compiler.op_collision
 import compiler.evidence
-import compiler.evidence_scan
 
 # ----------------------------------------------------------------------
 # 1. The op-name collision diagnostic.
 # ----------------------------------------------------------------------
 
-#[doc("evidence: report every op-name collision in the resolution record as a compile error; returns the diagnostics it rendered.")]
+#[doc("evidence: report every op-name collision as a compile error; returns the diagnostics it rendered. `files` names the file of each declaration.")]
 pub fn check_op_collisions(
   ors: [OpResolution],
   decls: [Decl],
-  tab: SymTab
-) : [Diagnostic] / Console + File =
-  list_reverse(check_op_collisions_loop(ors, decls, obl_handles(decls), tab, []))
-
-fn check_op_collisions_loop(
-  ors: [OpResolution],
-  decls: [Decl],
-  hs: Handles,
   tab: SymTab,
-  acc: [Diagnostic]
-) : [Diagnostic] / Console + File = match ors {
-  [] -> acc
-  [o, ...rest] ->
-    if obl_is_collision(o, decls, hs) {
-      let d = report_op_collision(o, decls, tab, spelled_head_owners(decls, tab, []))
-      check_op_collisions_loop(rest, decls, hs, tab, [d, ...acc])
-    } else {
-      check_op_collisions_loop(rest, decls, hs, tab, acc)
-    }
+  files: DiagFiles
+) : [Diagnostic] / Console + File = match op_collisions(ors, decls, d => decl_diag_file(d, files)) {
+  [] -> []
+  cs -> {
+    let owners = spelled_head_owners(decls, tab, [])
+    map(cs, c => report_op_collision(c, decls, tab, owners))
+  }
 }
 
-# A collision is the by-name walk binding the wrong evidence: the op is
-# declared by ≥2 effects and the call is not disambiguated, so dynamic
-# dispatch picks the innermost matching instance rather than the intended
-# one. Capability passing makes this structurally impossible — the
-# evidence must exist to be injected — so we reject it at the site.
+# Capability passing makes a collision impossible, since the evidence must
+# exist to be injected, so it is rejected at the site.
 fn report_op_collision(
-  o: OpResolution,
+  c: OpCollision,
   decls: [Decl],
   tab: SymTab,
   owners: [HeadOwnerEntry]
-) : Diagnostic / Console + File = match o {
-  OPR(owner, op_w, cands, chosen_raw, alias, _, line, col, file) -> {
-    let op = written_text(op_w)
-    let chosen = inf_tycon_display_ow(tab, owners, chosen_raw)
-    let header = concat_all([
-      "ambiguous op-name collision: `",
-      op,
-      "` is shared by ",
-      join_with(obl_display(tab, owners, cands), ", ")
-    ])
-    let note = concat_all([
-      "by-name handler dispatch cannot tell these effects apart, ",
-      "so the perform would bind ",
-      collision_target(chosen, alias, decls, owner),
-      " — the wrong evidence"
-    ])
-    let help = concat_all([
-      "give the op distinct names across the effects, ",
-      "or bind the handler instance with `with ", chosen,
-      " as <name>` and call `<name>.", op, "(...)`"
-    ])
-    let d = mk_diag(SevError, file, line, col, header, [
-      ri_note(file, line, col, note),
-      ri_help(file, line, col, help)
-    ])
-    render_diag(d)
-    d
-  }
+) : Diagnostic / Console + File {
+  let performed = inf_tycon_display_ow(tab, owners, c.performed)
+  let bound = inf_tycon_display_ow(tab, owners, c.bound)
+  let header = concat_all([
+    "ambiguous op-name collision: `",
+    c.op,
+    "` is shared by ",
+    join_with(obl_display(tab, owners, c.shared), ", ")
+  ])
+  let note = concat_all([
+    "by-name handler dispatch cannot tell these effects apart, ",
+    "so the perform would bind ",
+    collision_target(bound, c.alias, decls, c.owner),
+    " — the wrong evidence"
+  ])
+  let help = concat_all([
+    "give the op distinct names across the effects, ",
+    "or bind the handler instance with `with ",
+    performed,
+    " as <name>` and call `<name>.",
+    c.op,
+    "(...)`"
+  ])
+  let d = mk_diag(SevError, c.file, c.line, c.col, header, [
+    ri_note(c.file, c.line, c.col, note),
+    ri_help(c.file, c.line, c.col, help)
+  ])
+  render_diag(d)
+  d
 }
 
 fn obl_display(tab: SymTab, owners: [HeadOwnerEntry], ss: [SymId]) : [String] = match ss {

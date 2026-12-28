@@ -13,7 +13,9 @@ import compiler.kir
 import compiler.kir_c_core
 import compiler.kir_c_prog_ffi
 import compiler.kir_c_prog_proto
+import compiler.kir_linked
 import compiler.kir_syms
+import compiler.program_unit
 import compiler.spec_names
 import compiler.symtab
 import compiler.util
@@ -30,7 +32,10 @@ fn kcg_prelude(modular: Bool) : String = concat_all([
   "#if defined(__clang__)\n#pragma clang diagnostic ignored \"-Wunused-label\"\n#pragma clang diagnostic ignored \"-Wunused-but-set-variable\"\n#elif defined(__GNUC__)\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#endif\n",
   "#ifdef __APPLE__\n#define KC_ASM(s) \"_\" s\n#else\n#define KC_ASM(s) s\n#endif\n",
   "#if defined(__clang__)\n#define KC_MUSTTAIL __attribute__((musttail))\n#define KC_TAIL_FN\n#elif defined(__GNUC__) && __GNUC__ >= 15\n#define KC_MUSTTAIL [[gnu::musttail]]\n#define KC_TAIL_FN __attribute__((noinline))\n#else\n#define KC_MUSTTAIL\n#define KC_TAIL_FN\n#endif\n",
-  "#define KD(x) kaix_internal_drop(x)\n#define KU(x) kaix_internal_dup(x)\n"
+  "#define KD(x) kaix_internal_drop(x)\n#define KU(x) kaix_internal_dup(x)\n",
+  "#define KC_UNUSED __attribute__((unused))\n",
+  "#define KC_DEFAULT_NODE(eff) ({ extern int64_t _kai_default_node_##eff[]; (KaiEvidence *)_kai_default_node_##eff; })\n",
+  "#define KC_LINKED __attribute__((visibility(\"hidden\")))\n"
 ])
 
 # ---- the base context --------------------------------------------------------
@@ -46,6 +51,7 @@ fn kcg_base(kp: KProgram, decls: [Decl]) : KcCx {
     defs: kp.synth_defaults,
     cur: "",
     regs: idx_empty(),
+    toks: [],
     evf_pass: false
   }
 }
@@ -171,9 +177,12 @@ fn kcg_op_decl(declared: NameIndex[String], op: KDefOp) : String = match op {
     }
 }
 
-fn kcg_default_decls(declared: NameIndex[String], d: KDefault) : String = match d {
-  KDef(_, ops) -> concat_all(map(ops, op => kcg_op_decl(declared, op)))
+fn kcg_default_ops(d: KDefault) : [KDefOp] = match d {
+  KDef(_, ops) -> ops
 }
+
+fn kcg_default_decls(declared: NameIndex[String], d: KDefault) : String =
+  concat_all(map(kcg_default_ops(d), op => kcg_op_decl(declared, op)))
 
 fn kcg_defaults_hooks(tab: SymTab, defaults: [KDefault]) : String = concat_all([
   "void kai_main_install_defaults(void) {\n",
@@ -247,15 +256,17 @@ pub fn kc_program(
   let valued = ndecl_valued(kp)
   let declared = kcg_sym_index(base.nm, kp.fns)
   let defaults = nemit_entry_defaults(kp, bmode)
+  let pu = program_unit(decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_ctors)
   let pieces = [
     kcg_prelude(owner),
+    kc_linked_defs(pu, "static KC_UNUSED "),
     concat_all(map(kp.fns, f => kcg_proto(base, ps, f))),
     concat_all(map(kp.fns, f => kcg_thunk_proto(f, base, valued))),
     concat_all(map(kp.synth_defaults, d => kcg_default_decls(declared, d))),
     concat_all(map(kp.synth_defaults, d => kcg_default_globals(kp.tab, d))),
     concat_all(map(kp.fns, f => kcg_def(base, ps, valued, f))),
     kcg_defaults_hooks(kp.tab, defaults),
-    kc_proto_section(decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_tags, declared),
+    kc_proto_section(pu, declared),
     kcg_runner_driver(kp.runners, bmode),
     kc_exports(kp.exports, s => c_user_thunk_sym(s))
   ]
@@ -277,24 +288,6 @@ type KcStemFn = KSF(String, KFn)
 fn kcg_stem(mo: Option[String]) : String = match mo {
   None -> "__root__"
   Some(m) -> string_join(string_split(m, "."), "_")
-}
-
-fn kcg_default_extern(tab: SymTab, d: KDefault) : String = match d {
-  KDef(esym, ops) -> {
-    let eff = rt_name(tab, esym)
-    concat_all([
-      "extern int64_t _kai_default_ev_",
-      eff,
-      "[",
-      int_to_string(nfx_op_base() + list_length(ops)),
-      "];\n",
-      "extern int64_t _kai_default_node_",
-      eff,
-      "[",
-      int_to_string(nfx_node_slots()),
-      "];\n"
-    ])
-  }
 }
 
 fn kcg_default_defs(tab: SymTab, d: KDefault) : String = match d {
@@ -359,6 +352,19 @@ fn kcg_sym_texts(
   }
 }
 
+# The forwarders a handler takes for the ops it leaves to their default.
+fn kcg_default_texts(
+  ops: [KDefOp],
+  declared: NameIndex[String],
+  ix: NameIndex[KcSymText]
+) : NameIndex[KcSymText] = match ops {
+  [] -> ix
+  [op, ...rest] -> match (op, kcg_op_decl(declared, op)) {
+    (_, "") -> kcg_default_texts(rest, declared, ix)
+    (KDOp(_, sym, _), t) -> kcg_default_texts(rest, declared, idx_prepend(ix, sym, KST(sym, t)))
+  }
+}
+
 fn kcg_text_of(ix: NameIndex[KcSymText], sym: String) : String =
   kcg_text_pick(idx_chain(ix, sym), sym)
 
@@ -401,14 +407,26 @@ fn kcg_slice(base: KcCx, hs: [KHandlerDecl], texts: NameIndex[KcSymText], fns: [
     map(
       sort_by(
         list_append(refs, own_thunks),
-        (a, b) => if a < b { 0 - 1 } else if a == b { 0 } else { 1 }
+        kcg_text_cmp
       ),
       sy => kcg_text_of(texts, sy)
     )
   )
 }
 
-#[doc("As `kc_program`, split by module for separate compilation: each unit includes a header slice (prelude, the prototypes its fns name, `extern` default evidence); a module's unit defines its fns, and the root unit also holds the program-wide definitions (default evidence, hooks, protocol tables, the runner driver, exports) and sees every prototype.")]
+# The constants of the program unit the functions `fns` read, each once.
+fn kcg_linked_decls(fns: [KFn]) : String =
+  concat_all(kcg_each_once(sort_by(map(flat_map(fns, kfn_linked), kc_linked_decl), kcg_text_cmp)))
+
+fn kcg_text_cmp(a: String, b: String) : Int = if a < b { 0 - 1 } else if a == b { 0 } else { 1 }
+
+fn kcg_each_once(sorted: [String]) : [String] = match sorted {
+  [a, b, ...rest] ->
+    if a == b { kcg_each_once([b, ...rest]) } else { [a, ...kcg_each_once([b, ...rest])] }
+  _ -> sorted
+}
+
+#[doc("As `kc_program`, split by module for separate compilation: each unit includes a header slice (prelude, the prototypes and the constants of the program unit its fns name); a module's unit defines its fns, and the root unit also holds the program-wide definitions (default evidence, hooks, protocol tables, the runner driver, exports) and sees every prototype.")]
 pub fn kc_program_modular(
   kp: KProgram,
   ps: KcFnPrinters,
@@ -421,24 +439,26 @@ pub fn kc_program_modular(
   let valued = ndecl_valued(kp)
   let declared = kcg_sym_index(base.nm, kp.fns)
   let defaults = nemit_entry_defaults(kp, bmode)
-  let texts = kcg_sym_texts(base, ps, valued, kp.fns, idx_empty())
+  let texts = kcg_default_texts(
+    flat_map(kp.synth_defaults, kcg_default_ops),
+    declared,
+    kcg_sym_texts(base, ps, valued, kp.fns, idx_empty())
+  )
   let g = kcg_group(kp.fns, KcGroup { ix: idx_empty(), seen: idx_empty(), stems: [] })
   let root = kcg_stem(None)
   let stems = if list_has(g.stems, root) { g.stems } else { [root, ...g.stems] }
-  let common = concat_all([
-    kcg_prelude(true),
-    concat_all(map(kp.synth_defaults, d => kcg_default_decls(declared, d))),
-    concat_all(map(kp.synth_defaults, d => kcg_default_extern(kp.tab, d)))
-  ])
+  let common = kcg_prelude(true)
+  let pu = program_unit(decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_ctors)
   let root_header = concat_all([
     common,
+    concat_all(map(kp.synth_defaults, d => kcg_default_decls(declared, d))),
     concat_all(map(kp.fns, f => kcg_proto(base, ps, f))),
     concat_all(map(kp.fns, f => kcg_thunk_proto(f, base, valued)))
   ])
   let root_extra = concat_all([
     concat_all(map(kp.synth_defaults, d => kcg_default_defs(kp.tab, d))),
     kcg_defaults_hooks(kp.tab, defaults),
-    kc_proto_section(decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_tags, declared),
+    kc_proto_section(pu, declared),
     kcg_runner_driver(kp.runners, bmode),
     kc_exports(kp.exports, s => c_user_thunk_sym(s))
   ])
@@ -447,11 +467,19 @@ pub fn kc_program_modular(
       let fns = kcg_stem_fns(g, st)
       let body = concat_all(map(fns, f => kcg_def(base, ps, valued, f)))
       if st == root {
-        KcTu { stem: st, header: root_header, body: cat2(body, root_extra) }
+        KcTu {
+          stem: st,
+          header: root_header,
+          body: concat_all([kc_linked_defs(pu, "KC_LINKED "), body, root_extra])
+        }
       } else {
         KcTu {
           stem: st,
-          header: cat2(common, kcg_slice(base, kp.handlers, texts, fns)),
+          header: concat_all([
+            common,
+            kcg_linked_decls(fns),
+            kcg_slice(base, kp.handlers, texts, fns)
+          ]),
           body: body
         }
       }

@@ -23,9 +23,9 @@ static KaiValue *kai_core_string_to_int(KaiValue *s) {
     if (s) kai_decref(s);
     if (ok) {
         KaiValue *iv = kai_int(value);
-        return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = iv}});
+        return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = iv}});
     }
-    return kai_variant_u(1, "None", 0, 0, NULL);
+    return kai_nullary(KAI_CTOR_NONE);
 }
 
 static KaiValue *kai_core_string_to_real(KaiValue *s) {
@@ -54,9 +54,9 @@ static KaiValue *kai_core_string_to_real(KaiValue *s) {
     if (s) kai_decref(s);
     if (ok) {
         KaiValue *rv = kai_real(value);
-        return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = rv}});
+        return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = rv}});
     }
-    return kai_variant_u(1, "None", 0, 0, NULL);
+    return kai_nullary(KAI_CTOR_NONE);
 }
 
 static KaiValue *kai_core_char_at(KaiValue *s, KaiValue *i) {
@@ -76,9 +76,9 @@ static KaiValue *kai_core_char_at(KaiValue *s, KaiValue *i) {
     if (i) kai_decref(i);
     if (ok) {
         KaiValue *cv = kai_char(value);
-        return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = cv}});
+        return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = cv}});
     }
-    return kai_variant_u(1, "None", 0, 0, NULL);
+    return kai_nullary(KAI_CTOR_NONE);
 }
 
 /* UTF-8 codepoint decode primitives: `string.chars()`, `char_count`,
@@ -604,9 +604,9 @@ static KaiValue *kai_core_to_int_radix(KaiValue *s, KaiValue *r) {
     kai_decref(r);
     if (ok) {
         KaiValue *iv = kai_int(acc);
-        return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = iv}});
+        return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = iv}});
     }
-    return kai_variant_u(1, "None", 0, 0, NULL);
+    return kai_nullary(KAI_CTOR_NONE);
 }
 
 /* Divides on the non-positive side so INT64_MIN needs no negation. */
@@ -614,7 +614,7 @@ static KaiValue *kai_core_int_to_string_radix(KaiValue *v, KaiValue *r) {
     int64_t n = kai_intf(v), radix = kai_intf(r);
     kai_decref(v);
     kai_decref(r);
-    if (radix < 2 || radix > 36) return kai_variant_u(1, "None", 0, 0, NULL);
+    if (radix < 2 || radix > 36) return kai_nullary(KAI_CTOR_NONE);
     char buf[72];
     char *end = buf + sizeof buf, *p = end;
     int64_t m = n < 0 ? n : -n;
@@ -624,7 +624,7 @@ static KaiValue *kai_core_int_to_string_radix(KaiValue *v, KaiValue *r) {
     } while (m != 0);
     if (n < 0) *--p = '-';
     KaiValue *sv = kai_str_from_bytes(p, (size_t) (end - p));
-    return kai_variant_u(0, "Some", 1, 0, (KaiVarSlot[]){{.ptr = sv}});
+    return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = sv}});
 }
 
 /* ---------- core thunks for first-class function refs ---------- */

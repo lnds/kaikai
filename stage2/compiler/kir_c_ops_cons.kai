@@ -1,10 +1,12 @@
 #[doc("KIR to C printer: variants, records, their reuse, slot reads and tag reads.")]
 
+import compiler.ctor_num
 import compiler.kir
 import compiler.kir_c_core
 import compiler.kir_c_ops_util
-import compiler.emit_shared_syms.{user_variant_tag_base, variant_slot_pos}
+import compiler.emit_shared_syms.{variant_slot_pos}
 import compiler.util
+import compiler.token_arity
 
 # ---- slot words ------------------------------------------------------------
 
@@ -16,7 +18,7 @@ fn kc_real_word(cx: KcCx, v: KVal) : String = match v {
 }
 
 fn kc_enum_word(cx: KcCx, v: KVal) : String = match v {
-  KIntV(tag) -> kc_int_lit(tag)
+  KCtorV(num) -> kc_ctor_word(num)
   _ -> kc_call("kaix_take_enum", [kc_atom(cx, v)])
 }
 
@@ -39,41 +41,40 @@ fn kc_words(cx: KcCx, inits: [KSlotInit]) : [String] = map(inits, it => kc_slot_
 # ---- constructors ----------------------------------------------------------
 
 #[doc("A variant constructor, routed to the cheapest runtime entry; a region-branded one builds in the arena.")]
-pub fn kc_con(cx: KcCx, nm: String, tag: Int, mask: Int, inits: [KSlotInit], rgn: Bool) : String =
-  match inits {
-    [] -> if tag >= user_variant_tag_base() {
-      kc_call("KAI_NULLARY_CELL", [kc_i32(tag)])
+pub fn kc_con(
+  cx: KcCx,
+  num: CtorNum,
+  mask: Int,
+  inits: [KSlotInit],
+  rgn: Bool
+) : String = match inits {
+  [] -> kc_nullary(num)
+  _ -> {
+    let n = kc_i32(list_length(inits))
+    if rgn {
+      kc_call(
+        "kaix_arena_variant",
+        [kc_ctor_word(num), n, kc_arr("KaiVarSlot", kc_words(cx, inits))]
+      )
+    } else if mask == 0 {
+      kc_call(
+        "kaix_variant_fresh",
+        [kc_ctor_word(num), n, kc_arr("KaiValue *", map(inits, it => kc_init_atom(cx, it)))]
+      )
     } else {
-      kc_call("kaix_nullary_fast", [kc_i32(tag), kc_cstr(nm)])
-    }
-    _ -> if mask == 0 {
-      kc_con_boxed(cx, nm, tag, inits, rgn)
-    } else {
-      kc_con_masked(cx, nm, tag, inits, rgn)
+      kc_call(
+        "kaix_variant_masked",
+        [kc_ctor_word(num), n, kc_arr("KaiVarSlot", kc_words(cx, inits))]
+      )
     }
   }
+}
 
-fn kc_con_boxed(cx: KcCx, nm: String, tag: Int, inits: [KSlotInit], rgn: Bool) : String =
-  kc_call(
-    if rgn { "kaix_arena_variant" } else { "kaix_variant" },
-    [
-      kc_i32(tag),
-      kc_cstr(nm),
-      kc_i32(list_length(inits)),
-      kc_arr("KaiValue *", map(inits, it => kc_init_atom(cx, it)))
-    ]
-  )
-
-fn kc_con_masked(cx: KcCx, nm: String, tag: Int, inits: [KSlotInit], rgn: Bool) : String =
-  kc_call(
-    if rgn { "kaix_arena_variant_masked" } else { "kaix_variant_masked" },
-    [
-      kc_i32(tag),
-      kc_cstr(nm),
-      kc_i32(list_length(inits)),
-      kc_arr("KaiVarSlot", kc_words(cx, inits))
-    ]
-  )
+fn kc_nullary(num: CtorNum) : String = match cnum_stem(num) {
+  Some(s) -> cat2("(KaiValue *)&", ctor_cell_sym(s))
+  None ->
+    cat2("(KaiValue *)&", concat_all(["kai_fixed_cells[", int_to_string(cnum_place(num)), "]"]))
+}
 
 # Static: a per-call array would take space in the caller's frame on every recursion level.
 fn kc_field_names(fs: [KFieldInit]) : String =
@@ -90,14 +91,17 @@ fn kc_field_names(fs: [KFieldInit]) : String =
     "}; n_; })"
   ])
 
-fn kc_stamp(e: String, tag: Int) : String =
-  if tag == 0 { e } else { kc_call("kaix_rec_stamp", [e, kc_i32(tag)]) }
+fn kc_stamp(e: String, head: HeadNum) : String = match head {
+  HnNone -> e
+  HnFixed(n) -> kc_call("kaix_rec_stamp", [e, kc_i32(n)])
+  HnLinked(s) -> kc_call("kaix_rec_stamp", [e, head_num_sym(s)])
+}
 
 # The record's name array is canonicalised once per construction site.
 fn kc_names_site() : String = "({ static const char **s_; &s_; })"
 
 #[doc("A record literal, stamped with its head tag when it has one; a region-branded one builds in the arena.")]
-pub fn kc_record(cx: KcCx, fs: [KFieldInit], rgn: Bool, tag: Int) : String {
+pub fn kc_record(cx: KcCx, fs: [KFieldInit], rgn: Bool, head: HeadNum) : String {
   let inits = field_slot_inits(fs)
   let mask = kc_init_mask(inits, 0, 0)
   if mask == 0 {
@@ -111,12 +115,12 @@ pub fn kc_record(cx: KcCx, fs: [KFieldInit], rgn: Bool, tag: Int) : String {
           kc_names_site()
         ]
       ),
-      tag
+      head
     )
   } else if list_length(fs) <= 4 {
-    kc_record_words(cx, fs, inits, mask, rgn, tag)
+    kc_record_words(cx, fs, inits, mask, rgn, head)
   } else {
-    kc_record_masked(cx, fs, inits, mask, rgn, tag)
+    kc_record_masked(cx, fs, inits, mask, rgn, head)
   }
 }
 
@@ -137,7 +141,7 @@ fn kc_record_words(
   inits: [KSlotInit],
   mask: Int,
   rgn: Bool,
-  tag: Int
+  head: HeadNum
 ) : String =
   kc_stamp(
     kc_call(
@@ -147,7 +151,7 @@ fn kc_record_words(
         kc_pad_words(map(inits, it => kc_bits_word(cx, it)))
       )
     ),
-    tag
+    head
   )
 
 fn kc_record_masked(
@@ -156,7 +160,7 @@ fn kc_record_masked(
   inits: [KSlotInit],
   mask: Int,
   rgn: Bool,
-  tag: Int
+  head: HeadNum
 ) : String =
   kc_stamp(
     kc_call(
@@ -169,7 +173,7 @@ fn kc_record_masked(
         kc_names_site()
       ]
     ),
-    tag
+    head
   )
 
 # ---- reuse -----------------------------------------------------------------
@@ -179,17 +183,14 @@ pub fn kc_con_reuse(
   cx: KcCx,
   rk: KReuseKind,
   d: KVal,
-  nm: String,
-  tag: Int,
+  num: CtorNum,
   inits: [KSlotInit]
 ) : String = match rk {
-  RkVariant -> kc_reuse_at(cx, "kaix_variant_reuse_at_k", d, nm, tag, inits)
-  RkVariantMove(_, _) -> kc_reuse_at(cx, "kaix_variant_reuse_move_k", d, nm, tag, inits)
+  RkVariant -> kc_reuse_at(cx, "kaix_variant_reuse_at", d, num, inits)
+  RkVariantMove(_, _) -> kc_reuse_at(cx, "kaix_variant_reuse_move", d, num, inits)
   RkCons -> kc_cons_reuse(cx, d, inits)
-  RkTokenVariant ->
-    kc_variant_into(cx, concat_all(["{.ptr = ", kc_atom(cx, d), "}"]), nm, tag, inits)
-  RkDonorVariant ->
-    kc_variant_into(cx, concat_all(["{.ptr = ", kc_donor_token_of(cx, d), "}"]), nm, tag, inits)
+  RkTokenVariant -> kc_variant_into(cx, kc_atom(cx, d), kc_token_arity(cx, d), num, inits)
+  RkDonorVariant -> kc_variant_into(cx, kc_donor_token_of(cx, d), kc_token_arity(cx, d), num, inits)
 }
 
 fn kc_init_mask(inits: [KSlotInit], i: Int, acc: Int) : Int = match inits {
@@ -201,13 +202,11 @@ fn kc_init_mask(inits: [KSlotInit], i: Int, acc: Int) : Int = match inits {
   }
 }
 
-fn kc_reuse_at(cx: KcCx, sym: String, d: KVal, nm: String, tag: Int, inits: [KSlotInit]) : String =
+fn kc_reuse_at(cx: KcCx, sym: String, d: KVal, num: CtorNum, inits: [KSlotInit]) : String =
   kc_call(sym, [
     kc_atom(cx, d),
-    kc_i32(tag),
-    kc_cstr(nm),
+    kc_ctor_word(num),
     kc_i32(list_length(inits)),
-    kc_i32(kc_init_mask(inits, 0, 0)),
     kc_arr("KaiVarSlot", kc_words(cx, inits))
   ])
 
@@ -217,20 +216,22 @@ fn kc_cons_reuse(cx: KcCx, d: KVal, inits: [KSlotInit]) : String = match inits {
   _ -> kc_unsupported("cons reuse needs a head and a tail")
 }
 
-fn kc_variant_into(cx: KcCx, tokword: String, nm: String, tag: Int, inits: [KSlotInit]) : String =
-  kc_call(
-    "kaix_variant_at_argv_k",
-    [
-      kc_i32(tag),
-      kc_cstr(nm),
-      kc_i32(list_length(inits) + 1),
-      kc_i32(kc_init_mask(inits, 0, 0)),
-      kc_arr("KaiVarSlot", [tokword, ...kc_words(cx, inits)])
-    ]
-  )
+fn kc_variant_into(cx: KcCx, tok: String, arity: Int, num: CtorNum, inits: [KSlotInit]) : String {
+  let n = list_length(inits)
+  kc_call(kc_into_sym(arity, n), [
+    kc_ctor_word(num),
+    kc_i32(n + 1),
+    kc_arr("KaiVarSlot", [concat_all(["{.ptr = ", tok, "}"]), ...kc_words(cx, inits)])
+  ])
+}
+
+fn kc_token_arity(cx: KcCx, d: KVal) : Int = match d {
+  KVar(n) -> token_arity_of(cx.toks, n)
+  _ -> -1
+}
 
 #[doc("A record rebuilt in place of its donor.")]
-pub fn kc_record_reuse(cx: KcCx, d: KVal, fs: [KFieldInit], kept: Int, tag: Int) : String {
+pub fn kc_record_reuse(cx: KcCx, d: KVal, fs: [KFieldInit], kept: Int, head: HeadNum) : String {
   let inits = field_slot_inits(fs)
   kc_stamp(
     kc_call(
@@ -245,7 +246,7 @@ pub fn kc_record_reuse(cx: KcCx, d: KVal, fs: [KFieldInit], kept: Int, tag: Int)
         kc_names_site()
       ]
     ),
-    tag
+    head
   )
 }
 
@@ -284,6 +285,8 @@ fn kc_proj_kind_boxed(cx: KcCx, v: KVal, i: Int, k: Int) : String =
     kc_call("kaix_int", [kc_slot_ref(cx, v, i, "i64")])
   }
 
-#[doc("The variant tag of `v` as a raw int32.")]
-pub fn kc_tag_of(cx: KcCx, v: KVal) : String =
-  concat_all(["((int32_t)(", kc_atom(cx, v), ")->variant_tag)"])
+#[doc("The place in its type of the constructor of `v`, as a raw int32: the cell's byte, or its number counted from the constructor of stem `first`.")]
+pub fn kc_tag_of(cx: KcCx, v: KVal, first: Option[String]) : String = match first {
+  None -> concat_all(["((int32_t)(", kc_atom(cx, v), ")->sub)"])
+  Some(s) -> kc_call("kaix_ctor_index", [kc_atom(cx, v), ctor_word_sym(s)])
+}

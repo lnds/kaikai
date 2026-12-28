@@ -177,8 +177,8 @@ pthread_mutex_t kai_variant_intern_mu = PTHREAD_MUTEX_INITIALIZER;
 #else
 static pthread_mutex_t kai_variant_intern_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
-/* Serialises installs into the interned-variant tables. Lookups never
- * take it: a bucket becomes visible when its `name` is release-stored
+/* Serialises installs into the interned-variant table. Lookups never
+ * take it: a bucket becomes visible when its `ctor` is release-stored
  * after the rest of the bucket is written. */
 static inline void kai_variant_intern_lock(void) {
     if (kai_nthreads > 1) pthread_mutex_lock(&kai_variant_intern_mu);
@@ -187,49 +187,24 @@ static inline void kai_variant_intern_unlock(void) {
     if (kai_nthreads > 1) pthread_mutex_unlock(&kai_variant_intern_mu);
 }
 
-/* One immortal cell per nullary constructor, indexed by its tag. A tag
- * names one constructor program-wide (docs/variant-tags.md), so the tag
- * alone is the key, and an enum slot, which holds only the tag, re-boxes
- * without knowing the name. kai_variant_u fills an entry the first time
- * the constructor is built. */
-#if defined(KAI_SEPARATE_COMPILATION)
-extern KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE];
-#  if defined(KAI_RUNTIME_OWNER)
-KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE] = {0};
-#  endif
+/* The cell of a nullary constructor, by its word. */
+static inline KaiValue *kai_nullary(int32_t ctor) {
+    return (KaiValue *) &kai_ctors.cells[kai_ctor_number(ctor)];
+}
+
+/* An enum slot holds the word of a nullary constructor. */
+#ifdef KAI_BOOT_COMPAT_CTOR_TAGS
+static inline KaiValue *kai_enum_slot_box(int64_t slot) { return (KaiValue *) &kai_ctors.cells[slot]; }
 #else
-static KaiValue *kai_enum_by_tag[KAI_VARIANT_TAG_SPACE] = {0};
+static inline KaiValue *kai_enum_slot_box(int64_t slot) { return kai_nullary((int32_t) slot); }
 #endif
-
-static inline KaiValue *kai_nullary_lookup(int64_t tag) {
-    if (tag < 0 || tag >= KAI_VARIANT_TAG_SPACE) return NULL;
-    return __atomic_load_n(&kai_enum_by_tag[tag], __ATOMIC_ACQUIRE);
-}
-
-/* Nullary construction without the NOINLINE call: user constructors are
- * seeded at startup, a builtin one is interned by its first build. */
-KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *name,
-                                               int n, uint32_t mask,
-                                               KaiVarSlot *slots);
-static inline KaiValue *kai_nullary_fast(int32_t tag, const char *name) {
-    KaiValue *v = kai_nullary_lookup(tag);
-    return v ? v : kai_variant_u(tag, name, 0, 0, NULL);
-}
-
-/* Re-box an enum slot's tag into its singleton. A tag written as an immediate
- * is a seeded user constructor and any other was read from a built cell, so
- * the lookup hits; unit is the defensive answer. */
-static inline KaiValue *kai_enum_slot_box(int64_t tag) {
-    KaiValue *v = kai_nullary_lookup(tag);
-    return v ? v : kai_unit();
-}
 
 /* Variants whose every arg is an immortal program-bounded atom are
  * themselves immortal: they are never mutated and have no observable
  * identity, so one interned cell serves every construction. The win is
  * `Some(<nullary>)` / `Ok(<nullary>)`-shaped payloads.
  *
- * Storage — open-addressed table keyed on (tag, name, n, args[0..n]),
+ * Storage — open-addressed table keyed on (constructor word, args[0..n]),
  * n <= 4. Nested interned variants compound (`Q(Px(..), Px(..))`), so
  * the number of identities is unbounded and the table can saturate.
  * Every probe is therefore capped at KAI_IMMORTAL_VAR_PROBE buckets: a
@@ -241,9 +216,7 @@ static inline KaiValue *kai_enum_slot_box(int64_t tag) {
 #define KAI_IMMORTAL_VAR_MAXN 4
 #define KAI_IMMORTAL_VAR_PROBE 16
 typedef struct {
-    int32_t       tag;
-    int           n;
-    const char   *name;     /* NULL ⇒ empty bucket */
+    int32_t       ctor;     /* 0 ⇒ empty bucket */
     KaiValue     *args[KAI_IMMORTAL_VAR_MAXN];
     KaiValue     *value;
 } KaiImmortalVarBucket;
@@ -259,44 +232,13 @@ static KaiImmortalVarBucket
     kai_immortal_vars[KAI_IMMORTAL_VAR_BUCKETS];
 #endif
 
-/* Reusable-tag registry. The immortal-args cache immortalises a variant whose
- * slots are all immortal, which is wrong for a tag the program rewrites in
- * place through a reuse arm: kai_check_unique rejects immortal cells, so reuse
- * would never fire and the structure would leak. The compiler stamps its reuse
- * targets here at startup (kai_register_reusable_tags) and kai_variant_u skips
- * immortalisation for them.
- *
- * A bitset indexed by tag; an out-of-range tag counts as non-reusable. */
-#define KAI_REUSABLE_TAG_MAX 65536
-#if defined(KAI_SEPARATE_COMPILATION)
-extern unsigned char kai_reusable_tag_bits[KAI_REUSABLE_TAG_MAX / 8];
-#  if defined(KAI_RUNTIME_OWNER)
-unsigned char kai_reusable_tag_bits[KAI_REUSABLE_TAG_MAX / 8];
-#  endif
-#else
-static unsigned char kai_reusable_tag_bits[KAI_REUSABLE_TAG_MAX / 8];
-#endif
-
-static void kai_register_reusable_tags(const int32_t *tags, int n) {
-    for (int i = 0; i < n; i++) {
-        int32_t t = tags[i];
-        if (t >= 0 && t < KAI_REUSABLE_TAG_MAX) {
-            kai_reusable_tag_bits[t >> 3] |= (unsigned char) (1u << (t & 7));
-        }
-    }
-}
-
-static inline int kai_tag_is_reusable(int32_t tag) {
-    if (tag < 0 || tag >= KAI_REUSABLE_TAG_MAX) return 0;
-    return (kai_reusable_tag_bits[tag >> 3] >> (tag & 7)) & 1;
-}
-
-/* Variant constructor. The nullary and immortal caches apply only when
- * `mask == 0` (every slot a boxed `.ptr`).
+/* Variant constructor. The immortal cache applies only to a constructor
+ * whose every slot is a boxed `.ptr`, and never to one the program rebuilds
+ * in place: an immortal cell is never unique, so reuse would not fire and the
+ * structure would leak.
  *
  * Pointer slots (`slots[i].ptr`) transfer ownership to the cell; typed slots
- * carry the raw payload and are not ref-counted. `mask` holds two bits of slot
- * kind per slot (see kai_var_slot_kind). */
+ * carry the raw payload and are not ref-counted. */
 
 /* Only atoms the program text bounds (nullary ctors, interned variants,
  * literals, unit/bool/nil) may key the intern table. Data scalars (tagged
@@ -322,11 +264,8 @@ static int kai_slots_all_immortal_ptr(int n, KaiVarSlot *slots) {
     return 1;
 }
 
-static inline size_t kai_immortal_slot_hash(int32_t tag, const char *name,
-                                            int n, KaiVarSlot *slots) {
-    uintptr_t h = (uintptr_t) name;
-    h = (h * 1315423911u) ^ ((uintptr_t) tag);
-    h = (h * 1315423911u) ^ (uintptr_t) n;
+static inline size_t kai_immortal_slot_hash(int32_t ctor, int n, KaiVarSlot *slots) {
+    uintptr_t h = (uintptr_t) (uint32_t) ctor;
     for (int i = 0; i < n; i++) {
         h = (h * 1315423911u) ^ (uintptr_t) slots[i].ptr;
     }
@@ -334,39 +273,33 @@ static inline size_t kai_immortal_slot_hash(int32_t tag, const char *name,
     return (size_t) (h & (KAI_IMMORTAL_VAR_BUCKETS - 1));
 }
 
-static int kai_immortal_slot_match(KaiImmortalVarBucket *b, int32_t tag,
-                                   const char *name, int n, KaiVarSlot *slots) {
-    if (__atomic_load_n(&b->name, __ATOMIC_ACQUIRE) != name
-        || b->tag != tag || b->n != n) return 0;
+static int kai_immortal_slot_match(KaiImmortalVarBucket *b, int32_t ctor, int n, KaiVarSlot *slots) {
+    if (__atomic_load_n(&b->ctor, __ATOMIC_ACQUIRE) != ctor) return 0;
     for (int i = 0; i < n; i++) {
         if (b->args[i] != slots[i].ptr) return 0;
     }
     return 1;
 }
 
-static KaiValue *kai_immortal_slot_lookup(int32_t tag, const char *name,
-                                          int n, KaiVarSlot *slots) {
-    size_t i = kai_immortal_slot_hash(tag, name, n, slots);
+static KaiValue *kai_immortal_slot_lookup(int32_t ctor, int n, KaiVarSlot *slots) {
+    size_t i = kai_immortal_slot_hash(ctor, n, slots);
     for (size_t probe = 0; probe < KAI_IMMORTAL_VAR_PROBE; probe++) {
         KaiImmortalVarBucket *b = &kai_immortal_vars[i];
-        if (__atomic_load_n(&b->name, __ATOMIC_ACQUIRE) == NULL) return NULL;
-        if (kai_immortal_slot_match(b, tag, name, n, slots)) return b->value;
+        if (__atomic_load_n(&b->ctor, __ATOMIC_ACQUIRE) == 0) return NULL;
+        if (kai_immortal_slot_match(b, ctor, n, slots)) return b->value;
         i = (i + 1) & (KAI_IMMORTAL_VAR_BUCKETS - 1);
     }
     return NULL;
 }
 
-static int kai_immortal_slot_install(int32_t tag, const char *name, int n,
-                                     KaiVarSlot *slots, KaiValue *v) {
-    size_t i = kai_immortal_slot_hash(tag, name, n, slots);
+static int kai_immortal_slot_install(int32_t ctor, int n, KaiVarSlot *slots, KaiValue *v) {
+    size_t i = kai_immortal_slot_hash(ctor, n, slots);
     for (size_t probe = 0; probe < KAI_IMMORTAL_VAR_PROBE; probe++) {
         KaiImmortalVarBucket *b = &kai_immortal_vars[i];
-        if (b->name == NULL) {
-            b->tag = tag;
-            b->n = n;
+        if (b->ctor == 0) {
             for (int j = 0; j < n; j++) b->args[j] = slots[j].ptr;
             b->value = v;
-            __atomic_store_n(&b->name, name, __ATOMIC_RELEASE);
+            __atomic_store_n(&b->ctor, ctor, __ATOMIC_RELEASE);
             return 1;
         }
         i = (i + 1) & (KAI_IMMORTAL_VAR_BUCKETS - 1);
@@ -374,102 +307,43 @@ static int kai_immortal_slot_install(int32_t tag, const char *name, int n,
     return 0;
 }
 
-KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t tag, const char *name,
-                                               int n, uint32_t mask,
-                                               KaiVarSlot *slots) {
-    /* Record tag→name and tag→slot_mask: neither is stored per node now
-     * (Koka-packed header). Rare readers recover them via the tables. */
-    kai_varname_register(tag, name);
-    kai_slotmask_register(tag, mask);
+static inline KaiValue *kai_variant_u_fast(int32_t ctor, int n, KaiVarSlot *slots);
 
-    /* A cell is immortal only because the table holds it: a tag outside the
-     * table gets an ordinary counted cell below. */
-    if (n == 0 && name != NULL && kai_variant_tag_in_space(tag)) {
-        KaiValue *cached = kai_nullary_lookup(tag);
+KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t ctor, int n, KaiVarSlot *slots) {
+    if (n == 0) return kai_nullary(ctor);
+    uint64_t shape = kai_ctor_shape(kai_ctor_number(ctor));
+    if ((uint32_t) shape == 0 && !(shape >> 40 & 1) && kai_slots_all_immortal_ptr(n, slots)) {
+        KaiValue *cached = kai_immortal_slot_lookup(ctor, n, slots);
         if (cached) return cached;
         kai_variant_intern_lock();
-        cached = kai_nullary_lookup(tag);
-        if (!cached) {
-            cached = kai_alloc(KAI_VARIANT);
-            cached->variant_tag = tag;
-            cached->var_n_args = 0;
-            cached->rc = INT32_MAX;
-            __atomic_store_n(&kai_enum_by_tag[tag], cached, __ATOMIC_RELEASE);
-        }
-        kai_variant_intern_unlock();
-        return cached;
-    }
-
-    /* Immortal-args fast path: every slot a boxed immortal pointer (mask == 0).
-     * Primitive-slot cells are not cached: the cache key does not cover raw
-     * bits. Reusable tags are excluded (see the registry above). */
-    if (mask == 0 && name != NULL && !kai_tag_is_reusable(tag) &&
-        kai_slots_all_immortal_ptr(n, slots)) {
-        KaiValue *cached = kai_immortal_slot_lookup(tag, name, n, slots);
-        if (cached) return cached;
-        kai_variant_intern_lock();
-        cached = kai_immortal_slot_lookup(tag, name, n, slots);
+        cached = kai_immortal_slot_lookup(ctor, n, slots);
         if (cached) { kai_variant_intern_unlock(); return cached; }
-        KaiValue *v = kai_alloc_var(n);
-        v->variant_tag = tag;
-        v->var_n_args = n;
-        kai_slotmask_register(v->variant_tag, 0);
-        for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
+        KaiValue *v = kai_variant_u_fast(ctor, n, slots);
         /* Immortal only once the table holds it: an uninstalled cell with a
          * saturated rc would never be freed. */
         v->rc = INT32_MAX;
-        if (!kai_immortal_slot_install(tag, name, n, slots, v)) v->rc = 1;
+        if (!kai_immortal_slot_install(ctor, n, slots, v)) v->rc = 1;
         kai_variant_intern_unlock();
         return v;
     }
-
-    /* Cold path — fresh alloc, no caching. FAM: header + n inline slots
-     * in one block; `slots` aliases the trailing inline_slots so the
-     * emitted codegen reads payload identically. */
-    KaiValue *v = kai_alloc_var(n);
-    v->variant_tag = tag;
-    v->var_n_args = n;
-    kai_slotmask_register(v->variant_tag, mask);
-    for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
-    return v;
+    return kai_variant_u_fast(ctor, n, slots);
 }
 
-/* Typed constructor for a payload-carrying variant with a primitive
- * slot: neither the nullary cache nor the immortal-args cache can hold
- * such a cell, so it is alloc + stores, small enough to inline.
- *
- * It records nothing: the generic drop walker reads the tag's mask to
- * tell pointers from raw slots, so every tag routed here must already be
- * stamped by kai_register_payload_ctors. The loop writes all n slots,
- * hence the no-zero alloc. */
-static inline KaiValue *kai_variant_u_fast(int32_t tag, int n,
-                                           KaiVarSlot *slots) {
+/* A fresh cell of a payload-carrying constructor, never interned: alloc +
+ * stores, small enough to inline. The loop writes all n slots, hence the
+ * no-zero alloc. */
+static inline KaiValue *kai_variant_u_fast(int32_t ctor, int n, KaiVarSlot *slots) {
     KaiValue *v = kai_alloc_var_nz(n);
-    v->variant_tag = tag;
-    v->var_n_args = (uint8_t) n;
+    kai_ctor_set(v, ctor);
     for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
     return v;
-}
-
-/* Stamp the tag→name and tag→mask tables for every payload-carrying
- * constructor at startup, so kai_variant_u_fast needs no per-call
- * register (and stays small enough to inline). The emitter generates the
- * (tag, name, mask) triples table and one call to this in
- * _kai_register_proto_tables, beside kai_register_reusable_tags. */
-typedef struct { int32_t tag; const char *name; uint32_t mask; } KaiPayloadCtor;
-static void kai_register_payload_ctors(const KaiPayloadCtor *ctors, int n) {
-    for (int i = 0; i < n; ++i) {
-        kai_varname_register(ctors[i].tag, ctors[i].name);
-        kai_slotmask_register(ctors[i].tag, ctors[i].mask);
-    }
 }
 
 /* Arena-backed constructors for `region { }` blocks: like kai_cons /
  * kai_record / kai_variant_u, but bump-allocated in the current region arena.
  * The nodes carry rc = INT32_MAX (the arena sentinel), so RC skips them and the
  * arena frees in one shot at block exit. With no active region (a codegen bug)
- * they fall back to the RC constructor. The arena variant ctor does NOT intern
- * nullaries: an arena nullary must die with its arena. */
+ * they fall back to the RC constructor. */
 static KaiValue *kai_arena_cons(KaiValue *head, KaiValue *tail) {
     KaiArena *ar = kai_arena_current();
     if (!ar) return kai_cons(head, tail);
@@ -487,7 +361,7 @@ static KaiValue *kai_arena_record_masked(int n, const char **names, uint32_t mas
     memset(v, 0, bsz);
     v->rc  = INT32_MAX;
     v->tag = (uint8_t) KAI_RECORD;
-    v->var_n_args = (uint8_t) (n + KAI_REC_PREFIX_SLOTS);
+    v->sub = (uint8_t) (n + KAI_REC_PREFIX_SLOTS);
     v->as.rec.names = names;
     v->as.rec.slot_mask = mask;
     ar->n_live++;
@@ -548,26 +422,18 @@ static KAI_RC_NOINLINE KaiValue *kai_arena_record_p(int n, KaiValue **fields, co
     return kai_arena_record(n, fields, kai_names_site(site, n, names));
 }
 
-static KaiValue *kai_arena_variant(int32_t tag, const char *name, int n,
-                                   uint32_t mask, KaiVarSlot *slots) {
+static KaiValue *kai_arena_variant(int32_t ctor, int n, KaiVarSlot *slots) {
     KaiArena *ar = kai_arena_current();
-    if (!ar) return kai_variant_u(tag, name, n, mask, slots);
-    /* Slots live INLINE at `&v->as` (kai_var_slots), so the cell must
-     * reserve `kai_var_block_size(n)` bytes — NOT just sizeof(KaiValue).
-     * kai_arena_alloc only sizes a bare header; a variant with n>0 read
-     * back through kai_var_slots would land past the allocation. Bump the
-     * full block, stamp the immortal sentinel, and write the slots where
-     * the reader expects them. */
+    if (!ar || n == 0) return kai_variant_u(ctor, n, slots);
+    /* The slots live INLINE at `&v->as` (kai_var_slots), so the cell must
+     * reserve `kai_var_block_size(n)` bytes — NOT just sizeof(KaiValue). */
     KaiValue *v = (KaiValue *) kai_arena_raw(ar, kai_var_block_size(n));
     memset(v, 0, kai_var_block_size(n));
     v->rc  = INT32_MAX;
-    v->tag = (uint8_t) KAI_VARIANT;
-    v->variant_tag = tag;
-    v->var_n_args = (uint8_t) n;
+    kai_ctor_set(v, ctor);
     ar->n_live++;
     kai_arena_alloc_total++;
     kai_rc_count_live_inc();
-    kai_slotmask_register(tag, mask);
     for (int i = 0; i < n; ++i) kai_var_slots(v)[i] = slots[i];
     return v;
 }
@@ -655,9 +521,10 @@ static KaiValue *kai_deep_copy(KaiValue *v, KaiCopyMode mode) {
             return c;
         }
         case KAI_VARIANT: {
-            int n = v->var_n_args;
-            if (n <= 0) return kai_variant_u(v->variant_tag, kai_variant_name_of(v->variant_tag), 0, 0, NULL);
-            uint32_t mask = kai_slot_mask_of(v->variant_tag);
+            uint64_t shape = kai_ctor_shape(v->variant_tag);
+            int n = kai_shape_n(shape);
+            if (n == 0) return v;
+            uint32_t mask = (uint32_t) shape;
             KaiVarSlot *slots = (KaiVarSlot *) malloc((size_t) n * sizeof(KaiVarSlot));
             if (!slots) { kai_eprintf("kai: out of memory (region copy-out)\n"); kai_exit(1); }
             /* Respect the per-slot kind: a primitive slot (Int/Real/Enum)
@@ -670,8 +537,7 @@ static KaiValue *kai_deep_copy(KaiValue *v, KaiCopyMode mode) {
                 else
                     slots[i] = kai_var_slots(v)[i];
             }
-            KaiValue *c = kai_variant_u(v->variant_tag, kai_variant_name_of(v->variant_tag), n,
-                                        mask, slots);
+            KaiValue *c = kai_variant_u(kai_ctor_word_of(v), n, slots);
             free(slots);
             return c;
         }
@@ -860,15 +726,10 @@ static inline double kai_take_real(KaiValue *v) {
     kai_decref(v);
     return x;
 }
-/* Enum-slot pack: read the variant_tag of a (nullary, interned) sum
- * value and release the box. The box is an immortal singleton
- * (rc == INT32_MAX), so the decref is a no-op; we keep it for symmetry
- * with kai_take_real and to stay correct if a non-interned enum value
- * ever reaches here. Defensive on non-variant input (returns 0). */
-static inline int64_t kai_take_enum(KaiValue *v) {
-    int64_t tag = (v && kai_is_ptr(v) && v->tag == KAI_VARIANT)
-                      ? (int64_t) v->variant_tag : 0;
-    kai_decref(v);
-    return tag;
-}
+/* The enum slot of a nullary constructor's cell, which is immortal. */
+#ifdef KAI_BOOT_COMPAT_CTOR_TAGS
+static inline int64_t kai_take_enum(KaiValue *v) { return v->variant_tag; }
+#else
+static inline int64_t kai_take_enum(KaiValue *v) { return kai_ctor_word_of(v); }
+#endif
 

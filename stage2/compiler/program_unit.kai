@@ -1,0 +1,182 @@
+#[doc("""
+What only the whole program settles: the number of every constructor and of
+every record and sum head, and the protocol impls by the head they answer for.
+
+It is made from what each module lists of itself and never from a body, and it
+is the one place that numbers anything across modules: constructors and heads
+go in the order of the modules and of their declarations.
+""")]
+
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_types
+import compiler.ctor_num
+import compiler.emit_shared_proto
+import compiler.emit_shared_syms
+import compiler.fn_index
+import compiler.fnreg
+import compiler.infer_index
+import compiler.symtab
+
+#[doc("A constructor of the program: its symbols' stem when the runtime does not reserve it, its number, its word, the name its cells show, its slot count, its slot-kind mask, the head of its type, whether some function rebuilds it in place and whether a core module declares it.")]
+pub type PuCtor = {
+  stem: Option[String],
+  number: Int,
+  word: Int,
+  name: String,
+  slots: Int,
+  mask: Int,
+  head: Int,
+  rebuilt: Bool,
+  core: Bool
+}
+
+#[doc("The head of a declared record, by its symbol's stem.")]
+pub type PuHead = { stem: String, head: Int }
+
+#[doc("An impl method the runtime table holds: its row and the head it answers for.")]
+pub type PuImpl = { row: PimplRow, head: Int }
+
+#[doc("The program unit. `ctors` has one entry per number, from 0; `fx` spells the impls' symbols.")]
+pub type ProgramUnit = { ctors: [PuCtor], heads: [PuHead], impls: [PuImpl], fx: FnIndex }
+
+#[doc("The program unit of the program `decls`, whose constructors `variants` lays out and whose functions `fns` registers. `reused` are the constructors some function rebuilds in place.")]
+pub fn program_unit(
+  decls: [Decl],
+  tab: SymTab,
+  ids: ProtoIds,
+  variants: [VariantEntry],
+  fns: [EFn],
+  reused: [CtorNum]
+) : ProgramUnit {
+  let hx = head_index(decls)
+  let fx = fnx_build(fns)
+  ProgramUnit {
+    ctors: pu_ctors(
+      variants,
+      0,
+      PuCx { tab: tab, hx: hx, owners: ctor_owners(decls, tab), reused: reused },
+      []
+    ),
+    heads: pu_record_heads(decls, tab, hx, []),
+    impls: flat_map(collect_pimpl_rows(decls, fx, ids, []), row => pu_impl(row, hx)),
+    fx: fx
+  }
+}
+
+# --- heads -------------------------------------------------------------
+
+type HeadRow = HeadRow(SymId, Int)
+
+# The head of each record and sum by its declaration.
+fn head_index(decls: [Decl]) : NameIndex[HeadRow] = hx_decls(decls, user_head_base(), idx_empty())
+
+fn hx_decls(ds: [Decl], next: Int, ix: NameIndex[HeadRow]) : NameIndex[HeadRow] = match ds {
+  [] -> ix
+  [DType(_, s, _, body, _, _, _, _, _, _), ...rest] -> match (idx_chain_sym(ix, s), body) {
+    ([], TBRecord(_)) -> hx_decls(rest, next + 1, hx_add(ix, s, next))
+    ([], TBSum(_)) -> hx_decls(rest, next + 1, hx_add(ix, s, next))
+    _ -> hx_decls(rest, next, ix)
+  }
+  [_, ...rest] -> hx_decls(rest, next, ix)
+}
+
+fn hx_add(ix: NameIndex[HeadRow], s: SymId, head: Int) : NameIndex[HeadRow] =
+  idx_prepend_sym(ix, s, HeadRow(s, head))
+
+fn hx_head(ix: NameIndex[HeadRow], s: SymId) : Option[Int] =
+  if sym_raw(s) < 0 {
+    None
+  } else {
+    match idx_chain_sym(ix, s) {
+      [HeadRow(_, h), ..._] -> Some(h)
+      [] -> None
+    }
+  }
+
+# The records whose values may carry a head. Heads grow along the program, so
+# a core declaration that arrives twice shows as one that does not.
+fn pu_record_heads(
+  ds: [Decl],
+  tab: SymTab,
+  hx: NameIndex[HeadRow],
+  acc: [PuHead]
+) : [PuHead] = match ds {
+  [] -> list_reverse(acc)
+  [DType(_, s, _, TBRecord(_), _, _, _, _, _, _), ...rest] ->
+    match (HnLinked(decl_stem(tab, s)), hx_head(hx, s)) {
+      (HnLinked(stem), Some(h)) ->
+        pu_record_heads(rest, tab, hx, match acc {
+          [last, ..._] if h <= last.head -> acc
+          _ -> [PuHead { stem: stem, head: h }, ...acc]
+        })
+      _ -> pu_record_heads(rest, tab, hx, acc)
+    }
+  [_, ...rest] -> pu_record_heads(rest, tab, hx, acc)
+}
+
+# An impl for a type the runtime numbers answers for its reserved head. One
+# whose target is no declared record or sum is never looked up by head.
+fn pu_impl(row: PimplRow, hx: NameIndex[HeadRow]) : [PuImpl] = match row {
+  PR(_, _, target, _, _, _, _) -> {
+    let head = match rt_head_of_ref(target) {
+      Some(h) -> Some(rt_head_tag(h))
+      None -> hx_head(hx, ref_sym(target))
+    }
+    match head {
+      Some(h) -> [PuImpl { row: row, head: h }]
+      None -> []
+    }
+  }
+}
+
+# --- constructors --------------------------------------------------------
+
+type PuCx = {
+  tab: SymTab,
+  hx: NameIndex[HeadRow],
+  owners: NameIndex[SymId],
+  reused: [CtorNum]
+}
+
+# The rows arrive in program order, the reserved ones first, so a row's place
+# is its number.
+fn pu_ctors(vs: [VariantEntry], number: Int, cx: PuCx, acc: [PuCtor]) : [PuCtor] = match vs {
+  [] -> list_reverse(acc)
+  [v, ...rest] -> pu_ctors(rest, number + 1, cx, [pu_ctor(v, number, cx), ...acc])
+}
+
+fn pu_ctor(v: VariantEntry, number: Int, cx: PuCx) : PuCtor = match v {
+  EV(slots, kinds, num, c) -> PuCtor {
+    stem: cnum_stem(num),
+    number: number,
+    word: ctor_word(pu_byte(num), number),
+    name: ctor_cell_name(cx.tab, c),
+    slots: slots,
+    mask: variant_slot_mask(kinds),
+    head: match builtin_row_of(c) {
+      Some(r) -> rt_head_tag(r.head)
+      None -> hx_head(cx.hx, ctor_owner(cx.owners, c)) ?? 0
+    },
+    rebuilt: any(cx.reused, r => cnum_same(r, num)),
+    core: sym_in_core(cx.tab, c)
+  }
+}
+
+# The byte of the cell's header: a type too wide for it leaves it zero.
+fn pu_byte(num: CtorNum) : Int = match num {
+  CnWide(_, _, _) -> 0
+  _ -> cnum_place(num)
+}
+
+#[doc("A constructor's shape as the runtime's table packs it: the slot-kind mask, the slot count from bit 32, and from bit 40 whether some function rebuilds it in place.")]
+pub fn pu_shape(c: PuCtor) : Int =
+  c.mask + c.slots * 4294967296 + (if c.rebuilt { 1099511627776 } else { 0 })
+
+#[doc("The offset of each constructor's name in `pu_names`.")]
+pub fn pu_name_offsets(cs: [PuCtor]) : [Int] = pu_offsets(cs, 0, [])
+
+fn pu_offsets(cs: [PuCtor], at: Int, acc: [Int]) : [Int] = match cs {
+  [] -> list_reverse(acc)
+  [c, ...rest] -> pu_offsets(rest, at + string_length(c.name) + 1, [at, ...acc])
+}

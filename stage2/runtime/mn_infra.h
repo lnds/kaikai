@@ -997,7 +997,7 @@ static KAI_RC_NOINLINE KaiValue *kai_pid_value(KaiMailbox *mb) {
  * history log, poison stamp) and returns the chunk to the pool (or
  * libc), then bumps the free counters. Must run exactly once per
  * reclaimed cell — double invocation is a double-free + double counter.
- * Reads `_kc->tag` / `_kc->var_n_args` BEFORE the poison stamp clobbers
+ * Reads the header BEFORE the poison stamp clobbers
  * them, so callers must not have poisoned the cell. */
 #define KAI_RECYCLE_CELL(cell) do {                                          \
     KaiValue *_kc = (cell);                                                  \
