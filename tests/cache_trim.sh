@@ -12,6 +12,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
+unset KAI_CACHE_TRIM KAI_CACHE_TRIM_DAYS || true
 
 xdg="$work/xdg"
 cache="$xdg/kai"

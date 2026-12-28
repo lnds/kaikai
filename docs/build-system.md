@@ -131,8 +131,8 @@ cache, and by size:
   another process removed first is skipped.
 - `KAI_CACHE_MAX=<size>` changes the limit (`50G`, `500M`; `0` is none);
   `KAI_CACHE_TRIM_DAYS=<n>` changes the age (default 5); `KAI_CACHE_TRIM=0`
-  disables the trim, limit included. Gates: `tests/cache_trim.sh`,
-  `tests/cache_limit.sh`.
+  disables the trim, limit included, and is what `make` exports to every
+  test it runs. Gates: `tests/cache_trim.sh`, `tests/cache_limit.sh`.
 - `kai clean` deletes the cwd package's bucket of the shared core cache (and any `.kai-cache` an older kai left in it); `kai clean --cache`
   deletes the shared caches. Both print what they freed.
 

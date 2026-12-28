@@ -25,6 +25,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+# The background trim outlives its build and would write in $WORK while it is removed.
+export KAI_CACHE_TRIM=0
 fail=0
 native=0
 "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2" > /dev/null 2>&1 && native=1

@@ -10,6 +10,7 @@ import compiler.ast_ids
 import compiler.ast_map
 import compiler.decl_bodies
 import compiler.expr_positions
+import compiler.infer_index
 import compiler.module_table
 import compiler.modules_segments
 import compiler.symtab
@@ -21,42 +22,52 @@ pub(pkg) type CoverSpec = { files: [String], root: String }
 #[doc("The spec of a build that probes nothing.")]
 pub(pkg) fn cover_none() : CoverSpec = CoverSpec { files: [], root: "" }
 
-#[doc("Whether `spec` probes anything.")]
-fn cover_on(spec: CoverSpec) : Bool = spec.root != "" or (not list_is_empty(spec.files))
+#[doc("A covered module, by home, with the path its lines report under.")]
+pub(pkg) type CoverHome = { home: String, file: String }
 
-#[doc("The import stream `decls`, partitioned by `segs` over the module table `mods`, with the code of every file `spec` covers probed.")]
-pub(pkg) fn cover_decls(
-  spec: CoverSpec,
-  segs: [ImportSeg],
-  mods: [ModuleEntry],
-  decls: [Decl]
-) : [Decl] =
-  if cover_on(spec) {
-    cv_segs(spec.root, cv_homes(spec.files, mods), segs, decls, [])
+#[doc("What a compile probes, its covered paths resolved: nothing, or the root file under the path given for it and the covered modules by home.")]
+pub(pkg) type CoverPlan = CoverOff | CoverOn(String, NameIndex[CoverHome])
+
+#[doc("The plan of `spec` over the module table `mods`. Each covered path is resolved here and nowhere else.")]
+pub(pkg) fn cover_plan(spec: CoverSpec, mods: [ModuleEntry]) : CoverPlan =
+  if spec.root == "" and list_is_empty(spec.files) {
+    CoverOff
   } else {
-    decls
+    CoverOn(spec.root, cv_homes(list_reverse(spec.files), mods, idx_empty()))
   }
 
-# A covered module, by home, with the path its lines report under.
-type CvHome = { home: String, file: String }
+#[doc("The import stream `decls`, partitioned by `segs`, with the code of every file `plan` covers probed.")]
+pub(pkg) fn cover_decls(plan: CoverPlan, segs: [ImportSeg], decls: [Decl]) : [Decl] = match plan {
+  CoverOff -> decls
+  CoverOn(root, homes) -> cv_segs(root, homes, segs, decls, [])
+}
 
-fn cv_homes(files: [String], mods: [ModuleEntry]) : [CvHome] = match files {
-  [] -> []
+# The files come last first, so the first one given for a home heads its chain.
+fn cv_homes(
+  files_rev: [String],
+  mods: [ModuleEntry],
+  ix: NameIndex[CoverHome]
+) : NameIndex[CoverHome] = match files_rev {
+  [] -> ix
   [f, ...rest] -> match mt_lookup_origin(mods, abspath(f)) {
-    Some(ME(home, _, _, _, _)) -> [CvHome { home: home, file: f }, ...cv_homes(rest, mods)]
-    None -> cv_homes(rest, mods)
+    Some(ME(home, _, _, _, _)) ->
+      cv_homes(rest, mods, idx_prepend(ix, home, CoverHome { home: home, file: f }))
+    None -> cv_homes(rest, mods, ix)
   }
 }
 
-fn cv_home_file(homes: [CvHome], home: String) : String = match homes {
+fn cv_home_file(homes: NameIndex[CoverHome], home: String) : String =
+  cv_chain_file(idx_chain(homes, home), home)
+
+fn cv_chain_file(chain: [CoverHome], home: String) : String = match chain {
   [] -> ""
-  [h, ...rest] -> if h.home == home { h.file } else { cv_home_file(rest, home) }
+  [h, ...rest] -> if h.home == home { h.file } else { cv_chain_file(rest, home) }
 }
 
 # The root file's own decls follow the last segment.
 fn cv_segs(
   root: String,
-  homes: [CvHome],
+  homes: NameIndex[CoverHome],
   segs: [ImportSeg],
   decls: [Decl],
   done_rev: [[Decl]]
