@@ -328,8 +328,10 @@ typedef union {
 #define KAI_VAR_SLOT_REAL 2u
 #define KAI_VAR_SLOT_ENUM 3u
 
+/* A wider block has mask 0, so wrapping the shift reads every slot past the
+ * mask as a pointer. */
 static inline uint32_t kai_var_slot_kind(uint32_t mask, int i) {
-    return (mask >> (2 * (uint32_t) i)) & 3u;
+    return (mask >> (2 * (uint32_t) i & 31u)) & 3u;
 }
 
 struct KaiValue {
