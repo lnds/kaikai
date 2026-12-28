@@ -12,6 +12,7 @@ import compiler.ast
 import compiler.ast_ids
 import compiler.ast_map
 import compiler.ast_decl
+import compiler.bounds
 import compiler.scalar_ty
 import compiler.symtab
 import compiler.util
@@ -20,16 +21,16 @@ import compiler.written
 # The table the types are looked up in and the module a group is fused in.
 type TyIn = { tab: SymTab, target: String }
 
-#[doc("`ms` with every member bound to the lead's type parameters and its signature types settled, or `None` when two members do not bind the same parameters in kind and bounds.")]
+#[doc("`ms` with every member bound to the lead's type parameters and its signature types settled, or `None` when two members do not bind parameters of the same kinds.")]
 pub(pkg) fn tfty_align(ms: [Decl], tab: SymTab, target: String) : Option[[Decl]] = match ms {
   [] -> None
   [lead, ...rest] -> {
     let inp = TyIn { tab: tab, target: target }
     let lead_tps = tfty_tparams(lead)
-    if tfty_binds_ok(lead_tps, inp)
-      and all(rest, d => tfty_same_binders(lead_tps, tfty_tparams(d), inp)) {
+    if tfty_binds_ok(lead_tps)
+      and all(rest, d => tfty_same_binders(lead_tps, tfty_tparams(d))) {
       Some([
-        tfty_settle(lead, [], inp),
+        tfty_settle(tfty_with_bounds(lead, rest), [], inp),
         ...map(rest, d => tfty_settle(d, tfty_pairs(tfty_tparams(d), lead_tps), inp))
       ])
     } else {
@@ -51,8 +52,7 @@ fn tfty_kind_ok(k: Kind) : Bool = match k {
   _ -> false
 }
 
-fn tfty_binds_ok(tps: [TBinder], inp: TyIn) : Bool =
-  all(tps, b => tfty_kind_ok(b.kind) and all(b.bounds, r => is_some(tfty_proto(r, inp))))
+fn tfty_binds_ok(tps: [TBinder]) : Bool = all(tps, b => tfty_kind_ok(b.kind))
 
 fn tfty_same_kind(a: Kind, b: Kind) : Bool = match a {
   KType -> match b {
@@ -74,40 +74,33 @@ fn tfty_same_kind(a: Kind, b: Kind) : Bool = match a {
   _ -> false
 }
 
-fn tfty_same_binders(a: [TBinder], b: [TBinder], inp: TyIn) : Bool = match a {
+# The fused entry runs every member's body, so it states what each states.
+fn tfty_with_bounds(lead: Decl, rest: [Decl]) : Decl = match lead {
+  DFn(p, fid, tps, ps, ret, row, body, ln, cl, nl, nc, mo) -> {
+    let all_tps = foldl(rest, tps, (acc, d) => tfty_join_bounds(acc, tfty_tparams(d)))
+    DFn(p, fid, all_tps, ps, ret, row, body, ln, cl, nl, nc, mo)
+  }
+  _ -> lead
+}
+
+fn tfty_join_bounds(a: [TBinder], b: [TBinder]) : [TBinder] = match (a, b) {
+  ([x, ...arest], [y, ...brest]) -> [
+    TBinder { ...x, bounds: refs_union(x.bounds, y.bounds) },
+    ...tfty_join_bounds(arest, brest)
+  ]
+  _ -> a
+}
+
+fn tfty_same_binders(a: [TBinder], b: [TBinder]) : Bool = match a {
   [] -> list_is_empty(b)
   [x, ...arest] -> match b {
     [] -> false
     [y, ...brest] ->
-      if tfty_same_kind(x.kind, y.kind) and tfty_same_bounds(x.bounds, y.bounds, inp) {
-        tfty_same_binders(arest, brest, inp)
+      if tfty_same_kind(x.kind, y.kind) {
+        tfty_same_binders(arest, brest)
       } else {
         false
       }
-  }
-}
-
-fn tfty_same_bounds(a: [DeclRef], b: [DeclRef], inp: TyIn) : Bool = match a {
-  [] -> list_is_empty(b)
-  [x, ...arest] -> match b {
-    [] -> false
-    [y, ...brest] -> match tfty_proto(x, inp) {
-      Some(sx) -> match tfty_proto(y, inp) {
-        Some(sy) ->
-          if sym_raw(sx) == sym_raw(sy) { tfty_same_bounds(arest, brest, inp) } else { false }
-        None -> false
-      }
-      None -> false
-    }
-  }
-}
-
-# A bound names one protocol; a name several modules declare names none.
-fn tfty_proto(r: DeclRef, inp: TyIn) : Option[SymId] = match r {
-  DrSym(s) -> Some(s)
-  DrWritten(_, n) -> match st_candidates(inp.tab, NCProtocol, written_text(n)) {
-    [s] -> Some(s)
-    _ -> None
   }
 }
 

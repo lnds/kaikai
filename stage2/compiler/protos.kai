@@ -12,6 +12,7 @@ core module.
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.bounds
 import compiler.symtab
 import compiler.diag_file
 import compiler.diag
@@ -500,13 +501,16 @@ pub type LoweredProtocols = {
 
 #[doc("Pass A: expand #[derive], validate coherence, lower impls + emit dispatchers, strip protocol decls. `cores` names the stdlib core modules, whose protocols keep their bare dispatch identity; `imports` is each file's direct import list, the scope a bare protocol head resolves through.")]
 pub fn lower_protocols(
-  decls: [Decl],
+  written_decls: [Decl],
   df: DiagFiles,
   target_mod: String,
   cores: [String],
   imports: [ModImports],
   ps: PScope
 ) : LoweredProtocols / Console + File {
+  let bx = BoundCx { ps: ps, df: df, target: target_mod, cores: cores }
+  let settled = settle_bounds(bx, written_decls)
+  let decls = settled.decls
   # Step 0 — validate `#derive(Eq/Hash)` on sum types: every
   # variant field's head type must already have an impl reachable in
   # this compilation unit. Reported errors short-circuit the typer
@@ -564,17 +568,21 @@ pub fn lower_protocols(
   # impl's own module sees — never a same-named one elsewhere.
   let impl_diags = validate_impl_methods(expanded, homes, df, reg0, target_mod, ps1)
   each(impl_diags, render_diag)
+  let carried =
+    carry_op_bounds(BoundCx { ...bx, ps: ps1 }, reg0.ops, expanded)
+  let bound_diags = list_append(settled.diags, carried.diags)
+  each(bound_diags, render_diag)
   let diags = list_append(
     pre_diags,
     list_append(
       derive_diags,
-      list_append(pick_diags, list_append(coh_diags, impl_diags))
+      list_append(pick_diags, list_append(coh_diags, list_append(impl_diags, bound_diags)))
     )
   )
   let errs = list_length(diags)
   # Step 4 — lower each DImpl method into a top-level DFn (mangled
   # name) and record the (P, T) -> impl_fn entry in the registry.
-  let lower_res = lower_impls(expanded, reg0, ps1, [])
+  let lower_res = lower_impls(carried.decls, reg0, ps1, [])
   # Step 5 — drop DProtocol / DImpl / DDerive from the decl stream.
   let stripped = strip_protocols(expanded)
   # Two homonymous types' impls mint one symbol; the root entry's is

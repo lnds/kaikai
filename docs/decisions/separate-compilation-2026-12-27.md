@@ -525,6 +525,18 @@ halves are per unit, or it would store results that depend on the program.
 Stages 1 and 2 change what is generated; 3 and 4 only who generates it.
 Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 
+> **Status (2026-12-28):** stage 2 is three pull requests. The first is done:
+> exported signatures, impls and protocol operations state their protocols,
+> private functions infer them (`needs.kai`), a missing impl is an error at the
+> call that fixes the type, and `kai migrate` writes the missing bounds. It
+> changes no generated code, except that a parameter that gains a bound is
+> declared from then on, so its function is specialised like any other. Still to
+> come: dictionaries for the shared copy, with the removal of the run-time
+> dispatchers of generic bodies; then budgeted copies, `#[specialize]` and the
+> shared calls in `--explain`, with the removal of the `monomorph_*` worklist,
+> `closure_spec` and the leak check. Until then generics are monomorphised, as
+> `docs/design.md` and `docs/protocols.md` say.
+
 ### What each stage must prove
 
 **A pull request stays fast.** It runs what it runs today plus the speed gate,

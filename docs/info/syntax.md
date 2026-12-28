@@ -240,6 +240,8 @@ fn main() : Unit / Stdout = match ensure(5) where >= 0 {
 Type params ride `[...]` on `fn` / `type` / `impl` / effect ops.
 A param may carry protocol bounds (`[t : Show + Eq]`) or a kind
 annotation (`[u: Measure]`, see `kai info units` / `kai info kinds`).
+A `pub` function and an `impl` must state every protocol their body
+needs; a private function infers them (`kai info protocols` §Bounds).
 Protocol methods may type the receiver as `Self`.
 
 ```kaikai

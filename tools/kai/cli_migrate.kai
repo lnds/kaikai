@@ -88,8 +88,9 @@ fn promote(dir: String, ed: String) : Bool / Stderr + File + Ffi {
   let declared =
     if cli_manifest.edition_field(dir) |> is_some() { ls } else { with_edition(ls, ed) }
   let stamped = string.join(declared, "\n")
-  let done = stamped == text or cli_fs.written(manifest, stamped)
-  if done { Stderr.eprint("kai: #{manifest} now declares edition = \"#{ed}\"") }
+  let changed = stamped != text
+  let done = (not changed) or cli_fs.written(manifest, stamped)
+  if done and changed { Stderr.eprint("kai: #{manifest} now declares edition = \"#{ed}\"") }
   done
 }
 
@@ -102,7 +103,7 @@ fn with_edition(ls: [String], ed: String) : [String] {
   list.take(ls, at) ++ ["edition = \"#{ed}\""] ++ list.drop(ls, at)
 }
 
-type Outcome = Produced | Skipped | Failed
+type Outcome = Produced | Failed
 
 type Job = { idx: Int, src: String }
 
@@ -120,20 +121,22 @@ fn migrates(t: Toolchain, src: String, o: MigrateOpts) : Bool / File + Ffi {
 
 fn out_of(tmp: String, idx: Int) : String = "#{tmp}/m#{idx}.kai"
 
-fn compile(t: Toolchain, src: String, from: String, out: String) : Outcome / Stderr + File + Ffi {
+fn compile(
+  t: Toolchain,
+  src: String,
+  flags: [String],
+  out: String
+) : Outcome / Stderr + File + Ffi {
   let argv = [
     t.layout.kaic2,
     "--path",
     cli_fs.dir_of(src) ?? ".",
     "--path",
     t.layout.stdlib,
-    "--migrate",
-    "--edition",
-    from,
+    ...flags,
     src
   ]
   if cli_proc.run(argv, cli_proc.Spawn { ...cli_proc.inherit(), out: out }) != 0 {
-    cli_sys.copy_to_stderr(out)
     Failed
   } else {
     Produced
@@ -142,15 +145,32 @@ fn compile(t: Toolchain, src: String, from: String, out: String) : Outcome / Std
 
 fn produce(t: Toolchain, job: Job, o: MigrateOpts, tmp: String) : Outcome / Stderr + File + Ffi {
   let from = source_edition(t, job.src, o)
+  let out = out_of(tmp, job.idx)
   if migrates(t, job.src, o) {
-    compile(t, job.src, from, out_of(tmp, job.idx))
+    let done = compile(t, job.src, ["--migrate", "--edition", from], out)
+    if done == Failed { cli_sys.copy_to_stderr(out) }
+    done
   } else if o.from_explicit or from != target_edition(o) {
     Stderr.eprint("kai: error: no migration rules for #{from} -> #{target_edition(o)}")
     Stderr.eprint("  supported migrations: tongariki -> orongo, hanga-roa -> orongo")
     Failed
   } else {
-    Stderr.eprint("migrate: already at edition #{from}; no rules apply")
-    Skipped
+    Stderr.eprint("migrate: already at edition #{from}; only missing protocol bounds are written")
+    if cli_fs.copy(job.src, out) { Produced } else { Failed }
+  }
+}
+
+# The bounds are read from the typed program, so a file that does not type-check keeps the signatures it has.
+fn bounded(t: Toolchain, job: Job, tmp: String) : Unit / Stderr + File + Ffi {
+  let out = out_of(tmp, job.idx)
+  let with_bounds = "#{out}.bounds"
+  match compile(t, job.src, ["--migrate-bounds", "--source-from", out], with_bounds) {
+    Produced -> {
+      let _ = cli_fs.copy(with_bounds, out)
+    }
+    _ -> Stderr.eprint(
+      "  manual: #{job.src} does not type-check, so the protocol bounds its signatures lack were not written; run `kai migrate` again once it does"
+    )
   }
 }
 
@@ -169,7 +189,6 @@ fn produce_all(
       let job = Job { idx: idx, src: src }
       let next = match produce(t, job, o, tmp) {
         Produced -> Batch { ...b, ready: b.ready ++ [job] }
-        Skipped -> b
         Failed -> Batch { ...b, status: 1 }
       }
       produce_all(t, o, tmp, rest, idx + 1, next)
@@ -232,7 +251,14 @@ fn migrate(
   let files = cli_paths.sorted_unique(expand(specs)!)
   let o2 = MigrateOpts { ...o, headed: list.length(files) > 1 }
   let b = produce_all(t, o2, tmp, files, 0, Batch { ready: [], status: 0 })
-  let status = cli_blocks.fold_files(b.ready, b.status, (j, st) => emit(j, o2, tmp, st))!
+  let renamed = if o.write {
+    cli_blocks.fold_files(b.ready, b.status, (j, st) => emit(j, o2, tmp, st))!
+  } else {
+    b.status
+  }
+  # Once written, each file is typed against the package's migrated files.
+  each(b.ready, j => bounded(t, j, tmp))
+  let status = cli_blocks.fold_files(b.ready, renamed, (j, st) => emit(j, o2, tmp, st))!
   if o.write and status == 0 {
     let dirs = cli_paths.sorted_unique(b.ready | (j => manifest_of(j.src)) |? (d => d != ""))
     cli_blocks.fold_files(dirs, 0, (d, st) => promoted(d, target_edition(o), st))

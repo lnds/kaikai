@@ -1,0 +1,171 @@
+#[doc("""
+The bounds a signature must state and does not: an exported function's, an impl's, and those of a protocol operation's own type parameters. A private function's are inferred.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.bounds
+import compiler.diag
+import compiler.diag_file
+import compiler.infer_index
+import compiler.monomorph_polys
+import compiler.needs
+import compiler.proto_ids
+import compiler.proto_resolve
+import compiler.protos_registry
+import compiler.symtab
+import compiler.type_text
+import compiler.util
+import compiler.written
+
+#[doc("Whose signature lacks a bound: a function, an impl block of a protocol, or an operation of a protocol that an impl needs more of.")]
+pub(pkg) type Lacker = LackFn(SymId) | LackImpl(SymId) | LackOp(SymId, ProtoOpReg)
+
+#[doc("A type parameter whose signature lacks bounds: the declaration whose body needs them, the binder to extend and the needs it does not state.")]
+pub(pkg) type Lack = { by: Lacker, decl: Decl, binder: TBinder, needs: [Need] }
+
+#[doc("The type parameters among `ds` whose signature lacks a bound, one entry for each.")]
+pub(pkg) fn lacking(cx: NeedCx, table: NeedTable, ds: [Decl]) : [Lack] =
+  merge_lacks(flat_map(ds, d => decl_lacks(cx, table, d)), [])
+
+fn decl_lacks(cx: NeedCx, table: NeedTable, d: Decl) : [Lack] = match d {
+  DFn(is_pub, fid, _, _, _, _, _, _, _, _, _, _) -> {
+    let s = fnid_sym(fid)
+    let entry = pid_impl(cx.reg.ids, s)
+    if idx_chain_sym(table, s) == [] or (not (is_pub or is_some(entry))) {
+      []
+    } else {
+      let stated = stated_needs(cx, d)
+      let unstated = filter(needs_of(cx, table, d), n => not covered(stated, n))
+      flat_map(
+        enumerate(sig_type_names(d)),
+        p => match filter(unstated, n => n.tparam == p.fst) {
+          [] -> []
+          ns -> [lack_of(cx, entry, d, p.snd, ns)]
+        }
+      )
+    }
+  }
+  _ -> []
+}
+
+fn lack_of(cx: NeedCx, entry: Option[ProtoImplReg], d: Decl, b: TBinder, ns: [Need]) : Lack =
+  match entry {
+    None -> Lack { by: LackFn(poly_decl_sym(d)), decl: d, binder: b, needs: ns }
+    Some(PIR(proto, _, label, _, _, _, _)) -> {
+      let op = find(proto_scope_ops(cx.reg.ops, proto), o => op_labelled(o, written_text(label)))
+      match op || (o => own_param(o, d, b)) {
+        Some((o, theirs)) -> Lack { by: LackOp(proto, o), decl: d, binder: theirs, needs: ns }
+        None -> Lack { by: LackImpl(proto), decl: d, binder: b, needs: ns }
+      }
+    }
+  }
+
+fn own_param(o: ProtoOpReg, d: Decl, b: TBinder) : Option[(ProtoOpReg, TBinder)] =
+  find(op_param_pairs(o, d), p => tlocal_eq(p.snd.id, b.id)) | (p => (o, p.fst))
+
+# An impl's parameter is each method's, and an operation's is each impl's.
+fn merge_lacks(ls: [Lack], acc: [Lack]) : [Lack] = match ls {
+  [] -> list_reverse(acc)
+  [l, ...rest] ->
+    if any(acc, x => same_binder(x, l)) {
+      merge_lacks(rest, map(acc, x => if same_binder(x, l) { with_needs(x, l.needs) } else { x }))
+    } else {
+      merge_lacks(rest, [l, ...acc])
+    }
+}
+
+fn same_binder(a: Lack, b: Lack) : Bool = tlocal_eq(a.binder.id, b.binder.id)
+
+fn with_needs(l: Lack, more: [Need]) : Lack {
+  let same = map(more, n => Need { ...n, tparam: 0 })
+  let held = map(l.needs, n => Need { ...n, tparam: 0 })
+  Lack { ...l, needs: list_append(held, filter(same, n => not covered(held, n))) }
+}
+
+#[doc("The protocols the signature of `l` must add, in alphabetical order, each as the module `home` can spell it.")]
+pub(pkg) fn lacked_protos(cx: NeedCx, l: Lack, home: Option[String]) : [String] =
+  flat_map(
+    l.needs,
+    n => match n.protos {
+      [p, ..._] -> [proto_spelling(cx.ps, p, home)]
+      [] -> []
+    }
+  )
+    |> sort
+    |> list_uniq
+
+fn proto_spelling(ps: PScope, p: SymId, home: Option[String]) : String {
+  let t = ps_tab(ps)
+  let name = written_text(sym_name(t, p))
+  if sym_same(ps_proto_sym(ps, name, home), p) {
+    name
+  } else {
+    "#{written_text(sym_name(t, sym_owner(t, p)))}.#{name}"
+  }
+}
+
+#[doc("The module that writes the signature of `l`; `None` for the root file.")]
+pub(pkg) fn lack_home(l: Lack) : Option[String] = match l.by {
+  LackOp(_, POR(_, _, _, _, _, _, mo, _)) -> mo
+  _ -> match l.decl {
+    DFn(_, _, _, _, _, _, _, _, _, _, _, mo) -> mo
+    _ -> None
+  }
+}
+
+#[doc("An error for each type parameter whose signature lacks a bound, with the bound to add and where the body needs it.")]
+pub(pkg) fn missing_bound_diags(
+  cx: NeedCx,
+  table: NeedTable,
+  ds: [Decl],
+  df: DiagFiles
+) : [Diagnostic] =
+  map(lacking(cx, table, ds), l => lack_diag(cx, l, df))
+
+fn lack_diag(cx: NeedCx, l: Lack, df: DiagFiles) : Diagnostic {
+  let file = decl_diag_file(l.decl, df)
+  let protos = lacked_protos(cx, l, lack_home(l))
+  let at = lack_pos(l)
+  mk_diag(
+    SevError,
+    file,
+    at.fst,
+    at.snd,
+    lack_text(cx, l, protos),
+    map(l.needs, n => DR(file, n.line, n.col, why_text(cx, l.binder, n)))
+  )
+}
+
+fn lack_pos(l: Lack) : (Int, Int) = match l.decl {
+  DFn(_, _, _, _, _, _, _, line, col, nl, nc, _) -> if nl > 0 { (nl, nc) } else { (line, col) }
+  _ -> (0, 0)
+}
+
+fn lack_text(cx: NeedCx, l: Lack, protos: [String]) : String {
+  let t = ps_tab(cx.ps)
+  let name = tb_text(l.binder)
+  let needs = join_with(protos, " + ")
+  let whole = join_with(list_append(map(l.binder.bounds, r => ref_text(t, r)), protos), " + ")
+  match l.by {
+    LackFn(s) ->
+      "`#{written_text(decl_name(t, s))}` is exported and needs `#{needs}` of its type parameter `#{name}`; state it in the signature: `[#{name}: #{whole}]`"
+    LackImpl(p) ->
+      "this impl of `#{written_text(sym_name(t, p))}` needs `#{needs}` of its type parameter `#{name}`; state it: `impl[#{name}: #{whole}]`"
+    LackOp(p, POR(_, op, _, _, _, _, _, _)) ->
+      op_bound_text(written_text(op), written_text(sym_name(t, p)), l.binder, protos)
+  }
+}
+
+#[doc("The note that says what needs `n` of the type parameter `b`.")]
+pub(pkg) fn why_text(cx: NeedCx, b: TBinder, n: Need) : String {
+  let t = ps_tab(cx.ps)
+  let protos = join_with(map(n.protos, p => written_text(sym_name(t, p))), "` or `")
+  match n.why {
+    WhyOp(op) -> "note: `#{op}` needs `#{protos}` of `#{tb_text(b)}` here"
+    WhyCall(s) ->
+      "note: this use of `#{written_text(decl_name(t, s))}` needs `#{protos}` of `#{tb_text(b)}`"
+    WhyStated -> "note: `#{protos}` is stated here"
+  }
+}

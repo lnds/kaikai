@@ -1,0 +1,220 @@
+#[doc("""
+The needs of a generic function that a call's types do not answer, reported at the call that fixes them.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.diag
+import compiler.diag_file
+import compiler.impl_identity
+import compiler.infer_env_exhaust
+import compiler.infer_handle_walk
+import compiler.infer_index
+import compiler.monomorph_mangle
+import compiler.monomorph_polys
+import compiler.needs
+import compiler.needs_check
+import compiler.proto_ids
+import compiler.proto_resolve
+import compiler.protos_calls
+import compiler.protos_derive_check
+import compiler.protos_find_impl
+import compiler.symtab
+import compiler.type_text
+import compiler.written
+
+# A type with no impl of any of the protocols, and the impl that asked it of a part of its target.
+type Unmet = { protos: [SymId], ty: Ty, via: Option[ProtoImplReg] }
+
+type UnmetCx = { needs: NeedCx, table: NeedTable, eq: EqEnv, df: DiagFiles }
+
+#[doc("Every error of the needs of the typed program `ds`: the bounds its signatures lack, else the calls whose types do not answer a need.")]
+pub(pkg) fn need_diags(
+  cx: NeedCx,
+  ds: [Decl],
+  insts: [ResolvedCS],
+  df: DiagFiles
+) : [Diagnostic] {
+  let table = infer_needs(cx, ds)
+  match missing_bound_diags(cx, table, ds, df) {
+    [] -> {
+      let ux = UnmetCx { needs: cx, table: table, eq: reg_eq_env(cx.ps, cx.reg, ds), df: df }
+      each_once(flat_map(insts, i => inst_diags(ux, i)), [])
+    }
+    missing -> missing
+  }
+}
+
+#[doc("The environment for deciding `Eq` and `Ord` over the program `ds`, whose impls `reg` holds.")]
+pub(pkg) fn reg_eq_env(ps: PScope, reg: ProtocolReg, ds: [Decl]) : EqEnv =
+  eq_env_of(
+    ps,
+    s => prc_reg_has_impl(reg, core_proto_id(CpEq), DhSym(s)),
+    s => prc_reg_has_impl(reg, core_proto_id(CpOrd), DhSym(s)),
+    ds
+  )
+
+# A reference typed twice is one error.
+fn each_once(ds: [Diagnostic], seen: [Diagnostic]) : [Diagnostic] = match ds {
+  [] -> list_reverse(seen)
+  [d, ...rest] ->
+    each_once(rest, if any(seen, x => same_place(x, d)) { seen } else { [d, ...seen] })
+}
+
+fn same_place(a: Diagnostic, b: Diagnostic) : Bool = match (a, b) {
+  (D(_, f, l, c, m, _, _), D(_, g, k, e, n, _, _)) -> f == g and l == k and c == e and m == n
+}
+
+fn inst_diags(ux: UnmetCx, i: ResolvedCS) : [Diagnostic] = match i {
+  RCS(s, line, col, tys, _, _, mo, _) -> match idx_chain_sym(ux.needs.generics, s) {
+    [] -> []
+    [d, ..._] -> {
+      let file = match mo {
+        Some(m) -> df_file_of(ux.df, m)
+        None -> df_root(ux.df)
+      }
+      let own = match pid_disp(ux.needs.reg.ids, s) {
+        Some(row) -> opt_list(
+          receiver_unmet(ux, d, row, tys, mo) | (u => unmet_diag(ux, u, None, d, file, line, col))
+        )
+        None -> []
+      }
+      list_append(
+        own,
+        flat_map(
+          needs_of(ux.needs, ux.table, d),
+          n => match nth(tys, n.tparam)
+            || (t => unmet(ux, n.protos, t, None)) {
+            Some(u) -> [unmet_diag(ux, u, Some(n), d, file, line, col)]
+            None -> []
+          }
+        )
+      )
+    }
+  }
+}
+
+fn opt_list(o: Option[a]) : [a] = match o {
+  Some(x) -> [x]
+  None -> []
+}
+
+# A receiver with no impl of its own is the dispatch check's to report; here its parts are.
+fn receiver_unmet(
+  ux: UnmetCx,
+  d: Decl,
+  row: DispInfo,
+  tys: [Ty],
+  cm: Option[String]
+) : Option[Unmet] {
+  let protos = map(proto_call_cands(ux.needs.reg, row, cm), op_proto)
+  find(enumerate(sig_type_names(d)), p => tlocal_is_self(p.snd.id))
+    || (p => nth(tys, p.fst))
+    || (t => (ty_disp_head(t)
+      || (h => if any(protos, p => prc_reg_has_impl(ux.needs.reg, p, h)) {
+        unmet(ux, protos, t, None)
+      } else {
+        None
+      })))
+}
+
+fn op_proto(o: ProtoOpReg) : SymId = match o {
+  POR(p, _, _, _, _, _, _, _) -> p
+}
+
+# The first part of `t` that answers none of `protos`. A type variable is its owner's need.
+fn unmet(ux: UnmetCx, protos: [SymId], t: Ty, via: Option[ProtoImplReg]) : Option[Unmet] = match t {
+  TyVarT(_) -> None
+  TyAny -> None
+  TyNothing -> None
+  TyShapeApp(_, _) -> None
+  TyFnT(_, _, _) -> missing(protos, t, via)
+  TyUnion(parts) -> find_map(parts, p => unmet(ux, protos, p, via))
+  _ -> ty_disp_head(t) || (h => unmet_at(ux, protos, t, h, via))
+}
+
+fn unmet_at(
+  ux: UnmetCx,
+  protos: [SymId],
+  t: Ty,
+  h: DispHead,
+  via: Option[ProtoImplReg]
+) : Option[Unmet] =
+  match find(protos, p => prc_reg_has_impl(ux.needs.reg, p, h)) {
+    Some(p) -> find_map(
+      impls_serving(ux.needs, p, h),
+      i => find_map(
+        impl_asks(ux.needs, ux.table, i, t),
+        a => unmet(ux, a.fst, a.snd, Some(i))
+      )
+    )
+    None -> if any(protos, p => bundled(p, h)) {
+      None
+    } else if sym_in(protos, core_proto_id(CpEq)) and ty_is_eq(ux.eq, t) {
+      find_map(ty_parts(t), a => unmet(ux, protos, a, via))
+    } else {
+      missing(protos, t, via)
+    }
+  }
+
+fn bundled(p: SymId, h: DispHead) : Bool = match core_proto_of(p) {
+  Some(cp) -> head_has_builtin_impl(cp, h)
+  None -> false
+}
+
+fn missing(protos: [SymId], t: Ty, via: Option[ProtoImplReg]) : Option[Unmet] =
+  if protos == [] { None } else { Some(Unmet { protos: protos, ty: t, via: via }) }
+
+fn unmet_diag(
+  ux: UnmetCx,
+  u: Unmet,
+  need: Option[Need],
+  d: Decl,
+  file: String,
+  line: Int,
+  col: Int
+) : Diagnostic {
+  let t = ps_tab(ux.needs.ps)
+  let proto = string_join(sort(map(u.protos, p => written_text(sym_name(t, p)))), "` or `")
+  let ty = inf_ty_to_string(t, u.ty)
+  let head = match (need, pid_disp(ux.needs.reg.ids, poly_decl_sym(d))) {
+    (Some(n), None) -> callee_text(t, n, d, ty, proto)
+    (Some(_), Some(row)) ->
+      "type `#{ty}` does not satisfy the bound `#{proto}` on a type parameter of `#{disp_op(row)}`"
+    (None, Some(row)) -> "no impl of `#{proto}` for type `#{ty}` (operation `#{disp_op(row)}`)"
+    (None, None) -> "no impl of `#{proto}` for type `#{ty}`"
+  }
+  let asked = match u.via {
+    Some(PIR(p, target, _, _, _, _, _)) ->
+      [
+        DR(
+          file,
+          line,
+          col,
+          "note: required by `impl #{written_text(sym_name(t, p))} for #{ref_display(t, target)}`"
+        )
+      ]
+    None -> []
+  }
+  mk_diag(SevError, file, line, col, head, list_append(asked, need_note(ux, need, d)))
+}
+
+fn callee_text(t: SymTab, n: Need, d: Decl, ty: String, proto: String) : String {
+  let f = written_text(decl_name(t, poly_decl_sym(d)))
+  match n.why {
+    WhyStated -> "type `#{ty}` does not satisfy the bound `#{proto}` on a type parameter of `#{f}`"
+    _ -> "no impl of `#{proto}` for type `#{ty}`, which `#{f}` needs"
+  }
+}
+
+# A need no signature states is shown where the body has it.
+fn need_note(ux: UnmetCx, need: Option[Need], d: Decl) : [RelatedInfo] = match need {
+  Some(n) -> match (n.why, nth(sig_type_names(d), n.tparam)) {
+    (WhyStated, _) -> []
+    (_, Some(b)) -> [DR(decl_diag_file(d, ux.df), n.line, n.col, why_text(ux.needs, b, n))]
+    (_, None) -> []
+  }
+  None -> []
+}

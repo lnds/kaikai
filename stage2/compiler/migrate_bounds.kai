@@ -1,0 +1,164 @@
+#[doc("The protocol bounds `kai migrate` writes: those the root file's signatures lack, each after the type parameter it belongs to.")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.lex
+import compiler.migrate_sites
+import compiler.migrate_tparams
+import compiler.needs
+import compiler.needs_check
+import compiler.parse_state
+import compiler.proto_resolve
+import compiler.type_text
+
+#[doc("The source with the missing bounds written, how many type parameters gained one, and the bounds the file has no name for.")]
+pub(pkg) type BoundsWritten = { src: String, count: Int, unnamed: [String] }
+
+# The bounds one type parameter gains, at the place its declaration is found from.
+type Gain = { at: (Int, Int), tparam: String, listed: Bool, protos: [String] }
+
+#[doc("`src` with every bound the signatures of the module `root` lack; the reason when one could not be placed.")]
+pub(pkg) fn write_bounds(
+  cx: NeedCx,
+  ds: [Decl],
+  root: String,
+  src: String
+) : Result[BoundsWritten, String] {
+  let own = filter(lacking(cx, infer_needs(cx, ds), ds), l => in_root(lack_home(l), root))
+  let named = l => nameable(cx, l)
+  let gains = flat_map(
+    own,
+    l => match filter(lacked_protos(cx, l, lack_home(l)), named(l)) {
+      [] -> []
+      ps -> [gain_of(l, ps)]
+    }
+  )
+  let unnamed = flat_map(
+    own,
+    l => map(
+      filter(lacked_protos(cx, l, lack_home(l)), p => {
+        let ok = named(l)
+        not ok(p)
+      }),
+      p => "`#{tb_text(l.binder)}: #{p}`"
+    )
+  )
+  let listed = map(filter(gains, .listed), g => extend_binder(src, g))
+  respell(src, joined(list_append(listed, new_lists(src, gains)), []))
+    |> result.map(s => BoundsWritten { src: s, count: list_length(gains), unnamed: unnamed })
+}
+
+fn in_root(home: Option[String], root: String) : Bool = match home {
+  None -> true
+  Some(m) -> m == root
+}
+
+fn nameable(cx: NeedCx, l: Lack) : (String) -> Bool =
+  name => sym_raw(ps_proto_sym(cx.ps, name, lack_home(l))) >= 0
+
+# A parameter the source never listed is declared in the list after the function's name.
+fn gain_of(l: Lack, protos: [String]) : Gain {
+  let b = l.binder
+  let at = if b.implicit { decl_name_pos(l) } else { (b.line, b.col) }
+  Gain { at: at, tparam: tb_text(b), listed: not b.implicit, protos: protos }
+}
+
+fn decl_name_pos(l: Lack) : (Int, Int) = match (l.by, l.decl) {
+  (LackOp(_, POR(_, _, _, _, line, col, _, _)), _) -> (line, col)
+  (_, DFn(_, _, _, _, _, _, _, _, _, line, col, _)) -> (line, col)
+  _ -> (0, 0)
+}
+
+fn extend_binder(src: String, g: Gain) : Located {
+  let off = offset_at(src, g.at.fst, g.at.snd)
+  let slice = up_to(src, off, [',', ']'])
+  let added = string_join(g.protos, " + ")
+  match significant(tokenize(slice)) {
+    [name, _, kind] ->
+      if tok_source(slice, kind) == "Type" {
+        Found(Span(off + kind.start, kind.length, added))
+      } else {
+        after(slice, off, name, kind, g, " + #{added}")
+      }
+    [name] -> after(slice, off, name, name, g, ": #{added}")
+    [name, ...rest] -> after(slice, off, name, last_token(name, rest), g, " + #{added}")
+    [] -> lost(g)
+  }
+}
+
+fn after(slice: String, off: Int, name: Token, last: Token, g: Gain, text: String) : Located =
+  if tok_source(slice, name) == g.tparam {
+    Found(Span(off + last.start + last.length, 0, text))
+  } else {
+    lost(g)
+  }
+
+fn lost(g: Gain) : Located =
+  Missing(
+    "no type parameter `#{g.tparam}` at line #{int_to_string(g.at.fst)}, column #{int_to_string(g.at.snd)}"
+  )
+
+# The end of a list's last parameter is where the parameters new to the list go too.
+fn joined(xs: [Located], acc: [Located]) : [Located] = match xs {
+  [] -> list_reverse(acc)
+  [Missing(why), ...rest] -> joined(rest, [Missing(why), ...acc])
+  [Found(Span(at, len, text)), ...rest] -> {
+    let here = x => match x {
+      Found(Span(a, 0, _)) -> len == 0 and a == at
+      _ -> false
+    }
+    let more = flat_map(
+      filter(rest, here),
+      x => match x {
+        Found(Span(_, _, t)) -> [t]
+        Missing(_) -> []
+      }
+    )
+    let whole = Found(Span(at, len, string_join([text, ...more], "")))
+    joined(filter(rest, x => not here(x)), [whole, ...acc])
+  }
+}
+
+fn last_token(t: Token, ts: [Token]) : Token = match ts {
+  [] -> t
+  [x, ...rest] -> last_token(x, rest)
+}
+
+# One list per function, whichever parameters it gains.
+fn new_lists(src: String, gains: [Gain]) : [Located] {
+  let fresh = filter(gains, g => not g.listed)
+  flat_map(
+    enumerate(fresh),
+    p => if any(take(fresh, p.fst), g => g.at == p.snd.at) {
+      []
+    } else {
+      [declare_params(src, p.snd, filter(fresh, g => g.at == p.snd.at))]
+    }
+  )
+}
+
+fn declare_params(src: String, g: Gain, gs: [Gain]) : Located {
+  let off = offset_at(src, g.at.fst, g.at.snd)
+  let slice = up_to(src, off, ['('])
+  let decls = string_join(map(gs, x => "#{x.tparam}: #{string_join(x.protos, " + ")}"), ", ")
+  match significant(tokenize(slice)) {
+    [] -> lost(g)
+    [name] -> Found(Span(off + name.length, 0, "[#{decls}]"))
+    [name, ...rest] -> {
+      let close = last_token(name, rest)
+      Found(Span(off + close.start, 0, ", #{decls}"))
+    }
+  }
+}
+
+fn up_to(src: String, off: Int, stops: [Char]) : String =
+  string_slice(src, off, stop_at(src, off, stops) - off)
+
+fn stop_at(src: String, i: Int, stops: [Char]) : Int = match char_at(src, i) {
+  Some(c) -> if any(stops, s => s == c) { i } else { stop_at(src, i + 1, stops) }
+  None -> i
+}
+
+fn significant(ts: [Token]) : [Token] =
+  filter(ts, t => not (tk_is(t.kind, TkNewline) or tk_is(t.kind, TkEof)))

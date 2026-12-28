@@ -27,6 +27,35 @@ error at the operator.
 Most user code never declares a new protocol. Implementing the
 stdlib ones for your types is the common case.
 
+## Bounds
+
+A type parameter states the protocols the body needs of it, `+` between
+several: `fn largest[t: Ord + Show](xs: [t])`. A `pub` or `pub(pkg)`
+function and an `impl` must state them all, for `==` (`Eq`), `<` (`Ord`)
+and `+` (`Add`) too; a private function infers them, and hands what it
+needs to whoever calls it. A missing one is an error that shows the bound,
+and `kai migrate --write` adds it.
+
+An operation's own type parameter takes bounds as well, and an impl may
+not need more than they say:
+
+```kaikai
+pub protocol Sink {
+  put[a: Show](sink: Self, x: a) : String
+}
+
+type Log = { name: String }
+
+impl Sink for Log {
+  fn put[a](sink: Log, x: a) : String = "#{sink.name}: #{x}"
+}
+
+pub fn put_twice[s: Sink, a: Show](sink: s, x: a) : String =
+  put(sink, x) ++ put(sink, x)
+
+fn main() : Unit / Stdout = Stdout.print(put(Log { name: "log" }, 1))
+```
+
 ## Orphan rule
 
 An `impl P[a] for T` must live in the module that declares `P`, the
