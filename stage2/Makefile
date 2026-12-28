@@ -8787,6 +8787,11 @@ test-native-cgen-quality: $(TARGET) bin-kai build
 test-native-runtime-decl: $(TARGET) bin-kai build
 	@OUT=build/rt-decl ../tools/native-runtime-decl-gate.sh
 
+# Reporting the tail calls that stay calls costs what the program does.
+.PHONY: test-tail-report-linearity
+test-tail-report-linearity: $(TARGET) build
+	@../tools/tail-report-linearity-gate.sh
+
 # A warm native build finds the cached core object before typing, under a
 # pre-key that leaves the core's KIR out: sound only while that KIR does
 # not depend on the program. Two very different programs must share one
