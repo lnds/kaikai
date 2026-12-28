@@ -728,21 +728,12 @@ stays balanced.
 | 1 | Every PR, in CI | The lane that owns the PR | Merge blocked |
 | 1 on `main` | Every 4 hours when `main` moved, in CI | The maintainer | Issue opened |
 | 2 | Daily cron on `main` | The maintainer | Diagnostic opens a lane next AM |
-| (Pre-release) | Before every version tag | Release captain | Release blocked |
+| (Pre-release) | `tier1` and `tier1-native` green on the commit to tag | Release captain | Release blocked |
 
-**Before a release**, the last scheduled run of each workflow in §Jobs that a
-pull request does not run must be green, on a commit with the same compiler,
-runtime and stdlib as the one to tag. A green run dispatched on `main` counts as
-a scheduled one. For each of `tier1.yml`, `tier1-native.yml`,
-`linux-aarch64.yml`, `prune-differential.yml` and `daily.yml`:
-
-```sh
-gh run list --workflow <file> --branch main --limit 5 --json event,conclusion,headSha
-git diff --stat <headSha> HEAD -- stage0 stage1 stage2 stdlib   # must print nothing
-```
-
-Skip the `push` runs in the list: they only build caches. When the diff is not
-empty, dispatch the workflow on `main` and wait for it.
+**A release needs `tier1` and `tier1-native` green on the commit to tag.** The
+release workflow builds the three platforms before it publishes anything. The
+scheduled runs are not waited for: one that fails later opens its issue, and the
+fix goes out in the next version.
 
 ## What this document is NOT
 
