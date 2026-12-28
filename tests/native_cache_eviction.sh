@@ -12,6 +12,8 @@ KAI="$ROOT/bin/kai"
 }
 WORK="$(mktemp -d)"
 trap 'kill "${EVICTOR:-0}" 2> /dev/null || true; rm -rf "$WORK"' EXIT INT TERM
+# The background trim outlives its build and would write in $WORK while it is removed.
+export KAI_CACHE_TRIM=0
 JOBS=4
 ROUNDS=3
 XDG="$WORK/xdg"

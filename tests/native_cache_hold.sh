@@ -12,6 +12,8 @@ KAI="$ROOT/bin/kai"
 }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
+# The background trim outlives its build and would write in $WORK while it is removed.
+export KAI_CACHE_TRIM=0
 
 # A cc that records the arguments of each link it runs.
 cat > "$WORK/cc" <<EOF

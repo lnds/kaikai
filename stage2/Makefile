@@ -14,6 +14,10 @@ KAI_MAIN_STACK := -DKAI_MAIN_STACK_SIZE=1073741824
 
 UNAME_S := $(shell uname -s)
 
+# Tests keep their caches in scratch directories: a background trim outlives its
+# build and would write there while the directory is removed.
+export KAI_CACHE_TRIM := 0
+
 # User programs get a 32 MiB main stack from the runtime itself (host.h); a
 # test that needs a tighter one sets KAI_MAIN_STACK_SIZE at run time.
 

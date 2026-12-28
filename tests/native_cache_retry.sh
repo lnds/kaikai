@@ -11,6 +11,8 @@ KAI="$ROOT/bin/kai"
 }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
+# The background trim outlives its build and would write in $WORK while it is removed.
+export KAI_CACHE_TRIM=0
 
 # check <name> <modular 0|1>
 check() {

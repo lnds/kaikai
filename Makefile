@@ -8,6 +8,10 @@ KAI_EDITION  := $(shell cat EDITION)
 EDITION_FLAG := --edition $(KAI_EDITION)
 KAIC2        := ./stage2/kaic2 $(EDITION_FLAG)
 
+# Tests keep their caches in scratch directories: a background trim outlives its
+# build and would write there while the directory is removed.
+export KAI_CACHE_TRIM := 0
+
 all: kaic1 kaic2 bin/kai
 
 kaic0:
