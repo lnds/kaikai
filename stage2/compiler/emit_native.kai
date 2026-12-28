@@ -246,7 +246,15 @@ pub fn nemit_build_module(
   # Register the per-fn evidence-frame ABI under each fn's symbol, so
   # signature / call / perform resolve the same slots without threading.
   foreach(named, r => nframes_register_slots(ctx, r.sym, ndecl_slots(env, r.sym)))
-  nemit_declare_fns(ctx, named, env.const_fns, env.free_fns)
+  nemit_declare_fns(
+    ctx,
+    named,
+    NFnFacts {
+      own: fn_set_of(map(define_fns, kfn_fid)),
+      const_fns: env.const_fns,
+      free_fns: env.free_fns
+    }
+  )
   # The default-evidence globals: the owner DEFINES them, a leaf declares them
   # as an external so its `perform` site resolves the node the owner supplies.
   # Whole-program keeps internal linkage; modular root uses external so the
@@ -326,14 +334,16 @@ fn nframes_register_slots(ctx: Handle, sym: String, slots: [String]) : Unit = ma
   }
 }
 
+# The functions the module defines, and what their bodies were proved to be.
+type NFnFacts = { own: FnSet, const_fns: FnSet, free_fns: FnSet }
+
 # Declare each `KFnNormal` + `KFnClause` (the clause ABI) up front so a
 # call/install site resolves the symbol even when the definition comes later
 # in the list. (Lambda thunks declare lazily at their use.)
 fn nemit_declare_fns(
   ctx: Handle,
   rows: [NFnRow],
-  const_fns: FnSet,
-  free_fns: FnSet
+  facts: NFnFacts
 ) : Unit = match rows {
   [] -> ()
   [r, ...rest] -> match r.f.kind {
@@ -347,7 +357,7 @@ fn nemit_declare_fns(
         nfn_emitted(r.f, r.sym),
         llvm_fn_type_boxed(native_ctx_ptrt(ctx), list_length(r.f.params))
       )
-      nemit_declare_fns(ctx, rest, const_fns, free_fns)
+      nemit_declare_fns(ctx, rest, facts)
     }
     KFnNormal -> {
       # The handle MUST be `let`-bound: a bare call leaves the `Function*`
@@ -359,25 +369,32 @@ fn nemit_declare_fns(
       let _d = llvm_get_or_declare_fn(native_ctx_m(ctx), sym, nfn_llvm_type(ctx, sym, r.f))
       # `memory(none)` only when the confirmation table proved the body
       # memory-clean; `nounwind` only when nothing in it can trap, since a
-      # trap unwinds through these frames.
-      let _nu = if fn_set_has(free_fns, kfn_fid(r.f)) { llvm_add_nounwind(_d) } else { () }
-      let _mn = if fn_set_has(const_fns, kfn_fid(r.f)) { llvm_add_memory_none(_d) } else { () }
-      nemit_declare_fns(ctx, rest, const_fns, free_fns)
+      # trap unwinds through these frames. Neither for a function another
+      # object defines: its body is that object's to change.
+      let own = fn_set_has(facts.own, kfn_fid(r.f))
+      let _nu =
+        if own and fn_set_has(facts.free_fns, kfn_fid(r.f)) { llvm_add_nounwind(_d) } else { () }
+      let _mn = if own and fn_set_has(facts.const_fns, kfn_fid(r.f)) {
+        llvm_add_memory_none(_d)
+      } else {
+        ()
+      }
+      nemit_declare_fns(ctx, rest, facts)
     }
     # A clause thunk is referenced by the install (`kaix_ev_set_op` stores
     # its address) before its own definition is walked, so forward-declare
     # it with the clause ABI `ptr (ptr self, <args>, ptr k)`.
     KFnClause -> {
       let _c = nemit_declare_clause(ctx, r.sym, r.f.params)
-      nemit_declare_fns(ctx, rest, const_fns, free_fns)
+      nemit_declare_fns(ctx, rest, facts)
     }
     # The install arms the cleanup thunk's address before its own definition
     # is walked, so forward-declare it with the `void (ptr self)` ABI.
     KFnCleanup -> {
       let _c = nemit_declare_cleanup(ctx, r.sym)
-      nemit_declare_fns(ctx, rest, const_fns, free_fns)
+      nemit_declare_fns(ctx, rest, facts)
     }
-    _ -> nemit_declare_fns(ctx, rest, const_fns, free_fns)
+    _ -> nemit_declare_fns(ctx, rest, facts)
   }
 }
 

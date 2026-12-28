@@ -5,7 +5,8 @@ A trap unwinds through every frame between it and the fiber pad, so a
 function that can trap must not be `nounwind`. One that provably cannot
 keeps the attribute: its body only reads values, builds them and does
 scalar arithmetic that is not a division, and calls only functions that
-cannot trap either. Anything else (a runtime builtin, an effect op, a
+cannot trap either and sit in its own module: a caller does not look into a
+body of another. Anything else (a runtime builtin, an effect op, a
 closure call, an index, an `assert`) is taken to trap.
 
 The callee constraint is solved as a greatest fixed point over declaration
@@ -27,6 +28,9 @@ import compiler.expr_positions
 
 type TCand = TCand(FnId, Option[[FnId]])
 
+# The table the names are held in and the module of the function scanned.
+type TfScan = { tab: SymTab, home: SymId }
+
 #[doc("The functions that cannot trap, by identity.")]
 pub fn trapfree_fns(decls: [Decl], tab: SymTab) : [FnId] {
   let cands = tf_cands(decls, tab, [])
@@ -40,7 +44,13 @@ fn tf_cands(decls: [Decl], tab: SymTab, acc: [TCand]) : [TCand] = match decls {
       if sym_raw(fnid_sym(id)) < 0 {
         tf_cands(rest, tab, acc)
       } else {
-        tf_cands(rest, tab, [TCand(id, tf_scan(body, tab, Some([]))), ...acc])
+        tf_cands(rest, tab, [
+          TCand(
+            id,
+            tf_scan(body, TfScan { tab: tab, home: sym_owner(tab, fnid_sym(id)) }, Some([]))
+          ),
+          ...acc
+        ])
       }
     _ -> tf_cands(rest, tab, acc)
   }
@@ -76,23 +86,23 @@ fn tf_callees_free(local: Option[[FnId]], free: FnSet) : Bool = match local {
 
 # `Some(callees)` while nothing in `e` traps but its calls of `callees`;
 # `None` once something does.
-fn tf_scan(e: Expr, tab: SymTab, acc: Option[[FnId]]) : Option[[FnId]] =
+fn tf_scan(e: Expr, cx: TfScan, acc: Option[[FnId]]) : Option[[FnId]] =
   and_then(
     acc,
-    cs => and_then(tf_node(e, tab, cs), cs1 => tf_children(xp_positions(e), tab, Some(cs1)))
+    cs => and_then(tf_node(e, cx, cs), cs1 => tf_children(xp_positions(e), cx, Some(cs1)))
   )
 
-fn tf_children(ps: [XPos], tab: SymTab, acc: Option[[FnId]]) : Option[[FnId]] = match ps {
+fn tf_children(ps: [XPos], cx: TfScan, acc: Option[[FnId]]) : Option[[FnId]] = match ps {
   [] -> acc
   [XP(r, c), ...rest] -> match r {
-    XLam -> tf_children(rest, tab, acc)
-    _ -> tf_children(rest, tab, tf_scan(c, tab, acc))
+    XLam -> tf_children(rest, cx, acc)
+    _ -> tf_children(rest, cx, tf_scan(c, cx, acc))
   }
 }
 
-fn tf_node(e: Expr, tab: SymTab, cs: [FnId]) : Option[[FnId]] = match e.kind {
+fn tf_node(e: Expr, cx: TfScan, cs: [FnId]) : Option[[FnId]] = match e.kind {
   EBinop(op, _, _) -> if binop_is_division(op) { None } else { Some(cs) }
-  ECall(f, _) -> tf_head(f, tab, cs)
+  ECall(f, _) -> tf_head(f, cx, cs)
   EBlock(ss, _) -> if all(ss, s => tf_stmt_clean(s)) { Some(cs) } else { None }
   EIndex(_, _) -> None
   EBang(_) -> None
@@ -145,10 +155,10 @@ fn tf_stmt_clean(s: Stmt) : Bool = match s {
 
 # A constructor builds a value; a call of a fn adds its identity; a
 # closure or an effect op is not known, so it traps.
-fn tf_head(f: Expr, tab: SymTab, cs: [FnId]) : Option[[FnId]] = match f.kind {
-  ESym(s, inst) -> if sym_is_ctor(tab, s) {
+fn tf_head(f: Expr, cx: TfScan, cs: [FnId]) : Option[[FnId]] = match f.kind {
+  ESym(s, inst) -> if sym_is_ctor(cx.tab, s) {
     Some(cs)
-  } else if sym_raw(s) < 0 {
+  } else if sym_raw(s) < 0 or (not sym_same(sym_owner(cx.tab, s), cx.home)) {
     None
   } else {
     Some([FnId(s, inst), ...cs])
