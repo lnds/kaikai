@@ -1,36 +1,41 @@
-# Variant tags — atom-style global convention
+# Constructor and head numbers
 
-This document pins the convention every kaikai stage (0, 1, 2) and the
-C runtime in `stage0/runtime.h` must follow when assigning the
-`int32_t variant_tag` field of `KaiVariant`. The convention is the
-single source of truth; stages 0/1/2 must agree on it byte-for-byte
-in their tables, and the runtime hardcoded sites must match.
+How a variant cell says which constructor built it, and how a value says which
+type it has. Stages 0 and 1 are frozen and keep an older numbering of their own;
+they share only the reserved ranges below.
 
-## Why a global convention
+## Two numbers per constructor
 
-Today the runtime's `kai_variant` / `kai_variant_u` constructors take a
-`tag` parameter that the strcmp-based matcher ignores; emit sites mostly
-pass `0` (padding). This is wasteful and latently buggy — the immortal
-variant cache in the runtime keys off `(tag, name)`, so two
-sites that build `kai_variant(0, "Err", …)` and `kai_variant(1, "Err",
-…)` (both real today, see audit on 2026-05-22) fragment the cache and
-break sharing.
+A cell's 8-byte header holds the reference count and the **constructor's word**,
+32 bits that are stored and compared whole (`KAI_CTOR_WORD`):
 
-Once the consumer flip (strcmp → `variant_tag == N`) lands, agreement on
-the tag value becomes load-bearing: a mismatch is a runtime miscompare.
-This convention exists so the flip is safe.
+| Bits | Field | Meaning |
+| --- | --- | --- |
+| 0–7 | `tag` | `KAI_VARIANT` |
+| 8–15 | `sub` | the constructor's **place** in its type |
+| 16–31 | `variant_tag` | its **number** in the program |
 
-The convention is Erlang-atom-style: tags are **global** across the
-program, not per-sum-type. Two constructors with different names always
-have different tags. Two constructors with the same name are forbidden
-(kaikai does not allow constructor-name shadowing across sum types
-inside the same module).
+- The place is known where the type is declared: the constructor's index plus
+  12, since places 0 to 11 are those of the reserved constructors. It is what a
+  `match` switches on.
+- The number is given where the program is linked. A module names it by a
+  constant the program unit defines: `_kaic_<home>__<name>` holds the word,
+  `_kain_<home>__<name>` is the cell of a constructor with no payload, and
+  `_kaih_<home>__<name>` is the head number of a record. No module's code
+  depends on what else the program declares; `tools/unit-text-gate.py` checks it.
+- A type with more constructors than the byte tells apart is matched by the
+  number minus that of the type's first constructor.
+- A `match` over a union whose components are several types compares words.
+- A payload slot of a type with no payload at all holds the word, not a pointer.
+
+The runtime finds the rest by number in `kai_ctors`, which the program hands
+over as it starts (`kaix_link_ctors`): slot kinds, slot count, whether some
+function rebuilds cells of the constructor in place, name and head.
 
 ## Reserved range — builtins (tags 0..11)
 
-The reserved range is fixed and must agree across stage0/stage1/stage2
-and `stage0/runtime.h`. User variants start at `KAI_USER_VARIANT_TAG_BASE
-= 12` and increment in declaration order during resolve.
+The reserved range is fixed and must agree across the stages and their
+runtimes. A reserved constructor's place is its number.
 
 | Tag | Constructor  | Sum type             | Arity |
 | --- | ------------ | -------------------- | ----- |
@@ -47,88 +52,32 @@ and `stage0/runtime.h`. User variants start at `KAI_USER_VARIANT_TAG_BASE
 | 10  | `Signaled`   | `ProcessExit`        | 1     |
 | 11  | `SigWinch`   | `Signal`             | 0     |
 
-`KAI_USER_VARIANT_TAG_BASE = 12`.
-
 The reserved range is intentionally small and ordered by builtin sum
 type, with each sum type's constructors contiguous. This keeps the
 convention auditable by hand and avoids the temptation to inject
 "convenience" tags later (e.g. literal Booleans — `True`/`False` are
 not variants in kaikai; they are primitive `Bool`).
 
-## User-variant assignment
+## Numbers of declared constructors
 
-When the compiler resolves a `type Foo = A | B(Int) | C` declaration,
-it adds `A`, `B`, `C` to the global variants table. In **stage 2** each
-user constructor's tag is **name-keyed**: `tag = KAI_USER_VARIANT_TAG_BASE
-+ (FNV-1a(name) mod 65524)`, linear probe on collision, names inserted
-in sorted order. A constructor's tag is therefore a function of the
-program's *set* of constructor names — sparse in the uint16 space, not
-dense — and stays stable when unrelated declarations are added, moved,
-or removed. This is what keeps per-module emitted code byte-identical
-under sibling-module edits (the `.o`-cache hermeticity the c-modular
-and native-modular builds rely on; pinned by `test-modular-hermetic`).
-
-**Stages 0 and 1** keep the older dense declaration-order assignment
-(next free tag from `KAI_USER_VARIANT_TAG_BASE`, monotonically
-increasing). Their tables only ever cover the bootstrap chain's own
-programs, which never hit a per-module cache, and each compiled program
-is self-consistent — stage1's and stage2's tables do not need to agree
-on user tags, only on the reserved builtin range.
-
-Within any single stage the assignment is deterministic for a given
-source set. Tags are still **not** ABI: the compiler emits the tag
-literal from the table at the call site, and no compiled artefact may
-assume a fixed value for any user constructor.
-
-## Where the convention is encoded
-
-- **`stage0/runtime.h`**: hardcoded `kai_variant(N, "Name", …)` calls
-  must use the reserved tag for builtin names. Audit on 2026-05-22:
-  65 sites need migration (38× `Err=0`, 2× `Err=1`, 19× `Ok=0`, 7×
-  `None=0`, 6× `Some=0`, plus `Exited`, `Signaled`, signal helpers).
-- **`stage0/emit.c`**: `register_builtin_variants` seeds the reserved
-  table; `register_user_variants` increments from
-  `KAI_USER_VARIANT_TAG_BASE`. The 3 `kai_variant` emit sites consult
-  `find_variant_tag` instead of emitting a literal.
-- **`stage1/compiler.kai`**: `builtin_variants()` returns the 11
-  reserved `EV` entries with their tags baked in;
-  `collect_user_variants_loop` threads the next-free counter starting at
-  11. Emit sites use `evar_find_tag(variants, name)`.
-- **`stage2/compiler/emit_shared.kai`**: `register_variants` seeds the
-  reserved builtins, then assigns each user constructor its name-keyed
-  slot (`string_hash` mod the uint16 user range, linear probe, sorted
-  insertion). Emit sites consult `evar_find_tag(variants, name)`; the
-  variant→head map is registered as sparse `(tag, head)` pairs.
+The program unit numbers the constructors of the program from 12, those of the
+core first, so the core's numbers are the same in every program. The numbers are
+not ABI: no compiled module may assume one.
 
 ## Invariants
 
-1. **No two builtin names share a tag.** Specifically `Ok ≠ Err`,
-   `Some ≠ None`, `Exited ≠ Signaled`. (Today violated by `Ok=0`
-   alongside `Err=0` in runtime.h — that is the proximate bug this
-   convention fixes.)
-2. **No two user variants share a tag** within a single compilation.
-   `stage2/runtime` relies on it: `kai_enum_by_tag` holds the one
-   immortal cell of each nullary constructor under its tag alone, so a
-   shared tag would return another constructor's cell.
-3. **Builtin tag values are stable across kaikai versions within an
-   edition.** A change to the table is a breaking change for compiled
-   artefacts; treat it as an edition-bump decision.
-4. **`KAI_USER_VARIANT_TAG_BASE` is `12`.** If the reserved range is
-   extended (e.g. a new builtin), bump this constant and document it
-   here.
-
-## Consumer flip — separate lane
-
-This document only pins the **producer side**: every site that
-constructs a variant emits the correct tag. The matcher (consumer
-side) continues to use strcmp until a follow-up lane flips it to
-`variant_tag == N`. Splitting the lanes lets us land the producer fix
-under the existing strcmp regime (no semantic change yet) and then
-flip consumers on a separate change with its own perf measurement.
+1. **No two constructors of a program share a number**, and no two of a type
+   share a place, unless the type is wide enough to be matched by number.
+2. **The reserved numbers are stable within an edition.** A change to the table
+   is a breaking change for compiled artefacts.
+3. **`KAI_CTOR_FIXED_COUNT` and `fixed_ctor_count` are 12.** Extending the
+   reserved range moves both.
+4. **A C file from a compiler older than the words** numbers constructors itself
+   and is compiled through `stage2/boot_compat/ctor_tags.h`.
 
 ## Head-type tags — protocol dispatch key
 
-`variant_tag` identifies a *constructor* (`Some`, `None`, `Ok`, …). Single-
+A constructor's number identifies a *constructor* (`Some`, `None`, `Ok`, …). Single-
 dispatch protocols (`docs/protocols.md`) need a *head type* identifier
 (`Option`, `Result`, `Foo`, `Int`, …) so the runtime impl-table lookup
 `(proto_id, head_type_tag) → fn_ptr` collapses sibling constructors of the
@@ -179,11 +128,9 @@ and all three stages agree byte-for-byte:
 | 21  | `Triple`      | tuple record          |
 | 22  | `Quad`        | tuple record          |
 
-`KAI_USER_HEAD_TAG_BASE = 23`. User-declared sum types and records
-receive head tags from 23 upward, assigned in declaration order during
-resolve. Like `variant_tag`, user head tags are stable within a single
-compilation but not across compilations (declaration-order
-dependent).
+`KAI_USER_HEAD_TAG_BASE = 23`. Declared sum types and records are numbered from
+23 by the program unit. A module that stamps a record reads the number from the
+constant `_kaih_<home>__<name>`.
 
 ### Runtime derivation — `kai_head_tag(KaiValue *v)`
 
@@ -191,9 +138,8 @@ The runtime helper maps any value to its head tag:
 
 - **Immediates / boxed primitives** — switch on `v->tag` (the existing
   `KaiTag`) to the constant from the table above.
-- **Variants** (`KAI_VARIANT`) — `kai_variant_to_head[v->as.var.variant_tag]`.
-  One indirection into a static array emitted by the compiler. Zero
-  memory cost in the variant payload itself.
+- **Variants** (`KAI_VARIANT`) — `kai_ctors.heads[v->variant_tag]`,
+  one read of the table the program unit defines.
 - **Records** (`KAI_RECORD`) — read the `int32_t head_type_tag` field
   on `as.rec`. `kai_record(…)` builds it as 0; the construction site of
   a record type with an `impl Ord` or a hand-written `impl Eq` (outside
@@ -220,45 +166,20 @@ The runtime helper maps any value to its head tag:
 `kai_head_tag` is `static inline` in `runtime.h`; the cost is one
 load + small switch, predictable on hot paths.
 
-### Compile-time tables emitted by the compiler
+### The program unit's tables
 
-For each compilation unit, the codegen emits:
-
-```c
-/* head tag of each variant constructor, indexed by variant_tag */
-static const int32_t kai_variant_to_head[] = {
-  [0]  = 16,  /* Some -> Option   */
-  [1]  = 16,  /* None -> Option   */
-  [2]  = 17,  /* Ok   -> Result   */
-  [3]  = 17,  /* Err  -> Result   */
-  ...
-};
-
-/* impl table entries collected during codegen */
-static const KaiImplEntry kai_impl_table_entries[] = {
-  { .proto_id = 0, .head_tag = 3,  .fn = &__pimpl_Show_Int_show },
-  { .proto_id = 0, .head_tag = 16, .fn = &__pimpl_Show_Option_show },
-  ...
-};
-```
-
-`kai_runtime_init` walks `kai_impl_table_entries` and populates the
-open-addressing hashmap before user `main` runs.
+The constructor table and the impl table (`(proto_id, head) → fn`) are part of
+the program unit. The program registers both before anything else runs; the impl
+rows go into an open-addressing hashmap.
 
 ### Invariants
 
-1. **One head tag per nominal type** within a compilation. Two
-   distinct `type Foo = …` declarations never share a head tag.
-2. **`kai_variant_to_head[t]` is defined for every `t` in the
-   variants table.** Missing entries are a codegen bug.
-3. **Primitive head tags are stable across kaikai versions within an
-   edition.** Same discipline as variant tags (see §Invariants
-   above). User-assigned tags ≥16 are *not* stable across recompilation
-   (declaration order shifts them); the impl-table is rebuilt per
-   compilation, so this is fine.
-4. **`KAI_USER_HEAD_TAG_BASE = 23`.** If a new primitive or stdlib
-   head is added (e.g. `Map` becomes a runtime primitive), bump this
-   constant and document it here.
+1. **One head number per nominal type** within a program.
+2. **Every constructor's number has a head.** A missing one is a codegen bug.
+3. **Primitive head numbers are stable within an edition.** Those of declared
+   types are not stable across programs.
+4. **`KAI_USER_HEAD_TAG_BASE = 23`.** If a new primitive or stdlib head is
+   added, bump this constant and document it here.
 
 ### Protocol IDs
 
@@ -288,16 +209,10 @@ pin the first 16 IDs:
 from 16 upward in declaration order. Like head tags, user proto IDs
 are stable within a compilation but not across compilations.
 
-### Where the convention is encoded
+### Where it is encoded
 
-- **`stage0/runtime.h`** — `kai_head_tag` inline helper; `struct rec`
-  carries `int32_t head_type_tag`; `KaiImplEntry` and impl-table
-  hashmap.
-- **`stage0/emit.c`**, **`stage1/compiler.kai`**, **`stage2/compiler.kai`**
-  — each maintains its own head-tag table, threaded through resolve in
-  declaration order from `KAI_USER_HEAD_TAG_BASE`. Codegen emits both
-  the `kai_variant_to_head[]` array and the impl-table entries at the
-  end of the translation unit.
-
-Cross-stage table duplication is accepted as deferred consolidation, on
-the same precedent as `variant_tag` (see audit decision 2026-05-22).
+- **`stage2/runtime/types.h`**: the word, the reserved constructors, the table
+  and `kai_head_tag`.
+- **`stage2/compiler/ctor_num.kai`**: the numbers a module may know and the names
+  of the constants. **`program_unit.kai`**: the numbering.
+- **`stage0/`**, **`stage1/`**: frozen, with their own tables.
