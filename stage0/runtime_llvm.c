@@ -1326,7 +1326,7 @@ KaiFiber *kaix_unw_push_ev_state_f(KaiFiber **cache, void *ev) { return kai_unw_
 void kaix_cancel_deliver(KaiFiber *f);
 __attribute__((noreturn)) void kaix_op_discard(KaiEvidence *node, KaiValue *op_r);
 
-KaiFiber *kaix_dispatch_fiber(void) { return kai_current_fiber(); }
+KaiFiber *kaix_frame_fiber(KaiFiber **cache) { return kai_frame_fiber(cache); }
 
 void kaix_cancel_poll(KaiFiber *f) {
     if (__builtin_expect(atomic_load_explicit(&f->cancel_requested, memory_order_relaxed), 0))

@@ -303,10 +303,11 @@ boot_needs_compat() {
 
 COMPAT_DEF=-DKAI_BOOT_COMPAT_FIELD_BY_NAME
 
-# C that numbers its constructors itself says so where it registers them,
+# What the text of <out.c> calls that this tree's runtime no longer has,
 # whatever compiler it came from.
-tags_compat() {
+text_compat() {
   ! grep -q 'kaix_register_one_variant_head(' "$1" || echo "-DKAI_BOOT_COMPAT_CTOR_TAGS"
+  ! grep -q 'kaix_dispatch_fiber(' "$1" || echo "-DKAI_BOOT_COMPAT_DISPATCH_FIBER"
 }
 
 hops() { if [ "$1" = kaic2 ]; then echo "${KAIC_BOOT_HOPS:-2}"; else echo 1; fi; }
@@ -325,7 +326,7 @@ hop_a() {
   say "cc $dir/stage2-a.c -> $dir/kaic2-a"
   compat=""
   ! boot_needs_compat "$BOOT_ID" || compat="$COMPAT_DEF"
-  compat="$compat $(tags_compat "$dir/stage2-a.c")"
+  compat="$compat $(text_compat "$dir/stage2-a.c" | tr '\n' ' ')"
   "${MAKE:-make}" -s -C "$STAGE2" boot-hop HOP_C="$dir/stage2-a.c" HOP_BIN="$dir/kaic2-a" HOP_COMPAT="$compat" >&2
   BOOT_BIN="$dir/kaic2-a"
   say "kaic2-a -> $1"
@@ -408,7 +409,7 @@ cmd_seal() {
 # text asks for, and the by-name define when the boot's own codegen emitted it
 # (one hop) and is old.
 cmd_compat_flags() {
-  tags_compat "$1"
+  text_compat "$1"
   rec="$1.id"
   [ -f "$rec" ] || return 0
   [ "$(field hops "$rec")" = 1 ] || return 0
