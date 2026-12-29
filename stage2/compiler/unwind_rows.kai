@@ -14,7 +14,6 @@ import compiler.core_builtins
 import compiler.emit_shared_fv
 import compiler.enc_unit
 import compiler.expr_positions
-import compiler.fn_iface
 import compiler.marks
 import compiler.modules_homes
 
@@ -28,32 +27,39 @@ fn unw_int_in(set: [Int], x: Int) : Bool = match set {
 }
 
 #[doc("""
-What decides whether a call can unwind: the ids of the declared effects, every
-declared fn, the ids of the types that can carry a closure and the units that
-install a handler.
+What decides whether a call can unwind, and what its caller still owns when it
+does: the ids of the declared effects, every declared fn, the slots each fn
+leaves to its caller, the ids of the types that can carry a closure and the
+units that install a handler.
 """)]
 pub(pkg) type UnwCx = {
   eff_ids: [Int],
   fns: Array[[UnwFn]],
+  lent: BorrowMap,
   carriers: [Int],
   handles: [EncUnit]
 }
 
 #[doc("""
-A declared fn, by its identity key, the class of its row (1 can unwind,
-2 is open with nothing that can, so the call unwinds only through what
-its arguments bring, 0 cannot), and the positions of the parameters it
-borrows.
+A declared fn, by its identity key, and the class of its row: 1 can unwind,
+2 is open with nothing that can, so the call unwinds only through what its
+arguments bring, 0 cannot.
 """)]
-pub(pkg) type UnwFn = UF(String, Int, [Int])
+pub(pkg) type UnwFn = UF(String, Int)
 
 #[doc("A context that finds no call able to unwind.")]
 pub(pkg) fn unw_cx_empty() : UnwCx =
-  UnwCx { eff_ids: [], fns: array_make(1, []), carriers: [], handles: [] }
+  UnwCx {
+    eff_ids: [],
+    fns: array_make(1, []),
+    lent: bm_empty(),
+    carriers: [],
+    handles: []
+  }
 
-#[doc("`ucx` for a program whose handler clauses are `clauses`.")]
-pub(pkg) fn unw_with_clauses(ucx: UnwCx, clauses: [ClauseInfo]) : UnwCx =
-  UnwCx { ...ucx, handles: ue_handle_fns(clauses, []) }
+#[doc("`ucx` for a unit whose handler clauses are `clauses` and whose callees leave the slots `lent` to it.")]
+pub(pkg) fn unw_for_unit(ucx: UnwCx, clauses: [ClauseInfo], lent: BorrowMap) : UnwCx =
+  UnwCx { ...ucx, lent: lent, handles: ue_handle_fns(clauses, []) }
 
 #[doc("The class of a declared row: 1 can unwind, 2 is open with nothing that can, 0 cannot.")]
 pub(pkg) fn unw_row_class(row: RowExpr) : Int = match row {
@@ -97,17 +103,8 @@ fn unw_class_max(a: Int, b: Int) : Int =
 
 fn uc_best(fs: [UnwFn], n: String, acc: Int) : Int = match fs {
   [] -> acc
-  [UF(m, c, _), ...rest] ->
+  [UF(m, c), ...rest] ->
     if m != n { uc_best(rest, n, acc) } else { uc_best(rest, n, unw_class_max(c, acc)) }
-}
-
-#[doc("The positions of the parameters the fn whose identity key is `k` borrows: none when no fn has it.")]
-fn unw_fn_borrows(k: String, ucx: UnwCx) : [Int] =
-  uc_borrows(ucx.fns[unw_bucket(k, array_length(ucx.fns))], k)
-
-fn uc_borrows(fs: [UnwFn], n: String) : [Int] = match fs {
-  [] -> []
-  [UF(m, _, bs), ...rest] -> if m == n { bs } else { uc_borrows(rest, n) }
 }
 
 #[doc("True when `s` is the id of a declared effect.")]
@@ -287,20 +284,15 @@ fn ue_borrowed_slots(f: Expr, ucx: UnwCx) : [Int] =
   if ue_lends(f) {
     [0]
   } else {
-    match ue_callee_key(f) {
-      Some(k) -> unw_fn_borrows(k, ucx)
-      None -> []
+    match f.kind {
+      ESym(s, inst) -> bm_lookup(ucx.lent, FnId(s, inst))
+      _ -> []
     }
   }
 
 fn ue_lends(f: Expr) : Bool = match builtin_ref(f) {
   Some(b) -> builtin_is_lending_form(b)
   None -> false
-}
-
-fn ue_callee_key(f: Expr) : Option[String] = match f.kind {
-  ESym(s, inst) -> Some(bv_fid_key(FnId(s, inst)))
-  _ -> None
 }
 
 fn ue_reads_at(xs: [Expr], bs: [Int], i: Int) : [LocalId] = match xs {
@@ -334,7 +326,7 @@ fn ue_fn(f: Expr, c: Int, xs: [Expr], scan: Bool, ucx: UnwCx) : Bool =
     scan and unw_ty_unwinds(f.ty)
   }
 
-#[doc("The unwind context of the functions `decls` declares; no unit is marked as installing a handler.")]
+#[doc("The unwind context of the functions `decls` declares; no unit is marked as installing a handler, and no callee as leaving a slot to its caller.")]
 pub(pkg) fn unw_cx(decls: [Decl]) : UnwCx {
   let base =
     UnwCx { ...unw_cx_empty(), eff_ids: ue_effect_ids(decls, []), carriers: unw_carriers(decls) }
@@ -364,11 +356,7 @@ fn ue_table(decls: [Decl]) : Array[[UnwFn]] {
       DFn(_, fid, _, _, _, row, _, _, _, _, _, _) -> {
         let k = bv_fid_key(fid)
         let b = unw_bucket(k, 1024)
-        let lent = match fn_sig_of(d, sym_none()) {
-          Some(s) -> fn_lent_slots(s)
-          None -> []
-        }
-        t[b] := [UF(k, unw_row_class(row), lent), ...t[b]]
+        t[b] := [UF(k, unw_row_class(row)), ...t[b]]
       }
       _ -> ()
     }

@@ -13,6 +13,7 @@ import compiler.ast
 import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.borrow_infer
 import compiler.core_builtins
 import compiler.builtins
 import compiler.ctor_ix
@@ -123,19 +124,21 @@ pub(pkg) fn lower_cx(
 #[doc("""
 The unit `decls` lowered: its functions, with the lambdas, the handler clauses
 and the runners lifted out of them, and its handlers. `raw` are its
-unboxed arm binders and `donors` the functions that take a donated cell.
+unboxed arm binders, `donors` the functions that take a donated cell and `lent`
+the slots each callee leaves to its caller.
 Everything is resolved, so the backends resolve nothing.
 """)]
 pub(pkg) fn lower_unit(
   cx: LowerCx,
   decls: [Decl],
   raw: [DeclRaw],
-  donors: [FnId]
+  donors: [FnId],
+  lent: BorrowMap
 ) : KProgram / Console {
   let lc = collect_decls(decls, lc_new(cx.st.tab, cx.st.specs))
   let st0 = ls_with_unw(
     LowerSt { ...cx.st, lams: lc.lams, cls: lc.clauses, raw: raw },
-    kir_unw_root(unw_with_clauses(cx.ucx, lc.clauses), cx.traps)
+    kir_unw_root(unw_for_unit(cx.ucx, lc.clauses, lent), cx.traps)
   )
   let kfns = ffi_fill_callbacks(
     lower_fns(decls, st0, cx.freg, donors, cx.frame.entry, []),
@@ -755,26 +758,32 @@ fn lower_clause_params_idx(
 # order, omitted ops filled with the default forwarder; every other handler
 # takes the effect's declaration order (the C backend's `Ev` struct layout).
 fn canon_handler_op_order(hs: [KHandlerDecl], effects: [EffectOrder]) : [KHandlerDecl] =
-  map(hs, h => match find(effects, e => effect_decl_matches(h, e.eff)) {
-    Some(e) -> canon_one_handler(h, e)
-    None -> h
-  })
+  map(
+    hs,
+    h => match find(effects, e => effect_decl_matches(h, e.eff)) {
+      Some(e) -> canon_one_handler(h, e)
+      None -> h
+    }
+  )
 
 #[doc("The operations of the effect `eff` as its declaration lists them and, when it has a default block, as the block lays them out.")]
 pub(pkg) type EffectOrder = { eff: SymId, declared: [KDefOp], default: Option[[KDefOp]] }
 
 fn effect_orders(decls: [Decl]) : [EffectOrder] =
-  flat_map(decls, d => match d {
-    DEffect(_, esym, _, ops, _, _, _, _, _, _) ->
-      [
-        EffectOrder {
-          eff: esym,
-          declared: decl_op_names(ops),
-          default: map(kir_default_of_decl(esym, [d]), kdefault_ops)
-        }
-      ]
-    _ -> []
-  })
+  flat_map(
+    decls,
+    d => match d {
+      DEffect(_, esym, _, ops, _, _, _, _, _, _) ->
+        [
+          EffectOrder {
+            eff: esym,
+            declared: decl_op_names(ops),
+            default: map(kir_default_of_decl(esym, [d]), kdefault_ops)
+          }
+        ]
+      _ -> []
+    }
+  )
 
 fn kdefault_ops(d: KDefault) : [KDefOp] = match d {
   KDef(_, ops) -> ops

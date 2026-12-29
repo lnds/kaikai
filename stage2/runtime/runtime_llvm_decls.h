@@ -1082,7 +1082,4 @@ static inline KaiValue *kaix_vec_set_rec_raw(KaiValue *v, KaiValue *i, int64_t n
 #ifdef KAI_BOOT_COMPAT_CTOR_TAGS
 #include "boot_compat/ctor_tags.h"
 #endif
-#ifdef KAI_BOOT_COMPAT_DISPATCH_FIBER
-#include "boot_compat/dispatch_fiber.h"
-#endif
 #endif
