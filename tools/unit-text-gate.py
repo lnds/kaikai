@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A module's emitted C does not change when modules it never mentions are added,
-renamed or reordered.
+renamed or reordered, or when another module takes its functions as values.
 
 A small package is emitted unit by unit (`--emit=c-modular`) as it is and next
 to noise: modules that declare the same type, constructor, effect and function
@@ -73,6 +73,8 @@ pub fn describe(s: shapes.Shape) : String = match s {
   Empty -> "nothing"
 }
 
+pub fn describe_color(c: shapes.Color) : String = shade(c)
+
 fn shade(c: shapes.Color) : String = match c {
   Red -> "red"
   _ -> "other"
@@ -137,6 +139,12 @@ pub fn run(n: Int) : String {
 }
 """
 
+TAKER = """
+  let area = shapes.area
+  let named = user.describe_color
+  print("#{area(shapes.Empty)} #{named(shapes.Red)}")
+"""
+
 MAIN = """
 %s
 
@@ -145,6 +153,7 @@ fn main() : Unit / Stdout {
   print("#{shapes.total(shapes.above([1, 2, 3], 1))} #{shapes.area(shapes.Empty)}")
   print("#{user.sorted([user.corner(2), user.corner(1)])}")
   let _t = shapes.grow(3)
+  print(user.describe_color(shapes.Red))
 %s
 }
 """
@@ -152,9 +161,10 @@ fn main() : Unit / Stdout {
 # The same noise reaches the core functions it needs in every program, so a
 # core unit holds the same functions in all of them.
 PROGRAMS = {
-    "plain": (["zz_a", "shapes", "user"], ["zz_a"]),
-    "added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"]),
-    "reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"]),
+    "plain": (["zz_a", "shapes", "user"], ["zz_a"], ""),
+    "unrelated modules are added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"], ""),
+    "unrelated modules are reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"], ""),
+    "its functions are taken as values": (["zz_a", "shapes", "user"], ["zz_a"], TAKER),
 }
 SUBJECT = ["shapes", "user"]
 
@@ -177,11 +187,11 @@ def main():
     kaic2 = [os.path.abspath(sys.argv[1]), *sys.argv[2:]]
     got = {}
     with tempfile.TemporaryDirectory() as d:
-        for name, (imports, noise) in PROGRAMS.items():
-            pkg = os.path.join(d, name)
+        for name, (imports, noise, extra) in PROGRAMS.items():
+            pkg = os.path.join(d, name.replace(" ", "_"))
             os.makedirs(pkg)
             files = {"shapes": SHAPES, "user": USER, **{n: NOISE for n in noise}}
-            calls = "\n".join(f"  print({n}.run(1))" for n in noise)
+            calls = "\n".join([*(f"  print({n}.run(1))" for n in noise), extra])
             files["main"] = MAIN % ("\n".join(f"import {i}" for i in imports), calls)
             for f, text in files.items():
                 with open(os.path.join(pkg, f + ".kai"), "w") as h:
@@ -199,7 +209,7 @@ def main():
             compared += 1
             if plain[f] != other[f]:
                 bad += 1
-                print(f"unit-text: {f} changes when unrelated modules are {name}:")
+                print(f"unit-text: {f} changes when {name}:")
                 for line in list(difflib.unified_diff(plain[f], other[f], "plain", name, lineterm="", n=0))[2:14]:
                     print("  " + line[:200])
     if bad:
