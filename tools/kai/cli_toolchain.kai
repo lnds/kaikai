@@ -5,11 +5,12 @@ import cli_caches
 import cli_fs
 import cli_gc
 import cli_layout
+import cli_prepared
 import cli_proc
 import cli_sys
 import fs.file
 
-#[doc("`$CC`, `$CFLAGS` (and its compile-line form without `.c` shims), the runtime include dirs and objects, and the core-cache flags.")]
+#[doc("`$CC`, `$CFLAGS` (and its compile-line form without `.c` shims), the runtime include dirs and objects, the core-cache flags, and the directory of the prepared files (empty: none).")]
 pub type Toolchain = {
   layout: Layout,
   cc: String,
@@ -22,6 +23,7 @@ pub type Toolchain = {
   llvm_bc: String,
   inline_bc: String,
   core_cache: [String],
+  prepared: String,
   os: String,
   arch: String,
   target: String
@@ -48,6 +50,10 @@ const CC_ENV : [String] = [
   "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR",
   "COMPILER_PATH", "GCC_EXEC_PREFIX"
 ]
+
+#[doc("Whether a C compile here is the default one: `cc`, with nothing in the environment to steer it.")]
+pub fn default_cc(t: Toolchain) : Bool / Env =
+  t.cc == "cc" and (CC_ENV |> list.all(v => (env.get(v) ?? "") == ""))
 
 #[doc("What a C compile reads from the environment, one `NAME=value` per variable, for the key of whatever it produces.")]
 pub fn cc_env() : [String] / Env = CC_ENV | (v => "#{v}=#{env.get(v) ?? ""}")
@@ -88,11 +94,14 @@ pub fn bc_macros_match(bc: String, flags: [String]) : Bool / File + Ffi {
   list.all(built, m => contains(asked, m)) and list.all(asked, m => contains(built, m))
 }
 
-fn core_cache_flags(l: Layout, os: String) : [String] / Env + File + Ffi {
+# The compiler's own directory in the shared core cache.
+fn core_cache_dir(l: Layout, os: String) : String / Env + Ffi =
+  "#{cli_caches.root("KAI_CORE_CACHE_DIR", "core", os)}/#{cli_layout.toolchain_id(l)}"
+
+fn core_cache_flags(l: Layout, os: String, ahead: Prepared) : [String] / Env + File + Ffi {
   let tid = cli_layout.toolchain_id(l)
-  let off = cli_caches.env_or("KAI_CORE_CACHE", "1") == "0"
-  let dir = "#{cli_caches.root("KAI_CORE_CACHE_DIR", "core", os)}/#{tid}"
-  if off or tid == "" or (not cli_fs.mkdir_p(dir)) {
+  let dir = core_cache_dir(l, os)
+  if cli_caches.env_or("KAI_CORE_CACHE", "1") == "0" or tid == "" {
     []
   } else {
     let stats = if cli_caches.env_or("KAI_CORE_CACHE_STATS", "0") == "1" {
@@ -100,15 +109,26 @@ fn core_cache_flags(l: Layout, os: String) : [String] / Env + File + Ffi {
     } else {
       []
     }
-    cli_gc.stamp(dir)
-    ["--core-cache-dir", dir, "--toolchain-id", tid] ++ stats
+    let made = if ahead.dir == "" {
+      []
+    } else {
+      ["--prepared-dir", ahead.dir, "--prepared-id", ahead.id]
+    }
+    if cli_fs.mkdir_p(dir) {
+      cli_gc.stamp(dir)
+      ["--core-cache-dir", dir, "--toolchain-id", tid] ++ made ++ stats
+    } else if list.is_empty(made) {
+      []
+    } else {
+      made ++ stats
+    }
   }
 }
 
 #[doc("Whether the toolchain's kaic2 accepts `--package-root`. A compiler from before the flag is a bootstrap seed and is not handed it. Settled once per compiler build and kept beside its core cache.")]
 pub fn takes_package_root(l: Layout, os: String) : Bool / Env + File + Ffi {
   let tid = cli_layout.toolchain_id(l)
-  let dir = "#{cli_caches.root("KAI_CORE_CACHE_DIR", "core", os)}/#{tid}"
+  let dir = core_cache_dir(l, os)
   match if tid == "" { Err("") } else { file.read("#{dir}/package-root") } {
     Ok(s) -> s == "1"
     Err(_) -> {
@@ -158,6 +178,7 @@ pub fn resolve(l: Layout) : Toolchain / Env + File + Ffi {
     first_file(["#{inc}/runtime_inline.bc", "#{l.root}/stage0/runtime_inline.bc"])
   }
   let cflags = cli_proc.words(cli_caches.env_or("CFLAGS", default_cflags()))
+  let ahead = cli_prepared.usable(l, core_cache_dir(l, os))
   Toolchain {
     layout: l,
     cc: cli_caches.env_or("CC", "cc"),
@@ -169,7 +190,8 @@ pub fn resolve(l: Layout) : Toolchain / Env + File + Ffi {
     llvm_c: first_file(["#{inc}/runtime_llvm.c", "#{l.root}/stage0/runtime_llvm.c"]),
     llvm_bc,
     inline_bc,
-    core_cache: core_cache_flags(l, os),
+    core_cache: core_cache_flags(l, os, ahead),
+    prepared: ahead.dir,
     os,
     arch: cli_sys.uname_m(),
     target: ""

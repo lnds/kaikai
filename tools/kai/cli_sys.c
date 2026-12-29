@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -588,6 +589,85 @@ int kaicli_sha_file(void *h, const char *path) {
     int ok = !ferror(f);
     fclose(f);
     return ok;
+}
+
+/* One file cut into pieces, each hashed on its own; workers take the next one. */
+#define PIECE ((off_t) 4 << 20)
+#define HASHERS 8
+
+typedef struct {
+    pthread_mutex_t lock;
+    int fd, bad;
+    off_t size, next;
+    uint32_t (*sums)[8];
+} Pieces;
+
+const char *kaicli_sha_hex(void *h);
+
+static void *hash_pieces(void *arg) {
+    Pieces *p = arg;
+    unsigned char *buf = malloc(65536);
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        if (!buf) p->bad = 1;
+        off_t i = p->next++;
+        int done = p->bad || i * PIECE >= p->size;
+        pthread_mutex_unlock(&p->lock);
+        if (done) break;
+        Sha *s = kaicli_sha_new();
+        off_t at = i * PIECE, end = at + PIECE < p->size ? at + PIECE : p->size;
+        while (at < end) {
+            size_t want = end - at < 65536 ? (size_t) (end - at) : 65536;
+            ssize_t n = pread(p->fd, buf, want, at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            sha_feed(s, buf, (size_t) n);
+            at += n;
+        }
+        kaicli_sha_hex(s);
+        memcpy(p->sums[i], s->h, sizeof s->h);
+        free(s);
+        if (at < end) {
+            pthread_mutex_lock(&p->lock);
+            p->bad = 1;
+            pthread_mutex_unlock(&p->lock);
+        }
+    }
+    free(buf);
+    return NULL;
+}
+
+/* Feeds the digest of each piece of the file, in order: a large file is
+   hashed on several threads. False when it cannot be read. */
+int kaicli_sha_pieces(void *h, const char *path) {
+    struct stat st;
+    Pieces p = { .fd = open(path, O_RDONLY | O_CLOEXEC) };
+    if (p.fd < 0) return 0;
+    if (fstat(p.fd, &st) != 0) {
+        close(p.fd);
+        return 0;
+    }
+    p.size = st.st_size;
+    size_t n = (size_t) ((p.size + PIECE - 1) / PIECE);
+    p.sums = calloc(n + 1, sizeof *p.sums);
+    if (!p.sums) abort();
+    pthread_mutex_init(&p.lock, NULL);
+    pthread_t threads[HASHERS];
+    int64_t started = 0, others = kaicli_ncpu() < HASHERS ? kaicli_ncpu() - 1 : HASHERS - 1;
+    while (started < others && started + 1 < (int64_t) n &&
+           pthread_create(&threads[started], NULL, hash_pieces, &p) == 0)
+        started++;
+    hash_pieces(&p);
+    while (started > 0) pthread_join(threads[--started], NULL);
+    pthread_mutex_destroy(&p.lock);
+    close(p.fd);
+    for (size_t i = 0; i < n && !p.bad; i++) {
+        char hex[65];
+        for (int j = 0; j < 8; j++) snprintf(hex + 8 * j, 9, "%08x", p.sums[i][j]);
+        kaicli_sha_str(h, hex);
+    }
+    free(p.sums);
+    return !p.bad;
 }
 
 const char *kaicli_sha_hex(void *h) {

@@ -30,6 +30,7 @@
 #       info/...                   # `kai info` reference pages
 #       web/kai_host.mjs           # the browser host `kai build --target=wasm32-browser` copies
 #       REQUIRES                   # Linux: the glibc and libstdc++ it needs
+#       prepared/                  # the runtime object and the core, already made
 #     README.md
 #     LICENSE-APACHE, LICENSE-MIT
 
@@ -250,14 +251,23 @@ cp README.md           "$STAGE/README.md"
 cp LICENSE-APACHE      "$STAGE/LICENSE-APACHE"
 cp LICENSE-MIT         "$STAGE/LICENSE-MIT"
 
+# The runtime object and the core entries every user's first build would make.
+echo "==> preparing the runtime object and the core"
+"$STAGE/bin/kai" __prepare
+du -sk "$STAGE/share/kaikai/prepared"
+
 # The newest glibc and libstdc++ symbol versions the staged binaries bind,
 # read from the binaries: the oldest system this tarball starts on.
 if [ "$OS" = linux ]; then
   echo "==> reading the glibc and libstdc++ versions the staged binaries require"
   bound="$DIST/.bound"
+  # A program linked whole binds what the prepared runtime object needs.
+  printf 'fn main() : Unit = ()\n' > "$DIST/.linked.kai"
+  "$STAGE/bin/kai" build --debug "$DIST/.linked.kai" -o "$DIST/.linked"
   : > "$bound"
   for b in "$STAGE/bin/kai" "$STAGE/libexec/kaikai/kaic2" \
-           "$STAGE/libexec/kaikai/kai-pkg" "$STAGE/libexec/kaikai/kai-lsp"; do
+           "$STAGE/libexec/kaikai/kai-pkg" "$STAGE/libexec/kaikai/kai-lsp" \
+           "$DIST/.linked"; do
     objdump -T "$b" >> "$bound" \
       || { echo "build-release.sh: objdump -T failed on $b" >&2; exit 2; }
   done
@@ -267,7 +277,7 @@ if [ "$OS" = linux ]; then
   }
   req_glibc="$(newest_bound GLIBC)"
   req_glibcxx="$(newest_bound GLIBCXX)"
-  rm -f "$bound"
+  rm -f "$bound" "$DIST/.linked" "$DIST/.linked.kai"
   if [ -z "$req_glibc" ] || [ -z "$req_glibcxx" ]; then
     echo "build-release.sh: no GLIBC_/GLIBCXX_ version read from the staged binaries" >&2
     exit 2
@@ -359,6 +369,9 @@ fi
 if [ "$smoke_failed" -ne 0 ]; then
   exit 2
 fi
+
+echo "==> checking the prepared files: same programs, damaged and swapped sets, first-build time"
+tests/prepared_files.sh "$STAGE"
 
 # Pack the tarball.
 echo "==> packing $NAME.tar.gz"

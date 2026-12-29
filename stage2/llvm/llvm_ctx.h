@@ -541,14 +541,32 @@ static int kai_llvm_wasm_target(void) {
     return 0;
 }
 
+/* The oldest macOS a release runs on. */
+#define KAI_LLVM_MACOS_OLDEST "14.0.0"
+
 /* The triple the module and the object are built for; dispose with
  * `LLVMDisposeMessage`. */
 static char *kai_llvm_target_triple(void) {
     switch (kai_llvm_wasm_target()) {
         case 1: return LLVMCreateMessage("wasm32-unknown-wasip1");
         case 2: return LLVMCreateMessage("wasm32-unknown-unknown");
-        default: return LLVMGetDefaultTargetTriple();
+        default: break;
     }
+    char *host = LLVMGetDefaultTargetTriple();
+#ifdef __APPLE__
+    /* LLVM's default names the running system's version, and the linker warns
+     * about an object newer than the program: name the oldest one supported,
+     * so an object links anywhere and its key is the same on every system. */
+    char *os = strstr(host, "-apple-");
+    if (os) {
+        char oldest[128];
+        snprintf(oldest, sizeof oldest, "%.*s-apple-macosx" KAI_LLVM_MACOS_OLDEST,
+                 (int) (os - host), host);
+        LLVMDisposeMessage(host);
+        return LLVMCreateMessage(oldest);
+    }
+#endif
+    return host;
 }
 
 /* The C-ABI class of the target triple: 1 = AArch64 (AAPCS64), 2 = x86-64
@@ -569,16 +587,27 @@ static int64_t kai_native_target_abi(void) {
     }
     return plat;
 }
-/* Bitcode identity is mtime-size (the kaic2 toolchain-id discipline), not a
- * content hash: a regenerated identical bitcode costs one spurious miss, never
- * a stale hit. */
-static void kai_llvm_bc_id(const char *env, char *out, size_t outsz) {
+/* Bitcode identity: a hash of its content and its size, so an installed copy
+ * keeps it. `id` is static in the caller and filled once per process. */
+static const char *kai_llvm_bc_id(const char *env, char *id, size_t idsz) {
+    if (id[0]) return id;
     const char *p = getenv(env);
-    struct stat st;
-    if (p && p[0] && stat(p, &st) == 0)
-        snprintf(out, outsz, "%lld-%lld", (long long) st.st_mtime, (long long) st.st_size);
-    else
-        snprintf(out, outsz, "none");
+    FILE *f = p && p[0] ? fopen(p, "rb") : NULL;
+    if (!f) {
+        snprintf(id, idsz, "none");
+        return id;
+    }
+    static unsigned char buf[65536];
+    uint64_t h = 0xcbf29ce484222325ULL;
+    long long size = 0;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 0x100000001b3ULL;
+        size += (long long) n;
+    }
+    fclose(f);
+    snprintf(id, idsz, "%016llx-%lld", (unsigned long long) h, size);
+    return id;
 }
 
 /* A `--debug` build, whose DWARF names the program's own source. */
@@ -633,9 +662,10 @@ static KaiValue *kai_llvm_backend_tag(void) {
      * object, so `kai run` (1) and `kai test` (0) reuse one too. */
     const char *lvl = getenv("KAI_NATIVE_OPT");
     if (!lvl || !lvl[0]) lvl = "2";
-    char bc[64], inlbc[64], tag[512];
-    kai_llvm_bc_id("KAI_NATIVE_RUNTIME_BC", bc, sizeof bc);
-    kai_llvm_bc_id("KAI_NATIVE_RUNTIME_INLINE_BC", inlbc, sizeof inlbc);
+    static char bc_id[64], inlbc_id[64];
+    char tag[512];
+    const char *bc = kai_llvm_bc_id("KAI_NATIVE_RUNTIME_BC", bc_id, sizeof bc_id);
+    const char *inlbc = kai_llvm_bc_id("KAI_NATIVE_RUNTIME_INLINE_BC", inlbc_id, sizeof inlbc_id);
     if (strcmp(bc, "none") != 0 && strcmp(inlbc, "none") == 0) {
         static int noted = 0;
         if (!noted) {
