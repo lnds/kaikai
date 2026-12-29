@@ -1457,6 +1457,7 @@ fn main() : Int / Signal + Spawn + Stdout = {
 ```
 
 ## `Fail` — retired from the stdlib
+<!-- coverage: skip -->
 
 `Fail` was a builtin effect (`fail(msg: String) : Nothing`) with a
 runtime default handler that printed a banner and exited 1. It is no
