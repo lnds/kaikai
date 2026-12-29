@@ -32,6 +32,7 @@ import compiler.emit_native_fn
 import compiler.emit_native_fx
 import compiler.emit_shared_syms
 import compiler.fn_index
+import compiler.fn_thunks
 import compiler.infer_index
 import compiler.kir
 import compiler.kir_dump
@@ -45,44 +46,9 @@ import compiler.util
 #[doc("What a set of functions reaches outside itself, each once and newest first: the symbols called or closed over, the effects performed, the handlers installed. `seen` indexes the symbols.")]
 type NRefs = { seen: NameIndex[String], callees: [String], effects: [SymId], installs: [String] }
 
-#[doc("The symbols the bodies of `fns` take as a value, each indexed under itself: a closure's thunk and a cleanup's.")]
-fn nrefs_values(fns: [KFn]) : NameIndex[String] = nvals_fns(fns, idx_empty())
-
 #[doc("Whether `sym` is among the symbols `vals` holds.")]
 pub fn nrefs_valued(vals: NameIndex[String], sym: String) : Bool =
   list_has(idx_chain(vals, sym), sym)
-
-#[doc("`vals` with `sym` held too.")]
-fn nrefs_with_value(vals: NameIndex[String], sym: String) : NameIndex[String] =
-  if nrefs_valued(vals, sym) { vals } else { idx_prepend(vals, sym, sym) }
-
-fn nvals_fns(fns: [KFn], v: NameIndex[String]) : NameIndex[String] = match fns {
-  [] -> v
-  [f, ...rest] -> nvals_fns(rest, nvals_blocks(f.blocks, v))
-}
-
-fn nvals_blocks(bs: [KBlock], v: NameIndex[String]) : NameIndex[String] = match bs {
-  [] -> v
-  [b, ...rest] -> nvals_blocks(rest, nvals_stmts(b.stmts, v))
-}
-
-fn nvals_stmts(ss: [KStmt], v: NameIndex[String]) : NameIndex[String] = match ss {
-  [] -> v
-  [s, ...rest] -> nvals_stmts(rest, match s {
-    KLet(_, _, KClosure(sym, _, _), _) -> nrefs_with_value(v, sym)
-    KDo(KClosure(sym, _, _), _) -> nrefs_with_value(v, sym)
-    KSetCleanup(_, _, thunk, _) -> nrefs_with_value(v, thunk)
-    KLet(_, _, _, _) -> v
-    KDo(_, _) -> v
-    KRC(_, _) -> v
-    KStore(_, _, _) -> v
-    KInstall(_, _, _, _, _, _) -> v
-    KPop(_, _, _) -> v
-    KBindEvState(_, _, _, _) -> v
-    KBindSelfState(_, _) -> v
-    KRunCleanup(_, _, _) -> v
-  })
-}
 
 #[doc("What the bodies of `fns` reach.")]
 fn nrefs_of(fns: [KFn]) : NRefs =
@@ -155,15 +121,14 @@ fn nrefs_has_eff(es: [SymId], e: SymId) : Bool = match es {
   [x, ...rest] -> if sym_same(x, e) { true } else { nrefs_has_eff(rest, e) }
 }
 
-#[doc("What every partition of one build is emitted from: the call-site index, the slot labels of each evidence frame by symbol, the handlers a perform or an install resolves through, each function's evidence frame, the functions proven memory-clean, those that cannot trap, and the thunk symbols the program takes as a value.")]
+#[doc("What every partition of one build is emitted from: the call-site index, the slot labels of each evidence frame by symbol, the handlers a perform or an install resolves through, each function's evidence frame, the functions proven memory-clean and those that cannot trap.")]
 pub type NDeclEnv = {
   fx: NFnIndex,
   slots: NameIndex[NFrameRow],
   handlers: [KHandlerDecl],
   frames: EvFrames,
   const_fns: FnSet,
-  free_fns: FnSet,
-  valued: NameIndex[String]
+  free_fns: FnSet
 }
 
 #[doc("The declaration analyses of the program `kp` was lowered from.")]
@@ -178,8 +143,7 @@ pub fn ndecl_env(kp: KProgram, decls: [Decl]) : NDeclEnv {
     handlers: list_append(kp.handlers, ndef_synth_handlers(kp.tab, kp.synth_defaults)),
     frames: frames,
     const_fns: fn_set_of(purity_const_fns(purity_analyze(decls, kp.entry))),
-    free_fns: fn_set_of(trapfree_fns(decls, kp.tab)),
-    valued: ndecl_valued(kp)
+    free_fns: fn_set_of(trapfree_fns(decls, kp.tab))
   }
 }
 
@@ -256,41 +220,6 @@ fn nreach_add(env: NDeclEnv, sym: String, r: NReach) : NReach =
       }
     }
   }
-
-#[doc("The thunk symbols the program takes as a value: closures, cleanups, handler thunks, runners and exports.")]
-pub fn ndecl_valued(kp: KProgram) : NameIndex[String] =
-  ndecl_export_thunks(
-    kp.exports,
-    ndecl_handler_thunks(kp.handlers, ndecl_runner_thunks(kp.runners, nrefs_values(kp.fns)))
-  )
-
-# An export's C entry runs the fn through its thunk.
-fn ndecl_export_thunks(es: [KExport], vals: NameIndex[String]) : NameIndex[String] = match es {
-  [] -> vals
-  [e, ...rest] -> ndecl_export_thunks(rest, nrefs_with_value(vals, c_user_thunk_sym(e.sym)))
-}
-
-# The runner driver calls each block through its thunk.
-fn ndecl_runner_thunks(rs: [KRunner], vals: NameIndex[String]) : NameIndex[String] = match rs {
-  [] -> vals
-  [r, ...rest] -> ndecl_runner_thunks(rest, nrefs_with_value(vals, c_user_thunk_sym(r.sym)))
-}
-
-# An install stores the thunk of each clause of its handler.
-fn ndecl_handler_thunks(hs: [KHandlerDecl], vals: NameIndex[String]) : NameIndex[String] =
-  match hs {
-    [] -> vals
-    [h, ...rest] -> ndecl_handler_thunks(rest, ndecl_op_thunks(h.op_thunks, vals))
-  }
-
-fn ndecl_op_thunks(ts: [KOpThunk], vals: NameIndex[String]) : NameIndex[String] = match ts {
-  [] -> vals
-  [KOT(_, sym, _), ...rest] -> ndecl_op_thunks(rest, nrefs_with_value(vals, sym))
-}
-
-#[doc("Whether the program takes `f` as a value, so the partition that defines it emits its thunk.")]
-pub fn ndecl_thunked(kp: KProgram, env: NDeclEnv, f: KFn) : Bool =
-  nrefs_valued(env.valued, c_user_thunk_sym(kfn_sym(kp_names(kp), f)))
 
 #[doc("What another partition sees of `f`: its signature and the slots of its evidence frame.")]
 fn ndecl_text(kp: KProgram, env: NDeclEnv, f: KFn) : String {
@@ -528,8 +457,15 @@ fn nmodkey_index(
     kp,
     env,
     rest,
-    idx_prepend(ix, r.sym, NKeyDecl { sym: r.sym, text: ndecl_text(kp, env, r.f) })
+    nmodkey_row(r.sym, ndecl_text(kp, env, r.f), ix)
   )
+}
+
+# A thunk a partition writes reads the declaration of the fn it calls.
+fn nmodkey_row(sym: String, text: String, ix: NameIndex[NKeyDecl]) : NameIndex[NKeyDecl] {
+  let tsym = c_user_thunk_sym(sym)
+  let own = idx_prepend(ix, sym, NKeyDecl { sym: sym, text: text })
+  idx_prepend(own, tsym, NKeyDecl { sym: tsym, text: text })
 }
 
 # The declaration text of the program function emitted as `sym`, empty for a
@@ -541,16 +477,16 @@ fn nmodkey_decl_in(ds: [NKeyDecl], sym: String) : String = match ds {
   [d, ...rest] -> if d.sym == sym { d.text } else { nmodkey_decl_in(rest, sym) }
 }
 
-#[doc("The declaration text of the program function `f`.")]
-fn nmodkey_decl_of(c: NKeyCtx, f: KFn) : String = nmodkey_decl(c, kfn_sym(kp_names(c.kp), f))
-
-# A defined function's declaration, marked when its thunk is emitted with it.
-fn nmodkey_defined(c: NKeyCtx, f: KFn) : String =
-  if ndecl_thunked(c.kp, c.env, f) {
-    cat2("thunked ", nmodkey_decl_of(c, f))
+# A defined function's declaration, marked when its unit writes the thunk C
+# knows it by.
+fn nmodkey_defined(c: NKeyCtx, f: KFn) : String {
+  let sym = kfn_sym(kp_names(c.kp), f)
+  if thunk_is_shared(c.kp, sym) {
+    cat2("thunked ", nmodkey_decl(c, sym))
   } else {
-    nmodkey_decl_of(c, f)
+    nmodkey_decl(c, sym)
   }
+}
 
 #[doc("The content-addressed cache key of a partition that defines `define_fns`: a hash of those functions and their declarations, the declarations of the cross-TU callees they invoke, the operations of the effects they perform, the handlers they install, and `owned`, the text of what the partition emits that none of its functions names (empty for one that owns no singleton).")]
 pub fn nmodkey_of(c: NKeyCtx, define_fns: [KFn], role_tag: String, owned: String) : String {

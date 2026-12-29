@@ -7,6 +7,7 @@ import compiler.emit_native_def
 import compiler.emit_native_fn
 import compiler.emit_native_fx
 import compiler.emit_shared_syms
+import compiler.fn_thunks
 import compiler.fnreg
 import compiler.infer_index
 import compiler.kir
@@ -20,7 +21,7 @@ import compiler.spec_names
 import compiler.symtab
 import compiler.util
 
-#[doc("The per-fn printers the program assembly calls: a full definition, a forward declaration and the thunk forwarder ('' when the fn has none).")]
+#[doc("The per-fn printers the program assembly calls: a full definition, a forward declaration and the thunk forwarder.")]
 pub type KcFnPrinters = {
   def: (KcCx, KFn) -> String,
   proto: (KcCx, KFn) -> String,
@@ -61,11 +62,6 @@ fn kcg_is_ffi(f: KFn) : Bool = match f.kind {
   _ -> false
 }
 
-fn kcg_is_normal(f: KFn) : Bool = match f.kind {
-  KFnNormal -> true
-  _ -> false
-}
-
 fn kcg_sym_index(nm: KNames, fns: [KFn]) : NameIndex[String] =
   kcg_sym_index_loop(nm, fns, idx_empty())
 
@@ -100,14 +96,18 @@ fn kcg_proto(base: KcCx, ps: KcFnPrinters, f: KFn) : String {
   }
 }
 
-fn kcg_thunk_proto(f: KFn, base: KcCx, valued: NameIndex[String]) : String {
-  let t = c_user_thunk_sym(kfn_sym(base.nm, f))
-  if (kcg_is_normal(f) or kcg_is_ffi(f)) and nrefs_valued(valued, t) {
-    concat_all(["KaiValue *", t, "(KaiValue *p_self, KaiValue **p_args, int p_n);\n"])
-  } else {
-    ""
-  }
-}
+# A thunk only its own unit calls through is local to it.
+fn kcg_thunk_storage(kp: KProgram, r: NFnRow) : String =
+  if thunk_is_shared(kp, r.sym) { "" } else { "static " }
+
+fn kcg_thunk_proto(kp: KProgram, r: NFnRow) : String =
+  cat2(kcg_thunk_storage(kp, r), kcg_thunk_extern(c_user_thunk_sym(r.sym)))
+
+fn kcg_thunk_extern(tsym: String) : String =
+  concat_all(["KaiValue *", tsym, "(KaiValue *p_self, KaiValue **p_args, int p_n);\n"])
+
+fn kcg_thunk(base: KcCx, ps: KcFnPrinters, kp: KProgram, r: NFnRow) : String =
+  cat2(kcg_thunk_storage(kp, r), ps.thunk(kc_cx_head(base, nfn_emitted(r.f, r.sym)), r.f))
 
 # ---- default evidence ------------------------------------------------------------
 
@@ -224,21 +224,11 @@ fn kcg_runner_driver(runners: [KRunner], bmode: BuildMode) : String =
 
 # ---- definitions -------------------------------------------------------------------
 
-fn kcg_thunk_if_valued(
-  base: KcCx,
-  ps: KcFnPrinters,
-  valued: NameIndex[String],
-  cx: KcCx,
-  f: KFn
-) : String =
-  if nrefs_valued(valued, c_user_thunk_sym(kfn_sym(base.nm, f))) { ps.thunk(cx, f) } else { "" }
-
-fn kcg_def(base: KcCx, ps: KcFnPrinters, valued: NameIndex[String], f: KFn) : String {
-  let sym = nfn_sym(base.nm, f)
-  let cx = kc_cx_head(base, sym)
+fn kcg_def(base: KcCx, ps: KcFnPrinters, f: KFn) : String {
+  let cx = kc_cx_head(base, nfn_sym(base.nm, f))
   match f.kind {
-    KFnFfi(sh) -> cat2(kc_ffi_fn(cx, f, sh), kcg_thunk_if_valued(base, ps, valued, cx, f))
-    _ -> cat2(ps.def(cx, f), kcg_thunk_if_valued(base, ps, valued, cx, f))
+    KFnFfi(sh) -> kc_ffi_fn(cx, f, sh)
+    _ -> ps.def(cx, f)
   }
 }
 
@@ -253,7 +243,7 @@ pub fn kc_program(
   owner: Bool
 ) : String {
   let base = kcg_base(kp, decls)
-  let valued = ndecl_valued(kp)
+  let thunks = unit_thunks(kp, base.fx, kp.fns, runner_thunks(kp.runners, bmode))
   let declared = kcg_sym_index(base.nm, kp.fns)
   let defaults = nemit_entry_defaults(kp, bmode)
   let pu = program_unit(decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_ctors)
@@ -261,10 +251,11 @@ pub fn kc_program(
     kcg_prelude(owner),
     kc_linked_defs(pu, "static KC_UNUSED "),
     concat_all(map(kp.fns, f => kcg_proto(base, ps, f))),
-    concat_all(map(kp.fns, f => kcg_thunk_proto(f, base, valued))),
+    concat_all(map(thunks, r => kcg_thunk_proto(kp, r))),
     concat_all(map(kp.synth_defaults, d => kcg_default_decls(declared, d))),
     concat_all(map(kp.synth_defaults, d => kcg_default_globals(kp.tab, d))),
-    concat_all(map(kp.fns, f => kcg_def(base, ps, valued, f))),
+    concat_all(map(kp.fns, f => kcg_def(base, ps, f))),
+    concat_all(map(thunks, r => kcg_thunk(base, ps, kp, r))),
     kcg_defaults_hooks(kp.tab, defaults),
     kc_proto_section(pu, declared),
     kcg_runner_driver(kp.runners, bmode),
@@ -335,22 +326,22 @@ fn kcg_stem_fns_in(es: [KcStemFn], st: String) : [KFn] = match es {
 fn kcg_sym_texts(
   base: KcCx,
   ps: KcFnPrinters,
-  valued: NameIndex[String],
   fns: [KFn],
   ix: NameIndex[KcSymText]
 ) : NameIndex[KcSymText] = match fns {
   [] -> ix
   [f, ...rest] -> {
     let k = kfn_sym(base.nm, f)
-    let t = kcg_thunk_proto(f, base, valued)
-    let ix1 = idx_prepend(ix, k, KST(k, kcg_proto(base, ps, f)))
-    kcg_sym_texts(base, ps, valued, rest, if t == "" {
-      ix1
-    } else {
-      idx_prepend(ix1, c_user_thunk_sym(k), KST(c_user_thunk_sym(k), t))
-    })
+    kcg_sym_texts(base, ps, rest, idx_prepend(ix, k, KST(k, kcg_proto(base, ps, f))))
   }
 }
+
+# The thunks one unit writes for all.
+fn kcg_shared_texts(kp: KProgram, ix: NameIndex[KcSymText]) : NameIndex[KcSymText] =
+  foldl(kp.exports, ix, (acc, e) => {
+    let t = c_user_thunk_sym(e.sym)
+    idx_prepend(acc, t, KST(t, kcg_thunk_extern(t)))
+  })
 
 # The forwarders a handler takes for the ops it leaves to their default.
 fn kcg_default_texts(
@@ -400,18 +391,19 @@ fn kcg_refs_fresh(rs: [String], seen: NameIndex[String], acc: [String]) : KcRefA
 
 fn kcg_own_syms(base: KcCx, fns: [KFn]) : [String] = map(fns, f => kfn_sym(base.nm, f))
 
-fn kcg_slice(base: KcCx, hs: [KHandlerDecl], texts: NameIndex[KcSymText], fns: [KFn]) : String {
-  let refs = kcg_stem_refs(fns, hs, idx_empty(), kcg_own_syms(base, fns))
-  let own_thunks = map(kcg_own_syms(base, fns), c_user_thunk_sym)
-  concat_all(
-    map(
-      sort_by(
-        list_append(refs, own_thunks),
-        kcg_text_cmp
-      ),
-      sy => kcg_text_of(texts, sy)
-    )
-  )
+# The prototypes a unit reads: of its fns, of those they name and of those
+# its thunks call.
+fn kcg_slice(
+  base: KcCx,
+  hs: [KHandlerDecl],
+  texts: NameIndex[KcSymText],
+  fns: [KFn],
+  thunks: [NFnRow]
+) : String {
+  let named =
+    kcg_refs_fresh(map(thunks, .sym), idx_empty(), []) |> (r => kcg_refs_fresh(kcg_own_syms(base, fns), r.seen, r.acc))
+  let refs = kcg_stem_refs(fns, hs, named.seen, named.acc)
+  concat_all(map(sort_by(refs, kcg_text_cmp), sy => kcg_text_of(texts, sy)))
 }
 
 # The constants of the program unit the functions `fns` read, each once.
@@ -436,13 +428,12 @@ pub fn kc_program_modular(
   nvariants: [VariantEntry]
 ) : KcModular {
   let base = kcg_base(kp, decls)
-  let valued = ndecl_valued(kp)
   let declared = kcg_sym_index(base.nm, kp.fns)
   let defaults = nemit_entry_defaults(kp, bmode)
   let texts = kcg_default_texts(
     flat_map(kp.synth_defaults, kcg_default_ops),
     declared,
-    kcg_sym_texts(base, ps, valued, kp.fns, idx_empty())
+    kcg_shared_texts(kp, kcg_sym_texts(base, ps, kp.fns, idx_empty()))
   )
   let g = kcg_group(kp.fns, KcGroup { ix: idx_empty(), seen: idx_empty(), stems: [] })
   let root = kcg_stem(None)
@@ -453,7 +444,7 @@ pub fn kc_program_modular(
     common,
     concat_all(map(kp.synth_defaults, d => kcg_default_decls(declared, d))),
     concat_all(map(kp.fns, f => kcg_proto(base, ps, f))),
-    concat_all(map(kp.fns, f => kcg_thunk_proto(f, base, valued)))
+    concat_all(map(kp.exports, e => kcg_thunk_extern(c_user_thunk_sym(e.sym))))
   ])
   let root_extra = concat_all([
     concat_all(map(kp.synth_defaults, d => kcg_default_defs(kp.tab, d))),
@@ -465,7 +456,16 @@ pub fn kc_program_modular(
   KcModular {
     tus: map(stems, st => {
       let fns = kcg_stem_fns(g, st)
-      let body = concat_all(map(fns, f => kcg_def(base, ps, valued, f)))
+      let thunks = unit_thunks(kp, base.fx, fns, if st == root {
+        runner_thunks(kp.runners, bmode)
+      } else {
+        []
+      })
+      let body = concat_all([
+        concat_all(map(thunks, r => kcg_thunk_proto(kp, r))),
+        concat_all(map(fns, f => kcg_def(base, ps, f))),
+        concat_all(map(thunks, r => kcg_thunk(base, ps, kp, r)))
+      ])
       if st == root {
         KcTu {
           stem: st,
@@ -478,7 +478,7 @@ pub fn kc_program_modular(
           header: concat_all([
             common,
             kcg_linked_decls(fns),
-            kcg_slice(base, kp.handlers, texts, fns)
+            kcg_slice(base, kp.handlers, texts, fns, thunks)
           ]),
           body: body
         }
