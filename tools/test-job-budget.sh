@@ -4,7 +4,8 @@
 #
 # Cases: (1) four concurrent builds under KAI_JOBS=2; (2) two builds starting at the same
 # instant under KAI_JOBS=2 both finish; (3) three concurrent builds under `make -j3`; (4) three
-# builds on a fifo jobserver with two tokens: at most five compilers, every token returned.
+# builds on a fifo jobserver with two tokens: at most five compilers, every token returned;
+# (5) waiting for a slot (tests/slot_wait.c).
 # The sampler counts compile and link processes whose command line mentions the scratch dir
 # (version and target probes are not compiles).
 
@@ -102,5 +103,8 @@ while read -r -n1 -t 0.3 -u 9 _; do left=$((left + 1)); done
 for i in 1 2; do
   [ "$("$W/out$i")" = "hi $i" ] || { echo "FAIL output of build $i"; fail=1; }
 done
+
+${CC:-cc} -w -O1 "$ROOT/tests/slot_wait.c" -o "$W/slot_wait"
+"$W/slot_wait" "$W/jobs" || fail=1
 
 exit "$fail"
