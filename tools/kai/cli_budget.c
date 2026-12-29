@@ -107,22 +107,35 @@ static int64_t record(int fd, char tok) {
 
 static void on_alarm(int sig) { (void) sig; }
 
+typedef struct { struct sigaction act; struct itimerval tick; } Alarm;
+
+/* Until alarm_off, a signal every `usec` ends whatever call is blocked. */
+static void alarm_on(Alarm *old, int64_t usec) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = on_alarm;
+    sigemptyset(&act.sa_mask);
+    struct timeval every = { usec / 1000000, usec % 1000000 };
+    struct itimerval tick = { every, every };
+    sigaction(SIGALRM, &act, &old->act);
+    setitimer(ITIMER_REAL, &tick, &old->tick);
+}
+
+static void alarm_off(const Alarm *old) {
+    setitimer(ITIMER_REAL, &old->tick, NULL);
+    sigaction(SIGALRM, &old->act, NULL);
+}
+
 /* One token without waiting for it. The pipe may be a blocking one shared with
    make, so its flags are not ours to change, and another client can take the
    token between the poll and the read: a repeating alarm then ends the read. */
 static int read_token(char *c) {
     struct pollfd pf = { jr, POLLIN, 0 };
     if (poll(&pf, 1, 0) <= 0) return 0;
-    struct sigaction act, old_act;
-    memset(&act, 0, sizeof act);
-    act.sa_handler = on_alarm;
-    sigemptyset(&act.sa_mask);
-    struct itimerval tick = { { 0, 20 * 1000 }, { 0, 20 * 1000 } }, old_tick;
-    sigaction(SIGALRM, &act, &old_act);
-    setitimer(ITIMER_REAL, &tick, &old_tick);
+    Alarm old;
+    alarm_on(&old, 20 * 1000);
     int got = read(jr, c, 1) == 1;
-    setitimer(ITIMER_REAL, &old_tick, NULL);
-    sigaction(SIGALRM, &old_act, NULL);
+    alarm_off(&old);
     return got;
 }
 
@@ -139,35 +152,103 @@ static int64_t try_jobserver(void) {
 #define SLOT_NONE (-1)
 #define SLOT_UNAVAILABLE (-2)
 
-static int64_t try_flock(const char *dir, int64_t n) {
-    mkdir(dir, 0755);
+#define MAX_KEPT 64
+#define SCAN_MS 10
+#define TURN_TICK_USEC (1000 * 1000)
+#define REOPEN_SECONDS 10
+
+static int open_lock(const char *dir, const char *kind, int64_t i) {
+    char path[1100];
+    snprintf(path, sizeof(path), "%s/%s-%lld", dir, kind, (long long) i);
+    return open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+}
+
+/* `kept`, when given, holds the descriptors of the first MAX_KEPT slots from one
+   scan to the next (-1: not open): an open costs many times a failed flock. */
+static int64_t try_flock(const char *dir, int64_t n, int *kept) {
     int64_t lockable = 0;
     for (int64_t i = 0; i < n; i++) {
-        char path[1100];
-        snprintf(path, sizeof(path), "%s/slot-%lld", dir, (long long) i);
-        int f = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        int *keep = kept && i < MAX_KEPT ? &kept[i] : NULL;
+        int f = keep && *keep >= 0 ? *keep : open_lock(dir, "slot", i);
+        if (keep) *keep = -1;
         if (f < 0) continue;
         if (flock(f, LOCK_EX | LOCK_NB) == 0) return record(f, 0);
         if (errno == EWOULDBLOCK) lockable++;
-        close(f);
+        if (keep) *keep = f;
+        else close(f);
     }
     return lockable ? SLOT_NONE : SLOT_UNAVAILABLE;
 }
 
+static void close_kept(int *kept) {
+    for (int i = 0; i < MAX_KEPT; i++) {
+        if (kept[i] >= 0) close(kept[i]);
+        kept[i] = -1;
+    }
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { 0, ms * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+}
+
+static time_t seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+/* Blocks in the kernel for the turn, a tick at most. A turn that cannot be locked
+   counts as taken. */
+static int take_turn(int turn) {
+    Alarm old;
+    alarm_on(&old, TURN_TICK_USEC);
+    int taken = flock(turn, LOCK_EX) == 0 || errno != EINTR;
+    alarm_off(&old);
+    return taken;
+}
+
+/* Of the processes waiting on a pool only the one with the turn polls the slots. The
+   others also look once per tick, since a suspended process keeps the turn. The turn
+   is per pool size: a smaller pool may be full while a larger one has a free slot. */
+static int64_t wait_flock(const char *dir, int64_t n) {
+    int kept[MAX_KEPT];
+    memset(kept, -1, sizeof kept);
+    mkdir(dir, 0755);
+    int turn = open_lock(dir, "turn", n);
+    int polling = turn < 0;
+    time_t opened = seconds();
+    int64_t h;
+    for (;;) {
+        if (!polling) polling = take_turn(turn);
+        /* A cache clean may have replaced the files. */
+        if (seconds() - opened >= REOPEN_SECONDS) {
+            close_kept(kept);
+            mkdir(dir, 0755);
+            opened = seconds();
+        }
+        h = try_flock(dir, n, kept);
+        if (h != SLOT_NONE) break;
+        if (polling) sleep_ms(SCAN_MS);
+    }
+    close_kept(kept);
+    if (turn >= 0) close(turn);
+    return h;
+}
+
 /* A slot handle (>= 0), -1 when every slot is held, -2 when no slot can be locked (read-only dir). */
 int64_t kaicli_slot_try(const char *dir, int64_t n) {
-    return jobserver() ? try_jobserver() : try_flock(dir, n);
+    if (jobserver()) return try_jobserver();
+    mkdir(dir, 0755);
+    return try_flock(dir, n, NULL);
 }
 
 /* Waits for a slot; call only when holding none. A negative result means build without one. */
 int64_t kaicli_slot_wait(const char *dir, int64_t n) {
-    for (;;) {
-        int64_t h = kaicli_slot_try(dir, n);
-        if (h >= 0) return h;
-        if (h == SLOT_UNAVAILABLE) return h;
-        struct timespec ts = { 0, 25 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
+    if (!jobserver()) return wait_flock(dir, n);
+    int64_t h;
+    while ((h = try_jobserver()) < 0) sleep_ms(25);
+    return h;
 }
 
 void kaicli_slot_release(int64_t h) {
