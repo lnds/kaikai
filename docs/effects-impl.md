@@ -2326,6 +2326,12 @@ trap is not `nounwind` and LLVM keeps the `invoke`s that reach it.
 Emitted functions carry no explicit `nounwind`: LLVM infers it where no
 call can unwind, and it then drops the pads there.
 
+The value thunk of a declared function is such a frame. A closure call
+hands its arguments over, so the thunk owns each one the function does not
+take: the box of a raw parameter and the argument of a borrowed one. It
+releases them when the call returns, and holds them across it in a bracket
+when the function's row can unwind, in a pad otherwise.
+
 The C backend has no pads: a trap leaks what its frames held. Frames of
 C code that a closure was called back from (the runtime's higher-order
 functions) have no pads on either backend; what they register on the
