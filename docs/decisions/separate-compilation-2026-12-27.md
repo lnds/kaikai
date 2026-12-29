@@ -77,18 +77,17 @@ something the module never mentions does, or needs another module's body.
 | Defaults `main` installs: any effect some function handles | `emit_shared_rows.kai` | Listed by each unit, joined by the program unit |
 | Op-name collisions: is the effect handled anywhere | `evidence.kai`, `obl_is_collision` | The function's own row and handlers |
 | Impl registry, impl table, runners, exports, `main` | `emit_native_core.kai` | Program unit |
-| Which effects unwind: any handler that drops a continuation, any row with `Spawn` or `Link` | `unwind_clauses.kai`, `unw_abandoning` | The row of the callee |
+| Which effects unwind: any handler that drops a continuation, any row with `Spawn` or `Link` | `unw_abandoning`, deleted | The row of the callee |
 | Unused code | `ncore_prune_unreachable` | The linker (`--gc-sections`, `-dead_strip`) |
 | The unit a lambda, a clause or the thunk of a function value is emitted in | the root's unit | The unit that writes it |
 
-> **Status (2026-12-29):** stages 1 and 2 removed every row but three, and the
-> last row is done: a lambda, a clause and a test body are emitted in the unit of
-> the declaration they are written in. A thunk is written, under a name local to
-> the object, by each unit that takes the function as a value (`fn_thunks.kai`).
-> A function C calls is the exception: the runtime knows it by the address of its
-> thunk, so its own unit writes the only one. The bounce fact is computed over
-> the program until interfaces are stored; unused code is still pruned before the
-> link. `tools/unit-text-gate.py` holds the rest.
+> **Status (2026-12-29):** stages 1, 2 and 3 removed every row but one: unused
+> code is still pruned before the link, until stage 5. A lambda, a clause and a
+> test body are emitted in the unit of the declaration they are written in. A
+> thunk is written, under a name local to the object, by each unit that takes the
+> function as a value (`fn_thunks.kai`). A function C calls is the exception: the
+> runtime knows it by the address of its thunk, so its own unit writes the only
+> one. `tools/unit-text-gate.py` holds the rest.
 
 Two things are already right. A symbol's id is a hash of its class, home and
 name (`sym_derive_word`), not a position. And the borrow convention of a `pub`
@@ -537,7 +536,7 @@ halves are per unit, or it would store results that depend on the program.
 | **0. The speed gate** | `benchmarks/` checked in CI against 0.210.8 | |
 | **1. Facts through the door** | The door, with interfaces as values in memory. Conventions from signatures. The program unit and its numbers. Qualified names everywhere | Every row of the table above except specialisation and pruning; the convention scans over all declarations |
 | **2. Shared generics and budgets** | Needs, dictionaries, budgeted copies, `--explain` for shared calls | `monomorph_pass`, `monomorph_discover`, `monomorph_growth`, `monomorph_instances`, `closure_spec`, the leak check, the run-time dispatchers of generic bodies |
-| **3. Back half per unit** | Unboxing, ownership, KIR and emission as one function from a unit to an object, for both backends | `stage_mono` to `stage_emit` over the program |
+| **3. Back half per unit** | Unboxing, ownership and KIR as one function of a unit, for both backends, and emission that prints each unit alone | The passes from unboxing to KIR over the program |
 | **4. Front half per unit** | Scoping, kinds, aliases, protocols, resolution and typing from interfaces | The program-wide tables of `driver_front.kai`, `driver_lower.kai` and `driver_solve.kai` |
 | **5. The store** | `.kaii` and `.o` on disk, records of use, the check | The parse caches, the object caches (§ What is deleted), the core object with its settle pass, the partitions of `emit_native_core.kai` and their keys, the core cuts and demand-driven typing |
 | **6. Parallel units, compiled library** | Units on all cores, the library in the release, bitcode for `--release` | `warm-core`, the start-up preparation of the runtime |
@@ -591,17 +590,31 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 > structural `==` and `<` of the runtime, when an `Eq` or `Ord` impl needs a
 > protocol other than those two of its type parameter.
 
-> **Status (2026-12-29):** stage 3 is split into these pull requests:
+> **Status (2026-12-29):** stage 3 is done, in three parts:
 >
-> 1. Lifted bodies and thunks in the unit that writes them. Done.
-> 2. Only small leaves are inlined across units. It needs the budgeted copies of
->    stage 2: without them `closure_across` of `benchmarks/unit-boundaries` runs
->    3.0 % more instructions than 0.210.8 (5.0 % with `--release`), because the
->    generic loop it calls stays in the other unit. With them it runs 17.9 %
->    fewer (27.1 %).
-> 3. Unboxing, ownership, KIR and emission as one function of a unit, for both
->    backends. It needs the same copies: until each unit has its own, a copy lives
->    in the root's unit, and a unit it imports may call it.
+> 1. Lifted bodies and thunks in the unit that writes them.
+> 2. Only small leaves are inlined across units, and a call unwinds by the row of
+>    its callee alone.
+> 3. `back_unit` (`back_half.kai`) takes one unit from typed declarations to
+>    tail-shaped KIR, and `back_program` runs it over the units, callee first.
+>    What it reads of other units is `BackDoor` (`back_door.kai`): their
+>    declarations, how their functions are called, their small leaves and which
+>    may return a bounce. It holds no other body, so a pass cannot read one.
+>
+> It differs from this record in these points:
+>
+> - The core modules are one unit, because they see one another without imports.
+> - A copy goes through the passes with every unit that reaches it, and comes out
+>   equal in all. The join keeps the first.
+> - The emitters receive the joined program and print it unit by unit, because
+>   the partitions of the core object still cut across units. They read nothing
+>   of a unit's neighbours but declarations. They take one unit when the
+>   partitions go, in stage 5.
+> - The warning for a recursion that is not in tail position is asked of the
+>   joined program: a closure that another unit runs can close the cycle. It
+>   reports, and changes no code.
+> - A frame looks its fiber up once and hands it to the operations it performs.
+>   That pays for the brackets that the row of the callee alone adds.
 >
 > Two rules of this record contradict each other. Stage 3 removes the core object
 > and the core cuts, every stage keeps `cost-ab` within its limit, and what makes
