@@ -24,7 +24,7 @@ import compiler.written
 import compiler.symtab
 import compiler.local_names
 import compiler.handler_alias
-import compiler.closure_spec_emit
+import compiler.copy_beta
 import compiler.diag
 import compiler.mutation_carriers
 import compiler.util
@@ -42,12 +42,16 @@ pub fn check_thunk_captures(
   thunk: Expr
 ) : [Diagnostic] / Console + File {
   match thunk.kind {
-    ELambda(ps, body) -> {
-      let bound = param_ids(ps, [])
-      map(free_carriers(body, bound, carriers, []), c => report_capture(site, c))
-    }
+    ELambda(_, _) ->
+      map(thunk_captures(thunk, t => ty_holds_bound(t, carriers)), c => capture_diag(site, c, c.ty))
     _ -> []
   }
+}
+
+#[doc("What a spawned thunk reads from outside itself of a type `keep` accepts, in source order, one entry per binder or declaration.")]
+pub(pkg) fn thunk_captures(thunk: Expr, keep: (Ty) -> Bool) : [Capture] = match thunk.kind {
+  ELambda(ps, body) -> free_carriers(body, param_ids(ps, []), keep, [])
+  _ -> []
 }
 
 fn param_ids(ps: [Param], acc: [LocalId]) : [LocalId] = match ps {
@@ -55,9 +59,8 @@ fn param_ids(ps: [Param], acc: [LocalId]) : [LocalId] = match ps {
   [p, ...rest] -> param_ids(rest, [p.binder.id, ...acc])
 }
 
-# What a thunk holds from outside itself: a binder of the enclosing
-# fiber, or a declaration.
-type Held = HeldLocal(LocalId) | HeldDecl(SymId)
+#[doc("What a thunk holds from outside itself: a binder of the enclosing fiber, or a declaration.")]
+pub(pkg) type Held = HeldLocal(LocalId) | HeldDecl(SymId)
 
 fn held_same(a: Held, b: Held) : Bool = match a {
   HeldLocal(x) -> match b {
@@ -84,40 +87,39 @@ fn held_name(site: SpawnSite, h: Held) : Written = match h {
   )
 }
 
-# A capture: what is held, its type for the diagnostic, and where it
-# is read. The first read is the one reported.
-type Carried = Cap(Held, Ty, Int, Int)
+#[doc("A capture: what is held, its type and where it is first read.")]
+pub(pkg) type Capture = { held: Held, ty: Ty, line: Int, col: Int }
 
 # The row check's help ("handle it inside") is wrong here: when the
 # point IS to share, moving the state inside gives each child its own
 # copy. Actors are the supported route.
-fn report_capture(site: SpawnSite, c: Carried) : Diagnostic / Console + File = match c {
-  Cap(held, ty, line, col) -> {
-    let file = site.file
-    let d = mk_diag(
-      SevError,
-      file,
-      line,
-      col,
-      concat_all(["a spawned fiber cannot capture `", carrier_display(site.tab, ty), "`"]),
-      [
-        ri_note(
-          file,
-          line,
-          col,
-          concat_all(["`", written_text(held_name(site, held)), "` is owned by the parent fiber"])
-        ),
-        ri_note(
-          file,
-          line,
-          col,
-          "fibers have private heaps; the child would not share it with the parent"
-        ),
-        ri_help(file, line, col, "let one fiber own the state and message it (`kai info actors`)")
-      ]
-    )
-    d
-  }
+#[doc("The error for the capture `c` where its type is `ty`.")]
+pub(pkg) fn capture_diag(site: SpawnSite, c: Capture, ty: Ty) : Diagnostic {
+  let file = site.file
+  let line = c.line
+  let col = c.col
+  mk_diag(
+    SevError,
+    file,
+    line,
+    col,
+    concat_all(["a spawned fiber cannot capture `", carrier_display(site.tab, ty), "`"]),
+    [
+      ri_note(
+        file,
+        line,
+        col,
+        concat_all(["`", written_text(held_name(site, c.held)), "` is owned by the parent fiber"])
+      ),
+      ri_note(
+        file,
+        line,
+        col,
+        "fibers have private heaps; the child would not share it with the parent"
+      ),
+      ri_help(file, line, col, "let one fiber own the state and message it (`kai info actors`)")
+    ]
+  )
 }
 
 # Free reads of carrier type, in source order, one entry per binder or
@@ -125,26 +127,26 @@ fn report_capture(site: SpawnSite, c: Carried) : Diagnostic / Console + File = m
 fn free_carriers(
   e: Expr,
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
-) : [Carried] {
+  keep: (Ty) -> Bool,
+  acc: [Capture]
+) : [Capture] {
   match e.kind {
-    ELocal(l) -> add_carrier(e, HeldLocal(l), bound, dmut, acc)
-    ESym(s, _) -> add_carrier(e, HeldDecl(s), bound, dmut, acc)
+    ELocal(l) -> add_carrier(e, HeldLocal(l), bound, keep, acc)
+    ESym(s, _) -> add_carrier(e, HeldDecl(s), bound, keep, acc)
     ELambda(ps, body) ->
-      free_carriers(body, param_ids(ps, bound), dmut, acc)
+      free_carriers(body, param_ids(ps, bound), keep, acc)
     EBlock(stmts, tail) -> {
-      let st = free_in_stmts(stmts, bound, dmut, acc)
+      let st = free_in_stmts(stmts, bound, keep, acc)
       match st {
         Scan(bound1, acc1) -> match tail {
-          Some(t) -> free_carriers(t, bound1, dmut, acc1)
+          Some(t) -> free_carriers(t, bound1, keep, acc1)
           None -> acc1
         }
       }
     }
     EMatch(scr, arms) -> {
-      let a1 = free_carriers(scr, bound, dmut, acc)
-      free_in_arms(arms, bound, dmut, a1)
+      let a1 = free_carriers(scr, bound, keep, acc)
+      free_in_arms(arms, bound, keep, a1)
     }
     # A nested spawn runs its own capture check, and its thunk's frame
     # of reference is that inner child, not this one. Descending would
@@ -153,12 +155,12 @@ fn free_carriers(
       if callee_is_spawn(callee) {
         acc
       } else {
-        free_in_list([callee, ...args_], bound, dmut, acc)
+        free_in_list([callee, ...args_], bound, keep, acc)
       }
     # A handler's alias, clause parameters and `return` binder scope over its clauses.
     EHandle(_, _, _, _, alias, cls, ret) ->
-      free_in_list(xp_children(e), handle_bound(alias, cls, ret, bound), dmut, acc)
-    _ -> free_in_list(xp_children(e), bound, dmut, acc)
+      free_in_list(xp_children(e), handle_bound(alias, cls, ret, bound), keep, acc)
+    _ -> free_in_list(xp_children(e), bound, keep, acc)
   }
 }
 
@@ -210,17 +212,17 @@ fn add_carrier(
   e: Expr,
   h: Held,
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
-) : [Carried] {
+  keep: (Ty) -> Bool,
+  acc: [Capture]
+) : [Capture] {
   if held_bound(h, bound) {
     acc
   } else if has_capture(acc, h) {
     acc
   } else {
     match e.ty {
-      Some(t) -> if ty_holds_bound(t, dmut) {
-        [Cap(h, t, e.line, e.col), ...acc]
+      Some(t) -> if keep(t) {
+        [Capture { held: h, ty: t, line: e.line, col: e.col }, ...acc]
       } else {
         acc
       }
@@ -234,12 +236,7 @@ fn held_bound(h: Held, bound: [LocalId]) : Bool = match h {
   HeldDecl(_) -> false
 }
 
-fn has_capture(cs: [Carried], h: Held) : Bool = match cs {
-  [] -> false
-  [c, ...rest] -> match c {
-    Cap(held, _, _, _) -> if held_same(held, h) { true } else { has_capture(rest, h) }
-  }
-}
+fn has_capture(cs: [Capture], h: Held) : Bool = any(cs, c => held_same(c.held, h))
 
 #[doc("The rendering of a type that holds a fiber-bound value: its head and arguments, as the diagnostics name it.")]
 pub(pkg) fn carrier_display(tab: SymTab, t: Ty) : String = match t {
@@ -277,18 +274,18 @@ fn carrier_display_arg(tab: SymTab, t: Ty) : String = match t {
 
 # A block binds as it goes: a name bound by an earlier `let` is not
 # free in the statements that follow it.
-type ScanState = Scan([LocalId], [Carried])
+type ScanState = Scan([LocalId], [Capture])
 
 fn free_in_stmts(
   ss: [Stmt],
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
+  keep: (Ty) -> Bool,
+  acc: [Capture]
 ) : ScanState {
   match ss {
     [] -> Scan(bound, acc)
-    [s, ...rest] -> match stmt_scan(s, bound, dmut, acc) {
-      Scan(bound1, acc1) -> free_in_stmts(rest, bound1, dmut, acc1)
+    [s, ...rest] -> match stmt_scan(s, bound, keep, acc) {
+      Scan(bound1, acc1) -> free_in_stmts(rest, bound1, keep, acc1)
     }
   }
 }
@@ -296,21 +293,21 @@ fn free_in_stmts(
 fn stmt_scan(
   s: Stmt,
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
+  keep: (Ty) -> Bool,
+  acc: [Capture]
 ) : ScanState {
   match s {
     SLet(pat, _, rhs) ->
-      Scan(cs_pat_binders(pat, bound), free_carriers(rhs, bound, dmut, acc))
+      Scan(cs_pat_binders(pat, bound), free_carriers(rhs, bound, keep, acc))
     SVar(b, _, rhs, _, _) ->
-      Scan([b.id, ...bound], free_carriers(rhs, bound, dmut, acc))
-    SExprStmt(e) -> Scan(bound, free_carriers(e, bound, dmut, acc))
+      Scan([b.id, ...bound], free_carriers(rhs, bound, keep, acc))
+    SExprStmt(e) -> Scan(bound, free_carriers(e, bound, keep, acc))
     SAssert(e, og) -> {
-      let a1 = free_carriers(e, bound, dmut, acc)
-      Scan(bound, free_in_opt(og, bound, dmut, a1))
+      let a1 = free_carriers(e, bound, keep, acc)
+      Scan(bound, free_in_opt(og, bound, keep, a1))
     }
-    SIndexAssign(_, _, _, _, _) -> Scan(bound, free_in_list(stmt_children(s), bound, dmut, acc))
-    SAssign(_, _, _, _) -> Scan(bound, free_in_list(stmt_children(s), bound, dmut, acc))
+    SIndexAssign(_, _, _, _, _) -> Scan(bound, free_in_list(stmt_children(s), bound, keep, acc))
+    SAssign(_, _, _, _) -> Scan(bound, free_in_list(stmt_children(s), bound, keep, acc))
     SUse(_, _, _) -> Scan(bound, acc)
   }
 }
@@ -325,20 +322,20 @@ fn stmt_children(s: Stmt) : [Expr] = map(
 fn free_in_arms(
   arms: [Arm],
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
-) : [Carried] {
+  keep: (Ty) -> Bool,
+  acc: [Capture]
+) : [Capture] {
   match arms {
     [] -> acc
     [a, ...rest] -> match a {
       Arm(pat, og, body) -> {
         let bound1 = cs_pat_binders(pat, bound)
-        let a1 = free_in_opt(og, bound1, dmut, acc)
+        let a1 = free_in_opt(og, bound1, keep, acc)
         free_in_arms(
           rest,
           bound,
-          dmut,
-          free_carriers(body, bound1, dmut, a1)
+          keep,
+          free_carriers(body, bound1, keep, a1)
         )
       }
     }
@@ -348,22 +345,22 @@ fn free_in_arms(
 fn free_in_opt(
   o: Option[Expr],
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
-) : [Carried] = match o {
-  Some(e) -> free_carriers(e, bound, dmut, acc)
+  keep: (Ty) -> Bool,
+  acc: [Capture]
+) : [Capture] = match o {
+  Some(e) -> free_carriers(e, bound, keep, acc)
   None -> acc
 }
 
 fn free_in_list(
   es: [Expr],
   bound: [LocalId],
-  dmut: [SymId],
-  acc: [Carried]
-) : [Carried] {
+  keep: (Ty) -> Bool,
+  acc: [Capture]
+) : [Capture] {
   match es {
     [] -> acc
     [h, ...rest] ->
-      free_in_list(rest, bound, dmut, free_carriers(h, bound, dmut, acc))
+      free_in_list(rest, bound, keep, free_carriers(h, bound, keep, acc))
   }
 }

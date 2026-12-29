@@ -1,4 +1,4 @@
-#[doc("The instance tables: the polymorphic function table, the index over resolved call-site instantiations and the specialised copies made from them.")]
+#[doc("The generic functions of a program, the instantiations the typer resolved, and the declaration of a generic at known types.")]
 
 import compiler.ast
 import compiler.ast_build
@@ -6,34 +6,22 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.infer_env_exhaust
 import compiler.infer_index
-import compiler.call_site_target
+import compiler.tparam_uses
 import compiler.fnreg
 import compiler.effect_instance
 import compiler.type_text
 import compiler.monomorph_subst
 
-# Hash index over the typer's resolved call-site instantiations.
-#
-# `find_mono_insts_at` collects the instantiations of one declaration
-# recorded at one `(line, col)`, and the monomorphiser asks once per call
-# site it rewrites, against one entry per instantiation in the whole
-# program. The index buckets by the instantiated declaration so the
-# position filter runs over its instantiations instead of all of them.
-#
-# The collected order is load-bearing: `resolve_call_inst_first` takes
-# the HEAD of the collected list, so a chain must preserve the table's
-# order. The index builds newest-first, so the table is indexed back
-# to front and each chain comes out in table order.
+# The order of a chain matters: a use takes the first instantiation recorded
+# for its place, so a chain keeps the table's order. The index builds
+# newest-first, so the table is indexed back to front.
 
-#[doc("The resolved call-site table plus an index from a declaration to its instantiations.")]
-pub(pkg) type InstIndex = { ix: NameIndex[ResolvedCS], all: [ResolvedCS] }
-
-#[doc("The index over an empty call-site table.")]
-pub(pkg) fn iix_empty() : InstIndex = InstIndex { ix: idx_empty(), all: [] }
+#[doc("The instantiations the typer resolved, by the declaration each is of.")]
+pub(pkg) type InstIndex = { ix: NameIndex[ResolvedCS] }
 
 #[doc("Index the resolved call-site table so one declaration's instantiations are reachable without scanning it.")]
 pub(pkg) fn iix_build(insts: [ResolvedCS]) : InstIndex =
-  InstIndex { ix: iix_add_rev(list_reverse(insts), idx_empty()), all: insts }
+  InstIndex { ix: iix_add_rev(list_reverse(insts), idx_empty()) }
 
 #[doc("The index over the instantiations that bind a type or unit parameter; one that binds only row variables specialises nothing.")]
 pub(pkg) fn iix_build_mono(insts: [ResolvedCS]) : InstIndex =
@@ -57,18 +45,8 @@ fn iix_add_rev(rev: [ResolvedCS], ix: NameIndex[ResolvedCS]) : NameIndex[Resolve
 pub(pkg) fn iix_chain(ix: InstIndex, s: SymId) : [ResolvedCS] =
   idx_chain_sym(ix.ix, s)
 
-#[doc("The whole resolved call-site table, in its original order.")]
-pub(pkg) fn iix_all(ix: InstIndex) : [ResolvedCS] = ix.all
-
-#[doc("A polymorphic fn, a candidate for specialisation, by declaration.")]
-pub(pkg) type PolyFn = PFn(SymId, Decl)
-
-#[doc("""
-The poly fns, the module the translation unit is compiled as (a root
-fn's bounds resolve from it), the poly fns by declaration id and their
-instance parameters.
-""")]
-pub(pkg) type PolyIx = PIx([PolyFn], String, NameIndex[Decl], InstParams)
+#[doc("The generic functions a use can name a copy of, by declaration, and the instance parameters of each.")]
+pub(pkg) type PolyIx = { fns: NameIndex[Decl], inst: InstParams }
 
 #[doc("The type parameters of each function that name an effect instance.")]
 pub(pkg) type InstParams = NameIndex[[TBinder]]
@@ -86,51 +64,29 @@ pub(pkg) fn ip_of(ps: InstParams, s: SymId) : [TBinder] = match idx_chain_sym(ps
   [] -> []
 }
 
-#[doc("The module the translation unit is compiled as.")]
-pub(pkg) fn poly_ix_target(px: PolyIx) : String = match px {
-  PIx(_, t, _, _) -> t
-}
-
-#[doc("The index of the generic functions among `ds`. `needy` tells one that needs a protocol of a type parameter.")]
-pub(pkg) fn collect_poly_fns(
-  ds: [Decl],
-  target_mod: String,
-  needy: (Decl) -> Bool,
-  inst: InstParams
-) : PolyIx {
-  let fns = collect_poly_fns_loop(ds, needy, inst)
-  PIx(
-    fns,
-    target_mod,
-    poly_decl_index(list_reverse(fns), idx_empty()),
-    inst
-  )
-}
-
-fn poly_decl_index(fns: [PolyFn], ix: NameIndex[Decl]) : NameIndex[Decl] = match fns {
-  [] -> ix
-  [PFn(s, d), ...rest] ->
-    poly_decl_index(rest, if sym_raw(s) >= 0 { idx_prepend_sym(ix, s, d) } else { ix })
-}
-
-fn collect_poly_fns_loop(ds: [Decl], needy: (Decl) -> Bool, inst: InstParams) : [PolyFn] {
-  match ds {
-    [] -> []
-    [d, ...rest] -> match d {
-      # An extern shim takes boxed values whatever its type arguments, so
-      # its calls keep naming the one declaration.
-      DFn(_, fid, tparams, _, _, _, body, _, _, _, _, _) ->
-        if (tbs_declared(tparams) != []
-          or ip_of(inst, fnid_sym(fid)) != []
-          or needs_implicit(d, tparams, needy))
-          and (not body_is_extern(body)) {
-          [PFn(fnid_sym(fid), d), ...collect_poly_fns_loop(rest, needy, inst)]
-        } else {
-          collect_poly_fns_loop(rest, needy, inst)
-        }
-      _ -> collect_poly_fns_loop(rest, needy, inst)
-    }
+#[doc("The index of the generic functions among `ds`, whose instance parameters are `inst`. `needy` tells one that needs a protocol of a type parameter.")]
+pub(pkg) fn collect_poly_fns(ds: [Decl], needy: (Decl) -> Bool, inst: InstParams) : PolyIx =
+  PolyIx {
+    fns: foldl(
+      ds,
+      idx_empty(),
+      (ix, d) => if is_poly_fn(d, needy, inst) {
+        idx_prepend_sym(ix, poly_decl_sym(d), d)
+      } else {
+        ix
+      }
+    ),
+    inst: inst
   }
+
+# An extern shim takes boxed values whatever its type arguments, so its calls keep naming the one declaration.
+fn is_poly_fn(d: Decl, needy: (Decl) -> Bool, inst: InstParams) : Bool = match d {
+  DFn(_, fid, tparams, _, _, _, body, _, _, _, _, _) ->
+    (tbs_declared(tparams) != []
+      or ip_of(inst, fnid_sym(fid)) != []
+      or needs_implicit(d, tparams, needy))
+      and (not body_is_extern(body))
+  _ -> false
 }
 
 # A function over implicit type parameters that needs nothing of them stays one
@@ -138,41 +94,15 @@ fn collect_poly_fns_loop(ds: [Decl], needy: (Decl) -> Bool, inst: InstParams) : 
 fn needs_implicit(d: Decl, tparams: [TBinder], needy: (Decl) -> Bool) : Bool =
   any(tparams, b => b.implicit and tb_is_type(b)) and needy(d)
 
-#[doc("""
-The poly decl a CALL names: the declaration its id names. A
-specialisation is already specialised, and a local names no
-declaration, so neither names one.
-""")]
-pub(pkg) fn lookup_poly_fn_at(polys: PolyIx, callee: Expr) : Option[Decl] =
-  callee_fnid(callee)
-    || (f => if fnid_inst(f) == spec_none() {
-      lookup_poly_fn_sym(polys, fnid_sym(f))
-    } else {
-      None
-    })
-
 #[doc("The generic declared under the id `s`.")]
-pub(pkg) fn lookup_poly_fn_sym(px: PolyIx, s: SymId) : Option[Decl] = match px {
-  PIx(_, _, ix, _) -> match idx_chain_sym(ix, s) {
+pub(pkg) fn lookup_poly_fn_sym(px: PolyIx, s: SymId) : Option[Decl] =
+  match idx_chain_sym(px.fns, s) {
     [d, ..._] -> Some(d)
     [] -> None
   }
-}
 
 #[doc("The instance parameters of the generic `s`.")]
-pub(pkg) fn poly_instance_params(px: PolyIx, s: SymId) : [TBinder] = match px {
-  PIx(_, _, _, inst) -> ip_of(inst, s)
-}
-
-#[doc("The generic with an instance parameter that `e` names.")]
-pub(pkg) fn lookup_instance_poly_at(polys: PolyIx, e: Expr) : Option[Decl] = match e.kind {
-  ESym(s, _) -> if poly_instance_params(polys, s) == [] {
-    None
-  } else {
-    lookup_poly_fn_at(polys, e)
-  }
-  _ -> None
-}
+pub(pkg) fn poly_instance_params(px: PolyIx, s: SymId) : [TBinder] = ip_of(px.inst, s)
 
 #[doc("The function id of a declaration; none for anything but a function.")]
 pub(pkg) fn poly_decl_fid(d: Decl) : FnId = match d {
@@ -256,6 +186,21 @@ fn build_sig_subst(d: Decl, tys: [Ty]) : [SigSubst] = zip_sig_subst(sig_type_nam
 pub(pkg) fn sig_type_names(d: Decl) : [TBinder] = match d {
   DFn(_, _, tparams, _, _, _, _, _, _, _, _, _) ->
     filter(tbs_positional(tparams), n => not tb_is_unit(n))
+  _ -> []
+}
+
+#[doc("The type arguments `tys` of the function `d`, with nothing asked of those that stand for a row variable it lists among its type parameters: a row changes nothing in a copy.")]
+pub(pkg) fn erase_rows(d: Decl, tys: [Ty]) : [Ty] =
+  map(list.zip(row_slots(d), tys), p => if p.fst { TyAny } else { p.snd })
+
+#[doc("The type arguments `tys` of the function `d` without those that stand for a row variable.")]
+pub(pkg) fn drop_rows(d: Decl, tys: [Ty]) : [Ty] =
+  map(filter(list.zip(row_slots(d), tys), p => not p.fst), .snd)
+
+# Which type parameters of `d` stand for a row.
+fn row_slots(d: Decl) : [Bool] = match d {
+  DFn(_, _, _, ps, ret, row, _, _, _, _, _, _) ->
+    map(sig_type_names(d), b => sig_names_tail(ps, ret, row, b.id))
   _ -> []
 }
 

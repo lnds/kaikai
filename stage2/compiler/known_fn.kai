@@ -1,0 +1,150 @@
+#[doc("""
+The functions a call hands over that are known where it is made: a lambda that captures nothing, or a
+reference to a declared function, that performs no effect.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.copy_beta
+import compiler.expr_positions
+import compiler.fnreg
+import compiler.handler_alias
+import compiler.pipe_fusion
+
+#[doc("The places of the parameters of `d` whose written type is a function type; none for a function without a body.")]
+pub(pkg) fn fn_param_places(d: Decl) : [Int] = match d {
+  DFn(_, _, _, ps, _, _, body, _, _, _, _, _) ->
+    if body_is_marker(body) {
+      []
+    } else {
+      map(filter(enumerate(ps), p => is_fn_param(p.snd)), .fst)
+    }
+  _ -> []
+}
+
+fn body_is_marker(body: Expr) : Bool = body_is_extern(body)
+  or (match body.kind {
+    EProtoDispatch(_, _) -> true
+    _ -> false
+  })
+
+fn is_fn_param(p: Param) : Bool = match p.ptype | .tkind {
+  Some(TyFn(_, _, _)) -> true
+  _ -> false
+}
+
+#[doc("What the argument `a` is when it is a known function. `declared` tells a reference to a function that can be called by name.")]
+pub(pkg) fn known_form(a: Expr, declared: (Expr) -> Bool) : Option[KnownForm] =
+  if not performs_nothing(a.ty) {
+    None
+  } else {
+    match a.kind {
+      ELambda(ps, b) -> if captures(b, param_ids(ps)) {
+        None
+      } else {
+        match forwarded(ps, b) {
+          Some(f) if declared(f) -> Some(KfRef(f.kind))
+          _ -> Some(KfLambda(ps, b))
+        }
+      }
+      ESym(_, _) if declared(a) -> Some(KfRef(a.kind))
+      _ -> None
+    }
+  }
+
+# The function a lambda is when it does no more than hand its parameters on, in order.
+fn forwarded(ps: [Param], b: Expr) : Option[Expr] = match b.kind {
+  ECall(f, args) ->
+    if list_length(ps) == list_length(args)
+      and all(
+        list.zip(ps, args),
+        p => match p.snd.kind {
+          ELocal(l) -> local_eq(l, p.fst.binder.id)
+          _ -> false
+        }
+      ) {
+      Some(f)
+    } else {
+      None
+    }
+  _ -> None
+}
+
+# Run in place of a call through the parameter, an effect would be handled by another frame.
+fn performs_nothing(t: Option[Ty]) : Bool = match t {
+  Some(TyFnT(_, _, row)) -> pipe_fusion_labels_pure(row.labels)
+  _ -> false
+}
+
+fn param_ids(ps: [Param]) : [LocalId] = map(ps, .binder.id)
+
+# True when `e` reads a binder that neither `bound` nor `e` declares.
+fn captures(e: Expr, bound: [LocalId]) : Bool = match e.kind {
+  ELocal(l) -> not (holds(bound, l) or clause_alias_is_given(l))
+  EOp(r) -> match r.via {
+    ViaAmbient -> false
+    ViaNamed -> false
+    ViaAlias(l) -> not holds(bound, l)
+    ViaRecv(l) -> not holds(bound, l)
+  }
+  ELambda(ps, b) -> captures(b, list_append(param_ids(ps), bound))
+  EBlock(ss, t) -> block_captures(ss, t, bound)
+  EMatch(scr, arms) -> captures(scr, bound) or any(arms, a => arm_captures(a, bound))
+  EHandle(body, _, _, init, alias, cls, ret) -> captures(body, bound)
+    or opt_captures(init, bound)
+    or clauses_capture(cls, ret, list_append(opt_id(alias), bound))
+  _ -> any(xp_children(e), c => captures(c, bound))
+}
+
+fn holds(bound: [LocalId], l: LocalId) : Bool = any(bound, b => local_eq(b, l))
+
+fn opt_id(b: Option[Binder]) : [LocalId] = match b {
+  Some(x) -> [x.id]
+  None -> []
+}
+
+fn opt_captures(o: Option[Expr], bound: [LocalId]) : Bool = match o {
+  Some(e) -> captures(e, bound)
+  None -> false
+}
+
+fn block_captures(ss: [Stmt], t: Option[Expr], bound: [LocalId]) : Bool = match ss {
+  [] -> opt_captures(t, bound)
+  [s, ...rest] -> any(stmt_exprs(s), c => captures(c, bound))
+    or block_captures(rest, t, stmt_binds(s, bound))
+}
+
+fn stmt_exprs(s: Stmt) : [Expr] = map(
+  xp_stmt_positions(s),
+  p => match p {
+    XP(_, c) -> c
+  }
+)
+
+fn stmt_binds(s: Stmt, bound: [LocalId]) : [LocalId] = match s {
+  SLet(pat, _, _) -> cs_pat_binders(pat, bound)
+  SVar(b, _, _, _, _) -> [b.id, ...bound]
+  _ -> bound
+}
+
+fn arm_captures(a: Arm, bound: [LocalId]) : Bool = match a {
+  Arm(pat, g, b) -> {
+    let inner = cs_pat_binders(pat, bound)
+    opt_captures(g, inner) or captures(b, inner)
+  }
+}
+
+fn clauses_capture(cls: [HClause], ret: Option[HReturn], bound: [LocalId]) : Bool {
+  let in_ret = match ret {
+    Some(HR(b, e, _, _)) -> captures(e, [b.id, ...bound])
+    None -> false
+  }
+  in_ret
+    or any(
+      cls,
+      c => match c {
+        HC(_, ps, b, _, _) -> captures(b, list_append(param_ids(ps), bound))
+      }
+    )
+}

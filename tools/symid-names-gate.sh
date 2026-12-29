@@ -56,7 +56,7 @@ compared() {
     echo "symid-names FAIL — kaic2 --check-written-eq exited $rc after $reports report(s)" >&2
     return 1
   fi
-  printf '%s\n' "$out" | awk '$1 == "written-eq" { print $2 }' | sort -u
+  printf '%s\n' "$out" | awk '$1 == "written-eq" { sub(/__copy__[0-9a-f]+/, "", $2); print $2 }' | sort -u
 }
 
 fail() {

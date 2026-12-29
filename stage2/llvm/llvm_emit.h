@@ -714,7 +714,19 @@ static int64_t kai_llvm_emit_object(void *m, KaiValue *path) {
  * TU — no per-partition duplication). Unset → no merge, the runtime is one
  * owner TU linked by cc (the legacy path). Cross-TU user symbols keep external
  * linkage either way. */
+/* The name of a specialised copy settles its code, so each object defines the
+ * ones it reaches and the linker keeps one. `weak` and not `linkonce`: a lambda
+ * lifted out of a copy is defined in one object and named by the others. */
+static void kai_llvm_merge_copies(LLVMModuleRef m) {
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        size_t n;
+        if (LLVMIsDeclaration(f) || LLVMGetLinkage(f) != LLVMExternalLinkage) continue;
+        if (strstr(LLVMGetValueName2(f, &n), "__copy__")) LLVMSetLinkage(f, LLVMWeakODRLinkage);
+    }
+}
+
 static int64_t kai_llvm_emit_object_raw(void *m, KaiValue *path) {
+    kai_llvm_merge_copies((LLVMModuleRef) m);
     int64_t rc = kai_emit_pool_on() ? kai_emit_pool_submit((LLVMModuleRef) m, path->as.s.bytes)
                                     : kai_llvm_emit_object_impl(m, path->as.s.bytes, 2);
     kai_decref(path);

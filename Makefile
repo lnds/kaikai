@@ -1637,10 +1637,15 @@ tier1-backend-parity: bin/kai
 # tier1 shards, `tier1-unsharded`, and `daily-tail`. A phase added here or to
 # `tier1` needs an owner among them.
 daily: tier1 daily-tail
-	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost"
+	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost + copy policies"
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost test-edit-cost
-	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost"
+# The whole corpus with no copies of generic functions, the default and every copy.
+.PHONY: copy-policies-full
+copy-policies-full: kaic2
+	@$(MAKE) -C stage2 copy-policies-full
+
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost test-edit-cost copy-policies-full
+	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost + copy policies"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.
 tier1-unsharded: demos-no-regression test-stage0 test-stage1 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-migrate test-mn-determinism test-runtime-global-audit rc-leak-gate
