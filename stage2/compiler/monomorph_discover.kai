@@ -338,6 +338,24 @@ fn synth_inst_pair(
     None -> None
   }
 
+#[doc("True when the call `e` of the generic `d` is at known types that are not those of `mt`.")]
+pub(pkg) fn calls_elsewhere(
+  insts: InstIndex,
+  polys: PolyIx,
+  d: Decl,
+  mt: MonoTuple,
+  sm: SubstMap,
+  e: Expr
+) : Bool = match e.kind {
+  ECall(callee, args_) -> match resolve_call_inst(insts, polys, d, callee, args_, e.ty, sm) {
+    Some(MIPair(tys, units)) -> tuple_concrete(tys)
+      and units_concrete(units)
+      and (not tuple_eq(MT(mt_sym(mt), tys, units), mt))
+    None -> false
+  }
+  _ -> false
+}
+
 #[doc("The types and units of one instantiation.")]
 pub(pkg) type MonoInstPair = MIPair([Ty], [UnitExprT])
 
@@ -487,29 +505,27 @@ pub(pkg) fn spec_callee(callee: Expr, fid: FnId) : Expr =
 Retarget a spec body's calls to its own generic onto the spec. A
 reference to the generic outside callee position (function-as-value)
 is left alone, so the polymorphic surface stays for partial
-application and higher-order use.
+application and higher-order use, and so is a call `elsewhere` finds to be
+at other types.
 """)]
-pub(pkg) fn retarget_self_calls_decl(d: Decl) : Decl = match d {
-  DFn(p, fid, tp, ps, rt, row, body, ln, cl, nl, nc, mo) ->
-    DFn(p, fid, tp, ps, rt, row, retarget_self_calls_expr(body, fid), ln, cl, nl, nc, mo)
+pub(pkg) fn retarget_self_calls_decl(d: Decl, elsewhere: (Expr) -> Bool) : Decl = match d {
+  DFn(p, fid, tp, ps, rt, row, body, ln, cl, nl, nc, mo) -> {
+    let body1 = retarget_self_calls_expr(body, fid, elsewhere)
+    DFn(p, fid, tp, ps, rt, row, body1, ln, cl, nl, nc, mo)
+  }
   _ -> d
 }
 
-fn retarget_self_calls_expr(e: Expr, me: FnId) : Expr =
-  Expr { ...e, kind: retarget_self_calls_kind(e.kind, me) }
-
-fn retarget_self_calls_kind(k: ExprKind, me: FnId) : ExprKind {
-  match k {
-    ECall(callee, args_) -> {
-      let new_args = map(args_, a => retarget_self_calls_expr(a, me))
-      if rsc_is_self(callee.kind, me) {
-        ECall(spec_callee(callee, me), new_args)
-      } else {
-        ECall(retarget_self_calls_expr(callee, me), new_args)
-      }
+fn retarget_self_calls_expr(e: Expr, me: FnId, elsewhere: (Expr) -> Bool) : Expr {
+  let sub = x => retarget_self_calls_expr(x, me, elsewhere)
+  let kind = match e.kind {
+    ECall(callee, args_) if rsc_is_self(callee.kind, me) -> {
+      let target = if elsewhere(e) { callee } else { spec_callee(callee, me) }
+      ECall(target, map(args_, sub))
     }
-    _ -> mono_map_expr_kind(k, sub => retarget_self_calls_expr(sub, me))
+    k -> mono_map_expr_kind(k, sub)
   }
+  Expr { ...e, kind: kind }
 }
 
 # A callee already naming an instance is a sibling spec (an impl

@@ -1135,6 +1135,7 @@ int64_t kaix_core_string_length_raw(KaiValue *s)         { return kai_core_strin
 KaiValue *kaix_core_string_concat(KaiValue *a, KaiValue *b) { return kai_core_string_concat(a, b); }
 KaiValue *kaix_core_string_concat_all(KaiValue *xs)         { return kai_core_string_concat_all(xs); }
 KaiValue *kaix_core_string_join(KaiValue *xs, KaiValue *sep){ return kai_core_string_join(xs, sep); }
+KaiValue *kaix_unit_product(KaiValue *factors)              { return kai_unit_product(factors); }
 KaiValue *kaix_core_string_slice(KaiValue *s, KaiValue *i, KaiValue *n) { return kai_core_string_slice(s, i, n); }
 KaiValue *kaix_core_string_split(KaiValue *s, KaiValue *d)  { return kai_core_string_split(s, d); }
 KaiValue *kaix_core_string_contains(KaiValue *s, KaiValue *sub) { return kai_core_string_contains(s, sub); }

@@ -627,6 +627,7 @@ KaiValue *kaix_uint64_to_int_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_uint64_to_string_thunk(KaiValue *s, KaiValue **a, int n);
 static inline uint64_t kaix_umod_chk(uint64_t a, uint64_t b);
 static inline KaiValue *kaix_unit(void);
+static inline KaiValue *kaix_unit_product(KaiValue *factors);
 static inline void kaix_unw_pop(KaiFiber *f);
 KaiFiber *kaix_unw_push_ev_state_f(KaiFiber **cache, void *ev);
 static inline KaiFiber *kaix_unw_push_f(KaiFiber **cache, KaiValue **base, int64_t n);
@@ -989,6 +990,7 @@ static inline int64_t kaix_uint64_field(KaiValue *v) {return (int64_t) v->as.u64
 static inline KaiValue *kaix_uint64_str(const char *s) {return kai_uint64((uint64_t) kai_i128_parse(s)); }
 static inline uint64_t kaix_umod_chk(uint64_t a, uint64_t b) {return kai_umod_chk(a, b); }
 static inline KaiValue *kaix_unit(void) {return kai_unit(); }
+static inline KaiValue *kaix_unit_product(KaiValue *factors) {return kai_unit_product(factors); }
 static inline void kaix_unw_pop(KaiFiber *f) {kai_unw_pop(f); }
 static inline KaiFiber *kaix_unw_push_f(KaiFiber **cache, KaiValue **base, int64_t n) {return kai_unw_push_c(cache, base, (intptr_t) n); }
 static inline __attribute__((always_inline)) KaiValue *kaix_variant_arg(KaiValue *v, int i) {

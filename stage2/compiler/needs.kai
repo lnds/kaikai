@@ -30,6 +30,7 @@ import compiler.protos_calls
 import compiler.protos_find_impl
 import compiler.protos_registry
 import compiler.type_home
+import compiler.type_text
 import compiler.symtab
 import compiler.written
 
@@ -57,6 +58,27 @@ type Asker = { decl: Decl, asks: [Ask] }
 
 type Pass = { table: NeedTable, grew: Bool }
 
+#[doc("What each generic function of a program needs, and what that was inferred from.")]
+pub(pkg) type ProgramNeeds = { cx: NeedCx, table: NeedTable }
+
+#[doc("The needs of the typed program `ds`, whose undeclared functions are known by their signatures in `sigs`.")]
+pub(pkg) fn program_needs(
+  ds: [Decl],
+  sigs: [Decl],
+  insts: [ResolvedCS],
+  reg: ProtocolReg,
+  ps: PScope
+) : ProgramNeeds {
+  let cx = need_cx(ds, sigs, insts, reg, ps)
+  ProgramNeeds { cx: cx, table: infer_needs(cx, ds) }
+}
+
+#[doc("`pn` with the needs of `ds`, functions minted since, whose names `ps` holds.")]
+pub(pkg) fn needs_with(pn: ProgramNeeds, ds: [Decl], ps: PScope) : ProgramNeeds {
+  let cx = NeedCx { ...pn.cx, ps: ps, generics: index_generics(ds, pn.cx.generics) }
+  ProgramNeeds { cx: cx, table: settle_from(cx, ds, pn.table) }
+}
+
 #[doc("The context of the typed program `ds`; a function missing there is known by its signature in `sigs`.")]
 pub(pkg) fn need_cx(
   ds: [Decl],
@@ -76,12 +98,17 @@ fn index_generics(ds: [Decl], ix: NameIndex[Decl]) : NameIndex[Decl] =
   foldl(
     ds,
     ix,
-    (acc, d) => if sig_type_names(d) == [] {
+    (acc, d) => if not binds_params(d) {
       acc
     } else {
       idx_prepend_sym(acc, poly_decl_sym(d), d)
     }
   )
+
+fn binds_params(d: Decl) : Bool = match d {
+  DFn(_, _, tps, _, _, _, _, _, _, _, _, _) -> tbs_positional(tps) != []
+  _ -> false
+}
 
 #[doc("The needs a function has: those it states and, once inferred, those of its body.")]
 pub(pkg) fn needs_of(cx: NeedCx, table: NeedTable, d: Decl) : [Need] = match idx_chain_sym(
@@ -111,7 +138,9 @@ pub(pkg) fn stated_needs(cx: NeedCx, d: Decl) : [Need] = match d {
 }
 
 #[doc("The needs of the generic functions among `ds`, inferred to a fixpoint over the calls between them.")]
-pub(pkg) fn infer_needs(cx: NeedCx, ds: [Decl]) : NeedTable {
+pub(pkg) fn infer_needs(cx: NeedCx, ds: [Decl]) : NeedTable = settle_from(cx, ds, idx_empty())
+
+fn settle_from(cx: NeedCx, ds: [Decl], table: NeedTable) : NeedTable {
   let askers = flat_map(ds, d => {
     let n = list_length(sig_type_names(d))
     match d {
@@ -124,7 +153,7 @@ pub(pkg) fn infer_needs(cx: NeedCx, ds: [Decl]) : NeedTable {
       _ -> []
     }
   })
-  settle(cx, filter(askers, a => a.asks != []), idx_empty())
+  settle(cx, filter(askers, a => a.asks != []), table)
 }
 
 fn settle(cx: NeedCx, askers: [Asker], table: NeedTable) : NeedTable {
@@ -213,7 +242,8 @@ fn value_asks(cx: NeedCx, cm: Option[String], e: Expr, acc: [Ask]) : [Ask] {
   }
 }
 
-fn generic_of(cx: NeedCx, f: Expr) : Option[Decl] = match f.kind {
+#[doc("The generic function the reference `f` names.")]
+pub(pkg) fn generic_of(cx: NeedCx, f: Expr) : Option[Decl] = match f.kind {
   ESym(s, _) -> match idx_chain_sym(cx.generics, s) {
     [d, ..._] -> Some(d)
     [] -> None
@@ -237,32 +267,66 @@ fn disp_ask(
   acc: [Ask]
 ) : [Ask] = match pid_bare_disp(cx.reg.ids, f) {
   None -> acc
-  Some(row) -> {
-    let served = flat_map(proto_call_cands(cx.reg, row, cm), op => serves_param(op, args, ret))
-    match served {
-      [] -> acc
-      [(_, v), ..._] -> {
-        let ps = map(filter(served, s => s.snd == v), .fst)
-        [AskProto(ps, TyVarT(v), WhyOp(disp_op(row)), f.line, f.col), ...acc]
-      }
-    }
+  Some(row) -> match op_receiver(cx, cm, row, args, ret) {
+    Some((ps, v)) -> [AskProto(ps, TyVarT(v), WhyOp(disp_op(row)), f.line, f.col), ...acc]
+    None -> acc
+  }
+}
+
+#[doc("The type variable the dispatcher `row` is called on in the module `cm`, with the protocols that may answer it; `None` when the receiver is no type variable.")]
+pub(pkg) fn op_receiver(
+  cx: NeedCx,
+  cm: Option[String],
+  row: DispInfo,
+  args: [Option[Ty]],
+  ret: Option[Ty]
+) : Option[([SymId], Int)] {
+  let served = flat_map(proto_call_cands(cx.reg, row, cm), op => serves_param(cx, op, args, ret))
+  match served {
+    [] -> None
+    [(_, v), ..._] -> Some((map(filter(served, s => s.snd == v), .fst), v))
   }
 }
 
 # The protocol of `op` and the type variable its receiver is, when it is one.
-fn serves_param(op: ProtoOpReg, args: [Option[Ty]], ret: Option[Ty]) : [(SymId, Int)] = match op {
+fn serves_param(
+  cx: NeedCx,
+  op: ProtoOpReg,
+  args: [Option[Ty]],
+  ret: Option[Ty]
+) : [(SymId, Int)] = match op {
   POR(proto, _, params, declared, _, _, _, _) ->
     if list_length(params) != list_length(args) {
       []
     } else {
-      match self_ty([...map(params, .ptype), Some(declared)], [...args, ret]) {
+      let slots = [...map(params, .ptype), Some(declared)]
+      let actual = [...args, ret]
+      match self_ty(slots, actual) {
         Some(t) -> match ty_unrefined(t) {
           TyVarT(v) -> [(proto, v)]
           _ -> []
         }
-        None -> []
+        None -> match carrier_var(proto_shape_carriers_at(cx.reg.tparams, proto), slots, actual) {
+          Some(v) -> [(proto, v)]
+          None -> []
+        }
       }
     }
+}
+
+# The shape variable a protocol over a `Shape` is applied to, read off the first slot that names it.
+fn carrier_var(
+  carriers: [TLocalId],
+  declared: [Option[TypeExpr]],
+  actual: [Option[Ty]]
+) : Option[Int] = match (declared, actual) {
+  ([Some(te), ...drest], [Some(t), ...arest]) -> match (te.tkind, ty_unrefined(t)) {
+    (TyParam(id, _), TyShapeApp(v, _)) if tids_has(carriers, id) -> Some(v)
+    (TyParam(id, _), TyVarT(v)) if tids_has(carriers, id) -> Some(v)
+    _ -> carrier_var(carriers, drest, arest)
+  }
+  ([_, ...drest], [_, ...arest]) -> carrier_var(carriers, drest, arest)
+  _ -> None
 }
 
 # What `Self` stands for, read off the first slot that names it once.
@@ -392,8 +456,8 @@ pub(pkg) fn impl_asks(
 pub(pkg) fn impls_serving(cx: NeedCx, p: SymId, h: DispHead) : [ProtoImplReg] =
   filter(impl_pool(cx.reg, p, h), i => pir_of_proto(i, p) and pir_serves(i, h))
 
-# The type an impl is for, over its own parameters: what `Self` is in the method's scheme.
-fn impl_target(cx: NeedCx, i: ProtoImplReg, d: Decl) : Option[Ty] = match i {
+#[doc("The type an impl is for, over its own parameters: what `Self` is in the method's scheme.")]
+pub(pkg) fn impl_target(cx: NeedCx, i: ProtoImplReg, d: Decl) : Option[Ty] = match i {
   PIR(proto, _, label, _, _, _, _) ->
     match find(proto_scope_ops(cx.reg.ops, proto), o => op_labelled(o, written_text(label))) {
       Some(POR(_, _, params, ret, _, _, _, _)) -> match fn_scheme_of_decl(d, [], tsh_none()) {
