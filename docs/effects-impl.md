@@ -2284,7 +2284,7 @@ the `longjmp` runs at once. A trap with no pad, in the main fiber, still
 exits the process.
 
 On the native backend the walk enters **landing pads**. With the
-`traps` mode on, the walk in `unwind_walk.kai` also finds every
+`traps` mode on, the walk in `unwind_pend.kai` also finds every
 expression that can trap: every call but the compiler's internal forms,
 integer `/` and `%`, an index, and an `assert`. Each one records the
 binders pending across it, computed by the same ledger as a bracket.
