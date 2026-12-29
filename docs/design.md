@@ -41,9 +41,11 @@ The design breaks if any of these is compromised.
 
 2. **Runtime-efficient**
    - A generic function has one shared copy, handed a dictionary for each
-     protocol it needs of a type parameter, and a specialised copy for each
-     known type it is used at. The shared copy is always correct; the
-     specialised ones make it fast.
+     protocol it needs of a type parameter, and specialised copies for the
+     known types and known functions it is used with. The shared copy is
+     always correct; the specialised ones make it fast. Each function buys
+     the copies it runs from a budget of its own size, so what is copied
+     never depends on the rest of the program.
    - Mandatory tail-call optimisation for self-recursion and mutual
      recursion within a module.
    - A call through a closure or any function value in tail position
