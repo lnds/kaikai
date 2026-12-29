@@ -7,6 +7,7 @@ import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.operators
+import compiler.enc_unit
 import compiler.fn_index
 import compiler.kinds
 import compiler.expr_positions
@@ -468,40 +469,26 @@ fn list_nth_bool(xs: [Bool], i: Int) : Option[Bool] {
   }
 }
 
-# The binder and position of every match-arm variant Int sub-binder the native
-# backend seeds `MUnboxed` — the SAME verdict `seed_variant_int_binders` applies
-# produced here as a position-keyed side table so perceus and
-# KIR-lowering READ it instead of re-deriving rawness from the mutated body.
-# One producer, three readers, no phase can disagree. Runs only under
-# the native backend (the C oracle's total re-box border needs no such table).
+#[doc("The arm binders of a declaration that hold an unboxed Int. An id is a declaration's own, so the declaration is part of the key.")]
+pub(pkg) type DeclRaw = { decl: EncUnit, binders: [RawArmBinder] }
+
+#[doc("The match-arm variant Int sub-binders `seed_variant_int_binders` marks unboxed in each of `decls`, for the lowering to read: the ownership passes rebuild the bodies, so the verdict cannot be taken again after them.")]
 pub(pkg) fn native_raw_arm_binders(
   decls: [Decl],
   cis: CtorIntIx,
   fns: FnIndex
-) : [RawArmBinder] / Console =
-  nrab_decls(decls, cis, fns, [])
+) : [DeclRaw] / Console = filter(map(decls, d => nrab_decl(d, cis, fns)), r => r.binders != [])
 
-fn nrab_decls(
-  ds: [Decl],
-  cis: CtorIntIx,
-  fns: FnIndex,
-  acc: [RawArmBinder]
-) : [RawArmBinder] / Console = match ds {
-  [] -> acc
-  [d, ...rest] -> nrab_decls(rest, cis, fns, nrab_decl(d, cis, fns, acc))
-}
-
-fn nrab_decl(
-  d: Decl,
-  cis: CtorIntIx,
-  fns: FnIndex,
-  acc: [RawArmBinder]
-) : [RawArmBinder] / Console = match d {
-  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> nrab_expr(body, cis, fns, acc)
-  DTest(_, body, _, _, _) -> nrab_expr(body, cis, fns, acc)
-  DBench(_, body, _, _, _) -> nrab_expr(body, cis, fns, acc)
-  DCheck(_, _, body, _, _, _) -> nrab_expr(body, cis, fns, acc)
-  _ -> acc
+fn nrab_decl(d: Decl, cis: CtorIntIx, fns: FnIndex) : DeclRaw / Console = match d {
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) ->
+    DeclRaw { decl: EuFn(fid), binders: nrab_expr(body, cis, fns, []) }
+  DTest(_, body, l, c, mo) ->
+    DeclRaw { decl: EuRunner(RkTest, mo, l, c), binders: nrab_expr(body, cis, fns, []) }
+  DBench(_, body, l, c, mo) ->
+    DeclRaw { decl: EuRunner(RkBench, mo, l, c), binders: nrab_expr(body, cis, fns, []) }
+  DCheck(_, _, body, l, c, mo) ->
+    DeclRaw { decl: EuRunner(RkCheck, mo, l, c), binders: nrab_expr(body, cis, fns, []) }
+  _ -> DeclRaw { decl: EuNone, binders: [] }
 }
 
 # Every arm of every `match` in `e`; a `PVariant` arm seeds its Int sub-binders,
@@ -712,7 +699,13 @@ fn nrab_slot_loop(
   }
 }
 
-# True iff the `PBind` of the binder `nm` was seeded native-raw.
+#[doc("The unboxed arm binders of the declaration `u` is lifted out of.")]
+pub(pkg) fn raw_binders_of(rows: [DeclRaw], u: EncUnit) : [RawArmBinder] {
+  let decl = enc_unit_decl(u)
+  map(find(rows, r => unit_same(r.decl, decl)), .binders) ?? []
+}
+
+#[doc("True when the arm binder `nm` was marked unboxed.")]
 pub(pkg) fn raw_arm_binder_has(tbl: [RawArmBinder], nm: LocalId) : Bool = match tbl {
   [] -> false
   [RAB(n), ...rest] -> local_eq(n, nm) or raw_arm_binder_has(rest, nm)

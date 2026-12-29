@@ -1,0 +1,119 @@
+#[doc("""
+The units of a typed program, in the order the back half takes them: the core,
+each import cycle and every other module, none before a unit it calls.
+
+A specialised copy has no unit of its own. Each unit that reaches one holds it,
+so a unit is complete without the others.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag_file
+import compiler.expr_positions
+import compiler.infer_index
+import compiler.symtab
+
+#[doc("A unit: what its modules declare and the copies they reach, and whether it holds the root module.")]
+pub(pkg) type BackUnit = { decls: [Decl], root: Bool }
+
+#[doc("The units of `decls`, whose root module is `root`. `core` names the core modules and `cycles` the modules of each import cycle.")]
+pub(pkg) fn back_units(
+  decls: [Decl],
+  root: String,
+  core: [String],
+  cycles: [[String]]
+) : [BackUnit] {
+  let groups = foldl([core, ...cycles], idx_empty(), bu_group)
+  let sorted = foldl(
+    filter(decls, d => not bu_is_copy(d)),
+    BuSort { units: idx_empty(), names: [] },
+    (acc, d) => bu_put(acc, bu_unit_of(groups, decl_home_module(d) ?? root), d)
+  )
+  let copies = foldl(filter(decls, bu_is_copy), idx_empty(), bu_index_copy)
+  let home = bu_unit_of(groups, root)
+  map(list_reverse(sorted.names), name => {
+    let own = list_reverse(map(bu_rows(sorted.units, name), .decl))
+    BackUnit { decls: list_append(own, bu_copies(own, copies)), root: name == home }
+  })
+}
+
+#[doc("True when `d` is a specialised copy.")]
+pub(pkg) fn bu_is_copy(d: Decl) : Bool = fnid_inst(bu_id(d)) != spec_none()
+
+fn bu_id(d: Decl) : FnId = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> fid
+  _ -> fnid_none()
+}
+
+# --- modules to units ---------------------------------------------------
+
+# The module `mod` belongs to the unit `unit`.
+type BuGroup = { mod: String, unit: String }
+
+fn bu_group(ix: NameIndex[BuGroup], mods: [String]) : NameIndex[BuGroup] = match mods {
+  [] -> ix
+  [first, ..._] ->
+    foldl(mods, ix, (acc, m) => idx_prepend(acc, m, BuGroup { mod: m, unit: first }))
+}
+
+# A module no group holds is a unit of its own.
+fn bu_unit_of(groups: NameIndex[BuGroup], mod: String) : String =
+  map(find(idx_chain(groups, mod), g => g.mod == mod), .unit) ?? mod
+
+type BuRow = { unit: String, decl: Decl }
+
+# The declarations by unit, last first, and the units, last met first.
+type BuSort = { units: NameIndex[BuRow], names: [String] }
+
+fn bu_put(acc: BuSort, unit: String, d: Decl) : BuSort = BuSort {
+  units: idx_prepend(acc.units, unit, BuRow { unit: unit, decl: d }),
+  names: if bu_rows(acc.units, unit) == [] { [unit, ...acc.names] } else { acc.names }
+}
+
+fn bu_rows(units: NameIndex[BuRow], unit: String) : [BuRow] =
+  filter(idx_chain(units, unit), r => r.unit == unit)
+
+# --- the copies a unit reaches ------------------------------------------
+
+type BuCopy = { id: FnId, decl: Decl, refs: [FnId] }
+
+fn bu_index_copy(ix: NameIndex[BuCopy], d: Decl) : NameIndex[BuCopy] {
+  let id = bu_id(d)
+  idx_prepend_sym(ix, fnid_sym(id), BuCopy { id: id, decl: d, refs: bu_refs(d) })
+}
+
+fn bu_copies(own: [Decl], copies: NameIndex[BuCopy]) : [Decl] =
+  list_reverse(bu_reach(flat_map(own, bu_refs), copies, idx_empty(), []))
+
+fn bu_reach(
+  refs: [FnId],
+  copies: NameIndex[BuCopy],
+  seen: NameIndex[FnId],
+  acc: [Decl]
+) : [Decl] = match refs {
+  [] -> acc
+  [f, ...rest] -> if any(idx_chain_sym(seen, fnid_sym(f)), g => fnid_eq(g, f)) {
+    bu_reach(rest, copies, seen, acc)
+  } else {
+    match find(idx_chain_sym(copies, fnid_sym(f)), c => fnid_eq(c.id, f)) {
+      Some(c) -> bu_reach(
+        list_append(c.refs, rest),
+        copies,
+        idx_prepend_sym(seen, fnid_sym(f), f),
+        [c.decl, ...acc]
+      )
+      None -> bu_reach(rest, copies, seen, acc)
+    }
+  }
+}
+
+# The copies the bodies of `d` name.
+fn bu_refs(d: Decl) : [FnId] = foldl(decl_bodies(d), [], bu_expr_refs)
+
+fn bu_expr_refs(acc: [FnId], e: Expr) : [FnId] = match e.kind {
+  ESym(s, inst) -> if inst == spec_none() { acc } else { [FnId(s, inst), ...acc] }
+  _ -> foldl(xp_positions(e), acc, (a, p) => match p {
+    XP(_, x) -> bu_expr_refs(a, x)
+  })
+}

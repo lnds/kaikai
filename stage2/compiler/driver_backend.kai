@@ -13,75 +13,50 @@ import compiler.kir
 import compiler.kir_lin
 import compiler.edition
 import compiler.cache_key
-import compiler.kir_inline
-import compiler.kir_tail_plan
+import compiler.kir_syms
 import compiler.kir_dump
 import compiler.emit_native
 import compiler.emit_native_core
-import compiler.kir_lower_fns
 import compiler.driver_modes
 import compiler.driver_front
 import compiler.kir_c_fn
 import compiler.kir_c_modular
 import compiler.kir_c_prog
+import compiler.driver_back
 import compiler.driver_mono
 import compiler.driver_policy
 import compiler.driver_solve
 import compiler.core_cut
 import compiler.program_unit
 
-pub(pkg) type NativeKir = { kp: KProgram, pu: ProgramUnit }
+type NativeKir = { kp: KProgram, pu: ProgramUnit }
 
-fn native_kir(
-  req: Req,
-  cx: PerceusRun,
-  report: Option[String]
-) : NativeKir / Console + File + Mutable {
-  let bmode = cx.unboxrun.bmode
-  let emit_tab = cx.monoed.emit_tab
+fn native_kir(req: Req, cx: BackRun) : NativeKir / Console + File {
+  let tab = cx.cx.monoed.emit_tab
+  let decls = cx.out.decls.owned
   let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
-  let perceus_decls = cx.perceusrun.perceus_decls
-  let proto_reg = cx.checked.proto_reg
-  let raw_arm_binders = cx.unboxrun.raw_arm_binders
-  let specs = cx.monoed.specs
-  let stamp_ids = cx.stamprun.stamp_ids
-  let unions = cx.stamprun.stamped.unions
-  let target_mod_name = root_module_name(req.path)
-  let nfns = register_fn_decls(perceus_decls, emit_tab, specs, entry)
-  let nvariants = register_variants(perceus_decls, emit_tab)
+  let nfns = register_fn_decls(decls, tab, cx.cx.monoed.specs, entry)
   let kp = kir_lin_hook(
     ncore_prune_unreachable(
-      kir_tail_program(
-        kir_inline_program(
-          lower_to_kir(
-            perceus_decls,
-            emit_tab,
-            specs,
-            proto_reg.ids,
-            nfns,
-            nvariants,
-            Some(target_mod_name),
-            raw_arm_binders,
-            true,
-            stamp_ids,
-            unions,
-            entry,
-            cx.unboxrun.ucx
-          )
-        ),
-        report
-      ),
-      perceus_decls,
+      cx.out.kp,
+      decls,
       nfns,
-      bmode,
+      build_mode(req.mode),
       core_mod_names(req.core_mods, [])
     ),
     req.kir_verify
   )
   NativeKir {
     kp: kp,
-    pu: program_unit(perceus_decls, kp.tab, kp.ids, nvariants, nfns, kp.reuse_ctors)
+    pu: program_unit(decls, tab, kp.ids, register_variants(decls, tab), nfns, kir_rebuilt(kp.fns))
   }
+}
+
+fn build_mode(mode: Mode) : BuildMode = match mode_program(mode) {
+  MTest -> BMTest
+  MBench -> BMBench
+  MPropCheck -> BMCheck
+  _ -> BMBuild
 }
 
 #[doc("""
@@ -90,22 +65,21 @@ cache before the program is cut; none when this run does not store one.
 """)]
 pub(pkg) fn native_core_stored(
   req: Req,
-  cx: PerceusRun
+  cx: BackRun
 ) : Option[String] / Console + File + Mutable {
   let core_cache = req.core_cache
-  let nsrcs = cx.cutrun.nsrcs
-  if cx.unboxrun.use_native
-    and (not cx.inferrun.pruned)
-    and core_settles(req.mode, req.backend, core_cache, cx.solved.core_hit)
+  let nsrcs = cx.cx.cutrun.nsrcs
+  if req.backend == BkNative
+    and (not cx.cx.inferrun.pruned)
+    and core_settles(req.mode, req.backend, core_cache, cx.cx.solved.core_hit)
     and nsrcs != "" {
-    # Silent: the emit that follows lowers the program again and reports it.
-    let nk = native_kir(req, cx, None)
+    let nk = native_kir(req, cx)
     let obj_path = native_object_in(core_cache.nmod_dir, req.path)
     build_native_core_stored(
       nk.kp,
-      cx.perceusrun.perceus_decls,
+      cx.out.decls.owned,
       nk.pu,
-      cx.unboxrun.bmode,
+      build_mode(req.mode),
       obj_path,
       req.path,
       NCoreCfg {
@@ -115,7 +89,7 @@ pub(pkg) fn native_core_stored(
         tag: core_object_tag(),
         srcs_hex: nsrcs,
         stats: core_cache.stats,
-        pre: cx.cutrun.npre
+        pre: cx.cx.cutrun.npre
       },
       core_mod_names(req.core_mods, [])
     )
@@ -134,7 +108,7 @@ the cut leaves a reference behind.
 pub(pkg) fn stage_settle(
   req: Req,
   mn: Monoed,
-  cx: PerceusRun
+  cx: BackRun
 ) : Option[Monoed] / Console + File + Mutable =
   and_then(native_core_stored(req, cx), co => settled_cut(req, mn, co))
 
@@ -154,28 +128,22 @@ fn settled_cut(req: Req, mn: Monoed, co: String) : Option[Monoed] / Console =
     TypedCut(_, _) -> None
   }
 
-pub(pkg) fn emit_native(req: Req, cx: PerceusRun) : Int / Console + File + Mutable {
-  let bmode = cx.unboxrun.bmode
+pub(pkg) fn emit_native(req: Req, cx: BackRun) : Int / Console + File + Mutable {
+  let bmode = build_mode(req.mode)
   let core_cache = req.core_cache
-  let core_hit = cx.solved.core_hit
+  let core_hit = cx.cx.solved.core_hit
   let core_mods = req.core_mods
   let edition = req.edition
-  let npre = cx.cutrun.npre
-  let nsrcs = cx.cutrun.nsrcs
+  let npre = cx.cx.cutrun.npre
+  let nsrcs = cx.cx.cutrun.nsrcs
   let path = req.path
-  let perceus_decls = cx.perceusrun.perceus_decls
-  let pruned = cx.inferrun.pruned
-  # In-process libLLVM native backend. Lower to
-  # KIR (same preamble as the KIR dumper: the decls
-  # are post-perceus / post-tcrec; only the
-  # symbol/variant tables are rebuilt), build the
-  # module via the C API in memory, and emit a
-  # native object. The output path is `<source>.o`;
-  # the `bin/kai` wrapper (or the test harness)
-  # links it against the effects runtime to the
-  # final executable.
+  let perceus_decls = cx.out.decls.owned
+  let pruned = cx.cx.inferrun.pruned
+  # Build the module via the C API in memory and emit a native object. The
+  # output path is `<source>.o`; the `bin/kai` wrapper links it against the
+  # effects runtime.
   let ncore_names = core_mod_names(core_mods, [])
-  let nk = native_kir(req, cx, Some(root_module_name(req.path)))
+  let nk = native_kir(req, cx)
   let kp = nk.kp
   let obj_path = native_object_in(core_cache.nmod_dir, path)
   # Core-object split: with the shared core cache
@@ -210,15 +178,15 @@ pub(pkg) fn emit_native(req: Req, cx: PerceusRun) : Int / Console + File + Mutab
 # Native separate compilation: partition the KIR by `KFn.mo` into N
 # content-addressed objects, reused by any build that projects the same
 # partition, and print one object path per line for the wrapper to link.
-pub(pkg) fn emit_native_modular(req: Req, cx: PerceusRun) : Int / Console + File + Mutable {
+pub(pkg) fn emit_native_modular(req: Req, cx: BackRun) : Int / Console + File + Mutable {
   let core_cache = req.core_cache
-  let nk = native_kir(req, cx, Some(root_module_name(req.path)))
+  let nk = native_kir(req, cx)
   let obj_dir = if core_cache.nmod_dir == "" { dir_of(req.path) } else { core_cache.nmod_dir }
   let objs = build_native_modular(
     nk.kp,
-    cx.perceusrun.perceus_decls,
+    cx.out.decls.owned,
     nk.pu,
-    cx.unboxrun.bmode,
+    build_mode(req.mode),
     obj_dir,
     req.path,
     ck_compose([
@@ -237,67 +205,13 @@ pub(pkg) fn emit_native_modular(req: Req, cx: PerceusRun) : Int / Console + File
   }
 }
 
-pub(pkg) fn emit_c(req: Req, cx: PerceusRun) : Int / Console + File + Mutable {
-  let batch_out = req.batch_out
-  let bmode = cx.unboxrun.bmode
-  let emit_tab = cx.monoed.emit_tab
-  let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
-  let kir_inline_on = cx.unboxrun.kir_inline_on
-  let perceus_decls = cx.perceusrun.perceus_decls
-  let proto_reg = cx.checked.proto_reg
-  let raw_arm_binders = cx.unboxrun.raw_arm_binders
-  let specs = cx.monoed.specs
-  let stamp_ids = cx.stamprun.stamp_ids
-  let unions = cx.stamprun.stamped.unions
-  let target_mod_name = root_module_name(req.path)
-  let use_kir = cx.unboxrun.use_kir
-  let out = if use_kir {
-    emit_kir(
-      perceus_decls,
-      emit_tab,
-      specs,
-      kir_inline_on,
-      stamp_ids,
-      unions,
-      entry,
-      cx.unboxrun.ucx
-    )
-  } else {
-    let nfns = register_fn_decls(perceus_decls, emit_tab, specs, entry)
-    let nvariants = register_variants(perceus_decls, emit_tab)
-    let lowered = lower_to_kir(
-      perceus_decls,
-      emit_tab,
-      specs,
-      proto_reg.ids,
-      nfns,
-      nvariants,
-      Some(target_mod_name),
-      raw_arm_binders,
-      false,
-      stamp_ids,
-      unions,
-      entry,
-      cx.unboxrun.ucx
-    )
-    let kp = ncore_prune_unreachable(
-      kir_tail_program(kir_inline_program(lowered), Some(target_mod_name)),
-      perceus_decls,
-      nfns,
-      bmode,
-      []
-    )
-    let ps = KcFnPrinters { def: kc_fn_def, proto: kc_fn_proto, thunk: kc_fn_thunk }
-    if cx.unboxrun.use_modular {
-      kc_modular_stream(
-        kc_program_modular(kp, ps, bmode, perceus_decls, nfns, nvariants),
-        cat2("k748x", int_to_string(string_length(req.src)))
-      )
-    } else {
-      kc_program(kp, ps, bmode, perceus_decls, nfns, nvariants, cx.unboxrun.use_owner)
-    }
+pub(pkg) fn emit_c(req: Req, cx: BackRun) : Int / Console + File {
+  let out = match req.mode {
+    MEmitKir(_) -> kir_dump_program(cx.out.kp)
+    MEmitKirNoInline(_) -> kir_dump_program(cx.out.kp)
+    _ -> c_text(req, cx)
   }
-  match batch_out {
+  match req.batch_out {
     Some(op) -> match __file_write(op, cat2(out, "\n")) {
       Ok(_) -> 0
       Err(e) -> {
@@ -309,5 +223,23 @@ pub(pkg) fn emit_c(req: Req, cx: PerceusRun) : Int / Console + File + Mutable {
       print(out)
       0
     }
+  }
+}
+
+fn c_text(req: Req, cx: BackRun) : String {
+  let tab = cx.cx.monoed.emit_tab
+  let decls = cx.out.decls.owned
+  let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
+  let nfns = register_fn_decls(decls, tab, cx.cx.monoed.specs, entry)
+  let nvariants = register_variants(decls, tab)
+  let bmode = build_mode(req.mode)
+  let kp = ncore_prune_unreachable(cx.out.kp, decls, nfns, bmode, [])
+  let ps = KcFnPrinters { def: kc_fn_def, proto: kc_fn_proto, thunk: kc_fn_thunk }
+  match req.backend {
+    BkCModular -> kc_modular_stream(
+      kc_program_modular(kp, ps, bmode, decls, nfns, nvariants),
+      cat2("k748x", int_to_string(string_length(req.src)))
+    )
+    _ -> kc_program(kp, ps, bmode, decls, nfns, nvariants, req.backend == BkCOwner)
   }
 }

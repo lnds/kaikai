@@ -1,0 +1,73 @@
+#[doc("""
+How the functions a unit calls are called: the slots each lends and takes, and
+which accept a donated cell.
+
+An exported function is called as its signature says. What a private one adds
+is read off its body, so only the unit that holds the body can tell.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.borrow_infer
+import compiler.emit_reuse
+import compiler.fn_iface
+import compiler.perceus_arm
+import compiler.perceus_borrow
+import compiler.symtab
+
+#[doc("`lent` and `taken` are the slots a caller keeps and gives up; `planned` is `lent` as the ownership pass left it, without the builtins; `donors` are the functions that take a donated cell.")]
+pub(pkg) type CallFacts = {
+  lent: BorrowMap,
+  planned: BorrowMap,
+  taken: ConsumeIndex,
+  donors: [FnId]
+}
+
+#[doc("What the builtins and the signatures of `decls` settle.")]
+pub(pkg) fn facts_of_signatures(decls: [Decl], tab: SymTab) : CallFacts {
+  let settled = filter(decls, cf_settled)
+  let rows = flat_map(settled, cf_planned)
+  CallFacts {
+    lent: bm_add(bm_add(bm_empty(), pcs_prim_borrows()), rows),
+    planned: bm_add(bm_empty(), rows),
+    taken: foldl(settled, cix_empty(), (ix, d) => pcs_consume_entry_of(d, ix, tab)),
+    donors: []
+  }
+}
+
+#[doc("`facts` with what the private functions of `unboxed` lend and take.")]
+pub(pkg) fn facts_of_bodies(facts: CallFacts, unboxed: [Decl], tab: SymTab) : CallFacts {
+  let private = filter(unboxed, d => not cf_settled(d))
+  CallFacts {
+    ...facts,
+    lent: bm_add(facts.lent, flat_map(private, d => cf_lent(d, tab))),
+    taken: foldl(private, facts.taken, (ix, d) => pcs_consume_entry_of(d, ix, tab))
+  }
+}
+
+#[doc("`facts` with the slots the ownership pass left lent in the private functions of `owned`.")]
+pub(pkg) fn facts_of_plan(facts: CallFacts, owned: [Decl]) : CallFacts =
+  CallFacts {
+    ...facts,
+    planned: bm_add(facts.planned, flat_map(filter(owned, d => not cf_settled(d)), cf_planned))
+  }
+
+#[doc("`facts` with the functions of `owned` that take a donated cell.")]
+pub(pkg) fn facts_of_donors(facts: CallFacts, owned: [Decl]) : CallFacts =
+  CallFacts { ...facts, donors: list_append(rd_scan_capable(owned), facts.donors) }
+
+fn cf_settled(d: Decl) : Bool = match fn_sig_of(d, sym_none()) {
+  Some(s) -> fn_sig_settles(s)
+  None -> false
+}
+
+fn cf_planned(d: Decl) : [BorrowEntry] = match fn_sig_of(d, sym_none()) {
+  Some(s) -> [BwE(s.id, fn_lent_slots(s))]
+  None -> []
+}
+
+fn cf_lent(d: Decl, tab: SymTab) : [BorrowEntry] = match fn_sig_of(d, sym_none()) {
+  Some(s) -> [BwE(s.id, pcs_lent_slots_of(d, s, tab))]
+  None -> []
+}

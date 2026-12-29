@@ -1,11 +1,12 @@
 #[doc("""
-Which functions have a body, and the tail-shaped program.
+Which functions have a body, and the tail-shaped unit.
 
 A declared function has a body when a call through a closure in tail position
 becomes a bounce in it, or when it tail calls a function that has one. Its
 stub keeps the signature; closures are made over the body (`kir_bounce`).
 """)]
 
+import compiler.kir_tail_report
 import compiler.enc_unit
 import compiler.infer_index
 import compiler.kir
@@ -13,32 +14,44 @@ import compiler.kir_bounce
 import compiler.kir_syms
 import compiler.kir_tail
 import compiler.kir_tail_exit
-import compiler.kir_tail_report
 import compiler.tail_report
 
-#[doc("`kp` with every call whose result reaches the return shaped as a tail call. A recursive call that cannot be shaped, of a function homed in the module `report` names, is reported on stderr; `None` reports nothing.")]
-pub(pkg) fn kir_tail_program(kp: KProgram, report: Option[String]) : KProgram / Console {
+#[doc("What a unit knows of the functions of the units before it: `heads` are their signatures, by symbol, and `plan` the ones that have a body, which is what may return a bounce.")]
+pub(pkg) type TailFacts = { heads: NameIndex[KSymFn], plan: KbPlan }
+
+#[doc("Nothing known of any function.")]
+pub(pkg) fn tail_facts_none() : TailFacts = TailFacts { heads: idx_empty(), plan: kb_none() }
+
+#[doc("A tail-shaped unit, the facts with its own added, and the calls that could not be shaped.")]
+pub(pkg) type TailUnit = { kp: KProgram, facts: TailFacts, misses: [KtMiss] }
+
+#[doc("The unit `kp` with every call whose result reaches the return shaped as a tail call, given what is known of the units it calls.")]
+pub(pkg) fn kir_tail_unit(kp: KProgram, known: TailFacts) : TailUnit {
   let nm = kp_names(kp)
   let rows = ksym_fns(nm, kp.fns)
-  let ix = kt_index(rows, idx_empty())
+  let ix = kt_index(rows, known.heads)
   let plain = kt_plain_all(kp.fns, ix)
-  let plan = kt_plan(rows, plain, ix, nm)
-  let ixp = kt_index_bodies(plan, ix)
-  let done = kt_final_all(rows, plain, ixp, plan, [])
-  let shaped = KProgram {
-    ...kp,
-    fns: list_append(
-      map(done, r => kb_retarget(r.f, plan)),
-      map(flat_map(done, kt_posts), f => kb_retarget(f, plan))
-    )
+  let plan = kt_plan(rows, plain, ix, known.plan, nm)
+  let added = kb_added(plan, known.plan)
+  let done = kt_final_all(rows, plain, kt_index_bodies(added, ix), plan, [])
+  TailUnit {
+    kp: KProgram {
+      ...kp,
+      fns: list_append(
+        map(done, r => kb_retarget(r.f, plan)),
+        map(flat_map(done, kt_posts), f => kb_retarget(f, plan))
+      )
+    },
+    facts: TailFacts {
+      heads: kt_index_bodies(added, kt_index(map(rows, kt_head), known.heads)),
+      plan: plan
+    },
+    misses: flat_map(done, kt_misses)
   }
-  match report {
-    Some(target) ->
-      kt_report(shaped, nm, filter(flat_map(done, kt_misses), m => kt_homed(m, target)))
-    None -> ()
-  }
-  shaped
 }
+
+# A caller in another unit reads the signature and never the blocks.
+fn kt_head(r: KSymFn) : KSymFn = KSymFn { sym: r.sym, f: kfn_with_blocks(r.f, []) }
 
 fn kt_misses(r: KtFnRes) : [KtMiss] = r.misses
 
@@ -90,18 +103,29 @@ type KtGrow = { plan: KbPlan, ix: NameIndex[KSymFn], work: [String] }
 # A call of `callee` in a function that can have a body.
 type KtEdge = { callee: String, caller: KSymFn }
 
-fn kt_plan(rows: [KSymFn], plain: [KtFnRes], ix: NameIndex[KSymFn], nm: KNames) : KbPlan =
-  match kt_seeds(rows, plain) {
-    [] -> kb_none()
-    seeds -> {
-      let callers = kt_callers(filter(rows, kt_row_can_body), idx_empty())
-      kt_grow(
-        kt_admit_all(KtGrow { plan: kb_named(kb_none(), nm), ix: ix, work: [] }, seeds, nm),
-        callers,
+# The functions of the unit that have a body beside the `known` ones: those
+# that make a bounce, and those that tail call one that returns it.
+fn kt_plan(
+  rows: [KSymFn],
+  plain: [KtFnRes],
+  ix: NameIndex[KSymFn],
+  known: KbPlan,
+  nm: KNames
+) : KbPlan = match (kt_seeds(rows, plain), known.members) {
+  ([], []) -> known
+  (seeds, members) -> {
+    let callers = kt_callers(filter(rows, kt_row_can_body), idx_empty())
+    kt_grow(
+      kt_admit_all(
+        KtGrow { plan: kb_named(known, nm), ix: ix, work: map(members, .stub) },
+        seeds,
         nm
-      ).plan
-    }
+      ),
+      callers,
+      nm
+    ).plan
   }
+}
 
 fn kt_callers(rows: [KSymFn], ix: NameIndex[KtEdge]) : NameIndex[KtEdge] = match rows {
   [] -> ix
@@ -161,8 +185,8 @@ fn kt_admit_rows(st: KtGrow, rows: [KSymFn], nm: KNames) : KtGrow = match rows {
   [r, ...rest] -> kt_admit_rows(kt_admit(st, r, nm), rest, nm)
 }
 
-fn kt_index_bodies(plan: KbPlan, ix: NameIndex[KSymFn]) : NameIndex[KSymFn] =
-  kt_index(flat_map(plan.members, m => kt_body_row(m, ix)), ix)
+fn kt_index_bodies(ms: [KbMember], ix: NameIndex[KSymFn]) : NameIndex[KSymFn] =
+  kt_index(flat_map(ms, m => kt_body_row(m, ix)), ix)
 
 fn kt_body_row(m: KbMember, ix: NameIndex[KSymFn]) : [KSymFn] = match kt_callee(ix, m.stub) {
   Some(f) -> [KSymFn { sym: m.body, f: kb_body_shell(f) }]

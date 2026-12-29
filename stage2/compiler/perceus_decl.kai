@@ -5,7 +5,6 @@ Per-declaration Perceus: the declaration rewrite, the pass over the program and 
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.fn_iface
 import compiler.fnreg
 import compiler.ast_map
 import compiler.expr_positions
@@ -16,6 +15,7 @@ import compiler.perceus_payer
 import compiler.perceus_exit_drops
 import compiler.fn_index
 import compiler.borrow_infer
+import compiler.call_facts
 import compiler.symtab
 import compiler.core_builtins
 import compiler.perceus_reads
@@ -28,7 +28,6 @@ import compiler.perceus_linear
 import compiler.perceus_take
 import compiler.perceus_state
 import compiler.scope_view
-import compiler.spec_names
 import compiler.written
 
 # True iff the fn is a UFn whose EVERY param lowers raw (all mask bits
@@ -690,55 +689,60 @@ fn pcs_body_is_block_with_tail(body: Expr) : Bool {
 # ref on is wrapped in `__perceus_dup`. The drops that release what no read
 # hands on are planted where `compiler.perceus_payer` names the payer.
 
-pub(pkg) fn perceus_pass_in(
+#[doc("""
+What the ownership pass reads of the program's declarations, never of a body:
+the functions and their raw slots, the shims that return an opaque handle, the
+builtins that lend, the types that are capabilities, and the callees whose
+value is owned.
+""")]
+pub(pkg) type PerceusCx = {
+  fns: FnIndex,
+  opaque_rets: [FnId],
+  lending: BorrowMap,
+  caps: CapScope,
+  owned: SymSet
+}
+
+#[doc("The context of the program `decls`, whose functions are `fns` and whose root module is `root`.")]
+pub(pkg) fn perceus_cx(
   decls: [Decl],
+  fns: FnIndex,
   tab: SymTab,
-  specs: SpecNames,
   views: FileViews,
-  root: String,
-  entry: SymId
-) : [Decl] / Console {
-  let fns = fnx_build(register_fn_decls(decls, tab, specs, entry))
-  # Borrow inference pre-pass (Koka pre-Parc): per-fn borrowed param
-  # positions, consumed by BOTH sides of the flip (callee wraps the
-  # borrowed scrutinee in __perceus_borrow so emit_match skips its exit
-  # decref; caller strips the __perceus_dup on args in borrowed slots).
-  # Read-only prims (array_get/array_length) join the borrow map so the
-  # caller strips the container dup and the path counter charges 0 —
-  # reusing the whole borrow pipeline. A prim is keyed by its row's
-  # identity like any declaration, so a user fn spelled like a prim never
-  # reads the prim's row; the same entry gates the callee rename.
-  let prim_bmap = pcs_seed_prim_borrows()
-  let bmap = pcs_build_borrow_map(decls, prim_bmap, tab)
-  # Consume-map (Koka Borrowed dual): per-fn CONSUMED param positions. A caller
-  # may MOVE a binder into a consuming slot; a non-consuming slot (field-read
-  # callee like regexp nb_add_transition) must keep the caller's ref.
-  let cmap = pcs_build_consume_map(decls, cix_empty(), tab)
-  # The `extern "C" fn` shims whose return type is an opaque handle.
-  # A `let h = f(...)` with such an `f` binds a handle box that must move
-  # at its last consuming use (the shim there decrefs the box); otherwise
-  # it is dup'd at every use and the birth ref never reaches zero.
-  let opaque_names = pcs_collect_opaque_names(decls, [])
-  let opaque_ret_fns = pcs_collect_opaque_ret_fns(decls, opaque_names, [])
-  let caps = pcap_scope(decls, tab, views, root)
-  let prim_bm = bm_of(prim_bmap)
-  let cores =
-    sym_set_of(list_append(map(core_builtin_names(), builtin_sym), call_const_syms(decls)))
+  root: String
+) : PerceusCx =
+  PerceusCx {
+    fns: fns,
+    # A `let h = f(...)` with such an `f` binds a handle box that must move
+    # at its last consuming use (the shim there decrefs the box); otherwise
+    # it is dup'd at every use and the birth ref never reaches zero.
+    opaque_rets: pcs_collect_opaque_ret_fns(decls, pcs_collect_opaque_names(decls, []), []),
+    lending: bm_add(bm_empty(), pcs_prim_borrows()),
+    caps: pcap_scope(decls, tab, views, root),
+    owned: sym_set_of(list_append(map(core_builtin_names(), builtin_sym), call_const_syms(decls)))
+  }
+
+#[doc("`decls` with their dups and drops, given how the functions they call are called: both sides read the lent slots, so the callee skips the exit drop exactly where the caller strips the dup, and a binder moves only into a slot its callee takes.")]
+pub(pkg) fn perceus_pass(
+  decls: [Decl],
+  cx: PerceusCx,
+  facts: CallFacts,
+  tab: SymTab
+) : [Decl] / Console =
   map(
     decls,
     d => perceus_decl_b(
       site_renumber_decl(d),
-      fns,
-      bmap,
-      cmap,
-      opaque_ret_fns,
-      prim_bm,
-      caps,
-      cores,
+      cx.fns,
+      facts.lent,
+      facts.taken,
+      cx.opaque_rets,
+      cx.lending,
+      cx.caps,
+      cx.owned,
       tab
     )
   )
-}
 
 # A constant read as a call yields an owned value, as a fn value does: a
 # borrowed slot releases it after the call.
@@ -802,12 +806,6 @@ fn pcs_is_ffi_opaque_record(fields: [FieldDecl]) : Bool = match fields {
   [FD(_, fname, _, _, _, _)] -> fname == "__ffi_handle"
   _ -> false
 }
-
-# Seed the borrow map with the read-only prims. One map entry gates BOTH
-# the caller-dup strip and the callee rename, so a strip-without-rename
-# (double free) or rename-without-strip (leak) is impossible.
-fn pcs_seed_prim_borrows() : [BorrowEntry] =
-  map(lending_builtins(), b => BwE(fnid_decl(builtin_id(b)), [0]))
 
 #[doc("What the capability test resolves against: the program's symbol table, its per-file views, the root module, and the effects and types the declarations declare.")]
 pub type CapScope = {

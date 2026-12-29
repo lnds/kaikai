@@ -1,0 +1,181 @@
+#[doc("""
+The back half of the compiler, one unit at a time: `back_unit` takes a unit
+from typed declarations to tail-shaped KIR and reads the others only through
+the door, and `back_program` runs it over the units and joins what they give.
+""")]
+
+import compiler.kir_tail_report
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.back_door
+import compiler.back_units
+import compiler.call_facts
+import compiler.capture_box
+import compiler.cell_promote
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_inline
+import compiler.kir_lower_fns
+import compiler.kir_syms
+import compiler.kir_tail_plan
+import compiler.copy_units
+import compiler.perceus_decl
+import compiler.record_fields_hoist
+import compiler.site_ids
+import compiler.tail_rewrite
+import compiler.unbox
+import compiler.unbox_pass
+import compiler.unique_binders
+import compiler.unwind_operands
+
+#[doc("The declarations of a unit as each pass left them: with their operands named, unboxed, and with their dups and drops.")]
+pub(pkg) type UnitDecls = { named: [Decl], unboxed: [Decl], owned: [Decl] }
+
+#[doc("How much of the KIR passes run: `inline` pastes small functions and `tails` shapes the tail calls.")]
+pub(pkg) type BackOpts = { inline: Bool, tails: Bool }
+
+#[doc("A unit out of the back half: its declarations, its functions and handlers, the tail calls that could not be shaped, and what it established for the units after it.")]
+pub(pkg) type UnitOut = { decls: UnitDecls, kp: KProgram, misses: [KtMiss], facts: UnitFacts }
+
+#[doc("The unit `decls` through every pass from unboxing to the shape of its tail calls.")]
+pub(pkg) fn back_unit(
+  decls: [Decl],
+  door: BackDoor,
+  opts: BackOpts
+) : UnitOut / Console + Mutable {
+  let tab = door.tab
+  # One spelling per local binder from here on: every ownership table below
+  # keys on the name. Operands a sibling can unwind past are named, so the
+  # ownership passes see binders, not temporaries.
+  let bound = unique_binders_decls(
+    promote_scalar_cells(box_captured_params(map(decls, site_renumber_decl), door.entry))
+  )
+  let named = rfh_hoist_decls(unw_name_operands(bound, door.operands))
+  let unboxed = unbox_pass(named, door.unboxing, door.int_slots)
+  let called = facts_of_bodies(door.facts.calls, unboxed, tab)
+  # The ownership passes rebuild the bodies they are handed, so every node is
+  # numbered again after them.
+  let counted = map(perceus_pass(unboxed, door.owning, called, tab), site_renumber_decl)
+  # The tail rewrites run after the ownership pass: they work inside its wrap
+  # and drop from the same uses, where the other order would make them derive
+  # its exit drops again.
+  let planned = facts_of_plan(called, counted)
+  let owned = tcrec_rewrite_decls(counted, planned.planned, tab)
+  let calls = facts_of_donors(planned, owned)
+  let lowered = lower_unit(
+    door.lowering,
+    owned,
+    native_raw_arm_binders(unboxed, door.int_slots, door.fns),
+    calls.donors
+  )
+  let inlined = if opts.inline {
+    kir_inline_unit(lowered, door.facts.leaves)
+  } else {
+    KinUnit { kp: lowered, leaves: door.facts.leaves }
+  }
+  let shaped = if opts.tails {
+    kir_tail_unit(inlined.kp, door.facts.tails)
+  } else {
+    TailUnit { kp: inlined.kp, facts: door.facts.tails, misses: [] }
+  }
+  UnitOut {
+    decls: UnitDecls { named: named, unboxed: unboxed, owned: owned },
+    kp: shaped.kp,
+    misses: shaped.misses,
+    facts: UnitFacts { calls: calls, leaves: inlined.leaves, tails: shaped.facts }
+  }
+}
+
+#[doc("The program out of the back half. `root` is its root unit alone, whose unshaped tail calls are reported.")]
+pub(pkg) type BackOut = { decls: UnitDecls, kp: KProgram, root: Option[UnitOut] }
+
+#[doc("Every unit of `units` through the back half, each seeing what the ones before it established.")]
+pub(pkg) fn back_program(
+  units: [BackUnit],
+  door: BackDoor,
+  opts: BackOpts
+) : BackOut / Console + Mutable {
+  let done = back_each(units, door, opts, [])
+  let outs = map(done, .snd)
+  BackOut {
+    decls: UnitDecls {
+      named: bh_join_decls(map(outs, u => u.decls.named)),
+      unboxed: bh_join_decls(map(outs, u => u.decls.unboxed)),
+      owned: bh_join_decls(map(outs, u => u.decls.owned))
+    },
+    kp: KProgram {
+      ...door.lowering.frame,
+      fns: bh_join_fns(outs),
+      handlers: bh_join_handlers(outs),
+      regions: sum(map(outs, u => u.kp.regions)),
+      runners: flat_map(outs, u => u.kp.runners)
+    },
+    root: map(find(done, p => p.fst.root), .snd)
+  }
+}
+
+fn back_each(
+  units: [BackUnit],
+  door: BackDoor,
+  opts: BackOpts,
+  acc: [(BackUnit, UnitOut)]
+) : [(BackUnit, UnitOut)] / Console + Mutable = match units {
+  [] -> list_reverse(acc)
+  [u, ...rest] -> {
+    let out = back_unit(u.decls, door, opts)
+    back_each(rest, BackDoor { ...door, facts: out.facts }, opts, [(u, out), ...acc])
+  }
+}
+
+# --- the join: every copy is kept once ----------------------------------
+
+type BhDecls = { seen: NameIndex[FnId], rev: [Decl] }
+
+fn bh_join_decls(units: [[Decl]]) : [Decl] =
+  list_reverse(foldl(units, BhDecls { seen: idx_empty(), rev: [] }, (a, ds) => foldl(ds, a, bh_decl)).rev)
+
+fn bh_decl(acc: BhDecls, d: Decl) : BhDecls = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if bu_is_copy(d) ->
+    if any(idx_chain_sym(acc.seen, fnid_sym(fid)), g => fnid_eq(g, fid)) {
+      acc
+    } else {
+      BhDecls { seen: idx_prepend_sym(acc.seen, fnid_sym(fid), fid), rev: [d, ...acc.rev] }
+    }
+  _ -> BhDecls { ...acc, rev: [d, ...acc.rev] }
+}
+
+type BhFns = { seen: NameIndex[String], rev: [KFn] }
+
+fn bh_join_fns(outs: [UnitOut]) : [KFn] =
+  list_reverse(
+    foldl(outs, BhFns { seen: idx_empty(), rev: [] }, (acc, u) => {
+      let nm = kp_names(u.kp)
+      foldl(u.kp.fns, acc, (a, f) => bh_fn(a, nm, f))
+    }).rev
+  )
+
+fn bh_fn(acc: BhFns, nm: KNames, f: KFn) : BhFns =
+  if kfn_is_copy(f) {
+    let sym = kfn_sym(nm, f)
+    if contains(idx_chain(acc.seen, sym), sym) {
+      acc
+    } else {
+      BhFns { seen: idx_prepend(acc.seen, sym, sym), rev: [f, ...acc.rev] }
+    }
+  } else {
+    BhFns { ...acc, rev: [f, ...acc.rev] }
+  }
+
+type BhHandlers = { seen: NameIndex[String], rev: [KHandlerDecl] }
+
+fn bh_join_handlers(outs: [UnitOut]) : [KHandlerDecl] =
+  list_reverse(
+    foldl(flat_map(outs, u => u.kp.handlers), BhHandlers { seen: idx_empty(), rev: [] }, bh_handler).rev
+  )
+
+fn bh_handler(acc: BhHandlers, h: KHandlerDecl) : BhHandlers =
+  if contains(idx_chain(acc.seen, h.sym), h.sym) {
+    acc
+  } else {
+    BhHandlers { seen: idx_prepend(acc.seen, h.sym, h.sym), rev: [h, ...acc.rev] }
+  }

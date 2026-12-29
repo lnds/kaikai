@@ -5,6 +5,7 @@ Interprocedural borrow inference: escape analysis and back edges over the borrow
 import compiler.ast
 import compiler.ast_build
 import compiler.ast_ids
+import compiler.infer_index
 import compiler.expr_positions
 import compiler.symtab
 import compiler.ctor_ix
@@ -701,55 +702,33 @@ fn bbe_holds_no_ref(a: Expr) : Bool = match a.kind {
 #[doc("One borrow-map row: a callee's identity and the parameter positions the callee borrows.")]
 pub type BorrowEntry = BwE(FnId, [Int])
 
-pub(pkg) type BorrowMap = BEmpty | BMap(Array[[BorrowEntry]])
+#[doc("The borrowed positions of functions by identity; a function with none has no row.")]
+pub(pkg) type BorrowMap = { ix: NameIndex[BorrowEntry] }
 
-const BUCKETS : Int = 4096
+#[doc("The map with no rows.")]
+pub(pkg) fn bm_empty() : BorrowMap = BorrowMap { ix: idx_empty() }
 
-pub(pkg) fn bm_empty() : BorrowMap = BEmpty
-
-pub(pkg) fn bm_of(es: [BorrowEntry]) : BorrowMap =
-  BMap(bm_fill(array_make(BUCKETS, []), list_reverse(es)))
-
-pub(pkg) fn bm_lookup(bm: BorrowMap, key: FnId) : [Int] = match bm {
-  BEmpty -> []
-  BMap(buckets) -> bm_first(array_get(buckets, bm_bucket(buckets, key)), key)
-}
-
-# Filled back to front, so each bucket keeps its rows in list order.
-fn bm_fill(buckets: Array[[BorrowEntry]], es: [BorrowEntry]) : Array[[BorrowEntry]] / Mutable =
-  match es {
-    [] -> buckets
-    [BwE(k, ps), ...rest] -> {
-      let b = bm_bucket(buckets, k)
-      buckets[b] := [BwE(k, ps), ...array_get(buckets, b)]
-      bm_fill(buckets, rest)
-    }
+#[doc("The positions `key` borrows; none when it has no row. An unresolved identity equals none.")]
+pub(pkg) fn bm_lookup(bm: BorrowMap, key: FnId) : [Int] =
+  if sym_raw(fnid_sym(key)) < 0 {
+    []
+  } else {
+    bm_first(idx_chain_sym(bm.ix, fnid_sym(key)), key)
   }
 
-fn bm_bucket(buckets: Array[[BorrowEntry]], key: FnId) : Int {
-  let m = array_length(buckets)
-  ((sym_raw(fnid_sym(key)) + fnid_inst(key)) % m + m) % m
-}
-
-# A bucket holds every key that falls in it, so each row re-tests the key.
-# An unresolved identity equals none.
 fn bm_first(es: [BorrowEntry], key: FnId) : [Int] = match es {
   [] -> []
   [BwE(k, ps), ...rest] -> if fnid_eq(k, key) { ps } else { bm_first(rest, key) }
 }
 
-#[doc("One function's borrow verdict: its identity and borrowed positions.")]
-pub type BorrowDecl = BD(FnId, [Int])
-
-pub(pkg) fn bv_build(bds: [BorrowDecl], seed: [BorrowEntry]) : BorrowMap = bm_of(bv_rows(bds, seed))
-
-fn bv_rows(bds: [BorrowDecl], acc: [BorrowEntry]) : [BorrowEntry] = match bds {
-  [] -> acc
-  [BD(fid, ps), ...rest] -> match ps {
-    [] -> bv_rows(rest, acc)
-    _ -> bv_rows(rest, if sym_raw(fnid_sym(fid)) < 0 { acc } else { [BwE(fid, ps), ...acc] })
+#[doc("`bm` with a row for each of `es`; of two rows of one function the last wins.")]
+pub(pkg) fn bm_add(bm: BorrowMap, es: [BorrowEntry]) : BorrowMap =
+  BorrowMap {
+    ix: foldl(es, bm.ix, (ix, e) => match e {
+      BwE(k, ps) ->
+        if ps == [] or sym_raw(fnid_sym(k)) < 0 { ix } else { idx_prepend_sym(ix, fnid_sym(k), e) }
+    })
   }
-}
 
 pub(pkg) fn bv_fid_key(fid: FnId) : String {
   let k = string_concat("#", int_to_string(sym_raw(fnid_sym(fid))))

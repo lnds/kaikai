@@ -24,6 +24,7 @@ import compiler.spec_names
 import compiler.symtab
 import compiler.unwind_rows
 import compiler.unwind_pend
+import compiler.unbox
 import compiler.util
 import compiler.written
 import compiler.rec_kinds
@@ -57,6 +58,9 @@ pub type ReusePlan = {
 pub fn reuse_plan_none() : ReusePlan =
   ReusePlan { rot: RNInone, flat: [], cells: [], subs: [], kinds: [], num: None }
 
+#[doc("A constant by its declaration, and the literal a read of it is lowered to: a constant is a literal with a name, not a function.")]
+pub(pkg) type KConst = { sym: SymId, body: Expr }
+
 # The state threaded through the lowering: reg + block-label counters,
 # finished blocks (generation order), current block label, current block's
 # reversed statement list, the EFn symbol table, the core builtins' rows
@@ -76,7 +80,7 @@ pub(pkg) type LowerSt = {
   lams: [LamInfo],
   cls: [ClauseInfo],
   enc_fn: EncFn,
-  consts: [Decl],
+  consts: [KConst],
   # `regs` is the names of the registers live in the
   # current lexical scope: params, captures, and every
   # `KLet` / `KStore` destination. Registers are
@@ -147,12 +151,12 @@ pub(pkg) type LowerSt = {
   # emitter routes the ctor to `kaix_arena_*`. The C oracle
   # reads the same predicate via `EmitCtx.in_region`.
   in_region: Bool,
-  # `raw_binders` is the native-raw match-arm Int binder side
-  # table (keyed by `PBind` source position), decided once in
-  # the unbox phase (`native_raw_arm_binders`) and READ here by
-  # `bind_slot_kslot` so the KSlot verdict never re-derives
-  # rawness from the perceus-mutated body. Shared
-  # (never reset); empty under the C backend.
+  # `raw` holds the unboxed Int arm binders of each declaration
+  # of the unit, decided once in the unbox phase
+  # (`native_raw_arm_binders`), and `raw_binders` those of the
+  # one being lowered: `bind_slot_kslot` never derives rawness
+  # again from the body the ownership passes rebuilt.
+  raw: [DeclRaw],
   raw_binders: [RawArmBinder],
   # `tcpend` is the pending-release ledger for the tcrec
   # goto-tail path (emit_tcrec_live entries): enclosing owned
@@ -220,14 +224,11 @@ pub fn ls_new(
   fns: [EFn],
   fx: FnIndex,
   ctors: CtorIx,
-  lams: [LamInfo],
-  cls: [ClauseInfo],
-  consts: [Decl],
+  consts: [KConst],
   ffi: SymSet,
   recs: RecTable,
   rdecl: RecTable,
   stamps: [RecStamp],
-  raw_binders: [RawArmBinder],
   tab: SymTab,
   specs: SpecNames
 ) : LowerSt =
@@ -241,8 +242,8 @@ pub fn ls_new(
     fx: fx,
     core_ix: core_ix_build(),
     ctor_ix: ctors,
-    lams: lams,
-    cls: cls,
+    lams: [],
+    cls: [],
     enc_fn: enc_none(),
     consts: consts,
     regs: idx_empty(),
@@ -256,7 +257,8 @@ pub fn ls_new(
     rdecl: rdecl,
     stamps: stamps,
     in_region: false,
-    raw_binders: raw_binders,
+    raw_binders: [],
+    raw: [],
     tcpend: [],
     unw: unw_frame_none(unw_cx_empty()),
     arm_tok: None,
@@ -293,6 +295,7 @@ pub fn ls_enter_fn_with(
     ss: [],
     fns: body_fns,
     enc_fn: enc_fn,
+    raw_binders: raw_binders_of(st.raw, enc_fn.unit),
     regs: regs_of_names(entry.regs, idx_empty()),
     scope: list_append(entry.scope, implicit_scope()),
     mscr: "",

@@ -10,6 +10,7 @@ import compiler.kir_sroa
 import compiler.kir_box_fold
 import compiler.kir_nullary
 import compiler.ast_ids
+import compiler.enc_unit
 import compiler.core_types
 import compiler.symtab
 
@@ -56,8 +57,7 @@ pub(pkg) fn kvs_program(kp: KProgram) : KProgram {
       tab: kp.tab,
       specs: kp.specs,
       reg: kp.reg,
-      ids: kp.ids,
-      reuse_ctors: kp.reuse_ctors
+      ids: kp.ids
     }
   }
 }
@@ -474,44 +474,49 @@ fn kin_max_loop_blocks() : Int = 8
 # A processed block list plus the threaded per-fn site counter.
 type KinBlksOut = KBO([KBlock], Int)
 
-#[doc("Inlines admitted small functions into their KLet call sites across a lowered KProgram (direct calls first, then indirect-call beta reduction over the exposed KClosure sites), then cancels the dup/drop pairs that leaves adjacent.")]
-pub(pkg) fn kir_inline_program(kp: KProgram) : KProgram =
-  kir_rc_pairs_program(
-    kir_box_fold_program(kir_nullary_program(kir_sroa_program(kin_program(kp))))
-  )
+#[doc("A unit after inlining, and `leaves` with the small leaves it offers the others.")]
+pub(pkg) type KinUnit = { kp: KProgram, leaves: KinTmpls }
 
-fn kin_program(kp: KProgram) : KProgram =
+#[doc("Inlines small functions into the call sites of the unit `kp`: its own and the `leaves` other units offer (direct calls first, then indirect-call beta reduction over the exposed KClosure sites), then cancels the dup/drop pairs that leaves adjacent.")]
+pub(pkg) fn kir_inline_unit(kp: KProgram, leaves: KinTmpls) : KinUnit {
+  let own = kin_collect(kp.fns, kp_names(kp), [])
+  KinUnit {
+    kp: kir_rc_pairs_program(
+      kir_box_fold_program(kir_nullary_program(kir_sroa_program(kin_unit(kp, own, leaves))))
+    ),
+    leaves: kin_tmpls_over(filter(own, kin_tmpl_is_leaf), leaves)
+  }
+}
+
+# A unit's interface holds a leaf within the ceilings of straight-line code. A
+# copy is in every unit that names it, so no unit asks another for one.
+fn kin_is_leaf(f: KFn) : Bool =
+  (not f.donor)
+    and (not kin_is_copy(f))
+    and kin_within(f.blocks, kin_max_blocks(), kin_max_stmts())
+
+fn kin_tmpl_is_leaf(t: KinTmpl) : Bool = match t {
+  KT(_, f) -> kin_is_leaf(f)
+}
+
+fn kin_unit(kp: KProgram, own: [KinTmpl], leaves: KinTmpls) : KProgram =
   if kin_max_stmts() <= 0 and kin_max_reuse_stmts() <= 0 {
     kp
   } else {
     let nm = kp_names(kp)
-    let all = kin_collect(kp.fns, nm, [])
-    let tmpls =
-      KinSets { all: kin_tmpls(all), plain: kin_tmpls(filter(all, t => not kin_tmpl_donor(t))) }
+    let tmpls = KinSets {
+      all: kin_tmpls_over(own, leaves),
+      plain: kin_tmpls_over(filter(own, t => not kin_tmpl_donor(t)), leaves)
+    }
     let fns1 = if tmpls.all.n == 0 {
       kp.fns
     } else {
-      kin_fn_loop(kp.fns, nm, sym_owner(kp.tab, kp.entry), tmpls, [])
+      kin_fn_loop(kp.fns, nm, tmpls, [])
     }
     let lams = kin_tmpls(kin_lam_collect(fns1, nm, []))
-    let fns2 = if lams.n == 0 { fns1 } else { kin_beta_loop(fns1, lams, []) }
     kvs_program(KProgram {
-      types: kp.types,
-      fns: fns2,
-      handlers: kp.handlers,
-      install_order: kp.install_order,
-      defaults: kp.defaults,
-      runner_defaults: kp.runner_defaults,
-      synth_defaults: kp.synth_defaults,
-      regions: kp.regions,
-      runners: kp.runners,
-      exports: kp.exports,
-      entry: kp.entry,
-      tab: kp.tab,
-      specs: kp.specs,
-      reg: kp.reg,
-      ids: kp.ids,
-      reuse_ctors: kp.reuse_ctors
+      ...kp,
+      fns: if lams.n == 0 { fns1 } else { kin_beta_loop(fns1, lams, []) }
     })
   }
 
@@ -743,14 +748,14 @@ fn kin_term_ok(t: KTerm) : Bool = match t {
 fn kin_fn_loop(
   fs: [KFn],
   nm: KNames,
-  root: SymId,
   sets: KinSets,
   acc: [KFn]
 ) : [KFn] = match fs {
   [] -> list_reverse(acc)
   [f, ...rest] -> {
     let tmpls = if kin_has_armtop(f.blocks) { sets.all } else { sets.plain }
-    kin_fn_loop(rest, nm, root, sets, [kin_fn(f, kin_caller(f, nm, root), tmpls), ...acc])
+    let caller = KinCaller { sym: kfn_sym(nm, f), copy: kin_is_copy(f) }
+    kin_fn_loop(rest, nm, sets, [kin_fn(f, caller, tmpls), ...acc])
   }
 }
 
@@ -863,7 +868,7 @@ fn kin_scan(
 }
 
 # The site filter: a `KLet`-bound saturated direct call to an admitted
-# template the caller's unit sees, other than the caller itself. An `SInt32`
+# template the caller may paste, other than the caller itself. An `SInt32`
 # destination is the one register kind the raw-literal init cannot seed, so
 # it stays a call.
 fn kin_site(s: KStmt, tmpls: KinTmpls, caller: KinCaller) : Option[KFn] = match s {
@@ -879,26 +884,17 @@ fn kin_site(s: KStmt, tmpls: KinTmpls, caller: KinCaller) : Option[KFn] = match 
   _ -> None
 }
 
-# --- What crosses units ---------------------------------------------------
+# --- What a call may paste ------------------------------------------------
 
-# The function whose sites are scanned: its symbol, its module, the module of
-# the entry point, and whether it is a specialised copy.
-type KinCaller = { sym: String, home: SymId, root: SymId, copy: Bool }
+# The function whose sites are scanned: its symbol, and whether it is, or is
+# lifted out of, a specialised copy.
+type KinCaller = { sym: String, copy: Bool }
 
-fn kin_caller(f: KFn, nm: KNames, root: SymId) : KinCaller =
-  KinCaller { sym: kfn_sym(nm, f), home: kin_home(f, root), root: root, copy: kin_is_copy(f) }
-
-fn kin_home(f: KFn, root: SymId) : SymId = map(f.mo, st_module_id) ?? root
-
-# A small leaf is in its module's interface and a copy is in every unit that
-# names it. Any other body stays in its unit; a copy, whose code is the same in
-# every unit, draws on none of them.
+# A copy has the same code in every unit, so it draws on what every unit has.
 fn kin_sees(caller: KinCaller, f: KFn) : Bool =
-  kin_is_copy(f)
-    or kin_within(f.blocks, kin_max_blocks(), kin_max_stmts())
-    or ((not caller.copy) and sym_same(caller.home, kin_home(f, caller.root)))
+  (not caller.copy) or kin_is_copy(f) or kin_is_leaf(f)
 
-fn kin_is_copy(f: KFn) : Bool = fnid_inst(kfn_fid(f)) != spec_none()
+fn kin_is_copy(f: KFn) : Bool = enc_unit_is_copy(f.unit)
 
 fn kin_slot_is_i32(s: KSlot) : Bool = match s {
   SInt32 -> true
