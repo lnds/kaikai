@@ -37,7 +37,6 @@ import compiler.emit_native_proto
 import compiler.emit_shared_syms
 import compiler.enc_unit
 import compiler.fnreg
-import compiler.infer_index
 import compiler.kir
 import compiler.kir_syms
 import compiler.ncore_index
@@ -131,8 +130,7 @@ pub fn build_native_core_split(
 ) : [String] / Console + File {
   let emit_fns = kp.fns
   let stems = ncore_stems(core_names)
-  let nm = kp_names(kp)
-  let core_fns = ncore_core_fns(nm, emit_fns, stems)
+  let core_fns = ncore_core_fns(emit_fns, stems)
   if list_length(core_fns) == 0 {
     ncore_whole(kp, decls, pu, bmode, obj_path, src_path)
   } else if cfg.tag == "" {
@@ -154,7 +152,7 @@ pub fn build_native_core_split(
         pu,
         bmode,
         src_path,
-        ncore_user_fns(nm, emit_fns, stems),
+        ncore_user_fns(emit_fns, stems),
         obj_path,
         co,
         env
@@ -174,7 +172,7 @@ pub fn build_native_core_stored(
   cfg: NCoreCfg,
   core_names: [String]
 ) : Option[String] / Console + File {
-  let core_fns = ncore_core_fns(kp_names(kp), kp.fns, ncore_stems(core_names))
+  let core_fns = ncore_core_fns(kp.fns, ncore_stems(core_names))
   if list_length(core_fns) == 0 or cfg.tag == "" {
     None
   } else {
@@ -208,7 +206,7 @@ pub fn build_native_core_reuse(
   stats: Bool
 ) : [String] / Console {
   ncore_note(stats, "kaic2: native-core-obj: hit (core pruned)")
-  let user = ncore_user_fns(kp_names(kp), kp.fns, ncore_stems(core_names))
+  let user = ncore_user_fns(kp.fns, ncore_stems(core_names))
   ncore_emit_user(
     kp,
     decls,
@@ -233,11 +231,10 @@ pub fn ncore_prune_unreachable(
   let stems = ncore_stems(core_names)
   let runners = ncore_runner_syms(kp.runners)
   let live_runners = if nemit_is_runner_mode(bmode) { runners } else { [] }
-  let nm = kp_names(kp)
   let root = sym_owner(kp.tab, kp.entry)
   kir_reachable(
     kp,
-    f => ncore_is_core(nm, f, stems) or ncore_is_own(nm, f, root),
+    f => ncore_is_core(f, stems) or ncore_is_own(f, root),
     list_append(nproto_impl_syms(decls, kp.ids, fns), live_runners)
   )
 }
@@ -245,7 +242,7 @@ pub fn ncore_prune_unreachable(
 # A root-module fn the user wrote (not a lambda, clause, mono instance or
 # runner body, which are reached through their referrers), or an FFI wrapper
 # from any module.
-fn ncore_is_own(nm: KNames, f: KFn, root: SymId) : Bool = match f.kind {
+fn ncore_is_own(f: KFn, root: SymId) : Bool = match f.kind {
   KFnFfi(_) -> true
   KFnNormal -> match f.mo {
     None -> ncore_is_decl(f.unit) and (not ncore_unit_is_mono(f.unit))
@@ -442,34 +439,24 @@ fn ncore_dots(s: String, i: Int, n: Int, acc: String) : String =
     ncore_dots(s, i + 1, n, cat2(acc, if c == "." { "_" } else { c }))
   }
 
-fn ncore_core_fns(nm: KNames, fns: [KFn], stems: [String]) : [KFn] =
-  filter(fns, f => ncore_is_core(nm, f, stems))
+fn ncore_core_fns(fns: [KFn], stems: [String]) : [KFn] =
+  filter(fns, f => ncore_is_core(f, stems))
 
-fn ncore_user_fns(nm: KNames, fns: [KFn], stems: [String]) : [KFn] =
-  filter(fns, f => not ncore_is_core(nm, f, stems))
+fn ncore_user_fns(fns: [KFn], stems: [String]) : [KFn] =
+  filter(fns, f => not ncore_is_core(f, stems))
 
-# A fn belongs to the core partition when it homes to a core module, or when
-# it is a lambda lifted from a core fn — a lambda's `mo` is None, but its
-# symbol (`_kaiu_lam_<enc_fn>_<line>_<col>`) embeds the enclosing fn's
-# module-mangled name, which is derived from the core source alone.
+# A fn belongs to the core partition when it homes to a core module.
 #
 # Monomorphised instances are EXCLUDED even when they home to a core module:
 # which instances exist depends on the program's call sites, so keeping them
 # in the partition would fork the core key per program. They ride the user
 # object instead (the baseline core carries essentially none, so the user
 # partition stays small and the core object is program-invariant).
-fn ncore_is_core(nm: KNames, f: KFn, stems: [String]) : Bool =
-  if ncore_unit_is_mono(f.unit) {
-    false
-  } else {
-    match f.mo {
-      Some(m) -> list_has(stems, ncore_dots(m, 0, string_length(m), ""))
-      None -> match f.kind {
-        KFnLambda -> ncore_unit_is_core(nm, f.unit, stems)
-        _ -> false
-      }
-    }
-  }
+fn ncore_is_core(f: KFn, stems: [String]) : Bool = match f.mo {
+  Some(m) ->
+    (not ncore_unit_is_mono(f.unit)) and list_has(stems, ncore_dots(m, 0, string_length(m), ""))
+  None -> false
+}
 
 # A unit is a specialisation's when the function it is, or is lifted out of,
 # is an instance rather than the declaration itself.
@@ -481,33 +468,6 @@ fn ncore_unit_is_mono(u: EncUnit) : Bool = match u {
   EuTail(o) -> ncore_unit_is_mono(o)
   EuPost(o, _) -> ncore_unit_is_mono(o)
   _ -> false
-}
-
-# A lifted body is core when the declaration it is lifted out of is: a
-# specialisation of a core fn is the program's, and so is what it holds.
-fn ncore_unit_is_core(nm: KNames, u: EncUnit, stems: [String]) : Bool = match u {
-  EuFn(fid) -> fnid_inst(fid) == spec_none()
-    and ncore_decl_is_core(idx_chain_sym(nm.reg, fnid_sym(fid)), fid, stems)
-  EuLam(o, _, _) -> ncore_unit_is_core(nm, o, stems)
-  EuClause(o, _, _) -> ncore_unit_is_core(nm, o, stems)
-  EuFinally(o, _) -> ncore_unit_is_core(nm, o, stems)
-  EuTail(o) -> ncore_unit_is_core(nm, o, stems)
-  EuPost(o, _) -> ncore_unit_is_core(nm, o, stems)
-  _ -> false
-}
-
-fn ncore_decl_is_core(chain: [EFn], fid: FnId, stems: [String]) : Bool = match chain {
-  [] -> false
-  [e, ...rest] -> match e {
-    EFn(_, _, mo, _, id) -> if fnid_eq(id, fid) {
-      match mo {
-        Some(m) -> list_has(stems, ncore_dots(m, 0, string_length(m), ""))
-        None -> false
-      }
-    } else {
-      ncore_decl_is_core(rest, fid, stems)
-    }
-  }
 }
 
 # ---- content key -------------------------------------------------------
