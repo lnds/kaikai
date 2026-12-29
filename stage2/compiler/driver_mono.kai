@@ -3,7 +3,6 @@
 import compiler.emit_c_shims
 import compiler.ffi_layout_check
 import compiler.fn_iface
-import compiler.package_id
 import compiler.ast_ids
 import compiler.ast_decl
 import compiler.emit_shared_syms
@@ -14,14 +13,11 @@ import compiler.written
 import compiler.symtab
 import compiler.spec_names
 import compiler.unwind_clauses
-import compiler.diag_file
 import compiler.extern_type_reg
 import compiler.fn_index
 import compiler.const_pattern
-import compiler.scope_view
 import compiler.proto_resolve
 import compiler.driver_cli
-import compiler.diag_type_text
 import compiler.infer_holes_json
 import compiler.pub_access
 import compiler.cell_promote
@@ -33,7 +29,8 @@ import compiler.perceus_decl
 import compiler.unwind_operands
 import compiler.record_fields_hoist
 import compiler.site_ids
-import compiler.monomorph_pass
+import compiler.copy_explain
+import compiler.copy_front
 import compiler.needs
 import compiler.core_cut
 import compiler.driver_policy
@@ -45,7 +42,7 @@ import compiler.driver_load
 import compiler.driver_lower
 
 pub(pkg) type MonoedOut = {
-  mf: MonoFront,
+  mf: CopyFront,
   tcut: TypedCut,
   mono_decls: [Decl],
   emit_tab: SymTab,
@@ -123,6 +120,16 @@ pub(pkg) fn stage_mono(req: Req, cx: Checked) : Flow[Monoed] / Console + File + 
   let typed_prog = cx.checked.typed_prog
   let typed_tab = cx.inferrun.typed_tab
   let typed_vds = cx.checked.typed_vds
+  let front = FrontCx {
+    needs: cx.checked.needs,
+    reg: proto_reg,
+    ps: PScope(typed_tab, sym_views, target_mod_name),
+    root: target_mod_name,
+    file: path,
+    df: diag_ctx,
+    roots: tin.roots,
+    plan: req_plan(req)
+  }
   let hole_vd = if strict_holes {
     match strict_holes_check(path, all_decls, tin) {
       (n, ds) -> Verdict(n, ds)
@@ -133,22 +140,11 @@ pub(pkg) fn stage_mono(req: Req, cx: Checked) : Flow[Monoed] / Console + File + 
   if vd_failed([hole_vd]) {
     Halt(vd_exit(json, [...typed_vds, hole_vd]))
   } else if is_check_mode(mode) {
-    Halt(
-      check_mode_exit(
-        json,
-        typed_vds,
-        typed_prog,
-        cx.checked.needs,
-        proto_reg,
-        typed_tab,
-        sym_views,
-        target_mod_name,
-        path,
-        diag_ctx,
-        tin.roots,
-        req_plan(req)
-      )
-    )
+    Halt(vd_exit(json, [...typed_vds, copy_checks(typed_prog, front)]))
+  } else if mode == MExplain {
+    let mf = copy_front(typed_prog, front, req.copies)
+    explain(diag_ctx, typed_prog.decls, mf.cx, mf.shared)
+    Halt(if vd_failed([mf.verdict]) { vd_exit(json, [mf.verdict]) } else { typed_prog.errs })
   } else if is_report_mode(mode) {
     Halt(
       run_report_dump(
@@ -161,17 +157,7 @@ pub(pkg) fn stage_mono(req: Req, cx: Checked) : Flow[Monoed] / Console + File + 
       )
     )
   } else {
-    let mf = mono_front(
-      typed_prog,
-      cx.checked.needs,
-      proto_reg,
-      PScope(typed_tab, sym_views, target_mod_name),
-      target_mod_name,
-      path,
-      diag_ctx,
-      tin.roots,
-      req_plan(req)
-    )
+    let mf = copy_front(typed_prog, front, req.copies)
     # A constant's initialiser with locals of its own is a
     # function from here on; its read pastes the call.
     let const_inits = const_init_fns(mf.decls, typed_tab, target_mod_name)
@@ -366,32 +352,4 @@ pub(pkg) fn stage_perceus(req: Req, cx: UnboxRun) : PerceusRun / Console + File 
       use_symids: use_symids
     }
   }
-}
-
-fn check_mode_exit(
-  json: Option[String],
-  typed_vds: [Verdict],
-  typed_prog: TypedProgram,
-  needs: Option[ProgramNeeds],
-  proto_reg: ProtocolReg,
-  typed_tab: SymTab,
-  sym_views: FileViews,
-  target_mod_name: String,
-  path: String,
-  diag_ctx: DiagFiles,
-  roots: Roots,
-  plan: PkgPlan
-) : Int / Console + File + Mutable {
-  let mf = mono_front(
-    typed_prog,
-    needs,
-    proto_reg,
-    PScope(typed_tab, sym_views, target_mod_name),
-    target_mod_name,
-    path,
-    diag_ctx,
-    roots,
-    plan
-  )
-  vd_exit(json, [...typed_vds, mf.verdict])
 }

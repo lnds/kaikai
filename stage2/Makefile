@@ -3283,9 +3283,14 @@ test-explain: $(TARGET) build
 	@set -e; \
 	for f in ../examples/explain/*.kai; do \
 	  name=$$(basename $$f .kai); \
-	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib --explain $$f > build/explain-$$name.out; \
-	  diff -q ../examples/explain/$$name.explain.expected build/explain-$$name.out > /dev/null \
-	    || { echo "explain DIFF $$name"; diff ../examples/explain/$$name.explain.expected build/explain-$$name.out; exit 1; }; \
+	  for p in default debug release; do \
+	    exp=../examples/explain/$$name.$$p.explain.expected; \
+	    if [ $$p = default ]; then exp=../examples/explain/$$name.explain.expected; fi; \
+	    if [ ! -f $$exp ]; then continue; fi; \
+	    $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib --copies $$p --explain $$f > build/explain-$$name.out; \
+	    diff -q $$exp build/explain-$$name.out > /dev/null \
+	      || { echo "explain DIFF $$name ($$p)"; diff $$exp build/explain-$$name.out; exit 1; }; \
+	  done; \
 	done; \
 	echo "explain OK"
 
@@ -5462,29 +5467,29 @@ test-m4c: $(TARGET) build
 	  $(KAIC2) $(TEST_CORE_CACHE) --emit=kir-noinline ../examples/effects/$$n.kai > build/s2-$$n.kir 2>/dev/null \
 	    || { echo "m4c FAIL $$n (kir dump)"; exit 1; }; \
 	done; \
-	grep -q "^fn kaiu_m4c_run_with__run_with__mono__Int__Int(" build/s2-m4c_run_with.kir \
-	  && grep -q "^fn kaiu_m4c_run_with__run_with__mono__String__Int(" build/s2-m4c_run_with.kir \
+	grep -qE "^fn kaiu_m4c_run_with__run_with__mono__Int__Int__copy__[0-9a-f]+\(" build/s2-m4c_run_with.kir \
+	  && grep -qE "^fn kaiu_m4c_run_with__run_with__mono__String__Int__copy__[0-9a-f]+\(" build/s2-m4c_run_with.kir \
 	  && echo "m4c OK m4c_run_with monomorph specialisations emitted" \
 	  || { echo "m4c FAIL m4c_run_with — specialisations missing"; exit 1; }; \
-	grep -q "^clause fn _kaiu_m4c_handler_in_body__process_with_log__mono__Int__Int__clause_" build/s2-m4c_handler_in_body.kir \
-	  && grep -q "^clause fn _kaiu_m4c_handler_in_body__process_with_log__mono__String__Int__clause_" build/s2-m4c_handler_in_body.kir \
+	grep -qE "^clause fn _kaiu_m4c_handler_in_body__process_with_log__mono__Int__Int__copy__[0-9a-f]+__clause_" build/s2-m4c_handler_in_body.kir \
+	  && grep -qE "^clause fn _kaiu_m4c_handler_in_body__process_with_log__mono__String__Int__copy__[0-9a-f]+__clause_" build/s2-m4c_handler_in_body.kir \
 	  && echo "m4c OK m4c_handler_in_body collision-free clause symbols" \
 	  || { echo "m4c FAIL m4c_handler_in_body — distinct clause symbols missing"; exit 1; }; \
-	grep -qE "= kaiu_m4c_run_with__run_with__mono__Int__Int\(" build/s2-m4c_run_with.kir \
-	  && grep -qE "= kaiu_m4c_run_with__run_with__mono__String__Int\(" build/s2-m4c_run_with.kir \
+	grep -qE "= kaiu_m4c_run_with__run_with__mono__Int__Int__copy__[0-9a-f]+\(" build/s2-m4c_run_with.kir \
+	  && grep -qE "= kaiu_m4c_run_with__run_with__mono__String__Int__copy__[0-9a-f]+\(" build/s2-m4c_run_with.kir \
 	  && ! grep -qE "= kaiu_m4c_run_with__run_with\(" build/s2-m4c_run_with.kir \
 	  && echo "m4c OK m4c_run_with call sites rewritten to mangled names" \
 	  || { echo "m4c FAIL m4c_run_with — main still calls the polymorphic run_with"; exit 1; }; \
-	grep -qE "= kaiu_m4c_handler_in_body__process_with_log(__cspec__[0-9]+_F[0-9]+)?__mono__Int__Int\(" build/s2-m4c_handler_in_body.kir \
-	  && grep -qE "= kaiu_m4c_handler_in_body__process_with_log(__cspec__[0-9]+_F[0-9]+)?__mono__String__Int\(" build/s2-m4c_handler_in_body.kir \
+	grep -qE "= kaiu_m4c_handler_in_body__process_with_log__mono__Int__Int__copy__[0-9a-f]+\(" build/s2-m4c_handler_in_body.kir \
+	  && grep -qE "= kaiu_m4c_handler_in_body__process_with_log__mono__String__Int__copy__[0-9a-f]+\(" build/s2-m4c_handler_in_body.kir \
 	  && echo "m4c OK m4c_handler_in_body call sites rewritten to mangled names" \
 	  || { echo "m4c FAIL m4c_handler_in_body — main still calls the polymorphic process_with_log"; exit 1; }; \
-	for t in Int String; do \
-	  grep -q "^fn kaiu_m4c_flow_through__outer__mono__$$t(" build/s2-m4c_flow_through.kir \
-	    && grep -q "^fn kaiu_m4c_flow_through__inner__mono__$$t(" build/s2-m4c_flow_through.kir \
+	for t in Int; do \
+	  grep -qE "^fn kaiu_m4c_flow_through__outer__mono__$${t}__copy__[0-9a-f]+\(" build/s2-m4c_flow_through.kir \
+	    && grep -qE "^fn kaiu_m4c_flow_through__inner__mono__$${t}__copy__[0-9a-f]+\(" build/s2-m4c_flow_through.kir \
 	    || { echo "m4c FAIL m4c_flow_through — outer or inner spec missing"; exit 1; }; \
-	  awk -v f="^fn kaiu_m4c_flow_through__outer__mono__$$t[(]" '$$0 ~ f { on = 1 } on && /^}/ { exit } on' build/s2-m4c_flow_through.kir \
-	    | grep -q "= kaiu_m4c_flow_through__inner__mono__$$t(" \
+	  awk -v f="^fn kaiu_m4c_flow_through__outer__mono__$${t}__copy__[0-9a-f]+[(]" '$$0 ~ f { on = 1 } on && /^}/ { exit } on' build/s2-m4c_flow_through.kir \
+	    | grep -qE "= kaiu_m4c_flow_through__inner__mono__$${t}__copy__[0-9a-f]+\(" \
 	    || { echo "m4c FAIL m4c_flow_through — outer__mono__$$t does not call inner__mono__$$t"; exit 1; }; \
 	done; \
 	echo "m4c OK m4c_flow_through outer + inner specialisations emitted and matched"
@@ -5781,7 +5786,7 @@ test-issue-892-mono-arg-unbox: $(TARGET) build
 	  || { echo "892 FAIL $$name (cc errored)"; exit 1; }; \
 	out=$$(./build/perceus-$$name); \
 	[ "$$out" = "agree" ] || { echo "892 FAIL $$name (generic != direct: $$out)"; exit 1; }
-	@grep -q '^int64_t kaiu_mono_arg_unbox_892__larger__mono__Int(int64_t p0, int64_t p1) {' build/perceus-mono_arg_unbox_892.c \
+	@grep -qE '^int64_t kaiu_mono_arg_unbox_892__larger__mono__Int__copy__[0-9a-f]+\(int64_t p0, int64_t p1\) \{' build/perceus-mono_arg_unbox_892.c \
 	  || { echo "892 FAIL (spec signature not unboxed)"; exit 1; }
 	@../tools/c-probe.sh lacks build/perceus-mono_arg_unbox_892.c mono_arg_unbox_892__loop_g 'kaix?_intf?\(' \
 	  || { echo "892 FAIL (boxing survived in loop_g body)"; exit 1; }
@@ -6136,7 +6141,7 @@ test-closure-spec-1205: $(TARGET) bin-kai build
 	diff -q $$exp build/s2-cs1205.out > /dev/null \
 	  || { echo "closure-spec-1205 FAIL (output diff)"; diff $$exp build/s2-cs1205.out; exit 1; }; \
 	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cs1205.kir 2>/dev/null; \
-	awk '/^fn kaiu_collections__vec__foldl_loop__cspec.*mono/,/^}/' build/s2-cs1205.kir > build/s2-cs1205-loop.kir; \
+	awk '/^fn kaiu_collections.*vec__foldl_loop__mono__.*__copy__/,/^}/' build/s2-cs1205.kir > build/s2-cs1205-loop.kir; \
 	test -s build/s2-cs1205-loop.kir \
 	  || { echo "closure-spec-1205 FAIL (no specialised loop emitted — closure not specialised)"; exit 1; }; \
 	if grep -F -q 'call_ind' build/s2-cs1205-loop.kir; then \
@@ -6195,7 +6200,7 @@ test-closure-spec-homonym: $(TARGET) bin-kai build
 	echo "closure-spec-homonym OK (each closure argument keeps its resolved identity; c and native agree)"
 
 # A fn that applies its functional param and passes it to a homonym is not
-# folding into itself: the homonym is declined like its renamed twin.
+# folding into itself: its copy calls the homonym like its renamed twin.
 test-closure-spec-self-homonym: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/pipes/collections/closure_spec_self_homonym.kai; \
@@ -6207,12 +6212,7 @@ test-closure-spec-self-homonym: $(TARGET) bin-kai build
 	  diff -q $$exp build/s2-cssh.out > /dev/null \
 	    || { echo "closure-spec-self-homonym FAIL ($$be output diff)"; diff $$exp build/s2-cssh.out; exit 1; }; \
 	done; \
-	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cssh.kir 2>/dev/null; \
-	if grep -E -q '^fn kaiu_([A-Za-z0-9_]+__)?(foldl|fold_seeded)__cspec' build/s2-cssh.kir; then \
-	  echo "closure-spec-self-homonym FAIL (a fn that hands its functional param to another fn was specialised)"; \
-	  grep -E '^fn kaiu_([A-Za-z0-9_]+__)?(foldl|fold_seeded)__cspec' build/s2-cssh.kir; exit 1; \
-	fi; \
-	echo "closure-spec-self-homonym OK (homonym declined like its twin; c and native agree)"
+	echo "closure-spec-self-homonym OK (the homonym is called like its twin; c and native agree)"
 
 # Native: grounding a return-only tparam from the call
 # site. `let v: Vec[Point] = [a..b] | stage` collects into a Vec whose
@@ -6230,10 +6230,10 @@ test-collect-ground-1208: $(TARGET) bin-kai build
 	diff -q $$exp build/s2-cg1208.out > /dev/null \
 	  || { echo "collect-ground-1208 FAIL (output diff)"; diff $$exp build/s2-cg1208.out; exit 1; }; \
 	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cg1208.kir 2>/dev/null; \
-	awk '/^fn kaiu_(protocols__)?rmcv_loop__cspec.*mono__Point/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
+	awk '/^fn kaiu_(protocols__)?rmcv_loop__mono__Point.*__copy__/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
 	test -s build/s2-cg1208-loop.kir \
 	  || { echo "collect-ground-1208 FAIL (no grounded collect loop emitted — return-only tparam not grounded)"; exit 1; }; \
-	grep -E -q '^fn kaiu_(protocols__)?rmcv_loop__cspec.*mono__Point[^(]*\(i_[0-9]+: i64' build/s2-cg1208-loop.kir \
+	grep -E -q '^fn kaiu_(protocols__)?rmcv_loop__mono__Point[^(]*__copy__[^(]*\(i_[0-9]+: i64' build/s2-cg1208-loop.kir \
 	  || { echo "collect-ground-1208 FAIL (collect loop index not unboxed to i64)"; head -1 build/s2-cg1208-loop.kir; exit 1; }; \
 	if grep -F -q 'call_ind' build/s2-cg1208-loop.kir; then \
 	  echo "collect-ground-1208 FAIL (grounded collect loop still has a per-element indirect call)"; \
@@ -6241,12 +6241,10 @@ test-collect-ground-1208: $(TARGET) bin-kai build
 	fi; \
 	echo "collect-ground-1208 OK (sum matches; return-only element grounded from call site, collect loop unboxed with zero per-element call_ind)"
 
-# Native: bind-once in the beta-reducer. A specialised
-# stage that reads a BOXED param more than once (`p => R { a: p.a, b: p.b }`)
-# must bind it to one let, else naive substitution duplicates the value and
-# perceus drops it once per read (second read = freed memory). Every field
-# of every element must round-trip; the emitted spec must carry the `__csb`
-# bind-once binder (proof the guard fired). Native-gated (tier1-native).
+# Native: a known stage that reads a BOXED param more than once
+# (`p => R { a: p.a, b: p.b }`) reads the variable the loop holds, so every
+# field of every element must round-trip and none may be freed before its
+# second read. Native-gated (tier1-native).
 test-collect-multiread-1208: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/collect_multiread_1208.kai; \
@@ -6256,9 +6254,7 @@ test-collect-multiread-1208: $(TARGET) bin-kai build
 	./build/s2-mr1208 > build/s2-mr1208.out; \
 	diff -q $$exp build/s2-mr1208.out > /dev/null \
 	  || { echo "collect-multiread-1208 FAIL (output diff — a boxed field was freed before its second read)"; diff $$exp build/s2-mr1208.out; exit 1; }; \
-	$(KAIC2) --path ../stdlib $$src 2>/dev/null | grep -F -q '__csb_' \
-	  || { echo "collect-multiread-1208 FAIL (no bind-once binder emitted — the multi-read guard did not fire)"; exit 1; }; \
-	echo "collect-multiread-1208 OK (every boxed field round-trips; bind-once binder present)"
+	echo "collect-multiread-1208 OK (every boxed field round-trips)"
 
 # Borrow annotations on read-only Array prims drop the per-access
 # container refcounting: summing an Array[Int] of N=100 leaves only the
@@ -10852,6 +10848,15 @@ $(foreach slug,$(FIXTURE_NATIVE_SLUGS),$(eval $(call fixture_native_unit_rule,$(
 
 # The random program generator behind the nightly differential run still
 # builds, is deterministic, and emits programs the C backend accepts.
+# No copies, the default and every copy: the same behaviour. A pull request
+# runs the fixtures about copies and one in forty of the rest.
+.PHONY: test-copy-policies copy-policies-full
+test-copy-policies: $(TARGET)
+	@python3 ../tools/copy-policies.py --slice 0/40 $(TARGET)
+
+copy-policies-full: $(TARGET)
+	@python3 ../tools/copy-policies.py $(TARGET)
+
 .PHONY: test-progen-smoke
 test-progen-smoke: $(TARGET) bin-kai
 	@sh ../tools/progen-smoke.sh
@@ -11142,13 +11147,15 @@ test-cache-fixture-%:
 # golden stays stable across stdlib churn), diff against the
 # `.kir.expected` golden, and confirm a second dump is byte-identical
 # (determinism). The extractor is the same awk used to author the
-# goldens, kept here as the single source so author == check.
+# goldens, kept here as the single source so author == check. The digest in
+# the name of a copy moves with any edit of its code, so it is left out.
 test-kir: $(TARGET) build
 	@set -e; \
 	for f in ../examples/kir/*.kai; do \
 	  name=$$(basename $$f .kai); \
 	  fns=$$(cat ../examples/kir/$$name.kir.fns); \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib --emit=kir-noinline $$f 2>/dev/null \
+	    | sed 's/__copy__[0-9a-f]*/__copy__/g' \
 	    | awk -v fns="$$fns" 'BEGIN{n=split(fns,a," ");for(i=1;i<=n;i++)w[a[i]]=1} /^fn |^lambda fn |^clause fn /{nm="";for(i=1;i<=NF;i++)if($$i ~ /\(/){nm=$$i;sub(/\(.*/,"",nm);break} cur=(nm in w)} cur{print} /^}/{if(cur){print "";cur=0}}' \
 	    > build/$$name.kir; \
 	  diff -q ../examples/kir/$$name.kir.expected build/$$name.kir > /dev/null \

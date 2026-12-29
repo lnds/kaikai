@@ -204,15 +204,15 @@ SPECFIX="$ROOT/examples/type-identity/spec_instance_ids.kai"
 out=$("$ROOT/stage2/kaic2" --edition "$(cat "$ROOT/EDITION")" --dump-symids \
         --path "$ROOT/stdlib" "$SPECFIX")
 
-need '^perceus main pick__mono__Int/0#[0-9]+ pick@spec_instance_ids$'
-need '^perceus main pick__mono__String/1#[0-9]+ pick@spec_instance_ids$'
+need '^perceus main pick__mono__Int__copy__[0-9a-f]+/[0-9]+#[0-9]+ pick@spec_instance_ids$'
+need '^perceus main pick__mono__String__copy__[0-9a-f]+/[0-9]+#[0-9]+ pick@spec_instance_ids$'
 need '^efn pick#[0-9]+ pick@spec_instance_ids boxed$'
-need '^efn pick__mono__Int/0#[0-9]+ pick@spec_instance_ids raw=111>1$'
-need '^efn pick__mono__String/1#[0-9]+ pick@spec_instance_ids raw=001>0$'
+need '^efn pick__mono__Int__copy__[0-9a-f]+/[0-9]+#[0-9]+ pick@spec_instance_ids raw=111>1$'
+need '^efn pick__mono__String__copy__[0-9a-f]+/[0-9]+#[0-9]+ pick@spec_instance_ids raw=001>0$'
 
-[ "$(id_of '^efn pick#')" = "$(id_of '^efn pick__mono__Int/0#')" ] \
-  && [ "$(id_of '^efn pick#')" = "$(id_of '^efn pick__mono__String/1#')" ] \
-  && [ "$(id_of '^efn pick#')" = "$(id_of '^perceus main pick__mono__Int/0#')" ] \
+[ "$(id_of '^efn pick#')" = "$(id_of '^efn pick__mono__Int__copy__[0-9a-f]+/[0-9]+#')" ] \
+  && [ "$(id_of '^efn pick#')" = "$(id_of '^efn pick__mono__String__copy__[0-9a-f]+/[0-9]+#')" ] \
+  && [ "$(id_of '^efn pick#')" = "$(id_of '^perceus main pick__mono__Int__copy__[0-9a-f]+/[0-9]+#')" ] \
   || fail "a specialisation carries an id other than its generic's"
 
 # The unbox pass classifies a callee by the declaration it names. `pkg`'s
@@ -324,8 +324,8 @@ for pass in cold warm; do
   need '^perceus main label#[0-9]+ label@qa$'
   need '^perceus main label#[0-9]+ label@qb$'
   need '^perceus main label#[0-9]+ label@main$'
-  need '^efn wrap__mono__Int/0#[0-9]+ wrap@qa '
-  need '^efn wrap__mono__String/0#[0-9]+ wrap@qb '
+  need '^efn wrap__mono__Int__copy__[0-9a-f]+/[0-9]+#[0-9]+ wrap@qa '
+  need '^perceus main wrap#[0-9]+ wrap@qb$'
 done
 
 # A call spelled like the function whose body holds it, but naming another

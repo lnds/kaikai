@@ -1,0 +1,96 @@
+#[doc("What `--explain` prints of the root file: the `handle`s that run on a stack segment and the calls left on a shared copy, and why.")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.copies
+import compiler.copy_budget
+import compiler.copy_growth
+import compiler.copy_inst
+import compiler.decl_bodies
+import compiler.diag_file
+import compiler.expr_positions
+import compiler.handler_alias
+import compiler.monomorph_polys
+import compiler.proto_ids
+import compiler.written
+
+#[doc("Print the notes of the root file over its typed declarations `ds` and the uses `shared` it left on shared copies.")]
+pub(pkg) fn explain(
+  df: DiagFiles,
+  ds: [Decl],
+  cx: InstCx,
+  shared: [SharedIn]
+) : Unit / Console + Mutable {
+  let root = df_root(df)
+  each(ds, d => if decl_diag_file(d, df) == root { explain_decl(root, d) } else { () })
+  each(
+    shared,
+    s => if (s.home ?? cx.root) == cx.root {
+      each(s.uses, u => shared_note(cx, root, u))
+    } else {
+      ()
+    }
+  )
+}
+
+fn shared_note(cx: InstCx, file: String, u: SharedUse) : Unit / Console + Mutable {
+  let i = inst_of(cx, u.inst)
+  let known = if i.fns == [] { "" } else { " with the function it is given" }
+  let runs = if u.direct { "runs" } else { "reaches" }
+  let why = match u.why {
+    WhyBudget(size, left, limit) ->
+      "a copy takes #{size} statements, and #{left} are left of the #{limit} this function may spend"
+    WhyGrows -> "its copies would be at types that never stop growing"
+    WhyModule -> "a debug build copies only functions of the module that calls them"
+  }
+  print(
+    "#{file}:#{u.line}:#{u.col}: note: this call #{runs} the shared copy of `#{instance_text(cx, i)}`#{known}: #{why}"
+  )
+}
+
+# The user wrote the operation, not the impl method it reaches.
+fn instance_text(cx: InstCx, i: Inst) : String = match i.at {
+  MT(s, tys, units) -> {
+    let shown = MT(s, drop_rows(i.decl, tys), units)
+    match pid_impl(cx.reg.ids, s) {
+      Some(PIR(_, _, label, _, _, _, _)) -> "#{written_text(label)}#{args_text(cx.tab, shown)}"
+      None -> tuple_text(cx.tab, shown)
+    }
+  }
+}
+
+fn explain_decl(file: String, d: Decl) : Unit / Console = match decl_body(d) {
+  Some(b) -> explain_expr(file, b)
+  None -> ()
+}
+
+fn explain_expr(file: String, e: Expr) : Unit / Console {
+  match e.kind {
+    EIntrinsic(InSegHandle, args_) -> segment_note(file, e, args_)
+    _ -> ()
+  }
+  each(
+    xp_positions(e),
+    p => match p {
+      XP(_, x) -> explain_expr(file, x)
+    }
+  )
+}
+
+fn segment_note(file: String, at: Expr, args_: [Expr]) : Unit / Console = match args_ {
+  [esc, why, ..._] -> {
+    let reason = match why.kind {
+      EStr(span, _) -> strip_string_quotes(span)
+      _ -> ""
+    }
+    let leaves = match esc.kind {
+      EBool(true) -> "; the continuation can leave its clause"
+      _ -> ""
+    }
+    print(
+      "#{file}:#{at.line}:#{at.col}: note: this `handle` runs its body on a stack segment: #{reason}#{leaves}"
+    )
+  }
+  _ -> ()
+}

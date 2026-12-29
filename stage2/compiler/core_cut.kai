@@ -641,7 +641,7 @@ type TcEnt = TcFn(Decl) | TcGone
 type TcSt = {
   ix: NameIndex[TcEnt],
   all: [Decl],
-  live: NameIndex[SymId],
+  live: NameIndex[FnId],
   impls: [ProtoImplReg],
   full: [SymId],
   lite: [SymId],
@@ -673,7 +673,7 @@ pub(pkg) fn core_typed_cut(
     misses: []
   }
   let st = tc_drain(tc_decls(filter(decls, d => not tc_is_core(ix0, d)), st0))
-  TypedCut(filter(decls, d => (not tc_is_core(ix0, d)) or tc_in(st.live, tc_sym(d))), st.misses)
+  TypedCut(filter(decls, d => (not tc_is_core(ix0, d)) or tc_in(st.live, tc_fid(d))), st.misses)
 }
 
 fn tc_mods(ms: [String], ix: NameIndex[Bool]) : NameIndex[Bool] = match ms {
@@ -689,10 +689,12 @@ fn tc_core_fn(d: Decl, mods: NameIndex[Bool]) : Bool = match d {
   _ -> false
 }
 
-fn tc_sym(d: Decl) : SymId = match d {
-  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> fnid_sym(fid)
-  _ -> sym_none()
+fn tc_fid(d: Decl) : FnId = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> fid
+  _ -> fnid_none()
 }
+
+fn tc_sym(d: Decl) : SymId = fnid_sym(tc_fid(d))
 
 fn tc_fns(ds: [Decl], ix: NameIndex[TcEnt]) : NameIndex[TcEnt] = match ds {
   [] -> ix
@@ -716,9 +718,9 @@ fn tc_has_fn(es: [TcEnt]) : Bool = match es {
   [_, ...rest] -> tc_has_fn(rest)
 }
 
-fn tc_declares(ds: [Decl], s: SymId) : Bool = match ds {
+fn tc_declares(ds: [Decl], f: FnId) : Bool = match ds {
   [] -> false
-  [d, ...rest] -> (tc_is_fn_decl(d) and sym_same(tc_sym(d), s)) or tc_declares(rest, s)
+  [d, ...rest] -> (tc_is_fn_decl(d) and fnid_eq(tc_fid(d), f)) or tc_declares(rest, f)
 }
 
 fn tc_is_fn_decl(d: Decl) : Bool = match d {
@@ -726,10 +728,8 @@ fn tc_is_fn_decl(d: Decl) : Bool = match d {
   _ -> false
 }
 
-fn tc_in(ix: NameIndex[SymId], s: SymId) : Bool = match idx_chain_sym(ix, s) {
-  [] -> false
-  _ -> true
-}
+fn tc_in(ix: NameIndex[FnId], f: FnId) : Bool =
+  any(idx_chain_sym(ix, fnid_sym(f)), g => fnid_eq(f, g))
 
 fn tc_has(ss: [SymId], s: SymId) : Bool = match ss {
   [] -> false
@@ -754,7 +754,7 @@ fn tc_exprs(es: [Expr], st: TcSt) : TcSt = match es {
 }
 
 fn tc_expr(e: Expr, st: TcSt) : TcSt = match e.kind {
-  ESym(s, _) -> tc_ref(st, s)
+  ESym(s, k) -> tc_ref(st, FnId(s, k))
   ECall(f, xs) -> tc_exprs(xs, tc_expr(f, st))
   EBinop(op, l, r) -> tc_expr(r, tc_expr(l, tc_binop(st, op, l, r)))
   EUnop(UoNeg, x) ->
@@ -800,23 +800,25 @@ fn tc_prim(e: Expr) : Int = match e.ty {
   _ -> 0
 }
 
-fn tc_ref(st: TcSt, s: SymId) : TcSt = match idx_chain_sym(st.ix, s) {
+fn tc_ref(st: TcSt, f: FnId) : TcSt = match idx_chain_sym(st.ix, fnid_sym(f)) {
   [] -> st
-  es -> if tc_in(st.live, s) {
+  es -> if tc_in(st.live, f) {
     st
   } else {
-    tc_ents(TcSt { ...st, live: idx_prepend_sym(st.live, s, s) }, s, es)
+    tc_ents(TcSt { ...st, live: idx_prepend_sym(st.live, fnid_sym(f), f) }, f, es)
   }
 }
 
-fn tc_ents(st: TcSt, s: SymId, es: [TcEnt]) : TcSt = match es {
+fn tc_ents(st: TcSt, f: FnId, es: [TcEnt]) : TcSt = match es {
   [] -> st
-  [e, ...rest] -> tc_ents(tc_ent(st, s, e), s, rest)
+  [e, ...rest] -> tc_ents(tc_ent(st, f, e), f, rest)
 }
 
-fn tc_ent(st: TcSt, s: SymId, e: TcEnt) : TcSt = match e {
-  TcFn(d) -> TcSt { ...st, work: [d, ...st.work] }
-  TcGone -> if tc_declares(st.all, s) { st } else { TcSt { ...st, misses: [s, ...st.misses] } }
+# The copies of a function share its symbol, and a reference reaches the one it names.
+fn tc_ent(st: TcSt, f: FnId, e: TcEnt) : TcSt = match e {
+  TcFn(d) -> if fnid_eq(tc_fid(d), f) { TcSt { ...st, work: [d, ...st.work] } } else { st }
+  TcGone ->
+    if tc_declares(st.all, f) { st } else { TcSt { ...st, misses: [fnid_sym(f), ...st.misses] } }
 }
 
 # A dispatcher picks any impl of its protocol by the runtime head of its first argument.
@@ -837,7 +839,7 @@ fn tc_lite(st: TcSt, p: SymId) : TcSt =
 
 # An impl selected at run time is kept when the program still holds it; one an earlier cut dropped is not a reference to it.
 fn tc_impl_ref(st: TcSt, f: SymId) : TcSt =
-  if tc_has_fn(idx_chain_sym(st.ix, f)) { tc_ref(st, f) } else { st }
+  if tc_has_fn(idx_chain_sym(st.ix, f)) { tc_ref(st, FnId(f, spec_none())) } else { st }
 
 fn tc_impls(st: TcSt, p: SymId, keep: (ProtoImplReg) -> Bool) : TcSt =
   tc_impl_refs(st, p, keep, st.impls)

@@ -1,19 +1,23 @@
 #[doc("""
-Which type parameters of each function name an effect instance: those its
-own `handle`s take, and those it passes into such a parameter of a callee.
-A function with one is specialised per instance, because a handler left
-generic answers every instance of its effect.
+Which type parameters of each function its code cannot leave open: those a
+`handle` of its own takes, since a handler left generic answers every
+instance of its effect, and those a fiber it awaits answers, since only an
+awaited `Unit` may be missing. A function that passes one of its own into
+such a parameter of a callee has it too. A function with one is specialised
+at every type it is used at.
 """)]
 
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.core_types
 import compiler.effect_instance
 import compiler.expr_positions
 import compiler.infer_index
-import compiler.monomorph_discover
+import compiler.call_inst
 import compiler.monomorph_polys
 import compiler.monomorph_subst
+import compiler.written
 
 # `caller` instantiates `callee` at `tys`, which may name the caller's parameters.
 type Edge = { caller: Decl, callee: Decl, tys: [Ty] }
@@ -25,14 +29,14 @@ type EdgeCx = { insts: InstIndex, generics: NameIndex[Decl], caller: Decl }
 #[doc("The instance parameters of the functions among `ds`.")]
 pub(pkg) fn instance_params(ds: [Decl], insts: InstIndex) : InstParams {
   let generics = filter(ds, d => sig_type_names(d) != [])
-  let handling = filter(generics, d => handle_instance_tparams(d) != [])
-  if handling == [] {
+  let settling = filter(generics, d => settled_tparams(d) != [])
+  if settling == [] {
     ip_empty()
   } else {
     let direct = foldl(
-      handling,
+      settling,
       ip_empty(),
-      (ps, d) => ip_set(ps, poly_decl_sym(d), handle_instance_tparams(d))
+      (ps, d) => ip_set(ps, poly_decl_sym(d), settled_tparams(d))
     )
     let by_id = foldl(
       generics,
@@ -43,13 +47,34 @@ pub(pkg) fn instance_params(ds: [Decl], insts: InstIndex) : InstParams {
   }
 }
 
+#[doc("The type parameters the code of `d` itself cannot leave open.")]
+pub(pkg) fn settled_tparams(d: Decl) : [TBinder] =
+  list_append(handle_instance_tparams(d), awaited_tparams(d))
+
+fn awaited_tparams(d: Decl) : [TBinder] = match d {
+  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> map(
+    filter(
+      enumerate(sig_type_names(d)),
+      p => xp_exists(body, false, e => awaits_param(e, p.fst))
+    ),
+    .snd
+  )
+  _ -> []
+}
+
+fn awaits_param(e: Expr, v: Int) : Bool = match (e.kind, e.ty) {
+  (ECall(f, _), Some(TyVarT(t))) -> t == v and is_await(f)
+  _ -> false
+}
+
+fn is_await(f: Expr) : Bool = match f.kind {
+  EOp(r) -> effect_is(r.eff, CeSpawn) and contains(["await", "select"], written_text(r.op))
+  _ -> false
+}
+
 #[doc("True for a tuple that is concrete only because a free slot erased on the strength of an inherited instance parameter.")]
-pub(pkg) fn inherited_spec(polys: PolyIx, t: MonoTuple) : Bool = match t {
-  MT(s, tys, _) -> any(tys, is_erased)
-    and (match lookup_poly_fn_sym(polys, s) {
-      Some(d) -> handle_instance_tparams(d) == []
-      None -> false
-    })
+pub(pkg) fn inherited_spec(d: Decl, t: MonoTuple) : Bool = match t {
+  MT(_, tys, _) -> any(tys, is_erased) and settled_tparams(d) == []
 }
 
 fn is_erased(t: Ty) : Bool = match t {
@@ -103,28 +128,28 @@ fn named_in(
 ) : [TBinder] = match names {
   [] -> list_reverse(acc)
   [n, ...rest] -> {
-    let new_ = any(tys, t => count_tyvar_in_ty(t, [i], []) > 0)
+    let new_ = any(tys, t => contains(collect_ty_tvar_ids(t, []), i))
       and (not any(held, h => tlocal_eq(h.id, n.id)))
     named_in(rest, i + 1, tys, held, if new_ { [n, ...acc] } else { acc })
   }
 }
 
 fn decl_edges(d: Decl, insts: InstIndex, generics: NameIndex[Decl]) : [Edge] = match d {
-  DFn(_, _, _, _, _, _, body, _, _, _, _, _) ->
-    expr_edges(body, EdgeCx { insts: insts, generics: generics, caller: d }, [])
+  DFn(_, _, _, _, _, _, body, _, _, _, _, mo) ->
+    expr_edges(body, EdgeCx { insts: iix_in(insts, mo), generics: generics, caller: d }, [])
   _ -> []
 }
 
 fn expr_edges(e: Expr, cx: EdgeCx, acc: [Edge]) : [Edge] = match e.kind {
   ECall(f, args) -> match generic_at(cx, f) {
     Some(g) -> {
-      let found = resolve_call_inst_raw(cx.insts, g, f, args, e.ty, subst_map_empty())
+      let found = resolve_call_inst(cx.insts, g, f, args, e.ty, subst_map_empty())
       foldl(args, add_edge(cx, g, found, acc), (a, x) => expr_edges(x, cx, a))
     }
     None -> children_edges(e, cx, acc)
   }
   ESym(_, _) -> match generic_at(cx, e) {
-    Some(g) -> add_edge(cx, g, resolve_value_inst_raw(cx.insts, g, e, subst_map_empty()), acc)
+    Some(g) -> add_edge(cx, g, resolve_value_inst(cx.insts, g, e, subst_map_empty()), acc)
     None -> acc
   }
   _ -> children_edges(e, cx, acc)

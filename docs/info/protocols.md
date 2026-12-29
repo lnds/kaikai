@@ -56,6 +56,32 @@ pub fn put_twice[s: Sink, a: Show](sink: s, x: a) : String =
 fn main() : Unit / Stdout = Stdout.print(put(Log { name: "log" }, 1))
 ```
 
+## Generic functions and their copies
+
+A generic function is compiled once, over any type: it is handed the
+operations it needs of its type parameters. It is also copied for the types
+and the functions it is used with, which makes a loop over `Int` as fast as
+one written for `Int`. Each function pays for the copies it runs with a
+budget of its own size — more under `--release`, less under `--debug` — and
+a call it cannot pay for runs the shared code, with the same result.
+
+`kai build --explain` notes each call left on the shared copy, the size of
+the copy it did not get and the budget there was. `#[specialize]` before the
+`fn` makes every copy of it, whatever the budget:
+
+```kaikai
+#[specialize]
+fn largest[t: Ord](xs: [t], best: t) : t = match xs {
+  [] -> best
+  [x, ...rest] -> largest(rest, if best < x { x } else { best })
+}
+
+fn main() : Unit / Stdout = Stdout.print("#{largest([3, 9, 4], 0)}")
+```
+
+A recursion that calls itself at an ever larger type (`f[t]` calling
+`f[[t]]`) is copied for its first steps and ends in the shared copy.
+
 ## Orphan rule
 
 An `impl P[a] for T` must live in the module that declares `P`, the

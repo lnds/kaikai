@@ -60,13 +60,13 @@ something the module never mentions does, or needs another module's body.
 
 | Dependency | Where | Replaced by |
 |---|---|---|
-| Specialisation: worklist over all instances | `monomorph_pass.kai` | Shared copy and budget (§ Generic code) |
+| Specialisation: worklist over all instances | `monomorph_pass.kai`, deleted | Shared copy and budget (§ Generic code) |
 | Constructor tags: a 16-bit hash, collisions settled over all constructors | `emit_shared_syms.kai`, `suv_assign` | Program unit |
 | Type head tags: the position of the declaration in the program | `rec_stamp.kai`, `htd_sym_loop` | Program unit |
 | Emitted name of a type: longer when another module declares the same one | `spec_names.kai`, `sym_contested` | Always the home-qualified name |
 | Layout of a constructor: a payload type is found by name, and boxed when the name is contested | `type_home.kai`, `payload_slot_kind` | The resolved identity, fixed where the type is declared |
 | Var cells become registers only if no function in the program performs a bare `State` | `kir_inline.kai`, `kvs_program_unaliased` | A condition on the installing function: nothing called under the handler has a bare `State` in its row, nor takes a value that could bring one |
-| Known-function specialisation only at call sites in the root file | `closure_spec.kai` | Same rule in every unit, under the budget |
+| Known-function specialisation only at call sites in the root file | `closure_spec.kai`, deleted | Same rule in every unit, under the budget |
 | Raw or boxed parameters: a lambda, a handler or an extern in the body forces boxed | `fnreg.kai`, `classify_unbox_sig` | Signature only, when exported |
 | Which slots consume their argument | `perceus_borrow.kai`, `pcs_build_consume_map` | Exported: every slot without `^` is consumed |
 | The donated-cell parameter | `emit_reuse.kai`, `rd_scan_capable` | Private functions only |
@@ -80,11 +80,10 @@ something the module never mentions does, or needs another module's body.
 | Unused code | `ncore_prune_unreachable` | The linker (`--gc-sections`, `-dead_strip`) |
 | The unit a lambda, a clause or the thunk of a function value is emitted in | the root's unit | The unit that writes it (stage 3) |
 
-> **Status (2026-12-28):** stage 1 removed every row but five. Specialisation
-> and `closure_spec.kai` wait for stage 2; the bounce fact is computed over the
-> program until interfaces are stored; unused code is still pruned before the
-> link; the last row belongs to stage 3. `tools/unit-text-gate.py` holds the
-> rest.
+> **Status (2026-12-28):** stages 1 and 2 removed every row but three. The
+> bounce fact is computed over the program until interfaces are stored; unused
+> code is still pruned before the link; the last row belongs to stage 3.
+> `tools/unit-text-gate.py` holds the rest.
 
 Two things are already right. A symbol's id is a hash of its class, home and
 name (`sym_derive_word`), not a position. And the borrow convention of a `pub`
@@ -205,8 +204,24 @@ compiler that reach a copy:
 Each cell is the share of functions that get every copy they have today.
 Starting values: **4 with 240 free** by default, **16** for `--release`, and
 **1** for `--debug`, which copies only generics of its own unit, so that
-line tables stay in the file they name. The compiler uses few generics; stage 2
-repeats the table over the library and the benchmarks before fixing the values.
+line tables stay in the file they name.
+
+**The values, settled.** Stage 2 kept 4, 16 and 1, and made the free size **30
+statements**. The compiler of 0.212.0 compiled to C under each pair, against what
+that release takes for it (303.4 G instructions, 1 286 722 lines):
+
+| `N` and free size | Instructions | Lines of C | Copies |
+|---|---:|---:|---:|
+| no copies | -1.4 % | 1 280 248 | 0 |
+| 4, 16 | +0.6 % | 1 312 436 | 779 |
+| 4, 30 | +0.8 % | 1 315 660 | 807 |
+| 4, 45 | +0.8 % | 1 316 864 | 811 |
+| 4, 60 | +1.4 % | 1 329 192 | 906 |
+| 16, 30 | +1.6 % | 1 333 647 | 946 |
+
+At 16 a function of one line that calls `hashmap.put` (19 statements) or
+`hashmap.remove` (17) runs the shared copy; at 30 none of the operations of the
+lists, vectors, maps and hash maps tried does.
 
 **Names.** A copy is called by the function, its arguments and a digest of its
 code: the hash of the body, and for each call inside it the copy it runs or
@@ -215,10 +230,10 @@ code: the hash of the body, and for each call inside it the copy it runs or
 module of the compiler makes its own, the copies are 16 565 lines, against
 11 037 today: 0.5 % more code to compile, and none to run.
 
-**No silent cliff.** `kai build --explain` already reports why a `handle` runs
-on a stack segment. It will also list each call left shared, with the size it
-needed and the budget there was. The notes are stored with the unit, so a build
-that compiles nothing still prints them.
+**No silent cliff.** `kai build --explain` reports why a `handle` runs on a
+stack segment, and each call left shared, with the size it needed and the budget
+there was. Once units are stored the notes are stored with them, so a build that
+compiles nothing still prints them.
 
 ### 2. Import cycles
 
@@ -525,23 +540,47 @@ halves are per unit, or it would store results that depend on the program.
 Stages 1 and 2 change what is generated; 3 and 4 only who generates it.
 Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 
-> **Status (2026-12-28):** stage 2 is three pull requests, and the first two are
-> done. The first: exported signatures, impls and protocol operations state their
-> protocols, private functions infer them (`needs.kai`), a missing impl is an
-> error at the call that fixes the type, and `kai migrate` writes the missing
-> bounds. The second: the shared copy of a generic function takes dictionaries
-> and units (`shared_copy.kai`, `dictionary.kai`), so no generic body looks an
-> impl up at run time and polymorphic recursion works. Still to come: budgeted
-> copies, `#[specialize]` and the shared calls in `--explain`, with the removal
-> of the `monomorph_*` worklist, `closure_spec` and the leak check. Until then
-> every use at known types has a specialised copy, as before.
+> **Status (2026-12-28):** stage 2 is done, in three pull requests. The first:
+> exported signatures, impls and protocol operations state their protocols,
+> private functions infer them (`needs.kai`), a missing impl is an error at the
+> call that fixes the type, and `kai migrate` writes the missing bounds. The
+> second: the shared copy of a generic function takes dictionaries and units
+> (`shared_copy.kai`, `dictionary.kai`), so no generic body looks an impl up at
+> run time and polymorphic recursion works. The third: copies are bought
+> (`copy_budget.kai`), named by their code (`copies.kai`), defined in each unit
+> that reaches them (`copy_units.kai`) and forced by `#[specialize]`, and
+> `--explain` lists the calls left shared. The worklist, `closure_spec` and the
+> leak check are gone.
 >
 > The second part differs from [the shared copy](#1-the-shared-copy-of-a-generic-function)
 > in three points. The hidden parameters are owned and not borrowed: a recursion
 > that builds a dictionary at each step would have to release it after the call,
 > which would no longer be a tail call. Every unit parameter is a need, used or
-> not. The key of `t` is not passed yet: a handler of a type parameter still
-> needs a specialised copy, so a growing recursion through one stays an error.
+> not. The key of `t` is not passed: a function with a handler of its type
+> parameter, or that awaits a fiber of it, is copied at every type whatever the
+> budget. A growing recursion through such a handler is an error; through such
+> an await it ends in the shared copy, which takes a value lost to a cancel for a
+> `Unit`.
+>
+> The third differs from [copies](#1-the-shared-copy-of-a-generic-function) in
+> these points:
+>
+> - Sizes are counted on the typed tree and not on KIR, which exists only after
+>   the copies are chosen: one statement for each part of a body that is not a
+>   name, a literal or a block.
+> - Everything is bought in one order: first what is always copied, then what a
+>   loop calls, then the smallest. When all fits, all is bought.
+> - The shared copy of a generic function buys too, with its own size. What it
+>   calls at known types is as known as in any other function.
+> - A copy that would be the shared one again is never made: at types that are
+>   all pointers, of a function that needs nothing of them, takes no scalar, is
+>   given no known function and reaches nothing that gains.
+> - A lambda that only hands its parameters on to a declared function counts as
+>   that function.
+> - The unit that names a copy defines it. A lambda or a clause lifted out of
+>   one is still emitted once, in the root's unit, until stage 3.
+> - What a generic function sends to another fiber is a fact of the function
+>   (`fiber_cross.kai`), so no diagnostic depends on the copies a build makes.
 >
 > The dispatchers that find an impl by a value's head remain for one caller: the
 > structural `==` and `<` of the runtime, when an `Eq` or `Ord` impl needs a
@@ -560,7 +599,7 @@ minute at most.
 |---|---|
 | all | The speed gate passes. Two hops give the same `stage2.c`. The generated-program test and backend parity pass. `cost-ab` stays within its limit |
 | 1 | For each unit, the emitted text does not change when unrelated modules are added, renamed or reordered. Red-black tree, `alloc-trmc` and `vec-layout` are not slower, on a quiet machine. No program of the corpus changes between accepted and rejected, which is what the new rule for op-name collisions must show |
-| 2 | The corpus and generated programs give the same results with no budget, the default and no limit. `benchmarks/` is not slower with the default |
+| 2 | The corpus and generated programs give the same results with no budget, the default and no limit (`tools/copy-policies.py`). `benchmarks/` is not slower with the default |
 | 3 | `benchmarks/` is not slower with only small leaves inlined across units. An object from a unit alone equals the one from the whole program. A pass that reads another unit's body fails to compile, since the door does not offer it |
 | 4 | Same for typing. Diagnostics equal, place included, on the negative corpus |
 | 5 | The random-edit gate: after each edit, objects equal those of a clean build byte for byte, and the units compiled are exactly the expected ones. A test traces the files opened and finds no other module's source. After an edit a build is never slower than one with an empty store |

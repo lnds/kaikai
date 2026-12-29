@@ -381,10 +381,11 @@ block, not only in test bodies.
 
 ## Attributes
 
-Six declaration-level `#[...]` meta-instructions exist —
+Seven declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
-`#[must_use]` and `#[native_stack]` (before an `extern "C" fn`, see
-`kai info ffi`) —
+`#[must_use]`, `#[specialize]` (before a generic `fn`, see
+`kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
+see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
 field of an `extern "C"` struct that names its C type, see `kai info ffi`).
 Attributes come BEFORE `pub`. An unrecognised attribute parses and is

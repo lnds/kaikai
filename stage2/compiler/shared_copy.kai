@@ -13,14 +13,16 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.ast_map
 import compiler.const_pattern
+import compiler.copy_inst
 import compiler.core_builtins
 import compiler.core_refs
+import compiler.diag_file
 import compiler.dictionary
 import compiler.expr_positions
 import compiler.fnreg
 import compiler.infer_clause_holes
 import compiler.infer_index
-import compiler.monomorph_discover
+import compiler.call_inst
 import compiler.monomorph_polys
 import compiler.monomorph_subst
 import compiler.needs
@@ -35,37 +37,44 @@ pub(pkg) type CopyBinding = { copy: FnId, bound: SubstMap }
 #[doc("The declarations with every shared copy handed its dictionaries, and the table rows of the functions minted.")]
 pub(pkg) type SharedCopies = { decls: [Decl], rows: [NEnt] }
 
-type CopyCx = { dict: DictCx, insts: InstIndex, bindings: NameIndex[CopyBinding] }
+type CopyCx = {
+  dict: DictCx,
+  insts: InstIndex,
+  bindings: NameIndex[CopyBinding],
+  made: InstCx
+}
 
 # Where an expression is: what its function holds, and what a specialised copy bound its parameters to.
 type Here = { sc: DictScope, sm: SubstMap }
 
-#[doc("Hand every shared copy of a generic function of `ds` what it needs of its types. `generics` are the declarations before any was specialised, whose needs are `pn`, and `bindings` what each specialised copy bound.")]
+#[doc("Hand every shared copy of a generic function of `ds` what it needs of its types. `generics` are the declarations before any was specialised, whose needs are `pn`, `made` the instances its uses are at and `bindings` what each specialised copy bound.")]
 pub(pkg) fn share_copies(
   ds: [Decl],
   pn: ProgramNeeds,
   generics: [Decl],
+  made: InstCx,
   bindings: [CopyBinding],
   root: String
 ) : SharedCopies / Mutable {
   let reg = pn.cx.reg
-  let made: Array[[(SymId, ConstInits)]] = array_make(1, [])
+  let minted_decls: Array[[(SymId, ConstInits)]] = array_make(1, [])
   let dict = DictCx {
     needs: pn.cx,
     hidden: index_hidden(pn, generics),
     methods: index_methods(generics, reg.ids),
     root: root,
-    made: made,
+    made: minted_decls,
     minted: array_make(1, 0)
   }
   let cx = CopyCx {
     dict: dict,
     insts: pn.cx.insts,
+    made: made,
     bindings: foldl(bindings, idx_empty(), (ix, b) => idx_prepend_sym(ix, fnid_sym(b.copy), b))
   }
   let kept = filter(ds, d => not pid_is_disp(reg.ids, poly_decl_sym(d)))
   let shared = flat_map(kept, d => share_decl(cx, d))
-  let minted = map(list_reverse(array_get(made, 0)), .snd)
+  let minted = map(list_reverse(array_get(minted_decls, 0)), .snd)
   SharedCopies {
     decls: list_append(shared, flat_map(minted, .decls)),
     rows: list_append(
@@ -124,16 +133,13 @@ fn share_decl(cx: CopyCx, d: Decl) : [Decl] / Mutable = match d {
       if sym_same(own, fnid_sym(fid)) { [copy] } else { [head_entry(cx, d, own), copy] }
     }
   }
-  _ -> [share_bodies(cx, here_in(decl_home(d)), d)]
+  _ -> [share_bodies(cx, here_in(decl_home_module(d)), d)]
 }
 
 fn here_in(mo: Option[String]) : Here =
   Here { sc: DictScope { held: [], mo: mo }, sm: subst_map_empty() }
 
-fn decl_home(d: Decl) : Option[String] = match d {
-  DConst(_, _, _, _, mo, _, _, _, _) -> mo
-  _ -> None
-}
+fn insts_at(cx: CopyCx, h: Here) : InstIndex = iix_in(cx.insts, h.sc.mo)
 
 fn binding_of(cx: CopyCx, fid: FnId) : SubstMap =
   match find(idx_chain_sym(cx.bindings, fnid_sym(fid)), b => fnid_eq(b.copy, fid)) {
@@ -179,9 +185,10 @@ fn share_bodies(cx: CopyCx, h: Here, d: Decl) : Decl / Mutable =
   }
 
 fn uses_shared(cx: CopyCx, e: Expr) : Bool = match e.kind {
-  ESym(s, k) -> k == spec_none()
-    and (pid_is_disp(cx.dict.needs.reg.ids, s)
-      or (not hides_nothing(hidden_of(cx.dict, s))))
+  ESym(s, k) -> k < spec_none()
+    or (k == spec_none()
+      and (pid_is_disp(cx.dict.needs.reg.ids, s)
+        or (not hides_nothing(hidden_of(cx.dict, s)))))
   EMark(MkProtoOp(_)) -> true
   _ -> false
 }
@@ -208,12 +215,35 @@ fn share_expr(cx: CopyCx, h: Here, e: Expr) : Expr / Mutable {
 }
 
 fn shared_of(cx: CopyCx, f: Expr) : Option[Decl] = match f.kind {
-  ESym(s, k) -> if k != spec_none() or hides_nothing(hidden_of(cx.dict, s)) {
+  ESym(s, k) -> if k > spec_none() or hides_nothing(hidden_of(cx.dict, s)) {
     None
   } else {
     generic_of(cx.dict.needs, f)
   }
   _ -> None
+}
+
+# What a use of a shared copy is at: its instance once settled, else what its place gives.
+fn use_at(
+  cx: CopyCx,
+  f: Expr,
+  from_place: () -> Option[MonoInstPair]
+) : Option[MonoInstPair] / Mutable = match shared_instance(f) {
+  Some(n) -> match inst_of(cx.made, n).at {
+    MT(_, tys, units) -> Some(MIPair(tys, units))
+  }
+  None -> from_place()
+}
+
+fn shared_instance(f: Expr) : Option[Int] = match f.kind {
+  ESym(_, k) -> shared_number(k)
+  _ -> None
+}
+
+# A use of a shared copy that hides nothing names the function itself.
+fn plain_ref(f: Expr) : Expr = match f.kind {
+  ESym(s, k) if k < spec_none() -> Expr { ...f, kind: ESym(s, spec_none()) }
+  _ -> f
 }
 
 fn share_call(
@@ -225,7 +255,8 @@ fn share_call(
   shared_args: [Expr]
 ) : Expr / Mutable = match shared_of(cx, f) {
   Some(d) -> {
-    let hidden = args_at(cx, h, d, resolve_call_inst_raw(cx.insts, d, f, args, e.ty, h.sm), f)
+    let inst = use_at(cx, f, () => resolve_call_inst(insts_at(cx, h), d, f, args, e.ty, h.sm))
+    let hidden = args_at(cx, h, d, inst, f)
     Expr { ...e, kind: ECall(shared_ref(cx, d, f, hidden), list_append(hidden, shared_args)) }
   }
   None -> match pid_bare_disp(cx.dict.needs.reg.ids, f) {
@@ -234,7 +265,7 @@ fn share_call(
       if is_builtin_ref(f, CbUnitName) {
         unit_name_of(h, e, f, args, shared_args)
       } else {
-        Expr { ...e, kind: ECall(f, shared_args) }
+        Expr { ...e, kind: ECall(plain_ref(f), shared_args) }
       }
   }
 }
@@ -272,12 +303,13 @@ fn shared_ref(cx: CopyCx, d: Decl, f: Expr, hidden: [Expr]) : Expr = Expr {
 # A function handed over as a value closes over what it is handed.
 fn share_value(cx: CopyCx, h: Here, e: Expr) : Expr / Mutable = match shared_of(cx, e) {
   Some(d) -> {
-    let hidden = args_at(cx, h, d, resolve_value_inst_raw(cx.insts, d, e, h.sm), e)
+    let inst = use_at(cx, e, () => resolve_value_inst(insts_at(cx, h), d, e, h.sm))
+    let hidden = args_at(cx, h, d, inst, e)
     minted_fn(cx.dict, [], e.ty ?? TyAny, e, _ds => hidden, shared_id(cx.dict, d))
   }
   None -> match (pid_bare_disp(cx.dict.needs.reg.ids, e), e.ty) {
     (Some(row), Some(TyFnT(ps, ret, _))) -> share_op_value(cx, h, e, row, ps, ret)
-    _ -> e
+    _ -> plain_ref(e)
   }
 }
 
@@ -341,7 +373,7 @@ fn share_op_call(
   match dispatched_op(cx, h, row, map(args, .ty), e.ty) {
     Some(o) -> {
       let own =
-        op_args_at(cx, h, o, d => resolve_call_inst_raw(cx.insts, d, f, args, e.ty, h.sm), f)
+        op_args_at(cx, h, o, d => resolve_call_inst(insts_at(cx, h), d, f, args, e.ty, h.sm), f)
       op_call(cx, o, list_append(own, shared_args), ret, e)
     }
     None -> panic_at("`#{disp_op(row)}` reached a receiver whose type was never known", ret, e)
@@ -375,7 +407,7 @@ fn share_op_value(
 ) : Expr / Mutable {
   let ty = TyFnT(ps, ret, row_empty())
   match dispatched_op(cx, h, row, map(ps, p => Some(p)), Some(ret)) {
-    Some(o) -> match op_args_at(cx, h, o, d => resolve_value_inst_raw(cx.insts, d, e, h.sm), e) {
+    Some(o) -> match op_args_at(cx, h, o, d => resolve_value_inst(insts_at(cx, h), d, e, h.sm), e) {
       [] -> op_in(cx.dict, o.protos, o.op, o.at, ty, e)
       own -> minted_call(
         cx.dict,

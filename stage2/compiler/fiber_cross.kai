@@ -1,97 +1,128 @@
 #[doc("""
-Fiber-boundary check on the monomorphised program.
+Fiber-boundary check on every instantiation of the program.
 
 A value that stays on its fiber (a cell, a `Seq`, a `Cont`) must not
 reach another one. A spawned thunk capturing it, an actor mailbox typed
-to carry it and a `Fiber` returning it all cross. The typer sees a
-generic helper's `t`, never the `Ref[Int]` a caller binds it to; here
-every type is concrete, so the checks see through type parameters. The
-mailbox and the fiber result are judged by their type, so no send or
-await can carry one however the call is spelled.
+to carry it and a `Fiber` returning it all cross. The mailbox and the
+fiber result are judged by their type, so no send or await can carry one
+however the call is spelled.
+
+A generic helper sends a `t`, and whether that crosses is known where `t`
+is. So what a generic function sends of its type parameters is a fact of
+the function, joined by what the functions it calls send of theirs, and
+each call is judged by the facts of its callee at the call's types.
 """)]
 
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.call_inst
+import compiler.monomorph
 import compiler.symtab
 import compiler.diag
 import compiler.diag_file
 import compiler.util
 import compiler.scope_view
 import compiler.type_home
+import compiler.infer_index
 import compiler.infer_state
 import compiler.infer_head_dispatch
+import compiler.monomorph_polys
+import compiler.monomorph_subst
 import compiler.mutation_carriers
+import compiler.needs
 import compiler.spawn_capture
 import compiler.spawn_row
 import compiler.decl_bodies
 import compiler.expr_positions
 
-# A spawn with its thunk, or the expressions of a declaration whose type names a `Pid` or a `Fiber`.
-type Site = SpawnAt(SpawnSite, Expr) | TypedAt(SpawnSite, [Expr])
+# How a value crosses: captured by a spawned thunk, or in the type of a `Pid` or a `Fiber`.
+type How = Captured(Capture) | InPid | InFiber
 
-#[doc("The diagnostics for every spawned thunk of `ds` capturing, and every `Pid` or `Fiber` type carrying, a value that stays on its fiber. `program` declares the types, `target` is the root module. One per site: a generic's instances report once.")]
+# Something of the type `ty` that crosses at `line`:`col` of the declaration `site` stands in.
+type Sent = { site: SpawnSite, how: How, ty: Ty, line: Int, col: Int }
+
+# What each generic function sends of a type that names its parameters.
+type SentTable = NameIndex[[Sent]]
+
+# A use of the generic `callee`, at types that may name the user's parameters.
+type Use = { callee: Decl, tys: [Ty] }
+
+type User = { decl: Decl, uses: [Use] }
+
+type Pass = { table: SentTable, grew: Bool }
+
+#[doc("The errors for every value that stays on its fiber and reaches another one in some instantiation of `ds`, which `cx` resolves the calls of. `program` declares the types, `target` is the root module. One per site: a generic's instances report once.")]
 pub(pkg) fn fiber_crossings(
   df: DiagFiles,
   tab: SymTab,
   views: FileViews,
   target: String,
   roots: Roots,
+  cx: NeedCx,
   program: [Decl],
   ds: [Decl]
-) : [Diagnostic] / Console + File {
-  let sites = flat_map(ds, d => decl_sites(df, tab, d))
-  match sites {
-    [] -> []
-    _ -> {
-      let homes = tsh_homes(program, tab, views, target, roots)
-      let shapes =
-        carrier_shapes(tsh_view(homes, None), typer_records(program, tab), collect_sums(program))
-      let bound = fiber_bound_type_names(shapes)
-      once_per_site(df_root(df), flat_map(sites, s => site_diags(s, bound)), [])
-    }
+) : [Diagnostic] {
+  let sent = map(ds, d => (d, decl_sent(df, tab, d)))
+  if all(sent, p => p.snd == []) {
+    []
+  } else {
+    let homes = tsh_homes(program, tab, views, target, roots)
+    let shapes =
+      carrier_shapes(tsh_view(homes, None), typer_records(program, tab), collect_sums(program))
+    let bound = fiber_bound_type_names(shapes)
+    let own = flat_map(sent, .snd)
+    once_per_site(
+      df_root(df),
+      map(
+        filter(list_append(own, sent_by_calls(cx, sent, ds)), s => ty_holds_bound(s.ty, bound)),
+        sent_diag
+      ),
+      []
+    )
   }
 }
 
-fn decl_sites(df: DiagFiles, tab: SymTab, d: Decl) : [Site] = match decl_body(d) {
+# ---- what a declaration sends ----
+
+fn decl_sent(df: DiagFiles, tab: SymTab, d: Decl) : [Sent] = match decl_body(d) {
   None -> []
   Some(body) -> {
     let site = SpawnSite { file: decl_diag_file(d, df), tab: tab, owner: Some(decl_unwrap(d)) }
-    let spawns = spawn_sites(site, body)
-    match filter(all_exprs(body), has_fiber_type) {
-      [] -> spawns
-      es -> [...spawns, TypedAt(site, es)]
-    }
+    body_sent(site, body, [])
   }
 }
 
-fn spawn_sites(site: SpawnSite, e: Expr) : [Site] {
+fn body_sent(site: SpawnSite, e: Expr, acc: [Sent]) : [Sent] {
+  let typed = match e.ty {
+    Some(t) if names_fiber_type(t) -> foldl(carried(t), acc, (ss, c) => {
+      let s = Sent { site: site, how: c.fst, ty: c.snd, line: e.line, col: e.col }
+      if any(ss, x => same_sent(x, s)) { ss } else { [s, ...ss] }
+    })
+    _ -> acc
+  }
   let here = match e.kind {
-    ECall(callee, args_) -> if callee_is_spawn(callee) {
-      match spawn_thunk_arg(args_) {
-        Some(thk) -> [SpawnAt(site, thk)]
-        None -> []
-      }
-    } else {
-      []
+    ECall(callee, args) if callee_is_spawn(callee) -> match spawn_thunk_arg(args) {
+      Some(thk) -> foldl(
+        thunk_captures(thk, _t => true),
+        typed,
+        (ss, c) => [
+          Sent { site: site, how: Captured(c), ty: c.ty, line: c.line, col: c.col },
+          ...ss
+        ]
+      )
+      None -> typed
     }
-    _ -> []
+    _ -> typed
   }
-  list_append(here, flat_map(child_exprs(e), k => spawn_sites(site, k)))
+  foldl(xp_children(e), here, (ss, x) => body_sent(site, x, ss))
 }
 
-fn child_exprs(e: Expr) : [Expr] = map(
-  xp_positions(e),
-  p => match p {
-    XP(_, c) -> c
-  }
-)
-
-fn all_exprs(e: Expr) : [Expr] = [e, ...flat_map(child_exprs(e), all_exprs)]
-
-fn has_fiber_type(e: Expr) : Bool = match e.ty {
-  Some(t) -> names_fiber_type(t)
-  None -> false
+# The same type sent the same way by one declaration is reported at its first place.
+fn same_sent(a: Sent, b: Sent) : Bool = match (a.how, b.how) {
+  (InPid, InPid) -> ty_list_eq([a.ty], [b.ty])
+  (InFiber, InFiber) -> ty_list_eq([a.ty], [b.ty])
+  _ -> false
 }
 
 fn names_fiber_type(t: Ty) : Bool = match t {
@@ -100,82 +131,157 @@ fn names_fiber_type(t: Ty) : Bool = match t {
   _ -> false
 }
 
-fn site_diags(s: Site, bound: [SymId]) : [Diagnostic] / Console + File = match s {
-  SpawnAt(site, thk) -> check_thunk_captures(site, bound, thk)
-  TypedAt(site, es) -> first_crossing(site, es, bound)
+# What the `Pid[M]` and `Fiber[T]` within `t` carry.
+fn carried(t: Ty) : [(How, Ty)] = match t {
+  TyCon(s, [m]) if core_ty_is(s, CtPid) -> [(InPid, m), ...carried(m)]
+  TyCon(s, [m]) if core_ty_is(s, CtFiber) -> [(InFiber, m), ...carried(m)]
+  TyCon(_, args) -> flat_map(args, carried)
+  TyListT(x) -> carried(x)
+  _ -> []
 }
 
-# The first expression of a declaration whose type moves a bound value between fibers.
-fn first_crossing(site: SpawnSite, es: [Expr], bound: [SymId]) : [Diagnostic] = match es {
-  [] -> []
-  [e, ...rest] -> match e.ty {
-    Some(t) -> match carried(t, bound) {
-      Some(c) -> [crossing_diag(site, e, c)]
-      None -> first_crossing(site, rest, bound)
-    }
-    None -> first_crossing(site, rest, bound)
-  }
-}
+# ---- what a call sends ----
 
-# A `Pid[M]` or `Fiber[T]` within `t` whose argument holds a bound value.
-type Carried = Carried(Bool, Ty)
-
-fn carried(t: Ty, bound: [SymId]) : Option[Carried] = match t {
-  TyCon(s, args) -> {
-    let is_pid = core_ty_is(s, CtPid)
-    match args {
-      [m] -> if (is_pid or core_ty_is(s, CtFiber)) and ty_holds_bound(m, bound) {
-        Some(Carried(is_pid, m))
+# What the calls of `ds` send through generic functions, at the types of each call.
+fn sent_by_calls(cx: NeedCx, sent: [(Decl, [Sent])], ds: [Decl]) : [Sent] {
+  let direct = foldl(
+    sent,
+    idx_empty(),
+    (ix, p) => match filter(p.snd, is_open) {
+      [] -> ix
+      open -> if sig_type_names(p.fst) == [] {
+        ix
       } else {
-        carried_in(args, bound)
+        idx_prepend_sym(ix, poly_decl_sym(p.fst), open)
       }
-      _ -> carried_in(args, bound)
     }
+  )
+  if all(sent, p => idx_chain_sym(direct, poly_decl_sym(p.fst)) == []) {
+    []
+  } else {
+    let users =
+      map(
+        ds,
+        d => User {
+          decl: d,
+          uses: flat_map(
+            decl_bodies(d),
+            b => body_uses(cx, iix_in(cx.insts, decl_home_module(d)), b, [])
+          )
+        }
+      )
+    let table = settle(filter(users, u => sig_type_names(u.decl) != [] and u.uses != []), direct)
+    flat_map(users, u => flat_map(u.uses, x => sent_at(table, x)))
   }
-  TyListT(x) -> carried(x, bound)
-  _ -> None
 }
 
-fn carried_in(ts: [Ty], bound: [SymId]) : Option[Carried] = match ts {
-  [] -> None
-  [t, ...rest] -> match carried(t, bound) {
-    Some(c) -> Some(c)
-    None -> carried_in(rest, bound)
+fn is_open(s: Sent) : Bool = ty_vars(s.ty) != []
+
+fn body_uses(cx: NeedCx, insts: InstIndex, e: Expr, acc: [Use]) : [Use] {
+  let sm = subst_map_empty()
+  let here = match e.kind {
+    ECall(f, args) -> match generic_of(cx, f) {
+      Some(d) -> add_use(d, resolve_call_inst(insts, d, f, args, e.ty, sm), acc)
+      None -> acc
+    }
+    ESym(_, _) -> match generic_of(cx, e) {
+      Some(d) -> add_use(d, resolve_value_inst(insts, d, e, sm), acc)
+      None -> acc
+    }
+    _ -> acc
+  }
+  foldl(xp_children(e), here, (us, x) => body_uses(cx, insts, x, us))
+}
+
+fn add_use(d: Decl, inst: Option[MonoInstPair], acc: [Use]) : [Use] = match inst {
+  Some(MIPair(tys, _)) if tys != [] -> [Use { callee: d, tys: tys }, ...acc]
+  _ -> acc
+}
+
+fn settle(users: [User], table: SentTable) : SentTable {
+  let r = foldl(users, Pass { table: table, grew: false }, settle_one)
+  if r.grew { settle(users, r.table) } else { r.table }
+}
+
+fn settle_one(p: Pass, u: User) : Pass {
+  let held = sent_of(p.table, u.decl)
+  let found = foldl(flat_map(u.uses, x => sent_at(p.table, x)), held, add_sent)
+  if list_length(found) == list_length(held) {
+    p
+  } else {
+    Pass { table: idx_prepend_sym(p.table, poly_decl_sym(u.decl), found), grew: true }
   }
 }
 
-fn crossing_diag(site: SpawnSite, e: Expr, c: Carried) : Diagnostic = match c {
-  Carried(is_pid, m) -> {
-    let file = site.file
-    let what = if is_pid { "an actor message" } else { "a fiber's result" }
-    mk_diag(
-      SevError,
-      file,
-      e.line,
-      e.col,
-      concat_all([what, " cannot hold `", carrier_display(site.tab, m), "`"]),
-      [
-        ri_note(
-          file,
-          e.line,
-          e.col,
-          "fibers have private heaps; the other side would not share it"
-        ),
-        ri_help(
-          file,
-          e.line,
-          e.col,
-          "pass the value's contents, or let one fiber own the state and message it (`kai info actors`)"
-        )
-      ]
-    )
+# One entry for a place and the parameters its type names: through a recursion the type may grow forever.
+fn add_sent(held: [Sent], s: Sent) : [Sent] {
+  let vars = ty_vars(s.ty)
+  if vars == []
+    or any(
+      held,
+      h => h.line == s.line
+        and h.col == s.col
+        and h.site.file == s.site.file
+        and all(vars, v => contains(ty_vars(h.ty), v))
+    ) {
+    held
+  } else {
+    [s, ...held]
   }
+}
+
+# The variables a value of `t` may hold a value of.
+fn ty_vars(t: Ty) : [Int] = match t {
+  TyVarT(v) -> [v]
+  TyShapeApp(v, a) -> [v, ...ty_vars(a)]
+  TyCon(s, args) ->
+    if core_ty_is(s, CtFiber) or core_ty_is(s, CtPid) { [] } else { flat_map(args, ty_vars) }
+  TyListT(a) -> ty_vars(a)
+  TyRefineT(b, _, _) -> ty_vars(b)
+  _ -> []
+}
+
+fn sent_of(table: SentTable, d: Decl) : [Sent] =
+  head(idx_chain_sym(table, poly_decl_sym(d))) ?? []
+
+# What `u` sends: what its callee does at those types. An impl sends nothing, since no protocol operation
+# performs an effect.
+fn sent_at(table: SentTable, u: Use) : [Sent] {
+  let sm = build_subst_map(u.callee, u.tys, [])
+  map(sent_of(table, u.callee), s => Sent { ...s, ty: subst_ty(s.ty, sm) })
+}
+
+# ---- diagnostics ----
+
+fn sent_diag(s: Sent) : Diagnostic = match s.how {
+  Captured(c) -> capture_diag(s.site, c, s.ty)
+  InPid -> carried_diag(s, "an actor message")
+  InFiber -> carried_diag(s, "a fiber's result")
+}
+
+fn carried_diag(s: Sent, what: String) : Diagnostic {
+  let file = s.site.file
+  mk_diag(
+    SevError,
+    file,
+    s.line,
+    s.col,
+    concat_all([what, " cannot hold `", carrier_display(s.site.tab, s.ty), "`"]),
+    [
+      ri_note(file, s.line, s.col, "fibers have private heaps; the other side would not share it"),
+      ri_help(
+        file,
+        s.line,
+        s.col,
+        "pass the value's contents, or let one fiber own the state and message it (`kai info actors`)"
+      )
+    ]
+  )
 }
 
 # The diagnostics that say the same thing about the same names are one
-# site seen through different instances of a generic, or through the
-# copies a closure specialisation makes of it. The one kept is in the
-# file the user compiles, else the earliest.
+# site seen through different instances of a generic. The one kept is in
+# the file the user compiles, else the earliest.
 fn once_per_site(root: String, ds: [Diagnostic], acc: [Diagnostic]) : [Diagnostic] = match ds {
   [] -> acc
   [d, ...rest] -> once_per_site(

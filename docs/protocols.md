@@ -104,8 +104,9 @@ fn main() : Unit / Stdout = {
 ```
 
 Impl ops use the full `fn name(params) : R = body` form. A polymorphic
-impl (`impl[t] ... for Tagged[t]`) is compiled like any generic function: a
-specialised copy for each known type, over one shared copy.
+impl (`impl[t] ... for Tagged[t]`) is compiled like any generic function:
+specialised copies for the known types it is used at, as far as the budget of
+each caller goes, over one shared copy.
 
 ### Polymorphic impls with bounded type parameters
 
@@ -183,7 +184,8 @@ the call that fixes the type. When the need was inferred, a note points at
 the operation that asks for it.
 
 **How dispatch resolves.** A use at a known type `T'` (`Int`, `String`,
-...) runs a copy specialised to it. Inside the copy the call to
+...) runs a copy specialised to it when the caller's budget pays for one (`kai
+build --explain` lists the calls it does not). Inside the copy the call to
 `show(x : T)` is `show(x : T')`, a direct call of `__pimpl_Show_<T'>_show`.
 
 Any other use runs the shared copy of the function: one body for every
