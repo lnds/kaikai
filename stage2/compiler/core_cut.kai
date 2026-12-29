@@ -12,7 +12,6 @@ import compiler.symtab
 import compiler.impl_identity
 import compiler.proto_ids
 import compiler.scalar_ty
-import compiler.unwind_clauses
 import compiler.written
 import compiler.tailgraph
 
@@ -28,9 +27,9 @@ fn cut_exported(tab: SymTab, d: Decl) : Bool = match d {
   _ -> false
 }
 
-fn cut_is_core_fn(d: Decl, core_mods: [String], keep_unw: Bool) : Bool = match d {
+fn cut_is_core_fn(d: Decl, core_mods: [String]) : Bool = match d {
   DFn(_, _, _, _, _, _, _, _, _, _, _, mo) -> match mo {
-    Some(m) -> list_has(core_mods, m) and (not (keep_unw and unw_feeds_analysis(d)))
+    Some(m) -> list_has(core_mods, m)
     None -> false
   }
   _ -> false
@@ -437,13 +436,11 @@ pub(pkg) fn core_pool(
   decls: [Decl],
   core_mods: [String],
   reg: ProtocolReg,
-  emptied: [SymId],
-  keep_unw: Bool
+  emptied: [SymId]
 ) : PoolCut {
   let held = foldl(emptied, idx_empty(), (acc, s) => idx_prepend_sym(acc, s, s))
   let is_pool = d => (not cut_exported(tab, d))
-    and (cut_is_core_fn(d, core_mods, keep_unw)
-      or (dm_has(held, dm_sym_of(d)) and cut_is_core_fn(d, core_mods, false)))
+    and cut_is_core_fn(d, core_mods)
   let roots = filter(decls, d => not is_pool(d))
   let pool = filter(decls, is_pool)
   PoolCut {
@@ -497,7 +494,7 @@ pub(pkg) fn demand_dropped(dropped: [SymId], dm: Demand, typed: [Decl]) : [SymId
 }
 
 #[doc("The functions of the core and the libraries that keep their body.")]
-pub(pkg) type PreCut = { live: NameIndex[SymId], keep_unw: Bool }
+pub(pkg) type PreCut = { live: NameIndex[SymId] }
 
 #[doc("Whether the core and the libraries are emptied.")]
 pub(pkg) type EarlyCut = EcOn | EcOff
@@ -513,17 +510,13 @@ pub(pkg) fn precut_imported(pc: PreCut, mods: [String], ds: [Decl]) : [Decl] =
     d => if (not pc_in_mods(d, mods)) or pc_live(pc.live, pc_fn_sym(d)) { d } else { pc_stub(d) }
   )
 
-#[doc("The cut of `core`: every function but the ones that keep their body, the members of a mutual tail group of `libs` and the functions exported to C. `tab` names the declarations; `keep_unw` keeps the functions that feed the unwind analysis.")]
+#[doc("The cut of `core`: every function but the ones that keep their body, the members of a mutual tail group of `libs` and the functions exported to C. `tab` names the declarations.")]
 pub(pkg) fn core_precut(
   core: [Decl],
   libs: [Decl],
-  tab: SymTab,
-  keep_unw: Bool
+  tab: SymTab
 ) : PreCut / Mutable {
-  let kept = filter(
-    core,
-    d => pc_is_fn(d) and (pc_extern_kai(d) or (keep_unw and unw_feeds_analysis(pc_bare(d))))
-  )
+  let kept = filter(core, d => pc_is_fn(d) and pc_extern_kai(d))
   let cyclic = pc_tail_cycle_syms(libs, tab)
   let exported = filter(core, d => cut_exported(tab, pc_bare(d)))
   let live = foldl(
@@ -531,10 +524,7 @@ pub(pkg) fn core_precut(
     idx_empty(),
     (ix, d) => idx_prepend_sym(ix, pc_fn_sym(d), pc_fn_sym(d))
   )
-  PreCut {
-    live: foldl(cyclic, live, (ix, s) => idx_prepend_sym(ix, s, s)),
-    keep_unw: keep_unw
-  }
+  PreCut { live: foldl(cyclic, live, (ix, s) => idx_prepend_sym(ix, s, s)) }
 }
 
 # Tail fusion reads the bodies of a whole group, and a body completed on
@@ -556,12 +546,12 @@ pub(pkg) fn precut_sym(d: Decl) : SymId = pc_fn_sym(d)
 pub(pkg) fn precut_emptied(pc: PreCut, core: [Decl]) : [SymId] =
   map(filter(core, d => pc_is_fn(d) and (not pc_live(pc.live, pc_fn_sym(d)))), pc_fn_sym)
 
-#[doc("`core` with the body of each function the cut `pc` empties, and of each method of an impl but those that feed the unwind analysis, replaced by the unit value.")]
+#[doc("`core` with the body of each function the cut `pc` empties, and of each method of an impl, replaced by the unit value.")]
 pub(pkg) fn precut_decls(pc: PreCut, core: [Decl]) : [Decl] =
   map(
     core,
     d => if pc_is_impl(d) {
-      pc_stub_impl(pc, d)
+      pc_stub_impl(d)
     } else if (not pc_is_fn(d)) or pc_live(pc.live, pc_fn_sym(d)) {
       d
     } else {
@@ -574,20 +564,11 @@ fn pc_is_impl(d: Decl) : Bool = match pc_bare(d) {
   _ -> false
 }
 
-fn pc_stub_impl(pc: PreCut, d: Decl) : Decl = match d {
-  DDoc(a, b, inner, l, c) -> DDoc(a, b, pc_stub_impl(pc, inner), l, c)
-  DAttr(a, inner, l, c) -> DAttr(a, pc_stub_impl(pc, inner), l, c)
+fn pc_stub_impl(d: Decl) : Decl = match d {
+  DDoc(a, b, inner, l, c) -> DDoc(a, b, pc_stub_impl(inner), l, c)
+  DAttr(a, inner, l, c) -> DAttr(a, pc_stub_impl(inner), l, c)
   DImpl(a, b, c, ms, l, co, tbs, id) ->
-    DImpl(
-      a,
-      b,
-      c,
-      map(ms, m => if pc.keep_unw and unw_feeds_analysis(pc_bare(m)) { m } else { pc_stub(m) }),
-      l,
-      co,
-      tbs,
-      id
-    )
+    DImpl(a, b, c, map(ms, pc_stub), l, co, tbs, id)
   _ -> d
 }
 

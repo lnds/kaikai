@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A module's emitted C does not change when modules it never mentions are added,
-renamed or reordered, or when another module takes its functions as values.
+renamed or reordered, or when another module takes its functions as values or
+drops the continuations of its effect.
 
 A small package is emitted unit by unit (`--emit=c-modular`) as it is and next
 to noise: modules that declare the same type, constructor, effect and function
@@ -60,8 +61,14 @@ pub fn logged(n: Int) : Int / Log {
   n + 1
 }
 
+pub fn tagged(s: String) : String / Log {
+  let t = "#{s}!"
+  Log.note(s)
+  t
+}
+
 pub fn quiet(n: Int) : Int =
-  handle { logged(n) } with Log { note(_m, resume) -> resume(()) }
+  handle { logged(n) + string_length(tagged("q")) } with Log { note(_m, resume) -> resume(()) }
 """
 
 USER = """
@@ -139,6 +146,15 @@ pub fn run(n: Int) : String {
 }
 """
 
+DROPPER = """
+import shapes
+
+fn waits() : Unit / Spawn = ()
+
+pub fn run(n: Int) : String =
+  handle { shapes.tagged("#{n}") } with shapes.Log { note(m, _resume) -> m }
+"""
+
 TAKER = """
   let area = shapes.area
   let named = user.describe_color
@@ -165,6 +181,7 @@ PROGRAMS = {
     "unrelated modules are added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"], ""),
     "unrelated modules are reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"], ""),
     "its functions are taken as values": (["zz_a", "shapes", "user"], ["zz_a"], TAKER),
+    "a module drops its effect's continuation": (["zz_a", "shapes", "user", "dropper"], ["zz_a", "dropper"], ""),
 }
 SUBJECT = ["shapes", "user"]
 
@@ -190,7 +207,7 @@ def main():
         for name, (imports, noise, extra) in PROGRAMS.items():
             pkg = os.path.join(d, name.replace(" ", "_"))
             os.makedirs(pkg)
-            files = {"shapes": SHAPES, "user": USER, **{n: NOISE for n in noise}}
+            files = {"shapes": SHAPES, "user": USER, **{n: DROPPER if n == "dropper" else NOISE for n in noise}}
             calls = "\n".join([*(f"  print({n}.run(1))" for n in noise), extra])
             files["main"] = MAIN % ("\n".join(f"import {i}" for i in imports), calls)
             for f, text in files.items():

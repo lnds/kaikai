@@ -2218,18 +2218,15 @@ that thunk and loses the reference of the frame that was evaluating it.
 The analysis lives in `stage2/compiler/unwind_*.kai`, shared by both
 emitters:
 
-- **Which calls can unwind** (`unwind_effects.kai`, once per program).
-  A call unwinds when its row holds an effect that some clause may
-  abandon, or `Cancel`. An effect also unwinds when one of its clauses
-  can itself unwind, because that jump leaves through the performing
-  frames; the set is computed to a fixed point. A runtime default
-  handler (`$extern_handler`) resumes. When any fn's row names `Spawn`
-  or `Link`, a fiber can be cancelled from outside at any perform, so
-  every call with a non-empty row unwinds. A frame with no such call
-  gets no bracket, so code that cannot unwind pays nothing. The typer
-  holds a fn's body to its declared row, so a fn whose row cannot
-  unwind and that installs no handler is not walked at all.
-- **What a site registers** (`unwind_walk.kai`). The pending set is the
+- **Which calls can unwind** (`unwind_rows.kai`). A call unwinds when
+  its row holds an effect. The handler that abandons a continuation may
+  be in any module, and so may the `Spawn` or `Link` through which a
+  fiber is cancelled at a perform, so nothing narrower holds for a
+  module compiled alone. A frame with no such call gets no bracket, so
+  code that cannot unwind pays nothing. The typer holds a fn's body to
+  its declared row, so a fn whose row is empty and that installs no
+  handler is not walked at all.
+- **What a site registers** (`unwind_pend.kai`). The pending set is the
   goto-tail ledger's (`emit_tcrec_live.kai`). A binder enters with its
   birth reference and leaves at the first mention that might consume
   it, so an error can only under-release (a bounded leak). Operands run

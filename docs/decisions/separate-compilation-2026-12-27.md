@@ -77,6 +77,7 @@ something the module never mentions does, or needs another module's body.
 | Defaults `main` installs: any effect some function handles | `emit_shared_rows.kai` | Listed by each unit, joined by the program unit |
 | Op-name collisions: is the effect handled anywhere | `evidence.kai`, `obl_is_collision` | The function's own row and handlers |
 | Impl registry, impl table, runners, exports, `main` | `emit_native_core.kai` | Program unit |
+| Which effects unwind: any handler that drops a continuation, any row with `Spawn` or `Link` | `unwind_clauses.kai`, `unw_abandoning` | The row of the callee |
 | Unused code | `ncore_prune_unreachable` | The linker (`--gc-sections`, `-dead_strip`) |
 | The unit a lambda, a clause or the thunk of a function value is emitted in | the root's unit | The unit that writes it |
 
