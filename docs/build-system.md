@@ -61,8 +61,9 @@ auto-loaded stdlib core under `~/Library/Caches/kai/core/<toolchain-id>/`
   the core's lex+parse entirely;
 - **the native core object** (`ncore-<key>.o`, native backend) — the
   whole-program native build splits into a user object plus one prebuilt
-  object carrying the entire auto-loaded core (fns, their thunks, their
-  boxed proto adapters, core-lifted lambdas); a warm build links the
+  object carrying the entire auto-loaded core (fns, the lambdas and clauses
+  lifted out of them, the thunks of the fns they take as values, their
+  boxed proto adapters); a warm build links the
   stored object and feeds LLVM only the user partition. The key folds
   the projected core KIR, the toolchain id, the edition, the target
   triple, the opt level, the runtime-bitcode ids, and the core source
