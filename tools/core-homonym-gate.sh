@@ -269,7 +269,7 @@ gen_bodies "my_" oracle
 core_bodies() {
   awk '/^(static )?[A-Za-z_][A-Za-z_0-9 *]*kaiu_[a-z_0-9]+__[A-Za-z_0-9]+\(.*\) \{$/ {
          name = $0; sub(/\(.*/, "", name); sub(/.* \*?/, "", name)
-         on = (name !~ /__mono__|__cspec__|__kai_fused_|_thunk$|^kaiu_main__/)
+         on = (name !~ /__copy__|__kai_fused_|_thunk$|^kaiu_main__/)
          if (on) print "@@ " name
          next }
        on { print; if ($0 ~ /^}/) on = 0 }' "$1"

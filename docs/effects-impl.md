@@ -814,25 +814,23 @@ without a matching pop. A child therefore cannot pop into the
 parent's nodes; if `evidence_top` were ever observed below the
 floor, that would be a compiler bug, not a user error.
 
-## Interaction with monomorphisation
+## Interaction with specialised copies
 
-Generic functions are monomorphised by `(type_args, row)` instead
-of just `type_args`. `map[a, b, e]` instantiated at
+A generic function is copied for the types and the known functions it is used
+with (`docs/decisions/separate-compilation-2026-12-27.md`). A row variable
+specialises nothing: the calls
 
 ```kaikai-fragment
 map([1,2,3], (x) => x + 1)                          # e = {}
-map(["a","b"], (s) => { Stdout.print(s); s })        # e = {Stdout}
-map(lines, parse_int)                                # e = {Fail}
+map([4,5,6], (n) => { Stdout.print("#{n}"); n })     # e = {Stdout}
 ```
 
-emits three specialised copies, all in direct style. The copies
-for `e = {Stdout}` and `e = {Fail}` differ from the pure one in the
-evidence their op-call sites read (§*Handler-stack runtime*). The
-row is *not* an extra function parameter; specialisation
-distinguishes the *shape of the body* (which labels the lookup
-expects), not the calling convention. Two copies with different rows have the same
-ABI on their explicit arguments and differ only in their lowered
-IR.
+differ in the function they hand over and not in the row. The first may run a
+copy made for its lambda; the second runs the copy for `Int`, or the shared
+one, and calls the closure. The frame carries the effects the signature names,
+and the others travel in the closure. Only a function that performs nothing
+counts as known: run in place of the call through the parameter, an effect
+would be handled by another frame.
 
 ### Instance parameters
 
@@ -840,37 +838,22 @@ A handler answers the effect instance its type arguments spell; left
 generic it answers every instance of the effect. So a type parameter
 that names a `handle`'s instance is an *instance parameter*, and so is
 one a function passes into a callee's instance parameter, through any
-number of calls or references. A function with one is specialised per
-instance even while another type or row slot stays free, and a
-reference to it as a value names the specialisation.
+number of calls or references. The type parameter a function awaits a
+fiber of is one too, since only an awaited `Unit` may be missing. A
+function with one is copied per instance whatever the budget, even while
+another type or row slot stays free, and a reference to it as a value
+names the copy.
 
 > **v1 status (2026-11-27):** a recursion whose instance grows without
 > end (`f[a]` reaching `f[[a]]`) through a function that only inherits
 > an instance parameter stays generic from the growing step on, so a
 > handler it reaches answers every instance.
 
-### Code size bound
-
-A function generic over a row variable and N concrete callers
-can instantiate at most N rows. In practice most call sites
-share rows (the codebase converges on a few well-known rows:
-`{Io}`, `{Io, Fail}`, `{Mutable}`, etc.), so the monomorph table
-deduplicates aggressively. Stage 2's monomorph pass already hashes
-instantiation keys; the row is added to the hash input.
-
-### Row-polymorphic functions not called
-
-A generic function never called does not produce any code; only
-called instantiations are emitted. Same rule as type generics:
-the instantiation key is `(type_args, row)` symmetrically. Both
-contribute to dedup; both block emission when no caller exists.
-
 ### Interaction with per-op type generics
 
 A per-op generic like `Mutable.array_make[t](n: Int, init: t)`
-does *not* monomorphise the op itself — the op stays type-erased
-in the evidence struct. The *caller* is monomorphised: each
-distinct `t` at a call site emits a specialised caller that
+does *not* copy the op itself — the op stays type-erased in the
+evidence struct. The *caller* may be copied for its `t`, and
 packages the arguments and calls through to the erased op. The
 exact ABI of that erased call (raw-byte layout + element size or
 a runtime witness) is pinned in §*Per-op type generics*.

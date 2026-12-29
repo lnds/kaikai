@@ -1,6 +1,7 @@
 #[doc("KIR to C printer: program assembly, default evidence, runner driver and the single translation unit.")]
 
 import compiler.ast_decl
+import compiler.copy_units
 import compiler.effect_instance
 import compiler.emit_native
 import compiler.emit_native_def
@@ -36,7 +37,8 @@ fn kcg_prelude(modular: Bool) : String = concat_all([
   "#define KD(x) kaix_internal_drop(x)\n#define KU(x) kaix_internal_dup(x)\n",
   "#define KC_UNUSED __attribute__((unused))\n",
   "#define KC_DEFAULT_NODE(eff) ({ extern int64_t _kai_default_node_##eff[]; (KaiEvidence *)_kai_default_node_##eff; })\n",
-  "#define KC_LINKED __attribute__((visibility(\"hidden\")))\n"
+  "#define KC_LINKED __attribute__((visibility(\"hidden\")))\n",
+  "#define KC_COPY __attribute__((weak))\n"
 ])
 
 # ---- the base context --------------------------------------------------------
@@ -232,6 +234,10 @@ fn kcg_def(base: KcCx, ps: KcFnPrinters, f: KFn) : String {
   }
 }
 
+# As `kcg_def` in one of several units: the linker keeps one of the equal copies they define.
+fn kcg_unit_def(base: KcCx, ps: KcFnPrinters, f: KFn) : String =
+  if kfn_is_copy(f) { cat2("KC_COPY ", kcg_def(base, ps, f)) } else { kcg_def(base, ps, f) }
+
 #[doc("The whole single-translation-unit C text of the program: prelude, forward declarations, default evidence, fn definitions, runtime hooks, protocol tables, the runner driver in a test, bench or check build, exports.")]
 pub fn kc_program(
   kp: KProgram,
@@ -419,7 +425,7 @@ fn kcg_each_once(sorted: [String]) : [String] = match sorted {
   _ -> sorted
 }
 
-#[doc("As `kc_program`, split by module for separate compilation: each unit includes a header slice (prelude, the prototypes and the constants of the program unit its fns name); a module's unit defines its fns, and the root unit also holds the program-wide definitions (default evidence, hooks, protocol tables, the runner driver, exports) and sees every prototype.")]
+#[doc("As `kc_program`, split by module for separate compilation: each unit includes a header slice (prelude, the prototypes and the constants of the program unit its fns name); a module's unit defines its fns and the specialised copies they reach, and the root unit also holds the program-wide definitions (default evidence, hooks, protocol tables, the runner driver, exports) and sees every prototype.")]
 pub fn kc_program_modular(
   kp: KProgram,
   ps: KcFnPrinters,
@@ -436,7 +442,9 @@ pub fn kc_program_modular(
     declared,
     kcg_shared_texts(kp, kcg_sym_texts(base, ps, kp.fns, idx_empty()))
   )
-  let g = kcg_group(kp.fns, KcGroup { ix: idx_empty(), seen: idx_empty(), stems: [] })
+  let cu = copy_units(kp)
+  let homed = filter(kp.fns, f => not kfn_is_copy(f))
+  let g = kcg_group(homed, KcGroup { ix: idx_empty(), seen: idx_empty(), stems: [] })
   let root = kcg_stem(None)
   let stems = if list_has(g.stems, root) { g.stems } else { [root, ...g.stems] }
   let common = kcg_prelude(true)
@@ -456,7 +464,7 @@ pub fn kc_program_modular(
   ])
   KcModular {
     tus: map(stems, st => {
-      let fns = kcg_stem_fns(g, st)
+      let fns = with_copies(cu, kcg_stem_fns(g, st))
       let thunks = unit_thunks(kp, base.fx, fns, if st == root {
         runner_thunks(kp.runners, bmode)
       } else {
@@ -464,7 +472,7 @@ pub fn kc_program_modular(
       })
       let body = concat_all([
         concat_all(map(thunks, r => kcg_thunk_proto(kp, r))),
-        concat_all(map(fns, f => kcg_def(base, ps, f))),
+        concat_all(map(fns, f => kcg_unit_def(base, ps, f))),
         concat_all(map(thunks, r => kcg_thunk(base, ps, kp, r)))
       ])
       if st == root {

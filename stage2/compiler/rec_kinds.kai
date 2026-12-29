@@ -1,5 +1,5 @@
 #[doc("""
-The slot kind of every field of a declared record.
+The records a program declares, by id, and the slot kind of every field of each.
 
 A record cell stores a field declared `Int` or `Real` as a raw word and every
 other field as a pointer. The kinds come from the declaration alone, so every
@@ -10,19 +10,81 @@ without looking at the cell.
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
-import compiler.type_home
+import compiler.infer_index
 import compiler.scalar_ty
+import compiler.type_home
+
+#[doc("A record of the table and the slot kinds of its fields, in declaration order.")]
+pub(pkg) type RecRow = { info: RecInfo, kinds: [Int] }
+
+#[doc("The records of a program by id, each with the slot kinds of its fields.")]
+pub(pkg) type RecTable = { rows: NameIndex[RecRow] }
+
+#[doc("The table of `recs`, where the first of two records with one id is the one found.")]
+pub(pkg) fn rec_table(recs: [RecInfo]) : RecTable = RecTable {
+  rows: foldl(
+    list_reverse(recs),
+    idx_empty(),
+    (ix, r) => match r {
+      RI(s, _, fs, _) -> idx_prepend_sym(ix, s, RecRow { info: r, kinds: slot_kinds(fs) })
+    }
+  )
+}
+
+fn rec_row(recs: RecTable, s: SymId) : Option[RecRow] =
+  if sym_raw(s) < 0 {
+    None
+  } else {
+    match idx_chain_sym(recs.rows, s) {
+      [] -> None
+      [r, ..._] -> Some(r)
+    }
+  }
+
+#[doc("The record `s` declares, if the table holds one.")]
+pub(pkg) fn rec_named(recs: RecTable, s: SymId) : Option[RecInfo] = rec_row(recs, s) | .info
+
+fn field_decl_index(fs: [FieldDecl], target: String) : Int =
+  field_decl_index_loop(fs, target, 0)
+
+fn field_decl_index_loop(fs: [FieldDecl], target: String, i: Int) : Int = match fs {
+  [] -> -1
+  [f, ...rest] -> match f {
+    FD(_, nm, _, _, _, _) ->
+      if nm == target { i } else { field_decl_index_loop(rest, target, i + 1) }
+  }
+}
+
+#[doc("The declaration-order slot of `field` on the record `s` declares, or `None` when it declares no such record or field.")]
+pub(pkg) fn rec_field_index(recs: RecTable, s: SymId, field: String) : Option[Int] =
+  rec_named(recs, s)
+    || (ri => match ri {
+      RI(_, _, fs, _) -> match field_decl_index(fs, field) {
+        -1 -> None
+        n -> Some(n)
+      }
+    })
+
+#[doc("The declaration-order slot of `field` when `opt_t` is a known record type, else `None`.")]
+pub(pkg) fn field_index_of(recs: RecTable, opt_t: Option[Ty], field: String) : Option[Int] =
+  opt_t || (t => field_index_of_t(recs, t, field))
+
+fn field_index_of_t(recs: RecTable, t: Ty, field: String) : Option[Int] = match t {
+  TyCon(s, _) -> rec_field_index(recs, s, field)
+  TyRefineT(inner, _, _) -> field_index_of_t(recs, inner, field)
+  TyDimT(inner, _) -> field_index_of_t(recs, inner, field)
+  _ -> None
+}
 
 #[doc("The slot kinds of the record `s`'s fields in declaration order: 1 Int, 2 Real, 0 pointer. Empty for a record `recs` does not hold, and all pointers for one wider than the slot mask.")]
-pub(pkg) fn rec_kinds_of(recs: [RecInfo], s: SymId) : [Int] = match rec_find(recs, s) {
-  Some(RI(_, _, fs, _)) ->
-    if list_length(fs) > raw_slot_cap() {
-      repeat(0, list_length(fs))
-    } else {
-      map(fs, rk_field_kind)
-    }
-  None -> []
-}
+pub(pkg) fn rec_kinds_of(recs: RecTable, s: SymId) : [Int] = (rec_row(recs, s) | .kinds) ?? []
+
+fn slot_kinds(fs: [FieldDecl]) : [Int] =
+  if list_length(fs) > raw_slot_cap() {
+    repeat(0, list_length(fs))
+  } else {
+    map(fs, rk_field_kind)
+  }
 
 fn rk_field_kind(f: FieldDecl) : Int = match f {
   FD(_, _, te, _, _, _) -> match te.tkind {
@@ -41,11 +103,11 @@ fn rk_field_kind(f: FieldDecl) : Int = match f {
 }
 
 #[doc("The kind of slot `i` of the record `s`.")]
-pub(pkg) fn rec_slot_kind(recs: [RecInfo], s: SymId, i: Int) : Int =
+pub(pkg) fn rec_slot_kind(recs: RecTable, s: SymId, i: Int) : Int =
   rk_kind_at(rec_kinds_of(recs, s), i)
 
 #[doc("The kind of the field `fname` of the record `s`; 0 when `s` declares no such field.")]
-pub(pkg) fn rec_field_kind_named(recs: [RecInfo], s: SymId, fname: String) : Int =
+pub(pkg) fn rec_field_kind_named(recs: RecTable, s: SymId, fname: String) : Int =
   match rec_field_index(recs, s, fname) {
     Some(i) -> rec_slot_kind(recs, s, i)
     None -> 0

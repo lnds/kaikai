@@ -666,7 +666,9 @@ make daily-tail           # C selfhost + stress fixtures + coverage probe
 then parallel jobs split the work: the `tier1-shard-N` targets,
 `tier1-unsharded` (the `tier1` phases no shard runs, among them the
 Perceus RC leak ledger, which on a PR rides the tier0 job) and
-`daily-tail`. The union is `make daily`. `cost-ab-release` compares the
+`daily-tail`, which also runs every fixture with no copies of generic
+functions, the default and every copy (`tools/copy-policies.py`; a PR runs
+a sample, `test-copy-policies`). The union is `make daily`. `cost-ab-release` compares the
 compile cost with the release `benchmarks/BASE` names. A closing `daily`
 job fails unless every part and that comparison succeeded, and opens the
 `daily-failure` issue.

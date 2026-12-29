@@ -84,6 +84,35 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.212.0 (2026-12-28)
+
+### BREAKING CHANGE
+
+- an exported function, an impl or a protocol operation
+that uses a protocol on a type parameter without stating it no longer
+compiles. `pub fn dbl[t](x: t) : String = show(x)` is written
+`pub fn dbl[t: Show](x: t) : String = show(x)`. Run `kai migrate --write`
+to add the missing bounds.
+
+### Added
+
+- **typer**: hand the shared copy of a generic function its dictionaries
+- **cli**: use a runtime object and core entries shipped with the installation
+- **typer**: state protocols in exported signatures
+
+### Fixed
+
+- **emit**: keep dispatcher parameters owned and cut impls no compare reaches
+- **typer**: name the module of each stated bound in the bound to add
+- **compiler**: match by place only where the type declares every constructor
+- **compiler**: leave a perform on an uncontested effect to the resolver
+- **runtime**: read the kind of a slot past the sixteenth without an undefined shift
+
+### Changed
+
+- **compiler**: number constructors and heads where the program is linked
+- **perceus**: settle an exported function's conventions from its signature
+
 ## v0.211.2 (2026-12-27)
 
 ### Changed

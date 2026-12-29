@@ -3,10 +3,10 @@ Native build entry points: owned text, core objects and separate compilation.
 
 The core split: every fn homing to an auto-loaded core module (plus the
 lambdas it lifts) emits into ONE core object under the shared core cache
-dir, and the user partition into its own. Instances of core generics home
-to the root, so a user program cannot perturb the core partition; its key
-folds toolchain id, edition, target triple, opt level, runtime-bitcode ids
-and core source hashes.
+dir, and the user partition into its own. Each partition defines the
+specialised copies it reaches, so a user program cannot perturb the core
+partition; its key folds toolchain id, edition, target triple, opt level,
+runtime-bitcode ids and core source hashes.
 
 Separate compilation: the frontend stays whole-program and only codegen is
 partitioned, one LLVM module per `KFn.mo` plus the root. Every partition
@@ -30,6 +30,7 @@ object.
 
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.copy_units
 import compiler.emit_native
 import compiler.emit_native_def
 import compiler.emit_native_fn
@@ -130,7 +131,8 @@ pub fn build_native_core_split(
 ) : [String] / Console + File {
   let emit_fns = kp.fns
   let stems = ncore_stems(core_names)
-  let core_fns = ncore_core_fns(emit_fns, stems)
+  let cu = copy_units(kp)
+  let core_fns = ncore_core_fns(cu, emit_fns, stems)
   if list_length(core_fns) == 0 {
     ncore_whole(kp, decls, pu, bmode, obj_path, src_path)
   } else if cfg.tag == "" {
@@ -152,7 +154,7 @@ pub fn build_native_core_split(
         pu,
         bmode,
         src_path,
-        ncore_user_fns(emit_fns, stems),
+        ncore_user_fns(cu, emit_fns, stems),
         obj_path,
         co,
         env
@@ -172,7 +174,7 @@ pub fn build_native_core_stored(
   cfg: NCoreCfg,
   core_names: [String]
 ) : Option[String] / Console + File {
-  let core_fns = ncore_core_fns(kp.fns, ncore_stems(core_names))
+  let core_fns = ncore_core_fns(copy_units(kp), kp.fns, ncore_stems(core_names))
   if list_length(core_fns) == 0 or cfg.tag == "" {
     None
   } else {
@@ -193,7 +195,7 @@ pub fn build_native_core_stored(
   }
 }
 
-#[doc("Emit only the user partition and link it against `core_obj`, a core object the cache already holds. For a program whose core was pruned before typing: the user partition is the same as in a full build, since core generics instantiate into the root.")]
+#[doc("Emit only the user partition and link it against `core_obj`, a core object the cache already holds. For a program whose core was pruned before typing: the user partition is the same as in a full build, since each partition defines the copies it reaches.")]
 pub fn build_native_core_reuse(
   kp: KProgram,
   decls: [Decl],
@@ -206,7 +208,7 @@ pub fn build_native_core_reuse(
   stats: Bool
 ) : [String] / Console {
   ncore_note(stats, "kaic2: native-core-obj: hit (core pruned)")
-  let user = ncore_user_fns(kp.fns, ncore_stems(core_names))
+  let user = ncore_user_fns(copy_units(kp), kp.fns, ncore_stems(core_names))
   ncore_emit_user(
     kp,
     decls,
@@ -245,9 +247,9 @@ pub fn ncore_prune_unreachable(
 fn ncore_is_own(f: KFn, root: SymId) : Bool = match f.kind {
   KFnFfi(_) -> true
   KFnNormal -> match f.mo {
-    None -> ncore_is_decl(f.unit) and (not ncore_unit_is_mono(f.unit))
+    None -> ncore_is_decl(f.unit) and (not enc_unit_is_copy(f.unit))
     Some(m) ->
-      sym_same(st_module_id(m), root) and ncore_is_decl(f.unit) and (not ncore_unit_is_mono(f.unit))
+      sym_same(st_module_id(m), root) and ncore_is_decl(f.unit) and (not enc_unit_is_copy(f.unit))
   }
   _ -> false
 }
@@ -439,35 +441,19 @@ fn ncore_dots(s: String, i: Int, n: Int, acc: String) : String =
     ncore_dots(s, i + 1, n, cat2(acc, if c == "." { "_" } else { c }))
   }
 
-fn ncore_core_fns(fns: [KFn], stems: [String]) : [KFn] =
-  filter(fns, f => ncore_is_core(f, stems))
+fn ncore_core_fns(cu: CopyUnits, fns: [KFn], stems: [String]) : [KFn] =
+  with_copies(cu, filter(fns, f => ncore_is_core(f, stems)))
 
-fn ncore_user_fns(fns: [KFn], stems: [String]) : [KFn] =
-  filter(fns, f => not ncore_is_core(f, stems))
+fn ncore_user_fns(cu: CopyUnits, fns: [KFn], stems: [String]) : [KFn] =
+  with_copies(cu, filter(fns, f => not (kfn_is_copy(f) or ncore_is_core(f, stems))))
 
-# A fn belongs to the core partition when it homes to a core module.
-#
-# Monomorphised instances are EXCLUDED even when they home to a core module:
-# which instances exist depends on the program's call sites, so keeping them
-# in the partition would fork the core key per program. They ride the user
-# object instead (the baseline core carries essentially none, so the user
-# partition stays small and the core object is program-invariant).
+# A fn belongs to the core partition when it homes to a core module. A
+# specialised copy is no partition's own: which copies exist depends on the
+# program, and each partition defines those it reaches.
 fn ncore_is_core(f: KFn, stems: [String]) : Bool = match f.mo {
   Some(m) ->
-    (not ncore_unit_is_mono(f.unit)) and list_has(stems, ncore_dots(m, 0, string_length(m), ""))
+    (not enc_unit_is_copy(f.unit)) and list_has(stems, ncore_dots(m, 0, string_length(m), ""))
   None -> false
-}
-
-# A unit is a specialisation's when the function it is, or is lifted out of,
-# is an instance rather than the declaration itself.
-fn ncore_unit_is_mono(u: EncUnit) : Bool = match u {
-  EuFn(fid) -> fnid_inst(fid) != spec_none()
-  EuLam(o, _, _) -> ncore_unit_is_mono(o)
-  EuClause(o, _, _) -> ncore_unit_is_mono(o)
-  EuFinally(o, _) -> ncore_unit_is_mono(o)
-  EuTail(o) -> ncore_unit_is_mono(o)
-  EuPost(o, _) -> ncore_unit_is_mono(o)
-  _ -> false
 }
 
 # ---- content key -------------------------------------------------------
@@ -484,7 +470,7 @@ fn ncore_key(kp: KProgram, core_fns: [KFn], cfg: NCoreCfg) : String =
     [cfg.toolchain, cfg.edition, cfg.tag, cfg.srcs_hex, nmodkey_core(kp, core_fns)]
   )
 
-#[doc("Emit the program as N native objects (root plus one per KFn.mo) and return their object paths, empty on a codegen failure. Each object is content-addressed under `cache_dir`, and a hit skips its codegen. The caller links every returned path with the runtime owner.")]
+#[doc("Emit the program as N native objects (root plus one per KFn.mo, each with the specialised copies it reaches) and return their object paths, empty on a codegen failure. Each object is content-addressed under `cache_dir`, and a hit skips its codegen. The caller links every returned path with the runtime owner.")]
 pub fn build_native_modular(
   kp: KProgram,
   decls: [Decl],
@@ -495,7 +481,9 @@ pub fn build_native_modular(
   ident: String
 ) : [String] / Console + File {
   let emit_fns = kp.fns
-  let mods = nmod_distinct_modules(emit_fns, [])
+  let homed = filter(emit_fns, f => not kfn_is_copy(f))
+  let mods = nmod_distinct_modules(homed, [])
+  let cu = copy_units(kp)
   # One key context for the build: every partition is keyed on, and emitted
   # from, the same declaration analyses.
   let kc = nmodkey_ctx(kp, ndecl_env(kp, decls), ident)
@@ -507,7 +495,7 @@ pub fn build_native_modular(
     src_path,
     cache_dir,
     "__root__",
-    nmod_fns_of(emit_fns, None),
+    with_copies(cu, nmod_fns_of(homed, None)),
     NModRoot
   )
   match root {
@@ -519,7 +507,8 @@ pub fn build_native_modular(
       bmode,
       src_path,
       cache_dir,
-      emit_fns,
+      cu,
+      homed,
       mods,
       [r]
     )
@@ -572,6 +561,7 @@ fn nmod_emit_leaves(
   bmode: BuildMode,
   src_path: String,
   cache_dir: String,
+  cu: CopyUnits,
   all_fns: [KFn],
   mods: [String],
   acc: [String]
@@ -586,7 +576,7 @@ fn nmod_emit_leaves(
       src_path,
       cache_dir,
       nmod_stem(m),
-      nmod_fns_of(all_fns, Some(m)),
+      with_copies(cu, nmod_fns_of(all_fns, Some(m))),
       NModLeaf
     )
     match a {
@@ -598,6 +588,7 @@ fn nmod_emit_leaves(
         bmode,
         src_path,
         cache_dir,
+        cu,
         all_fns,
         rest,
         [x, ...acc]

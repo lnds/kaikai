@@ -1,0 +1,203 @@
+#[doc("""
+What a function buys: which of the copies it reaches are made for it, and which of its calls run the
+shared copy.
+
+A function pays for a copy with statements, and has so many times its own size of them. What it buys
+depends on nothing but the function and the code it reaches, so a change elsewhere in the program never
+changes it.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.call_inst
+import compiler.copy_growth
+import compiler.copy_inst
+import compiler.copy_policy
+import compiler.instance_params
+import compiler.effect_instance
+import compiler.monomorph_mangle
+import compiler.monomorph_polys
+
+#[doc("Why a call runs the shared copy: the copy did not fit in what was left of the budget, it is at types that grow with each step of a recursion, or it is of another module.")]
+pub(pkg) type WhyShared = WhyBudget(Int, Int, Int) | WhyGrows | WhyModule
+
+#[doc("A use left on the shared copy: the instance, the call of the buyer it is reached from, whether that call itself is the use, and why.")]
+pub(pkg) type SharedUse = { inst: Int, line: Int, col: Int, direct: Bool, why: WhyShared }
+
+#[doc("What a function bought, what it left shared and the instantiations that never end.")]
+pub(pkg) type Bought = { have: [Int], left: [SharedUse], endless: [BoundViolation] }
+
+# An instance the buyer reaches: the call it is reached from, whether a loop makes the call, and the
+# instances on the way, nearest first.
+type Want = { inst: Inst, line: Int, col: Int, hot: Bool, chain: [Inst], size: Int }
+
+type Purse = { limit: Option[Int], spent: Int, seen: [Int], freed: [SymId], got: Bought }
+
+#[doc("What a function of the module `home` that has `size` statements and makes the uses `asked` buys under `policy`.")]
+pub(pkg) fn buy(
+  cx: InstCx,
+  policy: CopyPolicy,
+  home: String,
+  size: Int,
+  asked: [Asked]
+) : Bought / Mutable =
+  if asked == [] {
+    nothing()
+  } else {
+    let p = Purse {
+      limit: policy.times | (n => n * size),
+      spent: 0,
+      seen: [],
+      freed: [],
+      got: nothing()
+    }
+    let w = widen(cx, policy, home, p, asked, None)
+    spend(cx, policy, home, w.purse, w.wants)
+  }
+
+fn nothing() : Bought = Bought { have: [], left: [], endless: [] }
+
+type Widened = { purse: Purse, wants: [Want] }
+
+# The instances among `asked` not seen before, wanted by the copy `by` or by the buyer itself.
+fn widen(
+  cx: InstCx,
+  policy: CopyPolicy,
+  home: String,
+  p: Purse,
+  asked: [Asked],
+  by: Option[Want]
+) : Widened / Mutable = foldl(
+  asked,
+  Widened { purse: p, wants: [] },
+  (w, a) => if contains(w.purse.seen, a.inst) or (not copy_gains(cx, a.inst)) {
+    w
+  } else {
+    let i = inst_of(cx, a.inst)
+    let p1 = Purse { ...w.purse, seen: [a.inst, ...w.purse.seen] }
+    let want = match by {
+      Some(b) ->
+        Want { inst: i, line: b.line, col: b.col, hot: false, chain: [b.inst, ...b.chain], size: 0 }
+      None -> Want { inst: i, line: a.line, col: a.col, hot: false, chain: [], size: 0 }
+    }
+    match refused(cx, policy, home, want) {
+      Some(why) -> Widened { purse: leave(cx, p1, want, why), wants: w.wants }
+      None -> {
+        let b = inst_body(cx, i.n)
+        let loops = any(b.asked, x => x.inst == i.n) or ((by | .hot) ?? false)
+        Widened { purse: p1, wants: [Want { ...want, hot: loops, size: b.size }, ...w.wants] }
+      }
+    }
+  }
+)
+
+# A copy never made, whatever the budget. Under a limit a chain that grows runs out of it by itself.
+fn refused(cx: InstCx, policy: CopyPolicy, home: String, w: Want) : Option[WhyShared] / Mutable =
+  if (w.inst.always or is_none(policy.times)) and is_some(grown_from(w)) {
+    Some(WhyGrows)
+  } else if policy.own_module and (not w.inst.always) and decl_module(cx, w.inst.decl) != home {
+    Some(WhyModule)
+  } else {
+    None
+  }
+
+fn decl_module(cx: InstCx, d: Decl) : String = match d {
+  DFn(_, _, _, _, _, _, _, _, _, _, _, mo) -> mo ?? cx.root
+  _ -> cx.root
+}
+
+# The instance of the chain that `w` grows from: at types that hold those it had, or with a function made
+# anew at each step.
+fn grown_from(w: Want) : Option[Inst] = match growth_root(map(w.chain, .at), w.inst.at) {
+  Some(t) -> find(w.chain, i => tuple_eq(i.at, t))
+  None -> find(w.chain, i => i.n != w.inst.n and w.inst.fns != [] and tuple_eq(i.at, w.inst.at))
+}
+
+fn leave(cx: InstCx, p: Purse, w: Want, why: WhyShared) : Purse / Mutable {
+  let s = SharedUse { inst: w.inst.n, line: w.line, col: w.col, direct: w.chain == [], why: why }
+  let endless = match why {
+    WhyGrows -> list_append(p.got.endless, endless_handler(cx, w))
+    _ -> p.got.endless
+  }
+  Purse { ...p, got: Bought { ...p.got, left: [s, ...p.got.left], endless: endless } }
+}
+
+# A handler's label names the type it is at, which the shared copy does not know, so a chain that grows
+# through one has no end and no shared copy to end in. When only a parameter handed down asks for the
+# copies, the program is valid with its calls left shared.
+fn endless_handler(cx: InstCx, w: Want) : [BoundViolation] / Mutable =
+  match (grown_from(w), w.chain) {
+    (Some(root), [by, ..._]) -> {
+      let cycle = [w.inst, ...chain_to(w.chain, root)]
+      let handles = i => handle_instance_tparams(i.decl) != []
+      if any(cycle, handles) and (not any(cycle, i => inherited_spec(i.decl, i.at))) {
+        [growth_violation(cx.tab, root.at, w.inst.at, call_place(cx, by, w.inst))]
+      } else {
+        []
+      }
+    }
+    _ -> []
+  }
+
+fn chain_to(chain: [Inst], root: Inst) : [Inst] = match chain {
+  [] -> []
+  [i, ...rest] -> if i.n == root.n { [i] } else { [i, ...chain_to(rest, root)] }
+}
+
+fn call_place(cx: InstCx, by: Inst, i: Inst) : LineCol / Mutable =
+  match find(inst_body(cx, by.n).asked, a => a.inst == i.n) {
+    Some(a) -> MoLC(a.line, a.col)
+    None -> MoLC(0, 0)
+  }
+
+# The best buy first: what costs nothing, then what a loop calls, then the smallest.
+fn spend(
+  cx: InstCx,
+  policy: CopyPolicy,
+  home: String,
+  p: Purse,
+  wants: [Want]
+) : Bought / Mutable = match wants {
+  [] -> Bought { ...p.got, left: list_reverse(p.got.left) }
+  [first, ...others] -> {
+    let best = foldl(others, first, (a, b) => if goes_before(b, a) { b } else { a })
+    let rest = filter(wants, w => w.inst.n != best.inst.n)
+    let price = price_of(policy, p, best)
+    if best.inst.always or fits(p, price) {
+      let p1 = Purse {
+        ...p,
+        spent: p.spent + price,
+        freed: [mt_sym(best.inst.at), ...p.freed],
+        got: Bought { ...p.got, have: [best.inst.n, ...p.got.have] }
+      }
+      let w = widen(cx, policy, home, p1, inst_body(cx, best.inst.n).asked, Some(best))
+      spend(cx, policy, home, w.purse, list_append(rest, w.wants))
+    } else {
+      let limit = p.limit ?? 0
+      let why = WhyBudget(best.size, limit - p.spent, limit)
+      spend(cx, policy, home, leave(cx, p, best, why), rest)
+    }
+  }
+}
+
+fn goes_before(a: Want, b: Want) : Bool =
+  if a.inst.always != b.inst.always {
+    a.inst.always
+  } else if a.hot != b.hot {
+    a.hot
+  } else if a.size != b.size {
+    a.size < b.size
+  } else {
+    ((a.line, a.col)) < ((b.line, b.col))
+  }
+
+fn price_of(policy: CopyPolicy, p: Purse, w: Want) : Int {
+  let first = not any(p.freed, s => sym_same(s, mt_sym(w.inst.at)))
+  if w.inst.always or (first and w.size <= policy.free) { 0 } else { w.size }
+}
+
+fn fits(p: Purse, price: Int) : Bool = match p.limit {
+  Some(n) -> p.spent + price <= n
+  None -> true
+}

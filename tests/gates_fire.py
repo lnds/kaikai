@@ -114,7 +114,7 @@ def cost_ab_runs_when_a_compiler_was_not_built(_tmp):
 def path_filters_reach_the_split_files(_tmp):
     reached = {
         ("tier1-native.yml", "rcdet"): ("stage2/runtime.h", "stage2/runtime/ctors.h", "stage2/compiler/kir_lower.kai", "stage2/compiler/kir_c_ops.kai"),
-        ("tier1-native.yml", "nscol"): ("stage2/compiler/monomorph_names.kai", "stage2/compiler/driver_emit.kai", "stage2/runtime/ctors.h", "stage2/compiler/kir_c_ops.kai"),
+        ("tier1-native.yml", "nscol"): ("stage2/compiler/copy_inst.kai", "stage2/compiler/shared_copy.kai", "stage2/compiler/driver_emit.kai", "stage2/runtime/ctors.h", "stage2/compiler/kir_c_ops.kai"),
         ("tier1-native.yml", "wasm"): ("examples/web/hello.kai", "examples/wasi/run/exit_status.kai", "tools/lib/corpus.sh"),
         ("tier1.yml", "wasm"): ("stage2/wasi/switch.wat", "examples/web/web_frames.kai", "tools/kai/cli_wasi.kai", "tools/lib/corpus.sh"),
         ("tier1.yml", "web"): ("stage2/web/kai_host.mjs", "examples/web_js_pkg/main.kai", "tools/kai/cli_wasm.kai"),
@@ -479,6 +479,22 @@ def unit_text_sees_a_whole_program_number(tmp):
     passes(t.run("python3", "tools/unit-text-gate.py", "./steady"), "unit text")
     t.stub("numbered", src + unit % "$(ls $src | wc -l)")
     fails(t.run("python3", "tools/unit-text-gate.py", "./numbered"), "a number counted over the program", "shapes.c changes")
+
+
+@case
+def copy_policies_see_a_program_that_changes(tmp):
+    t = Tree(tmp, "tools/copy-policies.py", "EDITION")
+    t.write("stage0/runtime_llvm.c", "int unused;\n")
+    t.write("stage2/keep", "")
+    t.write("examples/copies/one.kai", "fn main() : Unit = ()\n")
+    t.write("examples/copies/one.out.expected", "1\n")
+    program = 'echo "#include <stdio.h>"; echo "int main(void) { puts(\\"%s\\"); return 0; } /* $2 */"\n'
+    t.stub("steady", program % "1")
+    passes(t.run("python3", "tools/copy-policies.py", "./steady"), "copy policies")
+    t.stub("changing", program % "$2")
+    fails(t.run("python3", "tools/copy-policies.py", "./changing"), "a program its copies change", "one.kai: --copies")
+    t.stub("partial", '[ "$2" = none ] && exit 1\n' + program % "1")
+    fails(t.run("python3", "tools/copy-policies.py", "./partial"), "a program that needs its copies", "not with --copies none")
 
 
 @case
