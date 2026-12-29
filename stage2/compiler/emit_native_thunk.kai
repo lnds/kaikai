@@ -1,0 +1,215 @@
+#[doc("""
+Value thunks of declared fns for the native backend.
+
+A named fn `S` of arity `k` is a value through `_kaiu_S_thunk(ptr self,
+ptr* args, i32 n)`: every indirect call enters it with boxed arguments it
+hands over. The thunk unboxes the raw ones, calls `S` at its own LLVM type,
+releases what `S` did not take and boxes a raw return. The KIR does not
+model thunks. A direct call never goes through one.
+""")]
+
+import compiler.emit_native_fn
+import compiler.emit_native_fx
+import compiler.emit_native_ops
+import compiler.emit_native_ops_calls
+import compiler.emit_native_term
+import compiler.emit_shared_syms
+import compiler.kir
+import compiler.kir_syms
+
+#[doc("Emits the value thunk of every row in `rows`; `own` says of a function's symbol whether its thunk stays inside this object.")]
+pub fn nemit_fn_thunks(
+  ctx: Handle,
+  rows: [NFnRow],
+  fx: NFnIndex,
+  own: (String) -> Bool
+) : Unit / Console = match rows {
+  [] -> ()
+  [r, ...rest] -> {
+    nemit_one_fn_thunk(ctx, r.f, fx, own(r.sym))
+    nemit_fn_thunks(ctx, rest, fx, own)
+  }
+}
+
+# Emit `_kaiu_<sym>_thunk`: a thunk-ABI forwarder to fn `f`. Boxed args come
+# in via `args[]`; the call to `f` adapts each arg to `f`'s param slot and
+# re-boxes a raw return. `own` keeps it to this object.
+fn nemit_one_fn_thunk(ctx: Handle, f: KFn, fx: NFnIndex, own: Bool) : Unit / Console {
+  let callee = nfn_sym(fx.nm, f)
+  let arity = list_length(f.params)
+  let tsym = c_user_thunk_sym(kfn_sym(fx.nm, f))
+  let thunkv = nemit_declare_thunk(ctx, tsym)
+  if own { nfn_mark_internal(thunkv) } else { () }
+  let entry = llvm_append_block(native_ctx_m(ctx), thunkv, "entry")
+  llvm_position_at_end(native_ctx_b(ctx), entry)
+  let args_v = llvm_get_param(thunkv, 1)
+  # Load the boxed args, then adapt each to its param slot (a raw param
+  # unboxes its boxed arg; a boxed param passes through). The two buffers
+  # — boxed loads + param types — feed `ncall_finish` at `f`'s LLVM type.
+  let boxbuf = llvm_buf_new()
+  nemit_thunk_load_args(ctx, args_v, boxbuf, 0, arity)
+  let ptb = llvm_buf_new()
+  let ab = llvm_buf_new()
+  # A frame-carrying fn reached through its thunk has no caller frame; fill
+  # the callee frame from the live walk, prepended before the user args, so
+  # the call matches the definition's leading `ptr __evf`.
+  nemit_evf_call_push(ctx, callee, f, fx, ptb, ab)
+  nemit_thunk_adapt_args(ctx, f.params, boxbuf, 0, ptb, ab)
+  let held = llvm_buf_new()
+  nthunk_push_held(boxbuf, held, kfn_thunk_held(f))
+  llvm_buf_free(boxbuf)
+  # A donation-capable target takes the trailing token; the thunk has no
+  # arm token to move, so it passes null (the runtime fresh-allocs).
+  if f.donor {
+    let p = native_ctx_ptrt(ctx)
+    llvm_buf_push(ptb, p)
+    llvm_buf_push(ab, llvm_const_null(p))
+  } else {
+    ()
+  }
+  let r = nthunk_call_holding(ctx, thunkv, callee, f, held, ptb, ab)
+  llvm_buf_free(held)
+  llvm_build_ret(native_ctx_b(ctx), nthunk_box_ret(ctx, r, f.ret))
+  ()
+}
+
+# Calls `callee` owning the `held` arguments: registered on the unwind stack
+# when the call can unwind, else released by a landing pad if it traps, and
+# released once it returns.
+fn nthunk_call_holding(
+  ctx: Handle,
+  thunkv: Handle,
+  callee: String,
+  f: KFn,
+  held: Handle,
+  ptb: Handle,
+  ab: Handle
+) : Handle / Console {
+  let ret = nslot_type(ctx, f.ret)
+  if llvm_buf_len(held) == 0 {
+    ncall_finish(ctx, callee, ret, ptb, ab)
+  } else if f.unwinds {
+    let p = native_ctx_ptrt(ctx)
+    let fib = nemit_unw_push_held(ctx, held)
+    let r = ncall_finish(ctx, callee, ret, ptb, ab)
+    let _u = ncall_sig1(ctx, "kaix_unw_pop", native_ctx_voidt(ctx), p, fib)
+    nthunk_release(ctx, held, 0)
+    r
+  } else {
+    let saved = native_ctx_pad(ctx)
+    nthunk_open_pad(ctx, thunkv, held)
+    let r = ncall_finish(ctx, callee, ret, ptb, ab)
+    native_ctx_set_pad(ctx, saved)
+    nthunk_release(ctx, held, 0)
+    r
+  }
+}
+
+fn nemit_unw_push_held(ctx: Handle, held: Handle) : Handle / Console {
+  let p = native_ctx_ptrt(ctx)
+  let i64t = native_ctx_i64t(ctx)
+  let n = llvm_buf_len(held)
+  ncall_sig3(
+    ctx,
+    "kaix_unw_push_f",
+    p,
+    p,
+    p,
+    i64t,
+    nemit_unw_fiber(ctx),
+    nemit_ptr_array(ctx, held),
+    llvm_const_int(i64t, n)
+  )
+}
+
+fn nthunk_open_pad(ctx: Handle, thunkv: Handle, held: Handle) : Unit / Console {
+  let b = native_ctx_b(ctx)
+  let here = llvm_get_insert_block(b)
+  let pad = llvm_append_block(native_ctx_m(ctx), thunkv, "pad")
+  llvm_position_at_end(b, pad)
+  let lp = llvm_build_landingpad_cleanup(b)
+  nthunk_release(ctx, held, 0)
+  let _r = llvm_build_resume(b, lp)
+  llvm_position_at_end(b, here)
+  npad_arm(ctx, thunkv)
+  native_ctx_set_pad(ctx, pad)
+}
+
+fn nthunk_release(ctx: Handle, held: Handle, i: Int) : Unit / Console =
+  if i < llvm_buf_len(held) {
+    npad_decref(ctx, llvm_buf_get(held, i))
+    nthunk_release(ctx, held, i + 1)
+  }
+
+fn nthunk_push_held(boxbuf: Handle, held: Handle, positions: [Int]) : Unit = match positions {
+  [] -> ()
+  [i, ...rest] -> {
+    llvm_buf_push(held, llvm_buf_get(boxbuf, i))
+    nthunk_push_held(boxbuf, held, rest)
+  }
+}
+
+# Adapt each boxed arg in `boxbuf` to its param slot: push the param TYPE
+# into `ptb` and the (boxed or unboxed) arg VALUE into `ab`. A raw param
+# unbox-borrows the boxed `args[i]` at its slot; a boxed param passes the
+# `ptr` through. Parallel to `nemit_raw_args` but the source is a loaded
+# boxed handle, not a KIR atom.
+fn nemit_thunk_adapt_args(
+  ctx: Handle,
+  ps: [KParam],
+  boxbuf: Handle,
+  i: Int,
+  ptb: Handle,
+  ab: Handle
+) : Unit / Console = match ps {
+  [] -> ()
+  [p, ...rest] -> {
+    llvm_buf_push(ptb, nslot_type(ctx, p.slot))
+    llvm_buf_push(ab, nemit_unbox_field(ctx, llvm_buf_get(boxbuf, i), p.slot))
+    nemit_thunk_adapt_args(ctx, rest, boxbuf, i + 1, ptb, ab)
+  }
+}
+
+# Re-box a raw return to the boxed `ptr` the thunk ABI returns (a boxed
+# return passes through). Same shape as `nemit_box_ret`. Int32/UInt32 widen
+# their i32 register to i64 (sext/zext) for the ctor arg.
+fn nthunk_box_ret(ctx: Handle, r: Handle, ret: KSlot) : Handle = match ret {
+  SInt64 -> ncall_sig1(ctx, "kaix_int", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), r)
+  SReal -> ncall_sig1(ctx, "kaix_real", native_ctx_ptrt(ctx), native_ctx_f64t(ctx), r)
+  SBool -> ncall_sig1(ctx, "kaix_bool", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  SChar -> ncall_sig1(ctx, "kaix_char", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  SByte -> ncall_sig1(ctx, "kaix_byte", native_ctx_ptrt(ctx), native_ctx_i32t(ctx), r)
+  SInt32T -> ncall_sig1(
+    ctx,
+    "kaix_int32",
+    native_ctx_ptrt(ctx),
+    native_ctx_i64t(ctx),
+    llvm_build_sext(native_ctx_b(ctx), r, native_ctx_i64t(ctx))
+  )
+  SUInt32 -> ncall_sig1(
+    ctx,
+    "kaix_uint32",
+    native_ctx_ptrt(ctx),
+    native_ctx_i64t(ctx),
+    llvm_build_zext(native_ctx_b(ctx), r, native_ctx_i64t(ctx))
+  )
+  SUInt64 -> ncall_sig1(ctx, "kaix_uint64", native_ctx_ptrt(ctx), native_ctx_i64t(ctx), r)
+  SInt128 -> ncall_sig1(ctx, "kaix_int128", native_ctx_ptrt(ctx), native_ctx_i128t(ctx), r)
+  _ -> r
+}
+
+# Load `args[0..arity]` into `argbuf` (each a boxed `ptr`).
+fn nemit_thunk_load_args(
+  ctx: Handle,
+  args_v: Handle,
+  argbuf: Handle,
+  i: Int,
+  arity: Int
+) : Unit / Console =
+  if i >= arity {
+    ()
+  } else {
+    let a = llvm_build_load_arg(native_ctx_b(ctx), args_v, native_ctx_ptrt(ctx), i)
+    llvm_buf_push(argbuf, a)
+    nemit_thunk_load_args(ctx, args_v, argbuf, i + 1, arity)
+  }
