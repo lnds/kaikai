@@ -715,8 +715,7 @@ static int64_t kai_llvm_emit_object(void *m, KaiValue *path) {
  * owner TU linked by cc (the legacy path). Cross-TU user symbols keep external
  * linkage either way. */
 /* The name of a specialised copy settles its code, so each object defines the
- * ones it reaches and the linker keeps one. `weak` and not `linkonce`: a lambda
- * lifted out of a copy is defined in one object and named by the others. */
+ * ones it reaches, with the lambdas lifted out of them, and the linker keeps one. */
 static void kai_llvm_merge_copies(LLVMModuleRef m) {
     for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
         size_t n;

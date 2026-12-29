@@ -33,7 +33,7 @@ A C-only `kaic2` prints `note: native backend unavailable … using the C backen
 
 `./bin/kai typecheck <file.kai>` is the fast edit-loop answer to "does this compile?": it runs the full front-end (resolve + infer + protocol/kind/effect checks) and the checks of every instantiation, then stops — no codegen, no `cc`, no link, so it behaves identically on a C-only and a native `kaic2`. Diagnostics and exit code are identical to a build's, a bound violated at a concrete instantiation included (gate: `make test-check-parity`); errors that only surface in a backend subset gap are out of its scope by design, and the other report flags stop before monomorphisation. The JSON report flags ride it; `kai typecheck f.kai --diags-json` reports the same run as JSON, gated against the negative corpus by `make test-check-parity` (`tools/diags-json-parity.py`).
 
-The profile also says how many copies of generic functions a build makes (`docs/decisions/separate-compilation-2026-12-27.md` §The budget): `kai` passes `--copies default`, `release` or `debug` to `kaic2`. `KAI_COPIES` names another policy: those three, `none` (only what a program cannot run without), `all` (no limit), or `<times>:<free>` to measure a pair of values.
+The profile also says how many copies of generic functions a build makes (`docs/decisions/separate-compilation-2026-12-27.md` §The budget): `kai` passes `--copies release` or `--copies debug` to `kaic2`, and nothing for the default. `KAI_COPIES` names another policy: those three, `none` (only what a program cannot run without), `all` (no limit), or `<times>:<free>` to measure a pair of values.
 
 ### The kai binary (`tools/kai`)
 
