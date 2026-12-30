@@ -18,6 +18,7 @@ import compiler.scalar_ty
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.decl_iface
 import compiler.diag
 import compiler.diag_file
 import compiler.emit_shared_proto
@@ -39,15 +40,15 @@ fn xs_tab(x: ExternScope) : SymTab = match x {
   ExternScope(t, _, _, _) -> t
 }
 
-fn xs_homes(decls: [Decl], x: ExternScope) : TyHomes = match x {
-  ExternScope(tab, views, target, roots) -> tsh_homes(decls, tab, views, target, roots)
+#[doc("The homes a written type name is read with, over the interfaces of the program.")]
+pub(pkg) fn extern_homes(all: Ifaces, x: ExternScope) : TyHomes = match x {
+  ExternScope(tab, views, target, roots) ->
+    tsh_homes(iface_decls(all), tab, views, target, roots)
 }
 
 #[doc("Every type written where it fixes a layout, settled to the declaration it names from its own module: a constructor's payload, an extern struct field, an imported `extern \"C\" fn` signature.")]
-pub(pkg) fn settle_layout_types(decls: [Decl], x: ExternScope) : [Decl] {
-  let homes = xs_homes(decls, x)
+pub(pkg) fn settle_layout_types(decls: [Decl], homes: TyHomes) : [Decl] =
   map(decls, d => settle_decl(d, homes))
-}
 
 fn settle_decl(d: Decl, homes: TyHomes) : Decl = match d {
   DExternType(pb, n, ETStruct(fs, cref), l, c, mo) -> {
@@ -104,25 +105,28 @@ fn settle_type(t: TypeExpr, v: TyHomeView) : TypeExpr = match t.tkind {
   _ -> t
 }
 
-#[doc("Reject an `extern \"C\" fn` parameter or return type, or an `extern \"C\" type` field type, with no C layout in the position it is written in.")]
+#[doc("Reject an `extern \"C\" fn` parameter or return type, or an `extern \"C\" type` field type, with no C layout in the position it is written in. `cx` is `None` for a program that writes no such type.")]
 pub(pkg) fn validate_extern_fn_types(
   decls: [Decl],
-  x: ExternScope,
-  df: DiagFiles
-) : [Diagnostic] / Console + File =
-  if any(decls, d => crosses_boundary(d, xs_tab(x))) {
-    let cx = XtCx {
-      tab: xs_tab(x),
-      homes: xs_homes(decls, x),
-      reg: collect_extern_types(decls, xs_tab(x)),
-      df: df
-    }
-    list_reverse(extern_types_loop(decls, cx, []))
-  } else {
-    []
-  }
+  cx: Option[XtCx]
+) : [Diagnostic] / Console + File = match cx {
+  Some(known) -> list_reverse(extern_types_loop(decls, known, []))
+  None -> []
+}
 
-type XtCx = { tab: SymTab, homes: TyHomes, reg: [ExternTypeReg], df: DiagFiles }
+#[doc("What a boundary type is judged against, over the interfaces of the program.")]
+pub(pkg) fn extern_types_cx(all: Ifaces, x: ExternScope, df: DiagFiles) : Option[XtCx] {
+  let tab = xs_tab(x)
+  let ds = iface_decls(all)
+  if any(ds, d => crosses_boundary(d, tab)) {
+    Some(XtCx { tab: tab, homes: extern_homes(all, x), reg: collect_extern_types(ds, tab), df: df })
+  } else {
+    None
+  }
+}
+
+#[doc("The declared types a boundary may name, and the scope their names are read in.")]
+pub(pkg) type XtCx = { tab: SymTab, homes: TyHomes, reg: [ExternTypeReg], df: DiagFiles }
 
 fn crosses_boundary(d: Decl, tab: SymTab) : Bool = match d {
   DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> body_is_ffi_extern(body) or fn_exports(tab, fid)
@@ -405,14 +409,17 @@ fn boundary_help(t: TypeExpr, at: XtAt, cx: XtCx) : String = match at.site {
 }
 
 #[doc("Reject an `extern \"C\" fn` binding the C destructor an opaque names with `drop`, which the runtime calls on the last reference to each handle.")]
-pub(pkg) fn validate_drop_bindings(decls: [Decl], tab: SymTab, df: DiagFiles) : [Diagnostic] {
-  let drops = flat_map(collect_extern_types(decls, tab), opaque_drop)
-  if list_is_empty(drops) {
-    []
-  } else {
-    flat_map(decls, d => drop_binding_diag(d, drops, tab, df))
-  }
-}
+pub(pkg) fn validate_drop_bindings(
+  decls: [Decl],
+  drops: [String],
+  tab: SymTab,
+  df: DiagFiles
+) : [Diagnostic] =
+  if list_is_empty(drops) { [] } else { flat_map(decls, d => drop_binding_diag(d, drops, tab, df)) }
+
+#[doc("The C destructors the opaque types of the program name with `drop`.")]
+pub(pkg) fn opaque_drops(all: Ifaces, tab: SymTab) : [String] =
+  flat_map(collect_extern_types(iface_decls(all), tab), opaque_drop)
 
 fn opaque_drop(e: ExternTypeReg) : [String] = match e {
   ExtOpaque(_, Some(sym)) -> [sym]

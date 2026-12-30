@@ -1,0 +1,100 @@
+#[doc("""
+The units of a program on their way to the typer.
+
+A pass takes the declarations of one unit. What it needs of the others it reads
+from tables built over interfaces, so nothing a unit gives can depend on how
+another one is written inside. Each pass goes over every unit before the next
+one starts, which keeps the diagnostics of a pass together.
+""")]
+
+import compiler.ast_decl
+import compiler.decl_iface
+import compiler.diag_file
+import compiler.modules_segments
+import compiler.symtab
+import compiler.unit_groups
+import compiler.util
+
+#[doc("A unit: the modules it is made of, in order, and their declarations.")]
+pub(pkg) type FrontUnit = { mods: [String], decls: [Decl] }
+
+#[doc("The units of the stream `core` ++ `rest`, in order. `segs` counts the declarations each import gave to `rest`, which end with the ones of `root`; `cores` names the core modules and `cycles` the modules of each import cycle.")]
+pub(pkg) fn front_units(
+  core: [Decl],
+  rest: [Decl],
+  segs: [ImportSeg],
+  root: String,
+  cores: [String],
+  cycles: [[String]]
+) : [FrontUnit] =
+  [
+    FrontUnit { mods: cores, decls: core },
+    ...fu_cycles(unit_groups(cores, cycles), fu_modules(segs, rest, root, []), [])
+  ]
+
+fn fu_modules(
+  segs: [ImportSeg],
+  decls: [Decl],
+  root: String,
+  acc: [FrontUnit]
+) : [FrontUnit] = match segs {
+  [] -> list_reverse([FrontUnit { mods: [root], decls: decls }, ...acc])
+  [ISeg(home, n), ...rest] ->
+    fu_modules(rest, drop(decls, n), root, [
+      FrontUnit { mods: [home], decls: take(decls, n) },
+      ...acc
+    ])
+}
+
+# The members of an import cycle sit side by side in the stream.
+fn fu_cycles(groups: UnitGroups, mods: [FrontUnit], acc: [FrontUnit]) : [FrontUnit] =
+  match (mods, acc) {
+    ([], _) -> list_reverse(acc)
+    ([m, ...rest], [u, ...done]) if fu_unit(groups, u) == fu_unit(groups, m) ->
+      fu_cycles(groups, rest, [
+        FrontUnit { mods: list_append(u.mods, m.mods), decls: list_append(u.decls, m.decls) },
+        ...done
+      ])
+    ([m, ...rest], _) -> fu_cycles(groups, rest, [m, ...acc])
+  }
+
+fn fu_unit(groups: UnitGroups, u: FrontUnit) : String = unit_of(groups, fu_home(u))
+
+#[doc("The module the declarations of `u` start in.")]
+pub(pkg) fn fu_home(u: FrontUnit) : String = match u.mods {
+  [m, ..._] -> m
+  [] -> ""
+}
+
+#[doc("The declarations of `ds` whose module is in `u`; `root` owns the ones that name no module.")]
+pub(pkg) fn fu_own(u: FrontUnit, ds: [Decl], root: String) : [Decl] =
+  filter(ds, d => list_has(u.mods, decl_home_module(d) ?? root))
+
+#[doc("The declarations of every unit, in order.")]
+pub(pkg) fn fu_join(units: [FrontUnit]) : [Decl] = flat_map(units, .decls)
+
+#[doc("The interfaces of every unit, in order.")]
+pub(pkg) fn fu_ifaces(units: [FrontUnit], tab: SymTab) : Ifaces =
+  ifaces_join(map(units, u => ifaces_of(u.decls, tab)))
+
+#[doc("`u` with the declarations `ds` in the place of its own.")]
+pub(pkg) fn fu_put(u: FrontUnit, ds: [Decl]) : FrontUnit = FrontUnit { mods: u.mods, decls: ds }
+
+#[doc("Each unit of `units` with the declarations `outs` gives in its place.")]
+pub(pkg) fn fu_with(units: [FrontUnit], outs: [[Decl]]) : [FrontUnit] =
+  map(zip(units, outs), p => fu_put(p.fst, p.snd))
+
+#[doc("`units` with `ds` after the declarations of the root, the last of them.")]
+pub(pkg) fn fu_append_root(units: [FrontUnit], ds: [Decl]) : [FrontUnit] = match units {
+  [] -> []
+  [root] -> [fu_put(root, list_append(root.decls, ds))]
+  [u, ...rest] -> [u, ...fu_append_root(rest, ds)]
+}
+
+#[doc("`pass` over the declarations of each unit.")]
+pub(pkg) fn fu_map[e](units: [FrontUnit], pass: ([Decl]) -> [Decl] / e) : [FrontUnit] / e =
+  map(units, u => fu_put(u, pass(u.decls)))
+
+#[doc("What `pass` finds in each unit, in order.")]
+pub(pkg) fn fu_each[a, e](units: [FrontUnit], pass: ([Decl]) -> [a] / e) : [a] / e =
+  flat_map(units, u => pass(u.decls))

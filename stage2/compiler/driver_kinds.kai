@@ -34,6 +34,8 @@ import compiler.desugar_alias
 import compiler.driver_scope
 import compiler.modules_paths
 import compiler.driver_load
+import compiler.decl_iface
+import compiler.front_units
 
 pub(pkg) type KindedOut = {
   tab2: SymTab,
@@ -42,7 +44,7 @@ pub(pkg) type KindedOut = {
   tab3: SymTab,
   extern_scope: ExternScope,
   kind_reg: KindReg,
-  usites: [UnitSite],
+  usites: [[UnitSite]],
   hab_view: HabView,
   kind_ctx_a: KindCtx,
   kind_ctx: KindCtx,
@@ -51,7 +53,7 @@ pub(pkg) type KindedOut = {
   hab_decl_vd: Verdict,
   kind_home_vd: Verdict,
   shape_ref_vd: Verdict,
-  merged: [Decl]
+  units: [FrontUnit]
 }
 
 pub(pkg) type Kinded = {
@@ -77,7 +79,7 @@ pub(pkg) type AliasedOut = {
   kind_ctx_b: KindCtx,
   post_alias_unit_vd: Verdict,
   pos_recs: [RecInfo],
-  raw_decls_with_regions: [Decl]
+  units: [FrontUnit]
 }
 
 pub(pkg) type Aliased = {
@@ -95,7 +97,7 @@ pub(pkg) fn stage_kinds(req: Req, cx: Accessed) : Kinded / Console + File + Muta
   let core_mods = req.core_mods
   let diag_ctx = cx.tablesrun.diag_ctx
   let expanded = cx.loaded.expanded
-  let merged_raw = cx.accessed.merged_raw
+  let raw = cx.accessed.units
   let mod_imps = cx.tablesrun.mod_imps
   let path = req.path
   let roots = cx.opened.roots
@@ -104,33 +106,35 @@ pub(pkg) fn stage_kinds(req: Req, cx: Accessed) : Kinded / Console + File + Muta
   let tab1 = cx.scoped.tab1
   let target_mod_name = root_module_name(req.path)
   let test_roots = req.test_roots
-  let ref_synth = synthesize_refine_pred_fns(merged_raw, tab1, target_mod_name)
-  let merged_raw_synth_ref = ref_synth.decls
+  let raw_ifaces = iface_decls(fu_ifaces(raw, tab1))
+  let ref_synth =
+    minted_units(raw, u => synthesize_refine_pred_fns(u.decls, tab1, target_mod_name, fu_home(u)))
   let tab2 = st_extend(tab1, ref_synth.rows)
-  let ref_pred_fns = refine_pred_fn_syms(merged_raw, tab1)
+  let ref_pred_fns = refine_pred_fn_syms(raw_ifaces, tab1)
   # Rewrite `PNarrow(name, T)` where `T` is a
   # refinement-type alias back into `PBind(name)` +
   # `__ref_pred_T(name)` guard so match-arm narrowing keeps
   # working under the unified parser path. Non-alias
   # `PNarrow` survives for the typer's union-component check.
-  let narrow_aliases = collect_refine_alias_ids(merged_raw_synth_ref)
-  let merged_raw_synth = lower_pattern_narrow_decls(
-    merged_raw_synth_ref,
-    tab2,
-    sym_views,
-    target_mod_name,
-    narrow_aliases
+  let narrow_aliases = collect_refine_alias_ids(raw_ifaces)
+  let narrowed = fu_map(
+    ref_synth.units,
+    ds => lower_pattern_narrow_decls(ds, tab2, sym_views, target_mod_name, narrow_aliases)
   )
   # Lower DAxiom → DFn(body=todo!) before any other Decl
   # walker runs. Subsequent passes (alias resolution,
   # builtin injection, desugars, typer) see only ordinary
   # fns and never need to handle the DAxiom variant.
-  let opaques =
-    lower_extern_opaques(lower_axioms(merged_raw_synth, target_mod_name), target_mod_name)
+  let opaques = minted_units(
+    narrowed,
+    u => lower_extern_opaques(lower_axioms(u.decls, target_mod_name), target_mod_name)
+  )
   # The record each opaque handle lowered to.
   let tab3 = st_extend(tab2, opaques.rows)
   let extern_scope = ExternScope(tab3, sym_views, target_mod_name, roots)
-  let merged_pre_kinds = settle_layout_types(opaques.decls, extern_scope)
+  let layout_homes = extern_homes(fu_ifaces(opaques.units, tab3), extern_scope)
+  let pre_kinds = fu_map(opaques.units, ds => settle_layout_types(ds, layout_homes))
+  let pre_kinds_ifaces = iface_decls(fu_ifaces(pre_kinds, tab3))
   # Kind resolution + unit hygiene, done up front so every later
   # pass sees a stream with habitant symbols already qualified
   # (`m` -> `Metric$m`) and no `DKind`/`DUseKind` catalog decls.
@@ -140,45 +144,46 @@ pub(pkg) fn stage_kinds(req: Req, cx: Accessed) : Kinded / Console + File + Muta
   # comes from the `DKind` decls kept in the merged stream (they
   # are stripped here). Runs before alias expansion, so alias
   # names pass through bare for the later expansion pass.
-  let kind_reg = kind_reg_from_decls(merged_pre_kinds)
+  let kind_reg = kind_reg_from_decls(pre_kinds_ifaces)
   # Habitant declaration sites with exact per-module homes,
   # stamped at the declaration boundary. A `unit` name is
   # module-scoped: resolution prefers a module's own
   # declaration and separates same-kind homonyms declared by
   # different modules.
-  let usites = nu_unit_sites(merged_pre_kinds, target_mod_name)
+  let usites = map(pre_kinds, u => nu_unit_sites(u.decls, target_mod_name, fu_home(u)))
   let hab_view = hab_view_of(
     mod_imps,
     core_mod_names(core_mods, []),
     target_mod_name
   )
-  let kind_ctx_a = resolve_kinds_ctx(merged_pre_kinds, kind_reg, usites, hab_view)
-  let merged_kr = resolve_kinds_decls_in(kind_ctx_a, merged_pre_kinds, usites, target_mod_name)
-  let kind_ctx = build_kind_ctx(merged_kr, tab3, kind_reg, usites, hab_view)
+  let kind_ctx_a = resolve_kinds_ctx(pre_kinds_ifaces, kind_reg, concat(usites), hab_view)
+  let kinds_done = resolve_kinds_units(kind_ctx_a, pre_kinds, usites, target_mod_name)
+  let kr_ifaces = fu_ifaces(kinds_done, tab3)
+  let kr_decls = iface_decls(kr_ifaces)
+  let kind_ctx = build_kind_ctx(kr_decls, tab3, kind_reg, concat(usites), hab_view)
   # Atomic (kind, theory) pairs, captured before the catalog
   # decls are stripped; the typer's unit formation and
   # unify_dim dispatch on the theory of each habitant's kind.
-  let kind_theories = atomic_kind_theories(merged_kr)
-  let unit_ref_vd = vd_render(
-    validate_unit_refs_decls(
-      merged_kr,
-      PScope(tab3, sym_views, target_mod_name),
-      unit_scope(kind_ctx),
-      diag_ctx
-    )
-  )
+  let kind_theories = atomic_kind_theories(kr_decls)
+  let ps = PScope(tab3, sym_views, target_mod_name)
+  let unit_cx = unit_refs_cx(kr_ifaces, ps, unit_scope(kind_ctx))
+  let unit_ref_vd =
+    vd_render(fu_each(kinds_done, ds => validate_unit_refs_decls(ds, unit_cx, diag_ctx)))
   # Habitant-declaration rules: closed-set atoms are
   # engine-known, closed kinds admit no habitant decls, and
   # measure payloads land only on measure-carrying kinds.
-  let hab_decl_vd = vd_render(validate_habitant_decls(merged_kr, kind_reg, diag_ctx))
+  let habitants = hab_rules(kr_ifaces, kind_reg)
+  let hab_decl_vd =
+    vd_render(fu_each(kinds_done, ds => validate_habitant_decls(ds, habitants, diag_ctx)))
   # A kind names one unification algebra and an introducer is
   # habitant-declaration syntax; neither has a use site a
   # qualifier reaches, so the duplicate is rejected here —
   # before `strip_kind_decls` removes the declarations.
-  let kind_home_vd = vd_render(validate_kind_homes(merged_kr, diag_ctx))
+  let kind_home_vd = vd_render(validate_kind_homes(kr_decls, diag_ctx))
   # Shape-application formation: arity-1, no composition.
-  let shape_ref_vd = vd_render(validate_shape_refs_decls(merged_kr, diag_ctx))
-  let merged_no_laws = strip_kind_decls(merged_kr)
+  let shape_ref_vd = 
+    vd_render(fu_each(kinds_done, ds => validate_shape_refs_decls(ds, diag_ctx)))
+  let no_laws = fu_map(kinds_done, strip_kind_decls)
   # Autogenerate `Functorial` property-checks for each lawful
   # Shape-protocol impl of a module whose blocks such a build keeps,
   # injected only into a build that runs checks (`kai check` /
@@ -186,17 +191,18 @@ pub(pkg) fn stage_kinds(req: Req, cx: Accessed) : Kinded / Console + File + Muta
   # The witnesses come from the impl type's own constructors; an
   # `axiom` clause exempts.
   let law_reg = strip_sl_reg(stripped_laws)
+  # The root's build runs them, so they are its own.
   let gen_laws =
     if req.law_checks {
+      let all = iface_decls(fu_ifaces(no_laws, tab3))
       let kept = match expanded {
         EP_Mod(_, mods, _, _, _, scopes, _, _, _, _) ->
           bscope_kept(BlocksOwn(canon_paths(req.test_own)), scopes, mods, test_roots)
       }
-      gen_law_checks(merged_no_laws, PScope(tab3, sym_views, target_mod_name), law_reg, path, kept)
+      gen_law_checks(all, ps, law_reg, path, kept)
     } else {
       GL([], [])
     }
-  let merged = list_append(merged_no_laws, gen_laws_decls(gen_laws))
   emit_law_check_notes(gen_laws_notes(gen_laws))
   Kinded {
     opened: cx.opened,
@@ -221,7 +227,7 @@ pub(pkg) fn stage_kinds(req: Req, cx: Accessed) : Kinded / Console + File + Muta
       hab_decl_vd: hab_decl_vd,
       kind_home_vd: kind_home_vd,
       shape_ref_vd: shape_ref_vd,
-      merged: merged
+      units: fu_append_root(no_laws, gen_laws_decls(gen_laws))
     }
   }
 }
@@ -233,50 +239,49 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
   let hab_view = cx.kinded.hab_view
   let kind_ctx = cx.kinded.kind_ctx
   let kind_reg = cx.kinded.kind_reg
-  let merged = cx.kinded.merged
+  let units = cx.kinded.units
   let ref_pred_fns = cx.kinded.ref_pred_fns
   let sym_views = cx.tablesrun.sym_views
   let tab3 = cx.kinded.tab3
   let target_mod_name = root_module_name(req.path)
   let unit_ref_vd = cx.kinded.unit_ref_vd
   let usites = cx.kinded.usites
-  let nominal_row_diags = validate_nominal_row_vars_decls(merged, diag_ctx)
+  let ps = PScope(tab3, sym_views, target_mod_name)
+  let ifaces = fu_ifaces(units, tab3)
+  let all = iface_decls(ifaces)
+  let nominal_row_diags = fu_each(units, ds => validate_nominal_row_vars_decls(ds, diag_ctx))
   # Collision check on `type T = A | B` declarations. Walks
   # every TBSum and reports any variant
   # name claimed implicitly by two different parents (with
   # neither parent pre-declaring the variant as its own
   # `type`).
-  let union_collision_vd = vd_render(validate_union_collisions_decls(merged, tab3, diag_ctx))
+  let union_collision_vd = vd_render(validate_union_collisions_decls(all, tab3, diag_ctx))
   # At most one `#[constructor]` per constructed type. A second
   # marked fn returning the same type is rejected: no arity/type
   # overloading.
-  let constructor_uniq_vd = vd_render(
-    validate_constructor_uniqueness_decls(
-      merged,
-      PScope(tab3, sym_views, target_mod_name),
-      diag_ctx
-    )
-  )
-  let variant_cap_vd = vd_render(validate_variant_capacity(merged, tab3, diag_ctx))
+  let constructor_uniq_vd = vd_render(validate_constructor_uniqueness_decls(all, ps, diag_ctx))
+  let variant_cap_vd = vd_render(validate_variant_capacity(all, tab3, diag_ctx))
   # An extern type names one C layout, so a second declaration
   # under the same spelling has no reading that keeps both
   # correct — the duplicate is the defect, not an ambiguity.
-  let extern_home_vd = vd_render(validate_extern_type_homes(merged, diag_ctx))
+  let extern_home_vd = vd_render(validate_extern_type_homes(all, diag_ctx))
   # One C symbol has one signature. Two modules describing it
   # alike is the ordinary pattern; two describing it
   # differently emit contradictory prototypes no backend can
   # honour, and under separate compilation neither `cc` nor
   # the linker ever sees the two side by side. A symbol an opaque
   # names as its `drop` is the runtime's to call.
+  let drops = opaque_drops(ifaces, tab3)
   let extern_fn_vd = vd_render(
     list_append(
-      validate_extern_fn_homes(merged, tab3, diag_ctx),
-      validate_drop_bindings(merged, tab3, diag_ctx)
+      validate_extern_fn_homes(all, tab3, diag_ctx),
+      fu_each(units, ds => validate_drop_bindings(ds, drops, tab3, diag_ctx))
     )
   )
   # An extern signature names C types only: scalars, fixed-width
   # annotations, and the declared extern structs / opaques.
-  let extern_type_diags = validate_extern_fn_types(merged, extern_scope, diag_ctx)
+  let boundary = extern_types_cx(ifaces, extern_scope, diag_ctx)
+  let extern_type_diags = fu_each(units, ds => validate_extern_fn_types(ds, boundary))
   # Closed effect aliases. Resolve every
   # `type Foo = Eff1 + Eff2 + ...` (and `type Foo = Eff`
   # single-name form) into a flat label set and rewrite every
@@ -285,7 +290,7 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
   # the file declared an `effect` for them. Cycles and
   # non-effect labels in alias bodies are fatal.
   let alias_res = cx.scoped.alias_res
-  let raw_decls_post_eff = expand_aliases_in_decls(merged, tab3, alias_res.aliases)
+  let post_eff = fu_map(units, ds => expand_aliases_in_decls(ds, tab3, alias_res.aliases))
   # Expand transparent type aliases. `type Foo = T`
   # (single-component, name not an effect) is structural —
   # every TyName("Foo", args) rewrites to the alias body with
@@ -296,10 +301,10 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
   # `__ref_pred_X` fns and the pattern-narrow lowering have
   # already run). A copy carries the identities the alias's
   # own module gives its predicate.
-  let raw_decls_settled =
-    settle_alias_refinements(raw_decls_post_eff, tab3, sym_views, target_mod_name)
+  let settling = alias_settle_cx(fu_ifaces(post_eff, tab3), tab3, sym_views, target_mod_name)
+  let settled = fu_map(post_eff, ds => settle_alias_refinements(ds, settling))
   let ta_table = collect_transparent_aliases(
-    raw_decls_settled,
+    iface_decls(fu_ifaces(settled, tab3)),
     tab3,
     alias_res.aliases,
     target_mod_name,
@@ -312,41 +317,32 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
   # did not see, because the substituted name was carried in
   # the TPSubst as a TypeExpr argument rather than appearing
   # syntactically in the decl stream.
-  let raw_decls_pre_pos0 =
-    expand_aliases_in_decls(
-      expand_ta_decls(
-        raw_decls_settled,
-        tab3,
-        ta_table,
-        alias_res.aliases
-      ),
+  let expanded = fu_map(
+    settled,
+    ds => expand_aliases_in_decls(
+      expand_ta_decls(ds, tab3, ta_table, alias_res.aliases),
       tab3,
       alias_res.aliases
     )
+  )
   # Alias expansion may have inserted bare unit symbols
   # (`Money[USD]` -> `Decimal<USD>`): re-qualify habitants
   # against the kind registry and re-validate, so an unknown
   # or ill-shaped alias argument diagnoses at its use site.
   # Gated on the first validation being clean to avoid
   # duplicate diagnostics.
-  let kind_ctx_b = resolve_kinds_ctx(raw_decls_pre_pos0, kind_reg, usites, hab_view)
-  let raw_decls_pre_pos =
-    resolve_kinds_decls_in(kind_ctx_b, raw_decls_pre_pos0, usites, target_mod_name)
+  let kind_ctx_b = 
+    resolve_kinds_ctx(iface_decls(fu_ifaces(expanded, tab3)), kind_reg, concat(usites), hab_view)
+  let requalified = resolve_kinds_units(kind_ctx_b, expanded, usites, target_mod_name)
   let post_alias_unit_vd = if vd_failed([unit_ref_vd]) {
     vd_count(0)
   } else {
-    vd_render(
-      validate_unit_refs_decls_expanded(
-        raw_decls_pre_pos,
-        PScope(tab3, sym_views, target_mod_name),
-        unit_scope(kind_ctx),
-        diag_ctx
-      )
-    )
+    let unit_cx = unit_refs_cx_expanded(ps, unit_scope(kind_ctx))
+    vd_render(fu_each(requalified, ds => validate_unit_refs_decls(ds, unit_cx, diag_ctx)))
   }
   # Refined parameters are checked on entry, now that every
   # refinement is the inline `TyRefine` form.
-  let raw_decls_enforced = enforce_refinements_decls(raw_decls_pre_pos, tab3, ref_pred_fns)
+  let enforced = fu_map(requalified, ds => enforce_refinements_decls(ds, tab3, ref_pred_fns))
   # Rewrite `T { v1, v2 }` (the parser plants nameless
   # positional fields) into `T { f1: v1, f2: v2 }`
   # using the record's declared field order. Runs before any
@@ -354,16 +350,12 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
   # nameless field. Reports unknown-record + arity
   # diagnostics; on errs > 0 we short-circuit before
   # invariants downstream can panic on the still-tagged AST.
-  let pos_recs = typer_records(raw_decls_enforced, tab3)
-  let pos_rec = desugar_pos_records_with(
-    pos_recs,
-    raw_decls_enforced,
-    tab3,
-    sym_views,
-    target_mod_name,
-    diag_ctx
+  let pos_recs = typer_records(iface_decls(fu_ifaces(enforced, tab3)), tab3)
+  let pos_rec = map(
+    enforced,
+    u => desugar_pos_records_with(pos_recs, u.decls, tab3, sym_views, target_mod_name, diag_ctx)
   )
-  let raw_decls_with_regions = pos_rec.decls
+  let pos_errs = flat_map(pos_rec, .errs)
   let kvds = [
     cx.kinded.unit_ref_vd,
     cx.kinded.hab_decl_vd,
@@ -378,12 +370,12 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
     vd_rendered(nominal_row_diags),
     vd_rendered(extern_type_diags)
   ]
-  if pos_rec.errs != [] {
+  if pos_errs != [] {
     Halt(
       vd_exit(cx.opened.json, [
         ...kvds,
         Verdict(0, cx.scoped.unstable_warns),
-        vd_rendered(pos_rec.errs)
+        vd_rendered(pos_errs)
       ])
     )
   } else {
@@ -408,8 +400,28 @@ pub(pkg) fn stage_alias(req: Req, cx: Kinded) : Flow[Aliased] / Console + File +
         kind_ctx_b: kind_ctx_b,
         post_alias_unit_vd: post_alias_unit_vd,
         pos_recs: pos_recs,
-        raw_decls_with_regions: raw_decls_with_regions
+        units: fu_with(enforced, map(pos_rec, .decls))
       }
     })
   }
 }
+
+# The units a pass that mints declarations gave, and the table rows of those.
+type MintedUnits = { units: [FrontUnit], rows: [NEnt] }
+
+fn minted_units(units: [FrontUnit], pass: (FrontUnit) -> DsgMinted) : MintedUnits {
+  let outs = map(units, pass)
+  MintedUnits { units: fu_with(units, map(outs, .decls)), rows: flat_map(outs, .rows) }
+}
+
+# Each unit reads the habitant sites it declares, `sites` holding them unit by unit.
+fn resolve_kinds_units(
+  ctx: KindCtx,
+  units: [FrontUnit],
+  sites: [[UnitSite]],
+  target: String
+) : [FrontUnit] =
+  map(
+    zip(units, sites),
+    p => fu_put(p.fst, resolve_kinds_decls_in(ctx, p.fst.decls, p.snd, target, fu_home(p.fst)))
+  )
