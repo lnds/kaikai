@@ -1645,7 +1645,11 @@ daily: tier1 daily-tail test-edit-cost
 copy-policies-full: kaic2
 	@$(MAKE) -C stage2 copy-policies-full
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost copy-policies-full
+.PHONY: unit-edits-full
+unit-edits-full: kaic2
+	@$(MAKE) -C stage2 unit-edits-full
+
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost copy-policies-full unit-edits-full
 	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + copy policies"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.

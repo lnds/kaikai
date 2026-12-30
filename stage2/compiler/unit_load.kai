@@ -1,0 +1,81 @@
+#[doc("""
+Which declarations of the units already compiled a build reads.
+
+A function of a clean unit is read only when a name reaches it: from the text
+of a unit that is compiled now, through what each declaration on the way
+shows. Everything else a unit declares is read always, since a program can
+meet a type or an impl whose name it never writes.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.core_types
+import compiler.infer_index
+import compiler.symtab
+import compiler.unit_surface
+import compiler.written
+
+#[doc("The names a build reaches among the functions its clean units show.")]
+pub(pkg) type Loads = { priv seen: NameIndex[String], priv shown: NameIndex[String] }
+
+#[doc("What is reached from `writes`, the names the units compiled now spell, among `clean`, what the others show.")]
+pub(pkg) fn loads_of(clean: [ModSurface], writes: [String]) : Loads {
+  let (fns, rest) = partition(flat_map(clean, .rows), .by_name)
+  let ix = foldl(
+    fns,
+    idx_empty(),
+    (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, Shown { name: n, row: r }))
+  )
+  let whole = flat_map(filter(clean, m => contains(pinned(), m.mod)), m => flat_map(m.rows, .names))
+  let start = concat([minted(), writes, whole, flat_map(rest, .refs)])
+  Loads {
+    seen: walk(ix, start, idx_empty()),
+    shown: foldl(fns, idx_empty(), (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, n)))
+  }
+}
+
+type Shown = { name: String, row: SurfaceRow }
+
+fn walk(ix: NameIndex[Shown], work: [String], seen: NameIndex[String]) : NameIndex[String] =
+  match work {
+    [] -> seen
+    [n, ...rest] if contains(idx_chain(seen, n), n) -> walk(ix, rest, seen)
+    [n, ...rest] -> {
+      let next = foldl(
+        filter(idx_chain(ix, n), s => s.name == n),
+        rest,
+        (acc, s) => list_append(s.row.refs, acc)
+      )
+      walk(ix, next, idx_prepend(seen, n, n))
+    }
+  }
+
+# The compiler writes calls of these into a program after its text is read.
+fn minted() : [String] = map(core_fns_all(), core_fn_name)
+
+fn pinned() : [String] = map([CmArray, CmVec, CmProtocols, CmLoop], core_module_name)
+
+#[doc("Whether a build reads `d`, a declaration of a clean unit. One the compiler writes shows in no text, and C knows an exported one by its symbol.")]
+pub(pkg) fn is_loaded(l: Loads, tab: SymTab, d: Decl) : Bool = match d {
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> {
+    let n = written_text(sym_name(tab, fnid_sym(fid)))
+    contains(idx_chain(l.seen, n), n)
+      or (not contains(idx_chain(l.shown, n), n))
+      or is_some(mint_export(sym_mint(tab, fnid_sym(fid))))
+      or is_foreign(body)
+  }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> is_loaded(l, tab, inner)
+    None -> true
+  }
+}
+
+# The header of a program lists all it binds of C, called or not.
+fn is_foreign(body: Expr) : Bool = match body.kind {
+  EExternBody(AbiKai, _) -> false
+  EExternBody(_, _) -> true
+  _ -> false
+}

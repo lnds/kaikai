@@ -261,13 +261,15 @@ pub(pkg) fn stage_plan(req: Req, cx: Loaded) : PlanCut / Console + File =
       plan: None,
       core: req.core_decls,
       core_segs: req.core_segs,
-      imported: cx.loaded.surface_decls
+      imported: cx.loaded.surface_decls,
+      expanded: cx.loaded.expanded,
+      unread: []
     }
     Some(p) -> plan_cut(p, req, cx)
   }
 
 fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut = match cx.loaded.expanded {
-  EP_Mod(ds, _, _, _, marks, _, _, _, _, cycles) -> {
+  EP_Mod(ds, mods, n, vd, marks, scopes, sels, rows, ledger, cycles) -> {
     let groups = unit_groups(core_mod_names(req.core_mods, []), cycles)
     let tab = cx.loaded.tab0
     let core_segs = map(
@@ -276,27 +278,77 @@ fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut = match cx.loaded.expan
         PSeg(m, own) -> PSeg(m, planned_decls(p, groups, m, own, tab))
       }
     )
+    let core = flat_map(
+      core_segs,
+      s => match s {
+        PSeg(_, own) -> own
+      }
+    )
+    let cut = cut_marks(marks, ds, (m, own) => planned_decls(p, groups, m, own, tab))
+    let kept = list_append(concat(map(cut.segs, .snd)), cut.root)
+    let left = n -
+      foldl(
+        zip(marks, cut.segs),
+        0,
+        (acc, ms) => match ms.fst {
+          ISeg(_, was) -> acc + was - list_length(ms.snd.snd)
+        }
+      )
     PlanCut {
       plan: Some(p),
-      core: flat_map(
-        core_segs,
-        s => match s {
-          PSeg(_, own) -> own
-        }
-      ),
+      core: core,
       core_segs: core_segs,
-      imported: cut_marks(marks, ds, (m, own) => planned_decls(p, groups, m, own, tab), [])
+      imported: kept,
+      expanded: EP_Mod(
+        kept,
+        mods,
+        left,
+        vd,
+        map(cut.segs, s => ISeg(s.fst, list_length(s.snd))),
+        scopes,
+        sels,
+        rows,
+        ledger,
+        cycles
+      ),
+      unread: unread(tab, list_append(req.core_decls, ds), list_append(core, kept))
     }
   }
 }
 
-# The root module comes after the marked ones and stays whole.
+# The declarations of each marked module, and those of the root, which come
+# after them and stay whole.
+type CutSegs = { segs: [(String, [Decl])], root: [Decl] }
+
 fn cut_marks(
   marks: [ImportSeg],
   ds: [Decl],
-  cut: (String, [Decl]) -> [Decl],
-  acc: [[Decl]]
-) : [Decl] = match marks {
-  [] -> concat(list_reverse([ds, ...acc]))
-  [ISeg(home, n), ...rest] -> cut_marks(rest, drop(ds, n), cut, [cut(home, take(ds, n)), ...acc])
+  cut: (String, [Decl]) -> [Decl]
+) : CutSegs {
+  let (rev, rest) = foldl(
+    marks,
+    ([], ds),
+    (acc, m) => match m {
+      ISeg(home, n) -> ([(home, cut(home, take(acc.snd, n))), ...acc.fst], drop(acc.snd, n))
+    }
+  )
+  CutSegs { segs: list_reverse(rev), root: rest }
+}
+
+# The names of the functions of `whole` that are not in `read`: a message
+# about a name that is nowhere may still offer them.
+fn unread(tab: SymTab, whole: [Decl], read: [Decl]) : [String] {
+  let kept = foldl(flat_map(read, fn_ids), idx_empty(), (ix, s) => idx_prepend_sym(ix, s, s))
+  map(
+    filter(flat_map(whole, fn_ids), s => idx_chain_sym(kept, s) == []),
+    s => written_text(sym_name(tab, s))
+  )
+}
+
+fn fn_ids(d: Decl) : [SymId] = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> [fnid_sym(fid)]
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> fn_ids(inner)
+    None -> []
+  }
 }

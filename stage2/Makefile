@@ -10552,6 +10552,14 @@ test-modular-bridge: bin-kai
 test-unit-text: $(TARGET)
 	@python3 ../tools/unit-text-gate.py $(KAIC2) --path ../stdlib
 
+# After an edit, the units over a kept store are those of an empty one.
+.PHONY: test-unit-edits unit-edits-full
+test-unit-edits: $(TARGET)
+	@python3 ../tools/unit-edit-gate.py --edits 20 $(KAIC2) --path ../stdlib
+
+unit-edits-full: $(TARGET)
+	@for s in 1 2 3 4 5 6 7 8; do python3 ../tools/unit-edit-gate.py --seed $$s --edits 60 --modules 9 $(KAIC2) --path ../stdlib || exit 1; done
+
 # Per-module emit hermeticity — the property the .o cache reuse rests on:
 # an edit to one module must leave every sibling module's emitted .c
 # byte-identical (variant tags are name-keyed, lambda symbols are
