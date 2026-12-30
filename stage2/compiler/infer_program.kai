@@ -10,20 +10,17 @@ import compiler.written
 import compiler.proto_ids
 import compiler.handler_alias
 import compiler.diag_file
-import compiler.spawn_row
+import compiler.decl_iface
 import compiler.decl_bodies
-import compiler.spawn_cross
 import compiler.kind_theory
 import compiler.resolve_names
 import compiler.symtab
 import compiler.infer_sig_respell
 import compiler.default_wrappers
 import compiler.infer_root_defaults
-import compiler.modules_paths
 import compiler.doc_attr
 import compiler.unit_walk
 import compiler.type_home
-import compiler.scope_view
 import compiler.infer_glue
 import compiler.infer_env
 import compiler.infer_row_kinds
@@ -433,38 +430,6 @@ fn default_clause_status(eff_name: String, op_name: String, clauses: [HClause]) 
     ])
   }
 
-#[doc("infer: run HM + bidirectional inference over a program, returning the TypedProgram.")]
-pub fn infer_program(
-  file: String,
-  decls: [Decl],
-  tin: TyperIn,
-  verbose: Bool
-) : TypedProgram / Console + File + Mutable {
-  let tp = infer_program_collect(file, decls, tin, verbose)
-  each(tp.diags, render_diag)
-  tp
-}
-
-#[doc("infer: `infer_program` without rendering: the diagnostics stay in the result for the caller to render once.")]
-pub fn infer_program_collect(
-  file: String,
-  decls: [Decl],
-  tin: TyperIn,
-  verbose: Bool
-) : TypedProgram / Console + File + Mutable =
-  infer_program_with_protos_cached(
-    file,
-    tin.df,
-    decls,
-    verbose,
-    tin.protos,
-    tin.head_owners,
-    tin.kind_theories,
-    tin.tab,
-    tin.views,
-    tin.roots
-  )
-
 #[doc("infer: what a module's declarations alone give the typer: its program data over the inherited env, the sums, records and hold marks it adds, and the `ModuleEnvDelta` it contributes. No body is read.")]
 pub type ModuleFront = {
   data: ProgramData,
@@ -487,7 +452,7 @@ fn pool_env(env: TyEnv, sh: TcShared) : TyEnv {
   }
 }
 
-#[doc("infer: the declaration half of `typecheck_module`.")]
+#[doc("infer: the declaration half of typing a module.")]
 pub fn module_front(
   file: String,
   mod: ModuleDecls,
@@ -532,28 +497,6 @@ pub fn module_front(
     must_use: collect_must_use(data.decls_a, [])
   }
   ModuleFront { data: data, sums_here: sums_here, recs_here: recs_here, holds: holds, delta: delta }
-}
-
-#[doc("infer: typecheck one module against an inherited `ModuleEnvDelta`, returning its typed program plus the delta it contributes. `df` attributes each diagnostic to the file declaring the decl it fires on; `file` stays the root and keeps naming the target module.")]
-pub fn typecheck_module(
-  file: String,
-  df: DiagFiles,
-  mod: ModuleDecls,
-  inherited: ModuleEnvDelta,
-  all_program_decls: [Decl],
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  sh: TcShared,
-  verbose: Bool
-) : TypecheckedModule / Console + File + Mutable {
-  let fr = module_front(file, mod, inherited, head_owners, tab, sh)
-  let job = body_job(df, mod, fr, all_program_decls, protos, kind_theories, tab, sh, verbose)
-  match type_bodies([job]) {
-    [tm, ..._] -> tm
-    [] -> panic("a module's bodies were not typed")
-  }
 }
 
 #[doc("infer: a member of an import cycle with what it inherits and its front, over the declarations of every other member.")]
@@ -633,29 +576,16 @@ fn unit_fronts_loop(
   _ -> list_reverse(acc)
 }
 
-#[doc("infer: the spawn-boundary check over a whole typed program, so a call is held to the marks of every function it reaches however and whenever that function was typed.")]
-pub fn spawn_check_program(
-  df: DiagFiles,
-  tab: SymTab,
-  sh: TcShared,
-  all_program_decls: [Decl],
-  tp: TypedProgram
-) : TypedProgram / Console + File {
-  let all_decls = if not list_is_empty(all_program_decls) { all_program_decls } else { tp.decls }
-  let ds = check_spawn_rows(df, tab, sh.cell_carriers, spawn_edges(tp.insts), tp.decls, all_decls)
-  TypedProgram { ...tp, errs: tp.errs + list_length(ds), diags: list_append(tp.diags, ds) }
-}
-
 #[doc("infer: true when what a module gives its importers waits for its bodies: the row of a default wrapper is its body's.")]
 pub fn front_delta_waits(fr: ModuleFront) : Bool = declares_kaikai_default(fr.data.decls_a)
 
-#[doc("infer: the body half of `typecheck_module`: a module's front and all its bodies are typed against.")]
+#[doc("infer: the body half of typing a module: its front and all its bodies are typed against.")]
 pub type BodyJob = {
   df: DiagFiles,
   mod: ModuleDecls,
   front: ModuleFront,
-  # Every declaration a default block may come from, whichever module has it.
-  decls_all: [Decl],
+  # The interfaces a default block may come from, whichever module has it.
+  known: Ifaces,
   protos: ProtoView,
   kind_theories: [KindTheory],
   tab: SymTab,
@@ -668,7 +598,7 @@ pub fn body_job(
   df: DiagFiles,
   mod: ModuleDecls,
   fr: ModuleFront,
-  all_program_decls: [Decl],
+  known: Ifaces,
   protos: ProtoView,
   kind_theories: [KindTheory],
   tab: SymTab,
@@ -679,7 +609,7 @@ pub fn body_job(
     df: df,
     mod: mod,
     front: fr,
-    decls_all: all_program_decls,
+    known: known,
     protos: protos,
     kind_theories: kind_theories,
     tab: tab,
@@ -714,7 +644,7 @@ fn body_waves(j: BodyJob) : WaveIn {
       data.sums,
       handle_tab_of(j.front.holds),
       j.protos,
-      j.decls_all,
+      iface_decls(j.known),
       j.kind_theories,
       d,
       j.verbose
@@ -738,11 +668,11 @@ fn finish_module(fj: FinishJob) : TypecheckedModule / Console + File + Mutable {
     TEP(_, _, _, n) -> n
   }
   let tp = typed_program_of(data.built.core_len, w.typed)
-  let cov_diags = check_default_coverage(df, tab, tp.decls, j.decls_all, sh.effs, sh.homes)
+  let cov_diags = check_default_coverage(df, tab, tp.decls, iface_decls(j.known), sh.effs, sh.homes)
   let priv_diags =
     check_field_privacy(df, tab, tsh_view(sh.homes, j.mod.name), tp.decls, sh.field_recs)
   let union_diags = union_impl_diags(df, data.built.env, j.protos, data.decls_a)
-  let root_diags = default_root_diags(df, tab, w.env.entries, j.decls_all, data.decls_a)
+  let root_diags = default_root_diags(df, tab, w.env.entries, iface_decls(j.known), data.decls_a)
   let typed = TypedProgram {
     decls: tp.decls,
     errs: tp.errs
@@ -771,183 +701,6 @@ fn finish_module(fj: FinishJob) : TypecheckedModule / Console + File + Mutable {
     j.front.delta
   }
   TypecheckedModule { typed: typed, delta: delta }
-}
-
-# Fold `typecheck_module` left-to-right across the per-module decl
-# streams, threading the accumulating `ModuleEnvDelta` as `inherited`
-# for each segment.
-fn typecheck_program_with_head_owners(
-  file: String,
-  df: DiagFiles,
-  modules: [ModuleDecls],
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  views: FileViews,
-  roots: Roots,
-  verbose: Bool
-) : TypedProgram / Console + File + Mutable {
-  # Flatten every bucket's decls in the order they appear in
-  # `modules` so the per-module typechecker can still cross-reference
-  # `DEffect default { ... }` blocks (and other program-wide
-  # decl-shaped data) without seeing the partition boundary.
-  let all_program_decls = flatten_module_decls(modules, [])
-  let sh = tc_shared(file, df, all_program_decls, tab, views, roots)
-  typecheck_program_loop(
-    file,
-    df,
-    modules,
-    module_env_delta_empty(),
-    all_program_decls,
-    protos,
-    head_owners,
-    kind_theories,
-    tab,
-    sh,
-    verbose,
-    [],
-    0,
-    [],
-    [],
-    [],
-    [],
-    [],
-    0,
-    0
-  )
-}
-
-# Tail-recursive fold accumulator. Each iteration typechecks one
-# `ModuleDecls` against the running delta, merges the produced delta
-# into the accumulator, and appends the typed module's pieces to
-# `acc_*`. `core_len_acc` keeps the first non-zero `core_len`
-# returned by any module — every call shares the
-# same built-in seed length, so the value is identical regardless of
-# which module reports it. The reverse step at the terminal restores
-# document order on the accumulated lists.
-fn typecheck_program_loop(
-  file: String,
-  df: DiagFiles,
-  modules: [ModuleDecls],
-  acc_delta: ModuleEnvDelta,
-  all_program_decls: [Decl],
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  sh: TcShared,
-  verbose: Bool,
-  acc_decls: [Decl],
-  acc_errs: Int,
-  acc_insts: [ResolvedCS],
-  acc_holes: [ResolvedHole],
-  acc_row_holes: [ResolvedRowHole],
-  acc_diags: [Diagnostic],
-  acc_op_res: [OpResolution],
-  core_len_acc: Int,
-  toplevel_len_acc: Int
-) : TypedProgram / Console + File + Mutable {
-  # last module's top-level env length. The
-  # target file is typed last, so this is the
-  # boundary its holes' locals sit above.
-
-  match modules {
-    [] -> spawn_check_program(df, tab, sh, all_program_decls, TypedProgram {
-      decls: list_reverse(acc_decls),
-      errs: acc_errs,
-      insts: list_reverse(acc_insts),
-      holes: list_reverse(acc_holes),
-      row_holes: list_reverse(acc_row_holes),
-      core_len: core_len_acc,
-      toplevel_len: toplevel_len_acc,
-      module_doc: doc_module_doc_text(all_program_decls),
-      diags: list_reverse(acc_diags),
-      op_res: list_reverse(acc_op_res)
-    })
-    [m, ...rest] -> {
-      let r = typecheck_module(
-        file,
-        df,
-        m,
-        acc_delta,
-        all_program_decls,
-        protos,
-        head_owners,
-        kind_theories,
-        tab,
-        sh,
-        verbose
-      )
-      let next_delta = merge_env_deltas(acc_delta, r.delta)
-      let next_sh = tc_shared_extend(sh, r.delta)
-      let next_core_len = match core_len_acc {
-        0 -> r.typed.core_len
-        _ -> core_len_acc
-      }
-      typecheck_program_loop(
-        file,
-        df,
-        rest,
-        next_delta,
-        all_program_decls,
-        protos,
-        head_owners,
-        kind_theories,
-        tab,
-        next_sh,
-        verbose,
-        prepend_reverse_decls(r.typed.decls, acc_decls),
-        acc_errs + r.typed.errs,
-        llvm_prepend_reverse(r.typed.insts, acc_insts),
-        prepend_reverse_holes(r.typed.holes, acc_holes),
-        prepend_reverse_row_holes(
-          r.typed.row_holes,
-          acc_row_holes
-        ),
-        prepend_reverse_diags(r.typed.diags, acc_diags),
-        prepend_reverse_op_res(r.typed.op_res, acc_op_res),
-        next_core_len,
-        r.typed.toplevel_len
-      )
-    }
-  }
-}
-
-fn infer_program_with_protos_cached(
-  file: String,
-  df: DiagFiles,
-  decls: [Decl],
-  verbose: Bool,
-  protos: ProtoView,
-  head_owners: [HeadOwnerEntry],
-  kind_theories: [KindTheory],
-  tab: SymTab,
-  views: FileViews,
-  roots: Roots
-) : TypedProgram / Console + File + Mutable {
-  # Partition by home module, so each core is typed against the inherited delta
-  # of the modules before it and the target file last. Unpartitioned, a user
-  # `type Pair` leaks into `core/list.kai` and clobbers `tuple.Pair[a, b]`.
-  let target_mod = root_module_name(file)
-  let mods0 = partition_decls_by_home(decls, target_mod)
-  let mods = match mods0 {
-    [] -> [ModuleDecls { name: None, decls: decls }]
-    [_] -> [ModuleDecls { name: None, decls: decls }]
-    _ -> mods0
-  }
-  typecheck_program_with_head_owners(
-    file,
-    df,
-    mods,
-    protos,
-    head_owners,
-    kind_theories,
-    tab,
-    views,
-    roots,
-    verbose
-  )
 }
 
 type ArgMatch = { key: EnvKey, sub: Subst, fresh: Int }

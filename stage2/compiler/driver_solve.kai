@@ -83,7 +83,7 @@ pub(pkg) type Solved = {
 }
 
 pub(pkg) type InferRunOut = {
-  all_decls: [Decl],
+  units: [FrontUnit],
   dropped: [SymId],
   pruned: Bool,
   dm: Option[Demand],
@@ -160,10 +160,10 @@ pub(pkg) fn stage_stamp(req: Req, cx: Ready) : StampRun / Console + File + Mutab
   let brand_diags = post.diags
   let rd = ResolvedDecls { ...rd0, units: post.units, diags: list_append(rd0.diags, brand_diags) }
   let chk = rd.errs + list_length(filter(brand_diags, diag_is_error))
-  let known = iface_decls(fu_ifaces(rd.units, sym_tab))
+  let known = fu_ifaces(rd.units, sym_tab)
   let stamped = stamped_registry(front, proto_reg, known, sym_tab)
   let proto_reg =
-    reg_with_walked(stamped.reg, walked_impls(stamped.reg.impls, lowered.derived, known))
+    reg_with_walked(stamped.reg, walked_impls(stamped.reg.impls, lowered.derived, iface_decls(known)))
   let stamp_ids = stamp_targets(proto_reg.impls, lowered.derived, core_mod_names(core_mods, []))
   StampRun {
     opened: cx.opened,
@@ -187,7 +187,6 @@ pub(pkg) fn stage_stamp(req: Req, cx: Ready) : StampRun / Console + File + Mutab
 }
 
 pub(pkg) fn stage_solve(req: Req, cx: StampRun) : Flow[Solved] / Console + File + Mutable {
-  let all_decls = fu_join(cx.stamprun.rd.units)
   let chk = cx.stamprun.chk
   let core_hit = cx.cutrun.core_hit
   let core_mods = req.core_mods
@@ -204,13 +203,13 @@ pub(pkg) fn stage_solve(req: Req, cx: StampRun) : Flow[Solved] / Console + File 
   let pcut = if chk == 0 and prunes {
     core_pool(
       sym_tab,
-      all_decls,
+      rd.units,
       list_append(core_mod_names(core_mods, []), lib_mods),
       proto_reg,
       emptied
     )
   } else {
-    pool_none(all_decls)
+    pool_none(rd.units)
   }
   let cut = pcut.cut
   let missed = match cut {
@@ -254,8 +253,8 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved) : Flow[InferRun] / Console + File 
   let sym_tab = cx.lowered.sym_tab
   let target_mod_name = root_module_name(req.path)
   prune_note(core_cache.stats, prunes, cut)
-  let all_decls = match cut {
-    CoreCut(kept, _, _) -> kept
+  let kept = match cut {
+    CoreCut(us, _, _) -> us
   }
   let dropped = list_append(
     match cut {
@@ -267,18 +266,22 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved) : Flow[InferRun] / Console + File 
     [] -> false
     _ -> true
   }
-  let whole_decls = pcut.stream
   # Mutual tail recursion is fused into one
   # self-recursive function ahead of inference, so the
   # synthesised dispatch is typed like any other body and
   # the self-tail rewrite downstream turns the cycle into
-  # the goto-loop it already emits.
-  let fused = pub_loop_workers(
-    tailfuse_decls(tailnorm_decls(whole_decls), sym_tab, target_mod_name),
-    sym_tab,
-    target_mod_name
+  # the goto-loop it already emits. A cycle of calls never
+  # leaves its unit.
+  let looped = map(
+    rd.units,
+    u => pub_loop_workers(
+      tailfuse_decls(tailnorm_decls(u.decls), sym_tab, target_mod_name),
+      sym_tab,
+      target_mod_name
+    )
   )
-  let dm = if pruned { Some(demand_new(fused.decls, pcut, proto_reg, true)) } else { None }
+  let fused = fu_with(rd.units, map(looped, .decls))
+  let dm = if pruned { Some(demand_new(fu_join(fused), pcut, proto_reg, true)) } else { None }
   let front_src = FrontSrc {
     cx_of: front_cx_of,
     defaults: filter(surface_decls_whole, d => is_default_source(sym_tab, d)),
@@ -286,16 +289,16 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved) : Flow[InferRun] / Console + File 
     libs: precut_lib_fns(surface_decls_whole, lib_mods),
     impls: cx.lowered.held_impls,
     origins: cx.lowered.emptied_impls,
-    stream: whole_decls,
+    stream: rd.units,
     held: pcut.held,
     env: rd.env
   }
   let defer =
-    TcDefer { demand: dm, order: fused.decls, stats: core_cache.stats, front: Some(front_src) }
+    TcDefer { demand: dm, order: fused, stats: core_cache.stats, front: Some(front_src) }
   # The fused functions are declarations the typer must name.
-  let typed_tab = st_extend(sym_tab, fused.rows)
-  let tin = typer_in(front, stamped.view, whole_decls, typed_tab)
-  let tout = tfold_infer_demand(path, fused.decls, tin, defer, match mode {
+  let typed_tab = st_extend(sym_tab, flat_map(looped, .rows))
+  let tin = typer_in(front, stamped.view, fu_ifaces(fused, typed_tab), typed_tab)
+  let tout = tfold_infer_demand(path, fused, tin, defer, match mode {
     MDumpSymIds -> true
     MInfer -> true
     _ -> false
@@ -325,7 +328,7 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved) : Flow[InferRun] / Console + File 
       stamprun: cx.stamprun,
       solved: cx.solved,
       inferrun: InferRunOut {
-        all_decls: all_decls,
+        units: kept,
         dropped: dropped,
         pruned: pruned,
         dm: dm,
@@ -348,7 +351,6 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   let mod_tabs = cx.tablesrun.mod_tabs
   let module_table = cx.tablesrun.module_table
   let path = req.path
-  let post_use_decls = fu_join(cx.regioned.units)
   let proto_reg = cx.stamprun.proto_reg
   let rd = cx.stamprun.rd
   let root_picks = cx.lowered.root_picks
@@ -356,12 +358,13 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   let target_mod_name = root_module_name(req.path)
   let typed_prog0 = cx.inferrun.typed_prog0
   let typed_tab = cx.inferrun.typed_tab
+  let in_units = tp => fu_typed(cx.stamprun.rd.units, tp.decls, target_mod_name)
   # Contracts are discharged against the typed calls, where a
   # pipe is the call it spells.
   let contract_vd = if typed_prog0.errs != 0 {
     vd_count(0)
   } else {
-    vd_render(call_site_diags(path, typed_prog0.decls, typed_tab))
+    vd_render(call_site_diags(path, in_units(typed_prog0), typed_tab))
   }
   # Post-inference protocol-call rewrite. `Expr.ty` is
   # populated for every node now, so each `op(x, ...)`
@@ -374,13 +377,15 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
     None -> proto_reg
   }
   let typed_prog = resolve_protocol_calls(typed_prog0, proto_reg)
+  let units = in_units(typed_prog)
+  let known = fu_ifaces(units, typed_tab)
   # Walk the post-rewrite AST and report any
   # `__proto_<op>` call whose receiver type is concrete
   # but has no matching impl. Polymorphic helpers whose
   # receiver is a TyVar at this point keep the runtime
   # fallthrough behaviour.
   let dispatch_diags =
-    validate_resolved_protocols(typed_prog, typed_tab, proto_reg, diag_ctx)
+    validate_resolved_protocols(units, typed_tab, proto_reg, diag_ctx)
   # The pinned-region gate. A `region { }` bump-arena is
   # a per-thread pointer; a fiber that parks inside one
   # would resume on another OS thread with a stale arena
@@ -390,8 +395,12 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   let needs = if typed_prog.errs == 0 and dispatch_diags == [] {
     Some(
       program_needs(
-        typed_prog.decls,
-        list_append(cx.lowered.held_impls, fu_join(cx.lowered.units)),
+        units,
+        known,
+        ifaces_join([
+          ifaces_of(cx.lowered.held_impls, sym_tab),
+          fu_ifaces(cx.lowered.units, sym_tab)
+        ]),
         typed_prog.insts,
         proto_reg,
         PScope(typed_tab, cx.tablesrun.sym_views, target_mod_name)
@@ -401,14 +410,14 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
     None
   }
   let bound_diags = match needs {
-    Some(pn) -> need_diags(pn, typed_prog.decls, typed_prog.insts, diag_ctx)
+    Some(pn) -> need_diags(pn, units, known, typed_prog.insts, diag_ctx)
     None -> []
   }
-  let region_yield_diags = region_yield_findings(typed_prog.decls, path)
+  let region_yield_diags = fu_each(units, ds => region_yield_findings(ds, path))
   # Op-name collision diagnostic: a perform the by-name handler
   # walk would settle on another effect with an op of the same name.
   let collision_errs =
-    check_op_collisions(typed_prog.op_res, typed_prog.decls, typed_tab, diag_ctx)
+    check_op_collisions(typed_prog.op_res, units, known, typed_tab, diag_ctx)
   # One table, one message, every class: a contested
   # type reads like a contested function, and a bare
   # name two modules both export is an error rather
@@ -416,12 +425,13 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   let name_report =
     nr_report_program_tab(
       diag_ctx,
-      typed_prog.decls,
+      units,
+      known,
       target_mod_name,
       lowered.reg,
       early_const_uses,
       core_mod_names(core_mods, []),
-      post_use_decls,
+      fu_ifaces(cx.regioned.units, sym_tab),
       root_picks,
       sym_tab,
       mtabs_of(mod_tabs, "").entries,
@@ -431,7 +441,7 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   # Unused local bindings in the root file's fns and in every
   # runner block; warnings only.
   let unused_diags =
-    report_unused_in_decls(path, root_module_name(path), module_table, typed_prog.decls)
+    fu_each(units, ds => report_unused_in_decls(path, target_mod_name, module_table, ds))
   each(unused_diags, render_diag)
   let typed_vds = [
     Verdict(0, rd.diags),
@@ -445,9 +455,9 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
     vd_rendered(region_yield_diags),
     vd_rendered(collision_errs),
     vd_rendered(name_errs),
-    vd_render(target_main_diags(req.target, path, typed_prog.decls, sym_tab, entry)),
-    vd_render(ffi_callback_diags(typed_prog.decls, typed_tab, diag_ctx)),
-    vd_render(backend_js_diags(req.backend, req.target, path, typed_prog.decls))
+    vd_render(target_main_diags(req.target, path, iface_decls(known), sym_tab, entry)),
+    vd_render(ffi_callback_diags(units, known, typed_tab, diag_ctx)),
+    vd_render(backend_js_diags(req.backend, req.target, path, iface_decls(known)))
   ]
   if vd_failed(typed_vds) {
     Halt(vd_exit(json, typed_vds))
