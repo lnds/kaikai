@@ -11,6 +11,10 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.util
 import compiler.const_pattern
+import compiler.decl_iface
+import compiler.front_units
+import compiler.spawn_cross
+import compiler.spawn_row
 import compiler.symtab
 import compiler.infer_env
 import compiler.infer_state
@@ -67,7 +71,7 @@ fn tcf_step(acc: TCFold, tm: TypecheckedModule) : TCFold = match acc {
   }
 }
 
-fn tcf_finish(acc: TCFold, all_program_decls: [Decl]) : TypedProgram = match acc {
+fn tcf_finish(acc: TCFold, known: Ifaces) : TypedProgram = match acc {
   TCF(ds, errs, insts, holes, rhs, diags, ops, core_len, toplevel_len) ->
     TypedProgram {
       decls: list_reverse(ds),
@@ -77,14 +81,19 @@ fn tcf_finish(acc: TCFold, all_program_decls: [Decl]) : TypedProgram = match acc
       row_holes: list_reverse(rhs),
       core_len: core_len,
       toplevel_len: toplevel_len,
-      module_doc: doc_module_doc_text(all_program_decls),
+      module_doc: doc_module_doc_text(iface_decls(known)),
       diags: list_reverse(diags),
       op_res: list_reverse(ops)
     }
 }
 
 #[doc("The core functions the front end types only when the typed program needs them: the lookups of the candidates, and the declarations in program order, which the late ones are put back into.")]
-pub type TcDefer = { demand: Option[Demand], order: [Decl], stats: Bool, front: Option[FrontSrc] }
+pub(pkg) type TcDefer = {
+  demand: Option[Demand],
+  order: [FrontUnit],
+  stats: Bool,
+  front: Option[FrontSrc]
+}
 
 #[doc("A typed program and the core functions it asked for that the early cut left without a body.")]
 pub type TcOut = TcOut(TypedProgram, [SymId])
@@ -96,9 +105,11 @@ type TcCtx = TcX(ModuleDecls, ModuleEnvDelta, TcShared, Option[ModuleFront], Int
 type TCLoop = TCL(TCFold, ModuleEnvDelta, TcShared, [Decl], [TcCtx])
 
 #[doc("The program of `modules` typed module by module; `cycles` holds its import cycles. The core functions left to the demand scan are typed afterwards, until no more are asked for.")]
-pub fn tfold_typecheck_program(
+fn tfold_typecheck_program(
   file: String,
   df: DiagFiles,
+  units: [FrontUnit],
+  known: Ifaces,
   modules: [ModuleDecls],
   full: [ModuleDecls],
   cycles: [[String]],
@@ -111,18 +122,7 @@ pub fn tfold_typecheck_program(
   defer: TcDefer,
   verbose: Bool
 ) : TcOut / Console + File + Mutable {
-  let all_program_decls = flatten_module_decls(modules, [])
-  let sh0 = tc_shared(
-    file,
-    df,
-    match defer.demand {
-      Some(_) -> flatten_module_decls(full, [])
-      None -> all_program_decls
-    },
-    tab,
-    views,
-    roots
-  )
+  let sh0 = tc_shared(file, df, iface_decls(known), tab, views, roots)
   let sh = match defer.demand {
     Some(dm) -> TcShared { ...sh0, pool: dm.sigs }
     None -> sh0
@@ -131,7 +131,7 @@ pub fn tfold_typecheck_program(
     file,
     df,
     modules,
-    all_program_decls,
+    known,
     cycles,
     protos,
     head_owners,
@@ -145,7 +145,7 @@ pub fn tfold_typecheck_program(
   match defer.demand {
     None -> match first {
       TCL(acc, _, shf, _, _) -> TcOut(
-        spawn_check_program(df, tab, shf, all_program_decls, tcf_finish(acc, all_program_decls)),
+        spawn_check_program(file, df, tab, shf, known, units, tcf_finish(acc, known)),
         []
       )
     }
@@ -156,7 +156,7 @@ pub fn tfold_typecheck_program(
       let done = tfold_demand(
         file,
         df,
-        all_program_decls,
+        known,
         protos,
         head_owners,
         kind_theories,
@@ -175,13 +175,15 @@ pub fn tfold_typecheck_program(
       match done {
         TcDone(TCL(acc, _, shd, _, ctxs), ms, late) -> {
           let tp = spawn_check_program(
+            file,
             df,
             tab,
             shd,
-            all_program_decls,
-            tcf_finish(tcf_keep_toplevel(acc, first_acc), all_program_decls)
+            known,
+            units,
+            tcf_finish(tcf_keep_toplevel(acc, first_acc), known)
           )
-          let firsts = tcf_finish(first_acc, all_program_decls).decls
+          let firsts = tcf_finish(first_acc, known).decls
           TcOut(
             TypedProgram {
               ...tp,
@@ -198,7 +200,7 @@ pub fn tfold_typecheck_program(
 # The typed program in the order the modules of what it keeps give: each late function takes the place it has in its module.
 fn tfold_weave(
   file: String,
-  order: [Decl],
+  order: [FrontUnit],
   dm: Demand,
   ctxs: [TcCtx],
   firsts: [Decl],
@@ -206,9 +208,12 @@ fn tfold_weave(
 ) : [Decl] {
   let slices = tfold_slices(ctxs, firsts, [])
   let lates = foldl(late, idx_empty(), (ix, d) => idx_prepend_sym(ix, tcg_decl_sym(d), d))
-  let kept = filter(order, d => (not demand_pooled(dm, tcg_decl_sym(d))) or tcx_asked(lates, d))
+  let kept = fu_map(
+    order,
+    ds => filter(ds, d => (not demand_pooled(dm, tcg_decl_sym(d))) or tcx_asked(lates, d))
+  )
   flat_map(
-    partition_decls_by_home(kept, root_module_name(file)),
+    tfold_modules(kept, root_module_name(file)),
     m => tfold_weave_module(dm, lates, m.decls, tfold_slice_of(slices, m.name), [])
   )
 }
@@ -263,7 +268,7 @@ type TcDone = TcDone(TCLoop, [SymId], [Decl])
 fn tfold_demand(
   file: String,
   df: DiagFiles,
-  all_program_decls: [Decl],
+  known: Ifaces,
   protos: ProtoView,
   head_owners: [HeadOwnerEntry],
   kind_theories: [KindTheory],
@@ -313,7 +318,7 @@ fn tfold_demand(
       match tfold_batches(
         file,
         df,
-        all_program_decls,
+        known,
         protos,
         head_owners,
         kind_theories,
@@ -330,7 +335,7 @@ fn tfold_demand(
           tfold_demand(
             file,
             df,
-            all_program_decls,
+            known,
             protos,
             head_owners,
             kind_theories,
@@ -399,7 +404,7 @@ type TcB = TcB(TCFold, [TcCtx], [Decl])
 fn tfold_batches(
   file: String,
   df: DiagFiles,
-  all_program_decls: [Decl],
+  known: Ifaces,
   protos: ProtoView,
   head_owners: [HeadOwnerEntry],
   kind_theories: [KindTheory],
@@ -414,7 +419,7 @@ fn tfold_batches(
   match tfold_batch_jobs(
     file,
     df,
-    all_program_decls,
+    known,
     protos,
     head_owners,
     kind_theories,
@@ -439,7 +444,7 @@ fn tfold_batches(
 fn tfold_batch_jobs(
   file: String,
   df: DiagFiles,
-  all_program_decls: [Decl],
+  known: Ifaces,
   protos: ProtoView,
   head_owners: [HeadOwnerEntry],
   kind_theories: [KindTheory],
@@ -472,11 +477,11 @@ fn tfold_batch_jobs(
           )
         }
       }
-      let job = body_job(df, b, own, all_program_decls, protos, kind_theories, tab, sh, verbose)
+      let job = body_job(df, b, own, known, protos, kind_theories, tab, sh, verbose)
       tfold_batch_jobs(
         file,
         df,
-        all_program_decls,
+        known,
         protos,
         head_owners,
         kind_theories,
@@ -560,7 +565,7 @@ fn tfold_loop(
   file: String,
   df: DiagFiles,
   modules: [ModuleDecls],
-  all_program_decls: [Decl],
+  known: Ifaces,
   cycles: [[String]],
   protos: ProtoView,
   head_owners: [HeadOwnerEntry],
@@ -578,7 +583,7 @@ fn tfold_loop(
         file,
         df,
         members,
-        all_program_decls,
+        known,
         protos,
         head_owners,
         kind_theories,
@@ -592,7 +597,7 @@ fn tfold_loop(
         file,
         df,
         after,
-        all_program_decls,
+        known,
         cycles,
         protos,
         head_owners,
@@ -703,7 +708,7 @@ fn tfold_unit_step(
   file: String,
   df: DiagFiles,
   members: [ModuleDecls],
-  all_program_decls: [Decl],
+  known: Ifaces,
   protos: ProtoView,
   head_owners: [HeadOwnerEntry],
   kind_theories: [KindTheory],
@@ -719,7 +724,7 @@ fn tfold_unit_step(
       df,
       f.mod,
       f.front,
-      all_program_decls,
+      known,
       protos,
       kind_theories,
       tab,
@@ -777,29 +782,55 @@ fn tfold_with_diags(t: TypecheckedModule, ds: [Diagnostic]) : TypecheckedModule 
 fn typed_with_diags(tp: TypedProgram, ds: [Diagnostic]) : TypedProgram =
   TypedProgram { ...tp, errs: tp.errs + list_length(ds), diags: list_append(tp.diags, ds) }
 
-# A program typed whole has its constant cycles checked here, as a unit does in `tfold_unit_consts`.
-fn tfold_program_consts(
-  tp: TypedProgram,
+# What a call hands a fiber is settled one unit at a time: a unit knows which row variables of
+# the ones before it a fiber runs.
+fn spawn_check_program(
+  file: String,
+  df: DiagFiles,
   tab: SymTab,
-  df: DiagFiles
+  sh: TcShared,
+  known: Ifaces,
+  units: [FrontUnit],
+  tp: TypedProgram
 ) : TypedProgram / Console + File {
-  let ds = const_cycle_diags(tp.decls, tab, df)
-  if list_is_empty(ds) {
+  let edges = spawn_edges(tp.insts)
+  if list_is_empty(spawn_sites(edges)) {
     tp
   } else {
-    typed_with_diags(tp, ds)
+    let root = root_module_name(file)
+    let typed = fu_typed(units, tp.decls, root)
+    let dealt = fu_deal(units, edges, root, cs_module)
+    let mine = map(zip(typed, dealt), p => SpawnUnit { typed: p.fst.decls, edges: p.snd })
+    typed_with_diags(tp, check_spawn_rows(df, tab, sh.cell_carriers, mine, known))
+  }
+}
+
+# The modules of the program in the order they are typed, the root last.
+fn tfold_modules(units: [FrontUnit], root: String) : [ModuleDecls] =
+  target_bucket_last(flat_map(units, u => partition_decls_by_home(u.decls, root, fu_home(u))), root)
+
+#[doc("infer: type a program, print what it reports and return it.")]
+pub(pkg) fn infer_program(
+  file: String,
+  units: [FrontUnit],
+  tin: TyperIn,
+  verbose: Bool
+) : TypedProgram / Console + File + Mutable {
+  let whole = TcDefer { demand: None, order: units, stats: false, front: None }
+  match tfold_infer_demand(file, units, tin, whole, verbose) {
+    TcOut(tp, _) -> tp
   }
 }
 
 #[doc("Type the program module by module, together with the core functions the demand scan asked for that had no body.")]
-pub fn tfold_infer_demand(
+pub(pkg) fn tfold_infer_demand(
   file: String,
-  decls: [Decl],
+  units: [FrontUnit],
   tin: TyperIn,
   defer: TcDefer,
   verbose: Bool
 ) : TcOut / Console + File + Mutable {
-  match tfold_infer_collect(file, decls, tin, defer, verbose) {
+  match tfold_infer_collect(file, units, tin, defer, verbose) {
     TcOut(tp, pooled) -> {
       each(tp.diags, render_diag)
       TcOut(tp, pooled)
@@ -809,13 +840,13 @@ pub fn tfold_infer_demand(
 
 fn tfold_infer_collect(
   file: String,
-  decls: [Decl],
+  units: [FrontUnit],
   tin: TyperIn,
   defer: TcDefer,
   verbose: Bool
 ) : TcOut / Console + File + Mutable {
-  let full = partition_decls_by_home(decls, root_module_name(file))
-  let mods0 = match defer.demand {
+  let full = tfold_modules(units, root_module_name(file))
+  let mods = match defer.demand {
     Some(dm) -> filter(
       map(
         full,
@@ -826,41 +857,14 @@ fn tfold_infer_collect(
       ),
       m => not list_is_empty(m.decls)
     )
-    None -> full
+    None -> tfold_alone(full)
   }
-  match mods0 {
-    [] -> TcOut(
-      tfold_program_consts(
-        infer_program_collect(file, flatten_module_decls(full, []), tin, verbose),
-        tin.tab,
-        tin.df
-      ),
-      []
-    )
-    [_] -> if is_none(defer.demand) {
-      TcOut(
-        tfold_program_consts(infer_program_collect(file, decls, tin, verbose), tin.tab, tin.df),
-        []
-      )
-    } else {
-      tfold_infer_modules(file, mods0, full, tin, defer, verbose)
-    }
-    _ -> tfold_infer_modules(file, mods0, full, tin, defer, verbose)
-  }
-}
-
-fn tfold_infer_modules(
-  file: String,
-  mods0: [ModuleDecls],
-  full: [ModuleDecls],
-  tin: TyperIn,
-  defer: TcDefer,
-  verbose: Bool
-) : TcOut / Console + File + Mutable {
   tfold_typecheck_program(
     file,
     tin.df,
-    mods0,
+    units,
+    tin.known,
+    mods,
     full,
     tin.cycles,
     tin.protos,
@@ -872,4 +876,11 @@ fn tfold_infer_modules(
     defer,
     verbose
   )
+}
+
+# A program of one module, or of none, is typed as a module without a name.
+fn tfold_alone(mods: [ModuleDecls]) : [ModuleDecls] = match mods {
+  [] -> [ModuleDecls { name: None, decls: [] }]
+  [m] -> [ModuleDecls { name: None, decls: m.decls }]
+  _ -> mods
 }

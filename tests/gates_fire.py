@@ -475,10 +475,15 @@ def unit_text_sees_a_whole_program_number(tmp):
     t = Tree(tmp, "tools/unit-text-gate.py")
     unit = "for u in shapes user; do echo //KAIFILE:x::$u.c; echo \"tag = %s;\"; done\n"
     src = 'src=$(dirname "$2")\n'
-    t.stub("steady", src + unit % "12")
+    fault = "[ \"$1\" = --check ] && { echo \"  --> faulty.kai:%s:1\"; exit 1; }\n"
+    t.stub("steady", src + fault % "3" + unit % "12")
     passes(t.run("python3", "tools/unit-text-gate.py", "./steady"), "unit text")
-    t.stub("numbered", src + unit % "$(ls $src | wc -l)")
+    t.stub("numbered", src + fault % "3" + unit % "$(ls $src | wc -l)")
     fails(t.run("python3", "tools/unit-text-gate.py", "./numbered"), "a number counted over the program", "shapes.c changes")
+    t.stub("peeking", src + fault % "$(wc -c < $src/shapes.kai)" + unit % "12")
+    fails(t.run("python3", "tools/unit-text-gate.py", "./peeking"), "a report that reads another body", "the report of")
+    t.stub("silent", src + '[ "$1" = --check ] && exit 0\n' + unit % "12")
+    fails(t.run("python3", "tools/unit-text-gate.py", "./silent"), "a fault that is not reported", "is not reported")
 
 
 @case

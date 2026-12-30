@@ -22,6 +22,8 @@ import compiler.edition
 import compiler.interp_check
 import compiler.resume_segment
 import compiler.default_sites
+import compiler.decl_iface
+import compiler.front_units
 import compiler.protos_registry
 import compiler.protos
 import compiler.protos_impls
@@ -37,7 +39,7 @@ import compiler.driver_load
 import compiler.driver_scope
 import compiler.migrate_sites
 
-pub(pkg) type RegionedOut = { indexed: [Decl] }
+pub(pkg) type RegionedOut = { units: [FrontUnit] }
 
 pub(pkg) type Regioned = {
   opened: OpenedOut,
@@ -52,7 +54,6 @@ pub(pkg) type Regioned = {
 }
 
 pub(pkg) type LoweredOut = {
-  post_use_decls: [Decl],
   lowered: LoweredProtocols,
   sym_tab: SymTab,
   interp_cores: [String],
@@ -60,7 +61,7 @@ pub(pkg) type LoweredOut = {
   root_picks: [SvPick],
   early_const_uses: [NUse],
   pattern_consts: [CDecl],
-  all_decls: [Decl],
+  units: [FrontUnit],
   proto_reg: ProtocolReg,
   held_impls: [Decl],
   emptied_impls: [ImplOrigin],
@@ -95,14 +96,14 @@ pub(pkg) type Ready = {
 }
 
 pub(pkg) fn stage_region(req: Req, cx: Aliased) : Flow[Regioned] / Console + File + Mutable {
-  let raw_decls_with_regions = cx.aliased.raw_decls_with_regions
   # Opt-in Perceus regions: each `region { }` marker the parser emitted
   # becomes an `ERegionBlk` node, as the FIRST post-parse rewrite, before
   # any other desugar pass can choke on the unusual "block as a call
   # argument" shape. Lexical, no resolved binders, no diagnostics.
-  let raw_decls = rewrite_regions_decls(raw_decls_with_regions)
-  let inherited = inherit_default_sites(raw_decls, raw_decls, cx.loaded.tab0)
-  let indexed_decls = split_resume_decls(inherited)
+  let marked = fu_map(cx.aliased.units, rewrite_regions_decls)
+  let all = iface_decls(fu_ifaces(marked, cx.loaded.tab0))
+  let units =
+    fu_map(marked, ds => split_resume_decls(inherit_default_sites(ds, all, cx.loaded.tab0)))
   Go(Regioned {
     opened: cx.opened,
     loaded: cx.loaded,
@@ -112,14 +113,13 @@ pub(pkg) fn stage_region(req: Req, cx: Aliased) : Flow[Regioned] / Console + Fil
     accessed: cx.accessed,
     kinded: cx.kinded,
     aliased: cx.aliased,
-    regioned: RegionedOut { indexed: indexed_decls }
+    regioned: RegionedOut { units: units }
   })
 }
 
 pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File + Mutable {
   let alias_res = cx.aliased.alias_res
   let axiom_name_coll = cx.accessed.axiom_name_coll
-  let indexed = cx.regioned.indexed
   let const_name_coll = cx.accessed.const_name_coll
   let constructor_uniq_vd = cx.aliased.constructor_uniq_vd
   let core_mods = req.core_mods
@@ -164,13 +164,12 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
   let union_collision_vd = cx.aliased.union_collision_vd
   let unit_ref_vd = cx.kinded.unit_ref_vd
   let variant_cap_vd = cx.aliased.variant_cap_vd
-  let post_use_decls = indexed
   # Lower protocols / impls / #[derive] into ordinary
   # top-level fns + a registry the post-inference rewrite
   # consumes. The registry-driven dispatch resolution runs
   # later, after `infer_program` populates `Expr.ty`.
   let lowered_whole = lower_protocols(
-    post_use_decls,
+    cx.regioned.units,
     diag_ctx,
     target_mod_name,
     core_mod_names(core_mods, []),
@@ -181,7 +180,7 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
   let tracked = early_cut_on or mode_checks_core_front(mode)
   let hold = if tracked {
     hold_core_impls(
-      lowered_whole.decls,
+      lowered_whole.units,
       lowered_whole.reg,
       core_mod_names(core_mods, []),
       early_cut_on,
@@ -189,9 +188,9 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
       core_impl_syms(cx.cutrun.core_decls_whole)
     )
   } else {
-    ImplHold { decls: lowered_whole.decls, held: [], emptied: [] }
+    ImplHold { units: lowered_whole.units, held: [], emptied: [] }
   }
-  let lowered = LoweredProtocols { ...lowered_whole, decls: hold.decls }
+  let lowered = LoweredProtocols { ...lowered_whole, units: hold.units }
   let import_warns = if quiet {
     []
   } else {
@@ -219,27 +218,37 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
   # The protocol operations are the resolver's last rung: every
   # bare use, interpolations' included, reaches one through it.
   let callee_ops = proto_rungs(lowered.reg)
-  let interp_dot_vd = vd_render(check_interp_dots(lowered.decls, diag_ctx))
-  let interp_lifted = bang_hoist_decls(
-    interp_show_decls(
-      lowered.decls,
-      proto_core_show(lowered.reg, interp_cores),
-      interp_cores,
-      target_mod_name
+  let interp_dot_vd =
+    vd_render(fu_each(lowered.units, ds => check_interp_dots(ds, diag_ctx)))
+  let show = proto_core_show(lowered.reg, interp_cores)
+  let interp_lifted = map(
+    lowered.units,
+    u => fu_put(
+      u,
+      bang_hoist_decls(
+        interp_show_decls(u.decls, show, interp_cores, target_mod_name, fu_home(u))
+      )
     )
   )
+  let lifted_ifaces = fu_ifaces(interp_lifted, sym_tab)
   let root_picks = nt_picks_of(sel_imports, "")
-  let early_const_uses = nu_scan_consts(interp_lifted, sym_tab, target_mod_name, root_picks)
+  let early_const_uses = nu_scan_consts(
+    map(interp_lifted, .decls),
+    lifted_ifaces,
+    sym_tab,
+    target_mod_name,
+    root_picks
+  )
   # Value-position const reads need no rewrite (a const IS a
   # value). The ONE ambiguous case is pattern position: a bare
   # const name parses as PVariant/PBind, so rewrite it to an
   # equality-guard arm (`__cv if __cv == NAME -> ...`).
-  let pattern_consts = const_pattern_names(interp_lifted, sym_tab)
-  let interp_decls_c = desugar_const_patterns_with(pattern_consts, interp_lifted)
+  let pattern_consts = const_pattern_names(iface_decls(lifted_ifaces), sym_tab)
+  let named = fu_map(interp_lifted, ds => desugar_const_patterns_with(pattern_consts, ds))
   # Rewrite `lo..hi` interval patterns into a binder + comparison
   # guard, so the checker + lowering see a bind-with-guard arm
   # (refutable, catch-all still required) instead of a `PRange`.
-  let all_decls = desugar_range_patterns_decls(interp_decls_c)
+  let units = fu_map(named, desugar_range_patterns_decls)
   let proto_reg = lowered.reg
   let proto_errs = lowered.errs
   let pick_vd = vd_render(
@@ -305,7 +314,6 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
       aliased: cx.aliased,
       regioned: cx.regioned,
       lowered: LoweredOut {
-        post_use_decls: post_use_decls,
         lowered: lowered,
         sym_tab: sym_tab,
         interp_cores: interp_cores,
@@ -313,7 +321,7 @@ pub(pkg) fn stage_lower(req: Req, cx: Regioned) : Flow[Lowered] / Console + File
         root_picks: root_picks,
         early_const_uses: early_const_uses,
         pattern_consts: pattern_consts,
-        all_decls: all_decls,
+        units: units,
         proto_reg: proto_reg,
         held_impls: hold.held,
         emptied_impls: hold.emptied,

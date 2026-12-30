@@ -6,7 +6,9 @@ import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.decl_bodies
+import compiler.decl_iface
 import compiler.diag_file
+import compiler.front_units
 import compiler.modules_homes
 import compiler.symtab
 import compiler.resolve_state
@@ -17,6 +19,7 @@ import compiler.builtins
 import compiler.refine_types
 import compiler.resolve_names
 import compiler.resolve
+import compiler.unit_groups
 import compiler.util
 import compiler.written
 import compiler.type_text
@@ -25,7 +28,8 @@ import compiler.core_builtins
 import compiler.desugar_cell_access
 import compiler.resolve_cells
 
-type RDecls = RDecls(Env, [Decl])
+# The environment a unit leaves to the next, and the place in the program its first declaration takes.
+type ResAt = { env: Env, index: Int }
 
 # ---- top-level pre-registration ----
 
@@ -53,40 +57,42 @@ fn env_at_decl(e: Env, d: Decl, target: String) : Env =
 
 # ---- entry point ----
 
-#[doc("Resolve a declaration stream and check that no cell escapes its scope: a reference to a core builtin carries its id on every path, and a literal `while`/`until`/`repeat` call of the core is lowered to a loop intrinsic when `loops` is set.")]
+#[doc("Resolve the units of a program and check that no cell escapes its scope: a reference to a core builtin carries its id on every path, and a literal `while`/`until`/`repeat` call of the core is lowered to a loop intrinsic when `loops` is set.")]
 pub(pkg) fn resolve_decls_looped(
   df: DiagFiles,
-  decls: [Decl],
+  units: [FrontUnit],
   views: FileViews,
   tab: SymTab,
   target: String,
   ops: [ProtoRung],
   loops: Bool
 ) : ResolvedDecls / Console + File {
-  let r = resolve_program_looped(df, decls, views, tab, target, ops, loops)
+  let r = resolve_program_looped(df, units, views, tab, target, ops, loops)
   let cell_diags = if r.errs == 0 and has_scoped_binders(r.env) {
-    check_cell_escapes_decls(r.decls, df)
+    fu_each(r.units, ds => check_cell_escapes_decls(ds, df))
   } else {
     []
   }
   each(cell_diags, render_diag)
   ResolvedDecls {
     errs: r.errs + list_length(cell_diags),
-    decls: if r.errs == 0 { r.decls } else { decls },
+    units: if r.errs == 0 { r.units } else { units },
     tab: r.tab,
     diags: list_append(r.diags, cell_diags),
     params: r.params,
-    env: r.env
+    env: r.env,
+    known: r.known
   }
 }
 
 pub(pkg) type ResolvedDecls = {
   errs: Int,
-  decls: [Decl],
+  units: [FrontUnit],
   tab: SymTab,
   diags: [Diagnostic],
   params: [ParamIds],
-  env: Env
+  env: Env,
+  known: Ifaces
 }
 
 fn resolve_program_with(
@@ -94,86 +100,82 @@ fn resolve_program_with(
   decls: [Decl],
   tab: SymTab,
   target: String
-) : Resolution / Console + File =
-  resolve_run(df, decls, rs_on(tab, target), tab, [])
+) : Resolution / Console + File {
+  let units = [FrontUnit { mods: [target], decls: decls }]
+  resolve_run(df, units, ifaces_of(decls, tab), rs_on(tab, target), tab, [])
+}
 
 #[doc("Resolve a program whose files resolve under `views`: a bare name climbs the file's own imports, picks and cores, not its home alone.")]
 pub(pkg) fn resolve_program_views(
   df: DiagFiles,
-  decls: [Decl],
+  units: [FrontUnit],
   views: FileViews,
   tab: SymTab,
   target: String,
   ops: [ProtoRung]
 ) : Resolution / Console + File =
-  resolve_program_looped(df, decls, views, tab, target, ops, true)
+  resolve_program_looped(df, units, views, tab, target, ops, true)
 
 #[doc("`resolve_program_views`, a literal `while`/`until`/`repeat` call of the core lowered to a loop intrinsic when `loops` is set.")]
 pub(pkg) fn resolve_program_looped(
   df: DiagFiles,
-  decls: [Decl],
+  units: [FrontUnit],
   views: FileViews,
   tab: SymTab,
   target: String,
   ops: [ProtoRung],
   loops: Bool
 ) : Resolution / Console + File {
-  let rs = rs_on_views(tab, views, target, prelude_index(kai_unshadowed(core_names(), decls, tab)))
-  resolve_run(df, decls, if loops { rs } else { ResState { ...rs, loops: [] } }, tab, ops)
+  let known = fu_ifaces(units, tab)
+  let prelude = prelude_index(kai_unshadowed(core_names(), iface_decls(known), tab))
+  let rs = rs_on_views(tab, views, target, prelude)
+  resolve_run(df, units, known, if loops { rs } else { ResState { ...rs, loops: [] } }, tab, ops)
 }
 
+# The environment is the declared names of the program, from its interfaces;
+# the bodies are then walked one unit at a time.
 fn resolve_run(
   df: DiagFiles,
-  decls: [Decl],
+  units: [FrontUnit],
+  known: Ifaces,
   rs0: ResState,
   tab: SymTab,
   ops: [ProtoRung]
 ) : Resolution / Console + File {
   let file = df_root(df)
   let target = rs_home_name(rs0)
+  let all = iface_decls(known)
   let e0 = Env {
     ...env_with_rs(env_new(file), rs0),
     quiet: df_quiet(df),
     ghosts: df_ghosts(df),
-    callees: ct_build(decls, target, ops),
-    preds: PredCx { tab: tab, views: rs0.views, decls: decls }
+    callees: ct_build(all, target, ops),
+    preds: PredCx { tab: tab, views: rs0.views, decls: all }
   }
   let e1 = add_all(e0, core_names())
-  let e2 = use_file_opens(register_decls(e1, decls, target), decls)
-  let walked = chk_decls_files(e2, decls, df, target)
-  let e3 = rds_env(walked)
-  let out =
-    if e3.rs.use_file == [] { rds_decls(walked) } else { filter(rds_decls(walked), not_use_decl) }
-  let arities = collect_effect_arities(decls)
-  let checks =
-    list_append(check_row_labels(decls, df, tab, arities), check_unbound_tyvars(decls, df, tab))
+  let e2 = use_file_opens(register_decls(e1, all, target), all)
+  let (walked, last) = each_unit_last(
+    units,
+    ResAt { env: e2, index: 0 },
+    (u, at) => chk_files_loop(at.env, u.decls, df, target, at.index, [])
+  )
+  let e3 = last.env
+  let out = fu_with(units, walked)
+  let arities = collect_effect_arities(all)
+  let checks = list_append(
+    fu_each(units, ds => check_row_labels(ds, df, tab, arities)),
+    fu_each(units, ds => check_unbound_tyvars(ds, df, tab))
+  )
   Resolution {
     errs: if e3.had_error or checks != [] { 1 } else { 0 },
-    decls: out,
+    units: if e3.rs.use_file == [] { out } else { fu_map(out, ds => filter(ds, not_use_decl)) },
     tab: tab,
     diags: list_append(finalize_diags(e3.diags), checks),
     params: e3.params,
-    env: e3
+    env: e3,
+    known: known
   }
 }
-
-fn rds_env(r: RDecls) : Env = match r {
-  RDecls(e, _) -> e
-}
-
-fn rds_decls(r: RDecls) : [Decl] = match r {
-  RDecls(_, ds) -> ds
-}
-
-# The env's file follows the decl being walked, so an error inside an
-# imported module's body is anchored in that module's file.
-fn chk_decls_files(
-  e: Env,
-  ds: [Decl],
-  df: DiagFiles,
-  target: String
-) : RDecls / Console + File =
-  chk_files_loop(e, ds, df, target, 0, [])
 
 # Locals count from a base the declaration's identity sets, so a body numbers the same whatever is
 # declared around it. A block has no identity and takes its base from its place in the stream, below
@@ -247,6 +249,8 @@ pub(pkg) fn resolve_complete(
     RDecl(_, d1) -> d1
   }
 
+# The env's file follows the decl being walked, so an error inside an
+# imported module's body is anchored in that module's file.
 fn chk_files_loop(
   e: Env,
   ds: [Decl],
@@ -254,8 +258,8 @@ fn chk_files_loop(
   target: String,
   i: Int,
   acc: [Decl]
-) : RDecls / Console + File = match ds {
-  [] -> RDecls(e, list_reverse(acc))
+) : ([Decl], ResAt) / Console + File = match ds {
+  [] -> (list_reverse(acc), ResAt { env: e, index: i })
   [d, ...rest] -> {
     let at = decl_env(e, df, target, i, d)
     match chk_decl(at, d) {
@@ -666,7 +670,7 @@ fn rst_run(fs: [RstFn]) : Resolution / Console + File =
     "root"
   )
 
-fn rst_resolve(fs: [RstFn]) : [Decl] / Console + File = rst_run(fs).decls
+fn rst_resolve(fs: [RstFn]) : [Decl] / Console + File = fu_join(rst_run(fs).units)
 
 # The body of the function `s` declares.
 fn rst_body_of(ds: [Decl], s: SymId) : Option[Expr] = match ds {
@@ -743,7 +747,7 @@ fn rst_ids_differ(a: Option[SymId], b: Option[SymId]) : Bool = match a {
 # The home the root function `caller`'s reference reaches, or `""` when it names no declaration.
 fn rst_home_in(fs: [RstFn], caller: String) : String / Console + File {
   let r = rst_run(fs)
-  match rst_sym_in(r.decls, rst_id(caller, None)) {
+  match rst_sym_in(fu_join(r.units), rst_id(caller, None)) {
     Some(s) -> written_text(sym_home(r.tab, s))
     None -> ""
   }

@@ -1,5 +1,6 @@
 #[doc("The compile modes that stop after lowering and print a dump instead of building.")]
 
+import compiler.decl_iface
 import compiler.ast_decl
 import compiler.driver_ast_dump
 import compiler.util
@@ -27,6 +28,7 @@ import compiler.driver_front
 import compiler.dump_decls
 import compiler.driver_lower
 import compiler.driver_solve
+import compiler.front_units
 import compiler.diag
 import compiler.modules_paths
 import compiler.core_cut
@@ -83,7 +85,7 @@ pub(pkg) fn dump_cut(mode: Mode) : DumpCut = match mode {
 }
 
 fn mode_check_core_front(req: Req, cx: Ready) : Int / Console + File + Mutable {
-  let all_decls = cx.lowered.all_decls
+  let units = cx.lowered.units
   let callee_ops = cx.lowered.callee_ops
   let core_cache = req.core_cache
   let core_decls_whole = cx.cutrun.core_decls_whole
@@ -98,21 +100,24 @@ fn mode_check_core_front(req: Req, cx: Ready) : Int / Console + File + Mutable {
   let target_mod_name = root_module_name(req.path)
   let cx = front_cx_of()
   let res =
-    resolve_program_views(diag_ctx, all_decls, sym_views, sym_tab, target_mod_name, callee_ops)
+    resolve_program_views(diag_ctx, units, sym_views, sym_tab, target_mod_name, callee_ops)
   let lines = core_front_check(
     cx,
     core_decls_whole,
     filter(surface_decls_whole, d => cf_module(d) != ""),
     held_impls,
     emptied_impls,
-    all_decls,
+    units,
     res
   )
-  let fused_rows = pub_loop_workers(
-    tailfuse_decls(all_decls, sym_tab, target_mod_name),
-    sym_tab,
-    target_mod_name
-  ).rows
+  let fused_rows = flat_map(
+    units,
+    u => pub_loop_workers(
+      tailfuse_decls(u.decls, sym_tab, target_mod_name),
+      sym_tab,
+      target_mod_name
+    ).rows
+  )
   eprint("core-front: fused or split #{int_to_string(list_length(fused_rows))}:")
   each(lines, l => print(l))
   let bad = list_length(filter(lines, l => string_index_of_char(l, '!') >= 0))
@@ -136,12 +141,19 @@ fn mode_doc_json(req: Req, cx: Ready) : Int / Console + File + Mutable {
 }
 
 fn typer_in_stamped(cx: StampRun) : TyperIn =
-  typer_in(cx.ready.front, cx.stamprun.stamped.view, cx.stamprun.all_decls, cx.lowered.sym_tab)
+  typer_in(
+    cx.ready.front,
+    cx.stamprun.stamped.view,
+    fu_ifaces(cx.stamprun.rd.units, cx.lowered.sym_tab),
+    cx.lowered.sym_tab
+  )
+
+fn stamped_decls(cx: StampRun) : [Decl] = fu_join(cx.stamprun.rd.units)
 
 fn mode_dump_evidence_obligations(req: Req, cx: StampRun) : Int / Console + File + Mutable =
   dump_evidence_obligations(
     req.path,
-    cx.stamprun.all_decls,
+    cx.stamprun.rd.units,
     typer_in_stamped(cx),
     entry_id(root_module_name(req.path), runs_blocks(req.mode)),
     root_module_name(req.path)
@@ -150,7 +162,7 @@ fn mode_dump_evidence_obligations(req: Req, cx: StampRun) : Int / Console + File
 fn mode_dump_evidence_arity(req: Req, cx: StampRun) : Int / Console + File + Mutable =
   dump_evidence_arity(
     req.path,
-    cx.stamprun.all_decls,
+    cx.stamprun.rd.units,
     typer_in_stamped(cx),
     entry_id(root_module_name(req.path), runs_blocks(req.mode))
   )
@@ -167,7 +179,7 @@ fn mode_library_mode(req: Req, cx: StampRun) : Int / Console + File + Mutable =
     dump_library_mode(
       req.path,
       req.src,
-      cx.stamprun.all_decls,
+      cx.stamprun.rd.units,
       loaded_root_decls(cx),
       typer_in_stamped(cx)
     )
@@ -180,8 +192,8 @@ fn mode_lint(req: Req, cx: StampRun) : Int / Console + File + Mutable =
     run_lint(
       req.path,
       lint_owned_mods(cx.loaded.expanded, req.test_own),
-      cx.stamprun.all_decls,
-      cx.lowered.post_use_decls,
+      cx.stamprun.rd.units,
+      fu_join(cx.regioned.units),
       cx.cutrun.surface_decls,
       typer_in_stamped(cx)
     )
@@ -194,8 +206,8 @@ fn mode_lint_json(req: Req, cx: StampRun) : Int / Console + File + Mutable =
     run_lint_json(
       req.path,
       lint_owned_mods(cx.loaded.expanded, req.test_own),
-      cx.stamprun.all_decls,
-      cx.lowered.post_use_decls,
+      cx.stamprun.rd.units,
+      fu_join(cx.regioned.units),
       cx.cutrun.surface_decls,
       typer_in_stamped(cx)
     )
@@ -205,7 +217,7 @@ fn mode_lint_json(req: Req, cx: StampRun) : Int / Console + File + Mutable =
 fn mode_migrate(req: Req, cx: StampRun) : Int / Console + File + Mutable {
   let sites = migrate_core_sites(cx.stamprun.rd.diags, req.path)
   let consts =
-    migrate_const_sites(cx.stamprun.all_decls, cx.lowered.sym_tab, root_module_name(req.path))
+    migrate_const_sites(stamped_decls(cx), cx.lowered.sym_tab, root_module_name(req.path))
   let imports = migrate_import_sites(program_sels(cx.loaded.expanded), cx.lowered.sym_tab)
   let headers = migrate_impl_header_spans(cx.opened.own_decls, req.src)
   let renamed = renamed_read_spans(
@@ -217,7 +229,7 @@ fn mode_migrate(req: Req, cx: StampRun) : Int / Console + File + Mutable {
   let found = list_append(
     concat([const_spans(req.src, consts), import_spans(req.src, imports), headers, renamed]),
     migrate_tparam_spans(
-      cx.stamprun.all_decls,
+      stamped_decls(cx),
       cx.lowered.sym_tab,
       root_module_name(req.path),
       req.src
@@ -254,9 +266,13 @@ fn mode_migrate_bounds(req: Req, cx: InferRun) : Int / Console + File + Mutable 
     }
     let typed = resolve_protocol_calls(tp, reg)
     let ps = PScope(cx.inferrun.typed_tab, cx.tablesrun.sym_views, target)
-    let sigs = list_append(cx.lowered.held_impls, cx.lowered.all_decls)
-    let ncx = need_cx(typed.decls, sigs, typed.insts, reg, ps)
-    match write_bounds(ncx, typed.decls, target, req.src) {
+    let units = fu_typed(cx.stamprun.rd.units, typed.decls, target)
+    let sigs = ifaces_join([
+      ifaces_of(cx.lowered.held_impls, cx.lowered.sym_tab),
+      fu_ifaces(cx.lowered.units, cx.lowered.sym_tab)
+    ])
+    let ncx = need_cx(fu_ifaces(units, cx.inferrun.typed_tab), sigs, typed.insts, reg, ps)
+    match write_bounds(ncx, units, target, req.src) {
       Err(why) -> {
         eprint("migrate: internal error — #{why}; aborting (no file written)")
         1
@@ -287,7 +303,7 @@ pub(pkg) fn run_dump_ready(req: Req, cx: Ready) : Int / Console + File + Mutable
     0
   }
   MEnv -> {
-    dump_env(build_ty_env(cx.lowered.all_decls, cx.lowered.sym_tab).env)
+    dump_env(build_ty_env(fu_join(cx.lowered.units), cx.lowered.sym_tab).env)
     0
   }
   MDocJson -> mode_doc_json(req, cx)
@@ -318,7 +334,15 @@ pub(pkg) fn run_dump_infer(req: Req, cx: InferRun) : Int / Console + File + Muta
   match req.mode {
     MMigrateBounds -> mode_migrate_bounds(req, cx)
     MDumpCallElision ->
-      if tp.errs != 0 { tp.errs } else { dump_call_elision(req.path, tp.decls, tab) }
+      if tp.errs != 0 {
+        tp.errs
+      } else {
+        dump_call_elision(
+          req.path,
+          fu_typed(cx.stamprun.rd.units, tp.decls, root_module_name(req.path)),
+          tab
+        )
+      }
     _ -> {
       each(tp.diags, render_diag)
       match req.mode {

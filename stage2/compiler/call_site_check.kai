@@ -1,5 +1,7 @@
 #[doc("Compile-time discharge of call-site contracts over the typed program: each call whose callee carries `requires` clauses or refined parameters is classified elided, runtime or loose, and a loose call is an error.")]
 
+import compiler.front_units
+import compiler.decl_iface
 import compiler.util
 import compiler.diag
 import compiler.ast
@@ -95,30 +97,13 @@ fn extract_param_refinement_reqs(params: [Param], acc: [CalleeReq]) : [CalleeReq
   }
 }
 
-fn extract_requires_asserts(body: Expr) : [CalleeReq] = match body.kind {
-  EBlock(stmts, _) -> extract_requires_loop(stmts, [])
-  _ -> []
-}
-
-fn extract_requires_loop(stmts: [Stmt], acc: [CalleeReq]) : [CalleeReq] {
-  match stmts {
-    [] -> list_reverse(acc)
-    [s, ...rest] -> match s {
-      SAssert(pred, Some(msg)) -> if assert_msg_is_requires(msg) {
-        extract_requires_loop(rest, [CRqClause(pred), ...acc])
-      } else {
-        list_reverse(acc)
-      }
-      _ -> list_reverse(acc)
-    }
+fn extract_requires_asserts(body: Expr) : [CalleeReq] = flat_map(
+  requires_of(body),
+  s => match s {
+    SAssert(pred, _) -> [CRqClause(pred)]
+    _ -> []
   }
-}
-
-# The desugared message is the raw quoted span, so it opens with `"`.
-fn assert_msg_is_requires(msg: Expr) : Bool = match msg.kind {
-  EStr(s, _) -> starts_with(s, "\"requires")
-  _ -> false
-}
+)
 
 # Outcome record: the callee, the refined param (`None` for a `requires`
 # clause), the discharged predicate as it was tested, the status, the
@@ -261,11 +246,12 @@ fn classify_call(
 # the caller's refinement beside the callee's predicate.
 type SiteReport = SiteReport(CallSiteReport, LocalNames)
 
-# Drive analyze_calls over a whole program. Each fn body is walked
-# with the fn's own param refinements as the caller environment.
-fn analyze_program_calls(decls: [Decl]) : [SiteReport] {
-  let cx = CallCtx(collect_callee_sigs(decls), collect_const_vals(decls))
-  analyze_program_calls_loop(decls, cx, [])
+# Each fn body is walked with the fn's own param refinements as the caller
+# environment; the callees and the constants are the interfaces' of the program.
+fn analyze_program_calls(units: [FrontUnit], tab: SymTab) : [SiteReport] {
+  let known = iface_decls(fu_ifaces(units, tab))
+  let cx = CallCtx(collect_callee_sigs(known), collect_const_vals(known))
+  fu_each(units, ds => analyze_program_calls_loop(ds, cx, []))
 }
 
 fn analyze_program_calls_loop(
@@ -293,8 +279,8 @@ fn analyze_program_calls_loop(
 # (callee, param) pair, in source order. Format mirrors
 # `--dump-intervals`: `callee.param @line:col -> status`.
 #[doc("Print the per-call-site refinement-elision report for the --dump-call-elision flag. `tab` names the callees.")]
-pub fn dump_call_elision(file: String, decls: [Decl], tab: SymTab) : Int / Console {
-  let reports = analyze_program_calls(decls)
+pub(pkg) fn dump_call_elision(file: String, units: [FrontUnit], tab: SymTab) : Int / Console {
+  let reports = analyze_program_calls(units, tab)
   each(reports, r => dump_call_elision_one(r, tab))
   0
 }
@@ -332,16 +318,16 @@ fn dump_call_elision_one(r: SiteReport, tab: SymTab) : Unit / Console = match r 
 }
 
 #[doc("One error per call passing a literal or refined binding that does not entail what the callee requires. `tab` names the callees.")]
-pub fn call_site_diags(file: String, decls: [Decl], tab: SymTab) : [Diagnostic] =
-  call_site_diags_loop(file, analyze_program_calls(decls), tab)
+pub(pkg) fn call_site_diags(file: String, units: [FrontUnit], tab: SymTab) : [Diagnostic] =
+  call_site_diags_loop(file, analyze_program_calls(units, tab), tab)
 
 #[doc("Render `call_site_diags` to stderr and return the error count.")]
-pub fn check_call_site_refinements(
+pub(pkg) fn check_call_site_refinements(
   file: String,
-  decls: [Decl],
+  units: [FrontUnit],
   tab: SymTab
 ) : Int / Console + File {
-  let ds = call_site_diags(file, decls, tab)
+  let ds = call_site_diags(file, units, tab)
   each(ds, render_diag)
   list_length(ds)
 }

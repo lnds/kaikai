@@ -29,6 +29,7 @@ import compiler.region
 import compiler.resume_segment
 import compiler.default_sites
 import compiler.diag
+import compiler.front_units
 import compiler.post_resolve
 import compiler.brand_transp
 import compiler.interp_check
@@ -160,7 +161,7 @@ fn core_front_inherit(cx: CoreFrontCx, regioned: [Decl]) : [Decl] =
 
 # The passes that follow protocol lowering, which an impl function's body takes from the stream.
 fn core_front_tail(cx: CoreFrontCx, used: [Decl]) : [Decl] / Console + File {
-  let lifted = bang_hoist_decls(interp_show_decls(used, cx.show, cx.cores, cx.target))
+  let lifted = bang_hoist_decls(interp_show_decls(used, cx.show, cx.cores, cx.target, cx.target))
   desugar_range_patterns_decls(desugar_const_patterns_with(cx.consts, lifted))
 }
 
@@ -171,7 +172,7 @@ pub(pkg) fn core_front_check(
   libs: [Decl],
   impls: [Decl],
   origins: [ImplOrigin],
-  stream: [Decl],
+  stream: [FrontUnit],
   res: Resolution
 ) : [String] / Console + File {
   let index = ds => foldl(
@@ -193,8 +194,8 @@ pub(pkg) fn core_front_check(
       slots: idx_empty(),
       transp: brand_transp_index([])
     },
-    stream,
-    res.decls,
+    fu_join(stream),
+    fu_join(res.units),
     res,
     0,
     []
@@ -242,9 +243,9 @@ fn check_line(
   i: Int,
   s: SymId
 ) : String / Console + File {
-  let mine = map(bodies, b => complete_decl(cx, None, res.env, i, b).decl)
+  let mine = map(bodies, b => complete_decl(cx, brand_transp_index([]), res.env, i, b).decl)
   let a = cache_decls_hex(mine)
-  let b = cache_decls_hex(post_resolve_decls([r], post_cx(cx, res.env, None)).decls)
+  let b = cache_decls_hex(fu_join(post_resolve_one(cx, brand_transp_index([]), res.env, r).units))
   concat_all(["#{decl_name(cx.tab1, s)}", " ", a, " ", b, if a == b { "" } else { " !DIFF" }])
 }
 
@@ -268,7 +269,7 @@ pub(pkg) type FrontSrc = {
   libs: [Decl],
   impls: [Decl],
   origins: [ImplOrigin],
-  stream: [Decl],
+  stream: [FrontUnit],
   held: NameIndex[SymId],
   env: Env
 }
@@ -290,8 +291,8 @@ fn front_ctx_with(src: FrontSrc, cx: CoreFrontCx) : FrontCtx = FrontCtx {
   impls: front_index(src.impls),
   blocks: front_blocks(src.core),
   origin: front_origins(src.origins),
-  slots: front_slots(src.held, src.stream, 0, idx_empty()),
-  transp: brand_transp_index(brand_transp_decls(src.stream))
+  slots: front_slots(src.held, fu_join(src.stream), 0, idx_empty()),
+  transp: brand_transp_index(fu_each(src.stream, brand_transp_decls))
 }
 
 fn front_index(ds: [Decl]) : NameIndex[Decl] = foldl(
@@ -349,29 +350,35 @@ fn front_slots(held: NameIndex[SymId], ds: [Decl], i: Int, acc: NameIndex[Int]) 
 #[doc("A declaration completed on its own and the diagnostics the passes after resolution raised on it.")]
 pub(pkg) type Completed = { decl: Decl, diags: [Diagnostic] }
 
-fn post_cx(cx: CoreFrontCx, env: Env, transp: Option[BrandTranspIndex]) : PostCx = PostCx {
-  vars: true,
-  rewrite: true,
-  nursery: env.rs.nursery,
-  cores: cx.cores,
-  df: cx.diag_ctx,
-  tab: cx.tab3,
-  transp: transp
-}
+fn post_resolve_one(
+  cx: CoreFrontCx,
+  transp: BrandTranspIndex,
+  env: Env,
+  d: Decl
+) : PostResolved / Console + File = post_resolve_units(
+  [FrontUnit { mods: [cf_module(d)], decls: [d] }],
+  PostCx {
+    vars: true,
+    rewrite: true,
+    nursery: env.rs.nursery,
+    cores: cx.cores,
+    df: cx.diag_ctx,
+    tab: cx.tab3,
+    transp: transp
+  }
+)
 
 # The declaration resolved on its own, then taken through the passes the stream's get after resolution.
 fn complete_decl(
   cx: CoreFrontCx,
-  transp: Option[BrandTranspIndex],
+  transp: BrandTranspIndex,
   env: Env,
   i: Int,
   d: Decl
 ) : Completed / Console + File {
-  let post = post_resolve_decls(
-    [resolve_complete(env, cx.diag_ctx, cx.target, i, d)],
-    post_cx(cx, env, transp)
-  )
-  match post.decls {
+  let post =
+    post_resolve_one(cx, transp, env, resolve_complete(env, cx.diag_ctx, cx.target, i, d))
+  match fu_join(post.units) {
     [c, ..._] -> Completed { decl: c, diags: post.diags }
     [] -> panic("a completed declaration vanished in the passes after resolution")
   }
@@ -382,7 +389,7 @@ pub(pkg) fn front_complete(fc: FrontCtx, env: Env, s: SymId) : Option[Completed]
   match idx_chain_sym(fc.slots, s) {
     [i, ..._] -> {
       match front_bodies(fc, s) {
-        [b, ..._] -> Some(complete_decl(fc.cx, Some(fc.transp), env, i, b))
+        [b, ..._] -> Some(complete_decl(fc.cx, fc.transp, env, i, b))
         [] -> None
       }
     }
