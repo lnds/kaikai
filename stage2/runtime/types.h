@@ -235,12 +235,28 @@ static void kai_register_impls(const KaiImplEntry *entries, int32_t n) {
         kai_impl_insert(entries[k].proto_id, entries[k].op_id, entries[k].head_tag, entries[k].fn);
         if (entries[k].proto_id == KAI_PROTO_EQ && entries[k].head_tag >= eq_len) eq_len = entries[k].head_tag + 1;
     }
+    /* Room to spare, so the heads of impls added later seldom outgrow it. */
+    int32_t eq_cap = 64;
+    while (eq_cap < eq_len) eq_cap *= 2;
     if (kai_eq_heads != NULL) free(kai_eq_heads);
-    kai_eq_heads     = (uint8_t *) calloc((size_t) (eq_len > 0 ? eq_len : 1), 1);
-    kai_eq_heads_len = eq_len;
+    kai_eq_heads     = (uint8_t *) calloc((size_t) eq_cap, 1);
+    kai_eq_heads_len = eq_cap;
     for (int32_t k = 0; k < n; ++k) {
         if (entries[k].proto_id == KAI_PROTO_EQ && entries[k].head_tag >= 0) kai_eq_heads[entries[k].head_tag] = 1;
     }
+}
+
+/* Add `entries[n - 1]` to a table that holds the ones before it. The table is
+ * built again only when it must grow, so a program that registers its impls
+ * one by one pays for each once. */
+static void kai_register_impl_added(const KaiImplEntry *entries, int32_t n) {
+    const KaiImplEntry *e = &entries[n - 1];
+    if (n * 2 > kai_impl_cap || (e->proto_id == KAI_PROTO_EQ && e->head_tag >= kai_eq_heads_len)) {
+        kai_register_impls(entries, n);
+        return;
+    }
+    kai_impl_insert(e->proto_id, e->op_id, e->head_tag, e->fn);
+    if (e->proto_id == KAI_PROTO_EQ && e->head_tag >= 0) kai_eq_heads[e->head_tag] = 1;
 }
 
 /* The `Eq.eq` impl of a head, or NULL when its type has none. */

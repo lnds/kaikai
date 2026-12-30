@@ -1,15 +1,22 @@
 #[doc("The graph of the calls of a program, put together from the ones of its units.")]
 
 import compiler.ast_ids
+import compiler.core_refs
 import compiler.ctor_num
+import compiler.emit_shared_proto
 import compiler.emit_shared_syms
 import compiler.infer_index
 import compiler.kir
 import compiler.kir_syms
 
-#[doc("A call as the graph reads it: of a function by its symbol, the making of a closure, the naming of a handler's thunk, or a call through a closure.")]
+#[doc("A call as the graph reads it: of a function by its symbol, the making of a closure, the naming of a handler's thunk, a call through a closure, or a call of whichever impl the startup table holds for a protocol and an operation, by their numbers.")]
 #[derive(BinSerialize)]
-pub(pkg) type CallTo = CtFn(String) | CtClosure(String) | CtThunk(String) | CtIndirect
+pub(pkg) type CallTo
+  = CtFn(String)
+  | CtClosure(String)
+  | CtThunk(String)
+  | CtIndirect
+  | CtImpl(Int, Int)
 
 #[doc("A function of the graph: its symbol, the declaration it was made from, what it calls and the constructors it rebuilds in place.")]
 #[derive(BinSerialize)]
@@ -28,12 +35,34 @@ pub(pkg) fn call_nodes(kp: KProgram) : [CallNode] = map(
 )
 
 fn stmt_call(s: KStmt) : [CallTo] = match s {
-  KLet(_, _, KCall(sym, _), _) -> [CtFn(sym)]
-  KLet(_, _, KClosure(sym, _, _), _) -> [CtClosure(sym)]
-  KLet(_, _, KCallIndirect(_, _), _) -> [CtIndirect]
-  KLet(_, _, KCallIndirectBorrow(_, _), _) -> [CtIndirect]
+  KLet(_, _, op, _) -> op_call(op)
+  KDo(op, _) -> op_call(op)
   _ -> []
 }
+
+fn op_call(op: KOp) : [CallTo] = match op {
+  KCall(sym, [KIntV(p), KIntV(o), ..._]) if starts_with(sym, kir_dispatch_stem()) -> [CtImpl(p, o)]
+  KCall(sym, _) -> [CtFn(sym)]
+  KClosure(sym, _, _) -> [CtClosure(sym)]
+  KCallIndirect(_, _) -> [CtIndirect]
+  KCallIndirectBorrow(_, _) -> [CtIndirect]
+  KPrim(KpBin(b), _) -> compare_call(b)
+  _ -> []
+}
+
+# The runtime compares boxed operands, and a part of one may have an impl.
+fn compare_call(b: BinOp) : [CallTo] = match b {
+  BoEq -> [impl_call(CpEq, "eq")]
+  BoNe -> [impl_call(CpEq, "eq")]
+  BoLt -> [impl_call(CpOrd, "cmp")]
+  BoGt -> [impl_call(CpOrd, "cmp")]
+  BoLe -> [impl_call(CpOrd, "cmp")]
+  BoGe -> [impl_call(CpOrd, "cmp")]
+  _ -> []
+}
+
+fn impl_call(p: CoreProto, op: String) : CallTo =
+  CtImpl(stdlib_proto_id_int(p), stdlib_proto_op_id_int(p, op))
 
 #[doc("A function by its place in the program.")]
 pub(pkg) type Called = { at: Int, row: CallNode }
@@ -67,32 +96,74 @@ pub(pkg) fn called_by(sym: String, ix: CallIndex) : Option[Called] = match calle
   None -> find(idx_chain(ix.thunks, sym), n => c_user_thunk_sym(n.row.sym) == sym)
 }
 
-#[doc("The constructors rebuilt in place by the functions of `ix` that those named `roots` reach, each once.")]
-pub(pkg) fn reached_rebuilds(ix: CallIndex, roots: [String]) : [CtorNum] =
-  reach(ix, flat_map(roots, s => target(s, ix)), array_make(list_length(ix.all), false), [])
+#[doc("An impl the startup table may hold: the numbers of its protocol and operation, and its symbol.")]
+pub(pkg) type TableImpl = { proto: Int, op: Int, sym: String }
+
+#[doc("What a program can run: the constructors its functions rebuild in place, each once, and the symbols of the impls it can look up.")]
+pub(pkg) type Reached = { rebuilds: [CtorNum], impls: NameIndex[String] }
+
+#[doc("What the functions of `ix` named `roots` reach. An impl of `table` is reached once a function looks its operation up, whatever its type.")]
+pub(pkg) fn reached(ix: CallIndex, roots: [String], table: [TableImpl]) : Reached =
+  reach(
+    ix,
+    table,
+    flat_map(roots, s => target(s, ix)),
+    array_make(list_length(ix.all), false),
+    Reached { rebuilds: [], impls: idx_empty() },
+    []
+  )
+
+#[doc("True when `r` holds the impl emitted as `sym`.")]
+pub(pkg) fn reached_impl(r: Reached, sym: String) : Bool = contains(idx_chain(r.impls, sym), sym)
 
 fn reach(
   ix: CallIndex,
+  table: [TableImpl],
   work: [Called],
   seen: Array[Bool],
-  found: [CtorNum]
-) : [CtorNum] / Mutable = match work {
+  found: Reached,
+  asked: [CallTo]
+) : Reached / Mutable = match work {
   [] -> found
-  [n, ...rest] if array_get(seen, n.at) -> reach(ix, rest, seen, found)
+  [n, ...rest] if array_get(seen, n.at) -> reach(ix, table, rest, seen, found, asked)
   [n, ...rest] -> {
-    let next = foldl(
+    let looked = foldl(
       n.row.calls,
-      rest,
-      (acc, c) => match c {
-        CtFn(s) -> target(s, ix) ++ acc
-        CtClosure(s) -> target(s, ix) ++ acc
-        CtThunk(s) -> target(s, ix) ++ acc
-        CtIndirect -> acc
+      [],
+      (acc, c) => if is_lookup(c) and (not contains(asked, c)) and (not contains(acc, c)) {
+        [c, ...acc]
+      } else {
+        acc
       }
     )
-    let more = filter(n.row.rebuilds, r => not any(found, x => cnum_same(x, r)))
-    reach(ix, next, array_set(seen, n.at, true), more ++ found)
+    let served = filter(table, i => contains(looked, CtImpl(i.proto, i.op)))
+    let called = flat_map(n.row.calls, c => call_targets(c, ix))
+    let more = filter(n.row.rebuilds, r => not any(found.rebuilds, x => cnum_same(x, r)))
+    reach(
+      ix,
+      table,
+      flat_map(served, i => target(i.sym, ix)) ++ called ++ rest,
+      array_set(seen, n.at, true),
+      Reached {
+        rebuilds: more ++ found.rebuilds,
+        impls: foldl(served, found.impls, (acc, i) => idx_prepend(acc, i.sym, i.sym))
+      },
+      looked ++ asked
+    )
   }
+}
+
+fn is_lookup(c: CallTo) : Bool = match c {
+  CtImpl(_, _) -> true
+  _ -> false
+}
+
+fn call_targets(c: CallTo, ix: CallIndex) : [Called] = match c {
+  CtFn(s) -> target(s, ix)
+  CtClosure(s) -> target(s, ix)
+  CtThunk(s) -> target(s, ix)
+  CtIndirect -> []
+  CtImpl(_, _) -> []
 }
 
 fn target(sym: String, ix: CallIndex) : [Called] = match called_by(sym, ix) {
