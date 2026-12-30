@@ -42,8 +42,8 @@ configure() {
     neg)            CHECK=c_reject ;;
     native)         CHECK=kai_build; KAI_ENV="KAI_BACKEND=native" ;;
     neg-native)     CHECK=kai_reject; KAI_ENV="KAI_BACKEND=native" ;;
-    modular)        CHECK=kai_build; KAI_ENV="KAI_MODULAR=1"; KAI_ARGS="--backend=c" ;;
-    neg-modular)    CHECK=kai_reject; KAI_ENV="KAI_MODULAR=1"; KAI_ARGS="--backend=c" ;;
+    modular)        CHECK=kai_build; KAI_ENV=""; KAI_ARGS="--backend=c" ;;
+    neg-modular)    CHECK=kai_reject; KAI_ENV=""; KAI_ARGS="--backend=c" ;;
     asan)           CHECK=asan ;;
     diag)           CHECK=diag ;;
     testsym)        CHECK=kai_output; KAI_ARGS="test --backend=c" ;;

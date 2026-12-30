@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: core-homonym-gate.sh [mode...]   (modes: c native modular; default c native)
+# Usage: core-homonym-gate.sh [mode...]   (modes: c native; default c native)
 #
 # A bare name reaches the nearest binding of it. Four programs check that
 # for every name the core answers to — the runtime builtins, the functions
@@ -180,7 +180,6 @@ for mode in ${*:-c native}; do
   case $mode in
     c)              env="KAI_BACKEND=c" ;;
     native)         env="KAI_BACKEND=native" ;;
-    modular)        env="KAI_BACKEND=c KAI_MODULAR=1" ;;
     *) echo "core-homonym-gate: unknown mode $mode"; exit 2 ;;
   esac
   mfail=0
@@ -209,7 +208,6 @@ for mode in ${*:-c native}; do
   case $mode in
     c)              env="KAI_BACKEND=c" ;;
     native)         env="KAI_BACKEND=native" ;;
-    modular)        env="KAI_BACKEND=c KAI_MODULAR=1" ;;
   esac
   mfail=0
   for fx in $fixtures; do

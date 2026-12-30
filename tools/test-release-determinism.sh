@@ -27,7 +27,7 @@ for b in $backends; do
     [ "$("$work/out-$b")" = "hi" ] || fail "$b run $run: binary does not run"
   done
   compared=0
-  for part in lto cmodular units; do
+  for part in lto units; do
     [ -d "$work/cache-$b-1/kai/$part" ] || [ -d "$work/cache-$b-2/kai/$part" ] || continue
     compared=$((compared + 1))
     if ! diff -rq "$work/cache-$b-1/kai/$part" "$work/cache-$b-2/kai/$part" > "$work/diff"; then

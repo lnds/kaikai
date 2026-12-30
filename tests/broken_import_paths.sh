@@ -67,7 +67,7 @@ check() {
 }
 
 for fx in "$ROOT"/examples/negative/modules/broken_import_*; do
-  check c-modular "$fx" KAI_BACKEND=c KAI_MODULAR=1
+  check c "$fx" KAI_BACKEND=c
   if [ "$native" = 1 ]; then
     check native "$fx" KAI_BACKEND=native
   fi

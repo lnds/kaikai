@@ -57,7 +57,7 @@ MAX_SPILL_PCT="$mem_ceiling"
 # but a stale object from an earlier run would still make this gate report on
 # code the current compiler did not emit. Build cold.
 BIN="$WORK/rb_cgen_quality"
-if ! KAI_BACKEND=native KAI_CORE_CACHE=0 KAI_MODULAR_NO_CACHE=1 \
+if ! KAI_BACKEND=native KAI_CORE_CACHE=0 \
      "$KAI" build "$SRC" -o "$BIN" >"$WORK/build.log" 2>&1; then
   if grep -q "native backend unavailable" "$WORK/build.log"; then
     echo "native-cgen-quality SKIP — no native backend in this kaic2"

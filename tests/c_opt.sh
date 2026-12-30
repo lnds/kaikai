@@ -33,7 +33,7 @@ fail=0
 case_for() {
   label="$1"; want="$2"; shift 2
   : > "$work/cc.log"
-  (cd "$work" && env "$@" CC="$work/fakecc" KAI_MODULAR=1 KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-$label" \
+  (cd "$work" && env "$@" CC="$work/fakecc" KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-$label" \
     "$KAI" build --backend=c hello.kai -o "$work/out-$label" >/dev/null) \
     || { echo "c-opt FAIL ($label): build failed"; fail=1; return; }
   got="$(levels)"
@@ -47,7 +47,7 @@ case_for cflags -O1 KAI_C_OPT=0 "CFLAGS=-std=c99 -O1"
 
 # `kai build --debug` compiles the program at -O0.
 : > "$work/cc.log"
-(cd "$work" && env CC="$work/fakecc" KAI_MODULAR=1 KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-debug" \
+(cd "$work" && env CC="$work/fakecc" KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-debug" \
   "$KAI" build --backend=c --debug hello.kai -o "$work/out-debug" >/dev/null) \
   || { echo "c-opt FAIL (debug): build failed"; fail=1; }
 [ "$(levels)" = -O0 ] || { echo "c-opt FAIL (debug): --debug compiled at '$(levels)'"; fail=1; }
@@ -57,7 +57,7 @@ case_for cflags -O1 KAI_C_OPT=0 "CFLAGS=-std=c99 -O1"
 profile_for() {
   want="$1"; shift
   : > "$work/cc.log"
-  (cd "$work" && env CC="$work/fakecc" KAI_MODULAR=1 KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-$(echo "$*" | tr -c 'a-z0-9\n' '_')" \
+  (cd "$work" && env CC="$work/fakecc" KAI_BIN_MEMO=0 XDG_CACHE_HOME="$work/cache-$(echo "$*" | tr -c 'a-z0-9\n' '_')" \
     "$KAI" "$@" >/dev/null) || { echo "c-opt FAIL ($*): kai failed"; fail=1; }
   [ "$(levels)" = "$want" ] || { echo "c-opt FAIL ($*): compiled at '$(levels)', wanted '$want'"; fail=1; }
 }

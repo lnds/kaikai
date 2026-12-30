@@ -1,0 +1,213 @@
+#[doc("""
+The C backend: kaic2 writes one C text for each unit of the program into the
+store of compiled units, each compiles to an object kept beside it, in
+parallel, and the objects link with the runtime owner.
+""")]
+
+import cli_budget
+import cli_caches
+import cli_err
+import cli_fs
+import cli_gc
+import cli_hash
+import cli_lto
+import cli_native
+import cli_plan
+import cli_proc
+import cli_runtime_headers
+import cli_sys
+import cli_toolchain
+import fs.file
+
+const SEPARATE : String = "-DKAI_SEPARATE_COMPILATION=1"
+
+const PER_FN_SECTIONS : String = "-ffunction-sections"
+
+# A unit to compile: its C text, the object of this build, the name of its
+# object in a store, and the defines it compiles with.
+type CUnit = { c: String, mine: String, name: String, defs: [String] }
+
+# The compiler's own sources call the libLLVM forwarders; without libLLVM their stubs stand in.
+fn bridge_defs(t: Toolchain, c: String) : [String] / File + Ffi {
+  let text = cli_fs.read_or_empty(c)
+  if (string_contains(text, "kai_llvm_") or string_contains(text, "kai_native_"))
+    and cli_sys.is_file("#{t.inc_c}/llvm/llvm_bridge.h") {
+    ["-DKAI_LLVM_BRIDGE"]
+  } else {
+    []
+  }
+}
+
+# What an object depends on beside the text of its unit.
+fn shared_key(t: Toolchain, dir: String) : String / Env + File + Ffi =
+  cli_hash.digest([
+    cli_hash.lines([
+      t.cc,
+      string.join(t.cflags_compile, " "),
+      SEPARATE,
+      PER_FN_SECTIONS,
+      cli_toolchain.host(t),
+      cli_plan.cc_identity(t),
+      ...cli_toolchain.cc_env()
+    ]),
+    cli_runtime_headers.kept(dir, t.inc_c),
+    cli_hash.Bytes("#{t.inc_c}/runtime/runtime_llvm_decls.h")
+  ])
+
+fn unit_of(t: Toolchain, tmp: String, shared: String, c: String) : CUnit / File + Ffi {
+  let defs = [SEPARATE] ++ bridge_defs(t, c)
+  let key = cli_hash.digest([
+    cli_hash.lines([shared, string.join(defs, " ")]),
+    cli_hash.Bytes(c)
+  ])
+  let stem = string.drop_suffix(cli_fs.basename(c), ".c") ?? key
+  CUnit { c, mine: "#{tmp}/#{stem}.o", name: "c-#{key}.o", defs }
+}
+
+# Compiled by its bare name from its own directory: a source path is part of the
+# object, so an absolute one would make equal units differ between caches.
+fn compile_argv(t: Toolchain, u: CUnit) : [String] {
+  let dir = cli_fs.dir_of(u.c) ?? "."
+  cli_plan.runtime_cc(t)
+    ++ t.cflags_compile
+    ++ [PER_FN_SECTIONS, "-ffile-prefix-map=#{dir}=."]
+    ++ ["-I", t.inc_c, "-I", t.inc]
+    ++ u.defs
+    ++ ["-c", cli_fs.basename(u.c), "-o", u.mine]
+}
+
+# The digest of an object is kept beside it, so a damaged one is compiled again.
+fn seal(obj: String) : String / File + Ffi = cli_hash.digest([cli_hash.Bytes(obj)])
+
+fn reused(u: CUnit, dirs: [String]) : Bool / File + Ffi = match dirs {
+  [] -> false
+  [d, ...rest] -> {
+    let obj = "#{d}/#{u.name}"
+    if cli_sys.is_file(obj)
+      and (cli_native.hold_one(obj, u.mine) |> is_some())
+      and seal(u.mine) == cli_fs.read_or_empty("#{obj}.sum") {
+      true
+    } else {
+      # The compiler must not write through a link to the store.
+      let _ = file.delete(u.mine)
+      reused(u, rest)
+    }
+  }
+}
+
+# The object is in place only after its digest is.
+fn keep(dir: String, u: CUnit) : Unit / File + Ffi {
+  let kept = "#{dir}/#{u.name}"
+  let part = "#{kept}.#{cli_sys.getpid()}"
+  if cli_fs.copy(u.mine, part) {
+    let _ = file.write("#{part}.sum", seal(u.mine))
+    let _ = file.rename("#{part}.sum", "#{kept}.sum")
+    let _ = file.rename(part, kept)
+  }
+}
+
+# A compile in flight: its process, its unit and the budget slot it holds.
+type Running = { pid: Int, unit: CUnit, slot: Int }
+
+fn finish(dir: String, r: Running) : Bool / Stderr + File + Ffi {
+  let ok = cli_sys.wait(r.pid) == 0
+  cli_budget.give(r.slot)
+  if ok {
+    keep(dir, r.unit)
+  } else {
+    Stderr.eprint("kai: error: the C compiler failed on unit #{cli_fs.basename(r.unit.c)}")
+  }
+  ok
+}
+
+fn start(t: Toolchain, u: CUnit, slot: Int) : Running / Ffi = Running {
+  pid: cli_proc.start(
+    compile_argv(t, u),
+    cli_proc.Spawn { ...cli_proc.inherit(), dir: cli_fs.dir_of(u.c) ?? "." }
+  ),
+  unit: u,
+  slot
+}
+
+# At most `jobs` compiles in flight; the oldest is reaped first, and the build
+# blocks for a slot only while it has none in flight. Returns the failure count.
+fn pool(
+  t: Toolchain,
+  dir: String,
+  jobs: Int,
+  todo: [CUnit],
+  running: [Running],
+  failed: Int
+) : Int / Stderr + Env + File + Ffi =
+  match todo, running {
+    [], _ -> running |> list.foldl(failed, (n, r) => if finish(dir, r) { n } else { n + 1 })
+    [u, ...rest], _ -> {
+      let slot = if list.length(running) >= jobs {
+        -1
+      } else if list.is_empty(running) {
+        cli_budget.take()
+      } else {
+        cli_budget.try_take()
+      }
+      match running {
+        [oldest, ...others] if slot < 0 ->
+          pool(t, dir, jobs, todo, others, if finish(dir, oldest) { failed } else { failed + 1 })
+        _ -> pool(t, dir, jobs, rest, running ++ [start(t, u, slot)], failed)
+      }
+    }
+  }
+
+fn report(total: Int, compiled: Int) : Unit / Stderr + Env =
+  if cli_caches.env_or("KAI_UNITS_STATS", "0") == "1" {
+    Stderr.eprint("kai: c units: #{total} units, reused=#{total - compiled} compiled=#{compiled}")
+  }
+
+# The object of every unit named in `texts`, in that order.
+fn objects(
+  t: Toolchain,
+  tmp: String,
+  s: UnitStore,
+  texts: [String]
+) : Result[[String], Int] / Stderr + Env + File + Ffi {
+  let shared = shared_key(t, s.dir)
+  let units = texts | (c => unit_of(t, tmp, shared, c))
+  let todo = units |? (u => not reused(u, [s.dir, ...s.read]))
+  let failed = pool(t, s.dir, cli_budget.slots(), todo, [], 0)
+  report(list.length(units), list.length(todo))
+  if failed > 0 { cli_err.die("C backend compile failed") } else { Ok(units | .mine) }
+}
+
+#[doc("Build the program through the C backend. A kaic2 failure passes its status through.")]
+pub fn build(p: Plan) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+  let lto = cli_lto.plan(p.t, p.job.tmp)
+  let t = Toolchain {
+    ...p.t,
+    cflags_compile: p.t.cflags_compile ++ lto.compile,
+    cflags: p.t.cflags ++ lto.link
+  }
+  emit(Plan { ...p, t: t }, cli_native.store(p))
+}
+
+# A text the emit reused can be trimmed before the C compiler reads it: the
+# emit then runs once more into the build's scratch dir.
+fn emit(p: Plan, s: UnitStore) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+  let listing = "#{p.job.tmp}/c.units"
+  let err = "#{listing}.err"
+  let flags = ["--emit=c-units", "--native-obj-dir", s.dir]
+    ++ (s.read |> flat_map(d => ["--native-obj-read", d]))
+  let rc = cli_budget.run(
+    cli_plan.kaic2(p, flags, p.job.src),
+    cli_plan.kaic2_spawn([], listing, err)
+  )
+  let texts = if rc == 0 { cli_plan.listed(listing) } else { [] }
+  if s.dir != p.job.tmp and list.any(texts, c => not cli_gc.refresh(c)) {
+    emit(p, cli_native.scratch(p))
+  } else {
+    cli_plan.replay(err)
+    if rc != 0 {
+      Err(rc)
+    } else {
+      cli_native.modular_link(p, objects(p.t, p.job.tmp, s, texts)!, cli_native.OWNER_DEFS)
+    }
+  }
+}

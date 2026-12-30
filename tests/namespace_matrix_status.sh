@@ -9,7 +9,7 @@
 # deep cell is not carried by its easiest variant.
 #
 # Backend defaults to whole-program C; pass `native` or `modular`
-# (separate compilation, `KAI_MODULAR=1`) to measure the others, since a
+# (separate compilation, one C text per unit) to measure the others, since a
 # fix verified on one proves nothing about the rest.
 
 set -eu
@@ -25,15 +25,10 @@ case "$BACKEND" in
     RUN_TEST() { ( cd "$1" && KAI_BACKEND=native "$ROOT/bin/kai" test main.kai 2>"$2" ); }
     RUN_CHECK() { ( cd "$1" && KAI_BACKEND=native "$ROOT/bin/kai" check main.kai 2>&1 ); }
     ;;
-  modular)
-    RUN() { ( cd "$1" && KAI_MODULAR=1 "$ROOT/bin/kai" run --backend=c main.kai 2>"$2" ); }
-    RUN_TEST() { ( cd "$1" && KAI_MODULAR=1 "$ROOT/bin/kai" test --backend=c main.kai 2>"$2" ); }
-    RUN_CHECK() { ( cd "$1" && KAI_MODULAR=1 "$ROOT/bin/kai" check --backend=c main.kai 2>&1 ); }
-    ;;
   *)
-    RUN() { ( cd "$1" && KAI_MODULAR=0 "$ROOT/bin/kai" run --backend=c main.kai 2>"$2" ); }
-    RUN_TEST() { ( cd "$1" && KAI_MODULAR=0 "$ROOT/bin/kai" test --backend=c main.kai 2>"$2" ); }
-    RUN_CHECK() { ( cd "$1" && KAI_MODULAR=0 "$ROOT/bin/kai" check --backend=c main.kai 2>&1 ); }
+    RUN() { ( cd "$1" && "$ROOT/bin/kai" run --backend=c main.kai 2>"$2" ); }
+    RUN_TEST() { ( cd "$1" && "$ROOT/bin/kai" test --backend=c main.kai 2>"$2" ); }
+    RUN_CHECK() { ( cd "$1" && "$ROOT/bin/kai" check --backend=c main.kai 2>&1 ); }
     ;;
 esac
 

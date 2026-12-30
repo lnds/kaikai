@@ -1,5 +1,5 @@
 #[doc("""
-Native objects of a program compiled by units: one for each unit, with its
+The files a program compiled by units is made of, native objects or C texts: one for each unit, with its
 functions and the copies it reaches, and one for the program unit, which holds
 the singletons and defines no function of the source.
 
@@ -19,8 +19,11 @@ import compiler.emit_shared_proto
 import compiler.emit_shared_syms
 import compiler.infer_index
 import compiler.kir
+import compiler.kir_c_fn
+import compiler.kir_c_prog
 import compiler.kir_syms
 import compiler.program_unit
+import compiler.user_cache
 import compiler.util
 
 #[doc("The signatures the units offer, by symbol and by the symbol of the closure thunk.")]
@@ -44,8 +47,12 @@ pub(pkg) type UnitEmit = {
   ahead: [String],
   files: DebugFiles,
   bmode: BuildMode,
-  ident: String
+  ident: String,
+  form: UnitForm
 }
+
+#[doc("What a unit is emitted as: a native object, or a C text the caller compiles.")]
+pub(pkg) type UnitForm = UfObject | UfC
 
 #[doc("The object of the unit `name`, whose KIR is `kp` and whose declarations are `own`; none when it cannot be emitted.")]
 pub(pkg) fn emit_unit_object(
@@ -61,6 +68,7 @@ pub(pkg) fn emit_unit_object(
   emit_object(em, Partition {
     name: name,
     kp: kp,
+    named: named,
     env: env,
     pu: program_unit_none(),
     role: NModLeaf,
@@ -88,6 +96,7 @@ pub(pkg) fn emit_program_object(
   emit_object(em, Partition {
     name: "__program__",
     kp: kp,
+    named: named,
     env: env,
     pu: pu,
     role: NModRoot,
@@ -115,6 +124,7 @@ fn ext_one(heads: Heads, x: Ext, s: String) : Ext =
 type Partition = {
   name: String,
   kp: KProgram,
+  named: [KFn],
   env: NDeclEnv,
   pu: ProgramUnit,
   role: NModRole,
@@ -127,10 +137,38 @@ pub(pkg) fn store_dirs(em: UnitEmit) : [String] = [em.dir, ...em.ahead]
 fn emit_object(em: UnitEmit, p: Partition) : Option[String] / Console + File {
   let kc = nmodkey_ctx(p.kp, p.env, em.ident)
   let tag = if nmod_owns_singletons(p.role) { "program" } else { "unit" }
-  let name = "#{nmodkey_of(kc, p.kp.fns, tag, cat2(p.owned, files_text(em.files, p.kp.fns)))}.o"
+  let name =
+    "#{nmodkey_of(kc, p.kp.fns, tag, cat2(p.owned, files_text(em.files, p.kp.fns)))}#{form_ext(em.form)}"
   match find(store_dirs(em), d => ck_obj_sealed("#{d}/#{name}")) {
     Some(d) -> Some("#{d}/#{name}")
-    None -> build_object(em, p, "#{em.dir}/#{name}")
+    None -> match em.form {
+      UfObject -> build_object(em, p, "#{em.dir}/#{name}")
+      UfC -> build_text(em, p, "#{em.dir}/#{name}")
+    }
+  }
+}
+
+fn form_ext(f: UnitForm) : String = match f {
+  UfObject -> ".o"
+  UfC -> ".c"
+}
+
+# The text is sealed as an object is, so a damaged one is written again.
+fn build_text(em: UnitEmit, p: Partition, path: String) : Option[String] / Console + File {
+  let ps = KcFnPrinters { def: kc_fn_def, proto: kc_fn_proto, thunk: kc_fn_thunk }
+  let u = KcUnit { kp: p.kp, named: p.named, fx: p.env.fx, handlers: p.env.handlers }
+  let text = if nmod_owns_singletons(p.role) {
+    kc_program_unit(u, p.pu, ps, em.bmode)
+  } else {
+    kc_unit(u, ps)
+  }
+  cache_publish(path, text)
+  cache_publish("#{path}.sum", int_to_string(string_hash(text)))
+  if ck_obj_sealed(path) {
+    Some(path)
+  } else {
+    eprint("kaic2: cannot write `#{path}`")
+    None
   }
 }
 

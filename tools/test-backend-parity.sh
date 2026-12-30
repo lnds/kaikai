@@ -130,7 +130,7 @@ target_build() {
   elif [ "$TARGET_BACKEND" = wasm ] && [ "$WASM_BACKEND" = native ]; then
     KAI_CORPUS_BUILD_FLAGS="--target=wasm32-browser" kai_corpus_build "$1" "$2" KAI_BACKEND=native
   elif [ "$TARGET_BACKEND" = wasm ]; then
-    kai_corpus_build "$1" "$2" KAI_BACKEND=c KAI_MODULAR=0 CC="$WASM_CC" CFLAGS="$WASM_CFLAGS"
+    kai_corpus_build "$1" "$2" KAI_BACKEND=c CC="$WASM_CC" CFLAGS="$WASM_CFLAGS"
   else
     local nopt
     nopt="$(kai_corpus_meta "$1" KAI_NATIVE_OPT)" || nopt=""

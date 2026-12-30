@@ -293,7 +293,7 @@ $(KAIC2_FAST_STAGING): FORCE | build
 	out=$$(pwd)/$@; rm -f $$out; \
 	$(KAIC2) ../examples/quickstart/04_effect.kai > build/kaic2-fast-compat.c; \
 	compat=$$($(BOOT_SH) compat-flags build/kaic2-fast-compat.c); \
-	( cd .. && KAI_BACKEND=c KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_LTO=1 \
+	( cd .. && KAI_BACKEND=c KAI_UNITS_STATS=1 KAI_LTO=1 \
 	    CFLAGS="$(KAIC2_FAST_CFLAGS) $$compat" \
 	    bin/kai build stage2/$(SRC) -o $$out )
 
@@ -1562,12 +1562,12 @@ test-ffi-cflags-include: $(TARGET) bin-kai build
 	cc=$(CURDIR)/build/cflags-include-cc; log=$(CURDIR)/build/cflags-include-cc.log; \
 	printf '#!/bin/sh\necho "$$*" >> %s\nexec %s "$$@"\n' "$$log" "$(CC)" > $$cc; chmod +x $$cc; \
 	rm -f $$log; \
-	KAI_BIN_MEMO=0 KAI_MODULAR=0 CC=$$cc CFLAGS="$(CFLAGS_INCLUDE_PROBE)" ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-logged 2> build/cflags-include-c.err \
+	KAI_BIN_MEMO=0 CC=$$cc CFLAGS="$(CFLAGS_INCLUDE_PROBE)" ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-logged 2> build/cflags-include-c.err \
 	  || { echo "ffi-cflags-include BUILD FAIL (C backend, logged)"; cat build/cflags-include-c.err; exit 1; }; \
 	grep -q KAI_RUNTIME_FEATURES_ONLY $$log \
 	  || { echo "ffi-cflags-include FAIL: a forced header does not bring the feature-block pass"; exit 1; }; \
 	rm -f $$log; \
-	env -u CFLAGS KAI_BIN_MEMO=0 KAI_MODULAR=0 CC=$$cc ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-plain 2> build/cflags-include-c.err \
+	env -u CFLAGS KAI_BIN_MEMO=0 CC=$$cc ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-plain 2> build/cflags-include-c.err \
 	  || { echo "ffi-cflags-include BUILD FAIL (C backend, no CFLAGS)"; cat build/cflags-include-c.err; exit 1; }; \
 	[ -s $$log ] || { echo "ffi-cflags-include FAIL: the plain build compiled nothing through CC"; exit 1; }; \
 	if grep -q KAI_RUNTIME_FEATURES_ONLY $$log; then echo "ffi-cflags-include FAIL: a build without a forced header carries the feature-block pass"; exit 1; fi; \
@@ -1653,7 +1653,7 @@ test-mn-native-soundness: $(TARGET) bin-kai
 
 # C-backend soundness under clang. The native gate above runs
 # --backend=native only; this one builds the same stress fixture on the C
-# backend with CC=clang — both `bin/kai` link shapes (single-TU + KAI_MODULAR)
+# backend with CC=clang — the `bin/kai` link shape
 # plus a raw single-TU -O2 build with no scheduler owner object, the shape
 # these recipes themselves use. Self-skips on a clang-less host. Loops
 # KAI_THREADS=4/8.
@@ -9354,7 +9354,7 @@ test-json-report: $(TARGET) build
 # A root fn under the name of every core builtin, each call reaching the
 # declaration and every builtin call in the stdlib reaching the builtin.
 test-core-homonym: $(TARGET) bin-kai
-	@sh ../tools/core-homonym-gate.sh c modular
+	@sh ../tools/core-homonym-gate.sh c
 
 ifeq ($(KAI_LLVM),1)
 test-core-homonym-native: $(TARGET) bin-kai
@@ -10464,7 +10464,7 @@ test-issue-1870-derive-json-contested-field: $(TARGET) build
 test-home-tu-partition: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/home-tu-partition; \
-	KAI_MODULAR=1 KAI_MODULAR_NO_CACHE=1 KAIKAI_STDLIB_PATH=$(STDLIB_ABS) \
+	KAIKAI_STDLIB_PATH=$(STDLIB_ABS) \
 	  $(KAIC2) --emit=c-modular --path ../stdlib --path $$fx $$fx/main.kai \
 	  2>/dev/null > build/home_tu_partition.stream; \
 	tu_of() { awk -v sym="$$1" '/^\/\/KAIFILE:.*\.c$$/{t=$$0;sub(/.*::/,"",t)} $$0 ~ sym && /\{$$/ {print t; exit}' build/home_tu_partition.stream; }; \
@@ -10482,16 +10482,15 @@ test-home-tu-partition: $(TARGET) build
 	  || { echo "home-tu DIFF"; diff $$fx/main.out.expected build/home_tu_partition.out; exit 1; }
 
 # Backend incremental lever — parallel cc + .o content-hash cache.
-# Drives kai's KAI_MODULAR path (the parallel + cache driver, not the
+# Drives kai's C path (the parallel driver over the store, not the
 # Makefile's own split loop above) and pins the three cache states from
-# the KAI_MODULAR_STATS summary: cold (empty cache -> every TU compiled),
+# the KAI_UNITS_STATS summary: cold (empty cache -> every TU compiled),
 # warm (no change -> every TU a hit, zero recompiled — the cache win), and
 # a body-only edit (same signature -> shared headers unchanged -> one
 # module recompiled, the rest reused). Each state's binary is diffed
 # against the single-TU golden, so a cache-hit .o is pinned link-correct.
 # Hermetic: build-local cache dir, fixture copied so the edit never
-# dirties the tree, KAI_MODULAR_JOBS capped so the light fan-out doesn't
-# oversubscribe.
+# dirties the tree.
 test-modular-cache: $(TARGET) bin-kai build
 	@set -e; \
 	KAI=../bin/kai; \
@@ -10503,8 +10502,8 @@ test-modular-cache: $(TARGET) bin-kai build
 	cp ../examples/multi-module/geo/shapes.kai $$src/geo/; \
 	exp=../examples/multi-module/main.out.expected; \
 	build_run() { \
-	  KAI_BACKEND=c KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_MODULAR_JOBS=4 \
-	  KAI_MODULAR_CACHE_DIR=$$cache \
+	  KAI_BACKEND=c KAI_UNITS_STATS=1 \
+	  KAI_UNITS_CACHE_DIR=$$cache \
 	    $$KAI build $$src/main.kai -o build/modular-cache.bin 2> build/modular-cache.$$1.log \
 	    || { echo "modular-cache FAIL $$1 (build)"; cat build/modular-cache.$$1.log; exit 1; }; \
 	  ./build/modular-cache.bin > build/modular-cache.$$1.out \
@@ -10513,7 +10512,7 @@ test-modular-cache: $(TARGET) bin-kai build
 	    || { echo "modular-cache DIFF $$1"; diff $$exp build/modular-cache.$$1.out; exit 1; }; \
 	}; \
 	num() { sed -n "s/.*$$2=\([0-9][0-9]*\).*/\1/p" build/modular-cache.$$1.log | head -1; }; \
-	tus() { sed -n "s/.*c-modular: \([0-9][0-9]*\) TUs.*/\1/p" build/modular-cache.$$1.log | head -1; }; \
+	tus() { sed -n "s/.*c units: \([0-9][0-9]*\) units.*/\1/p" build/modular-cache.$$1.log | head -1; }; \
 	build_run cold; \
 	n=$$(tus cold); cc0=$$(num cold compiled); \
 	[ "$$cc0" -gt 0 ] \
@@ -10613,13 +10612,13 @@ test-modular-hermetic: $(TARGET) build
 	echo "modular-hermetic OK lambda-add (only math.c/__root__.c + their decls slices changed)"; \
 	echo "modular-hermetic OK"
 
-# The c-modular .o cache of the full-compiler self-host. Build-local
+# The store of the units of the full-compiler self-host. Build-local
 # (gitignored); CI persists it across runs. The cache keys each .o by a content
-# hash folding the compiler, its flags, the target arch, the TU's header slices,
+# hash folding the compiler, its flags, the target arch, the runtime headers
 # and the emitted .c — a stale hit is impossible, so the cache only elides
 # recompiling byte-identical emitted C. The link (which exercises the
 # shared-pool guard) and the byte-identity checks always run.
-CMODULAR_SELFHOST_CACHE := $(CURDIR)/build/cmodular-selfhost-cache
+UNITS_SELFHOST_CACHE := $(CURDIR)/build/units-selfhost-cache
 
 # The WHOLE compiler built modularly, once per make invocation, for every check
 # that runs it, on the backend the target names: a kaic2 that lacks it fails
@@ -10639,7 +10638,7 @@ modular-selfhost-bin-c modular-selfhost-bin-native: modular-selfhost-bin-%: $(TA
 	out=$$(pwd)/build/modular-selfhost-$*.bin; \
 	rm -f $$out; \
 	echo "== modular-selfhost-bin-$*: the full compiler links modularly =="; \
-	( cd .. && KAI_BACKEND=$* KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS)$(if $(filter c,$*), $(COMPILER_DEFS))" bin/kai build stage2/main.kai -o $$out ) \
+	( cd .. && KAI_BACKEND=$* KAI_UNITS_CACHE_DIR=$(UNITS_SELFHOST_CACHE) KAI_UNITS_STATS=1 CFLAGS="$(CFLAGS)$(if $(filter c,$*), $(COMPILER_DEFS))" bin/kai build stage2/main.kai -o $$out ) \
 	  2> build/modular-selfhost-$*.log \
 	  || { echo "modular-selfhost FAIL (build/link, $* backend)"; cat build/modular-selfhost-$*.log; exit 1; }; \
 	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced, $* backend)"; exit 1; }
@@ -11249,8 +11248,7 @@ test-namespace-collisions-neg-native: $(TARGET) bin-kai build
 # seeing every module at once, this path has to resolve per TU — a
 # homonym that collapses to one C definition, or an extern prototype
 # that no longer conflicts because each TU declares its own, shows up
-# only here. `KAI_MODULAR=1` forces the split even when the core cache
-# is cold.
+# only here.
 test-namespace-collisions-modular: $(TARGET) bin-kai build
 	@$(call nscol_axis,modular)
 

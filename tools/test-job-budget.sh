@@ -44,7 +44,7 @@ sampler() {
 measure() {
   local cache="$W/cache.$RANDOM"
   rm -f "$W/stop" "$W/peak"
-  export XDG_CACHE_HOME="$cache" KAI_MODULAR_CACHE_DIR="$cache/modular" TMPDIR="$W"
+  export XDG_CACHE_HOME="$cache" KAI_UNITS_CACHE_DIR="$cache/modular" TMPDIR="$W"
   sampler &
   local sp=$!
   local rc=0

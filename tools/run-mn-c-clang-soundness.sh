@@ -58,11 +58,10 @@ echo "run-mn-c-clang-soundness: using CC=$CLANG"
 
 fail=0
 
-# Build arms. The first two go through `bin/kai`, which routes the scheduler
-# into the runtime owner object; the third compiles the emitted C as one TU at
+# Build arms. The first goes through `bin/kai`, which routes the scheduler
+# into the runtime owner object; the second compiles the emitted C as one TU at
 # -O2 with no owner, which is what the stage2 Makefile recipes do.
-build_kai_single_tu() { CC="$CLANG" KAI_MODULAR=0 "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
-build_kai_modular()   { CC="$CLANG" KAI_MODULAR=1 "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
+build_kai_units()     { CC="$CLANG" "$KAI" build --backend=c "$FIXTURE" -o "$1"; }
 build_raw_single_tu() { CC="$CLANG" kai_build_single_tu "$FIXTURE" "$1"; }
 
 run_one() {
@@ -96,10 +95,9 @@ run_one() {
   [ "$ok" = "1" ] || fail=1
 }
 
-# Both `bin/kai` C link shapes (single-TU program object and modular), plus
+# The `bin/kai` C link shape, plus
 # the ownerless single-TU build.
-run_one "kai-single-tu" build_kai_single_tu
-run_one "kai-modular" build_kai_modular
+run_one "kai-units" build_kai_units
 run_one "raw-single-tu-O2" build_raw_single_tu
 
 [ "$fail" = "0" ] && echo "run-mn-c-clang-soundness: OK" || { echo "run-mn-c-clang-soundness: FAIL"; exit 1; }
