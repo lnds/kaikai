@@ -1,5 +1,5 @@
-# compiler/kir_lower_fns.kai — function/program-level lowering: the
-# entry point `lower_to_kir`, the per-decl fn walk, and the lifted
+# compiler/kir_lower_fns.kai — function- and unit-level lowering: the
+# entry point `lower_unit`, the per-decl fn walk, and the lifted
 # `KFnLambda` / `KFnClause` generation (+ handler decls, install order).
 #
 # These drive ON `lower_expr` (in `kir_lower_walk.kai`) but `lower_expr`
@@ -13,6 +13,7 @@ import compiler.ast
 import compiler.ast_build
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.borrow_infer
 import compiler.core_builtins
 import compiler.builtins
 import compiler.ctor_ix
@@ -40,69 +41,109 @@ import compiler.kir_lower_stmts
 import compiler.kir_lower_walk
 import compiler.local_names
 import compiler.marks
-import compiler.perceus_reuse
 import compiler.rec_stamp
 import compiler.region
 import compiler.spec_names
-import compiler.unwind_clauses
+import compiler.unwind_rows
 import compiler.unwind_pend
+import compiler.unbox
 import compiler.util
 import compiler.written
 import compiler.kir_lower_sig
 import compiler.rec_kinds
 
-# --- Top-level: lower the whole program --------------------------------
+# --- Top-level: lower one unit ------------------------------------------
 
-# Entry point (design §7). `raw_decls` is the post-perceus /
-# post-tcrec `[Decl]`; Produces a
-# `KProgram` with everything resolved, so the translators resolve nothing
-# (design §5).
-pub fn lower_to_kir(
-  raw_decls: [Decl],
+#[doc("""
+What the lowering of a unit reads of the program's declarations, never of a
+body: `st` is the state a function starts from, `frame` the program with no
+functions, `effects` the order an effect's handlers hold their operations in,
+and `traps` whether the backend wants landing pads.
+""")]
+pub(pkg) type LowerCx = {
+  st: LowerSt,
+  frame: KProgram,
+  freg: [ExternTypeReg],
+  effects: [EffectOrder],
+  ucx: UnwCx,
+  traps: Bool
+}
+
+#[doc("The lowering context of the program `decls`, whose functions are `fns` and whose constructors are `ctors`.")]
+pub(pkg) fn lower_cx(
+  decls: [Decl],
   tab: SymTab,
   specs: SpecNames,
   ids: ProtoIds,
-  fns: [EFn],
-  variants: [VariantEntry],
-  target_origin: Option[String],
-  raw_binders: [RawArmBinder],
-  traps: Bool,
+  fns: FnIndex,
+  ctors: CtorIx,
   stamp_ids: [SymId],
-  unions: [SymId],
-  entry: SymId
-) : KProgram / Console {
-  let ctors = ctor_ix_build(variants, raw_decls, tab, unions)
-  let types = lower_types(raw_decls, tab, ctors, [])
-  # The lifted-lambda table is the SAME analysis the emitters run
-  # (`collect_decls` over the global-name set) — reused, not re-derived.
-  let lc = collect_decls(raw_decls, lc_new(tab, specs))
-  let st0 = ls_with_unw(
-    ls_new(
-      fns,
-      fnx_build_decls(raw_decls, fns),
-      ctors,
-      lc.lams,
-      lc.clauses,
-      kir_const_decls(raw_decls, []),
-      sym_set_of(ffi_extern_syms(raw_decls, [])),
-      rec_table(typer_records(raw_decls, tab)),
-      rec_table(collect_records(raw_decls)),
-      rec_stamps(raw_decls, stamp_ids, tab),
-      raw_binders,
-      tab,
-      specs
-    ),
-    kir_unw_root(unw_cx(raw_decls, lc.clauses), traps)
+  entry: SymId,
+  ucx: UnwCx,
+  traps: Bool
+) : LowerCx {
+  let freg = collect_extern_types(decls, tab)
+  let st = ls_new(
+    fns.all,
+    fnx_with_kai(fns, decls),
+    ctors,
+    kir_consts(decls),
+    sym_set_of(ffi_extern_syms(decls, [])),
+    rec_table(typer_records(decls, tab)),
+    rec_table(collect_records(decls)),
+    rec_stamps(decls, stamp_ids, tab),
+    tab,
+    specs
   )
-  # The extern-type registry classifies struct / opaque FFI types for
-  # the native shim. Threaded explicitly to the FFI-fn lowering
-  # (narrower than a LowerSt field).
-  let freg = collect_extern_types(raw_decls, tab)
-  # Donation-capable fns, from a structural scan: signatures and call sites
-  # must agree on the reuse ABI.
-  let capable = rd_scan_capable(raw_decls)
-  let exports = lower_exports(raw_decls, freg, tab, specs, [])
-  let kfns = ffi_fill_callbacks(lower_fns(raw_decls, st0, freg, capable, entry, []), exports)
+  LowerCx {
+    st: st,
+    frame: KProgram {
+      types: lower_types(decls, tab, ctors, []),
+      fns: [],
+      handlers: [],
+      install_order: kir_install_order(decls, tab, entry),
+      defaults: kir_default_handlers(decls, tab, entry),
+      runner_defaults: kir_runner_default_handlers(decls),
+      synth_defaults: kir_synth_handler_effects(decls, tab),
+      regions: 0,
+      runners: [],
+      exports: lower_exports(decls, freg, tab, specs, []),
+      entry: entry,
+      tab: tab,
+      specs: specs,
+      reg: st.fx.sx,
+      ids: ids
+    },
+    freg: freg,
+    effects: effect_orders(decls),
+    ucx: ucx,
+    traps: traps
+  }
+}
+
+#[doc("""
+The unit `decls` lowered: its functions, with the lambdas, the handler clauses
+and the runners lifted out of them, and its handlers. `raw` are its
+unboxed arm binders, `donors` the functions that take a donated cell and `lent`
+the slots each callee leaves to its caller.
+Everything is resolved, so the backends resolve nothing.
+""")]
+pub(pkg) fn lower_unit(
+  cx: LowerCx,
+  decls: [Decl],
+  raw: [DeclRaw],
+  donors: [FnId],
+  lent: BorrowMap
+) : KProgram / Console {
+  let lc = collect_decls(decls, lc_new(cx.st.tab, cx.st.specs))
+  let st0 = ls_with_unw(
+    LowerSt { ...cx.st, lams: lc.lams, cls: lc.clauses, raw: raw },
+    kir_unw_root(unw_for_unit(cx.ucx, lc.clauses, lent), cx.traps)
+  )
+  let kfns = ffi_fill_callbacks(
+    lower_fns(decls, st0, cx.freg, donors, cx.frame.entry, []),
+    cx.frame.exports
+  )
   # Each lifted lambda becomes a top-level `KFnLambda`, and each handler
   # clause a `KFnClause`, appended after the ordinary fns.
   let lamfns = lower_lam_fns(lc.lams, st0, [])
@@ -110,24 +151,13 @@ pub fn lower_to_kir(
   # Each test / bench body becomes a runner `KFn` returning the block's final
   # boxed value; the runtime helper holds the landing pad. The `kai_main`
   # driver calls them via the runner list.
-  let rs = lower_runner_decls(raw_decls, target_origin, st0, freg)
+  let rs = lower_runner_loop(decls, st0, cx.freg, st0.fns, [], [])
   KProgram {
-    types: types,
+    ...cx.frame,
     fns: list_append(kfns, list_append(lamfns, list_append(clsfns, rs.fns))),
-    handlers: canon_handler_op_order(lower_handler_decls(lc.handles, lc.clauses), raw_decls),
-    install_order: kir_install_order(raw_decls, tab, entry),
-    defaults: kir_default_handlers(raw_decls, tab, entry),
-    runner_defaults: kir_runner_default_handlers(raw_decls),
-    synth_defaults: kir_synth_handler_effects(raw_decls, tab),
-    regions: lower_regions(count_regions(raw_decls)),
-    runners: rs.runners,
-    exports: exports,
-    entry: entry,
-    tab: tab,
-    specs: specs,
-    reg: st0.fx.sx,
-    ids: ids,
-    reuse_ctors: reusable_ctors(raw_decls, ids, ctors, entry)
+    handlers: canon_handler_op_order(lower_handler_decls(lc.handles, lc.clauses), cx.effects),
+    regions: count_regions(decls),
+    runners: rs.runners
   }
 }
 
@@ -136,15 +166,6 @@ pub fn lower_to_kir(
 pub type RunnerLower = { fns: [KFn], runners: [KRunner] }
 
 fn runner_home(mo: Option[String]) : String = mo ?? ""
-
-fn lower_runner_decls(
-  decls: [Decl],
-  target_origin: Option[String],
-  st0: LowerSt,
-  freg: [ExternTypeReg]
-) : RunnerLower / Console {
-  lower_runner_loop(decls, st0, freg, st0.fns, [], [])
-}
 
 # Walk the decls accumulating one runner KFn + KRunner per test/bench
 # block. A check body takes its `with` params as fn params; Perceus already
@@ -171,7 +192,7 @@ fn lower_runner_loop(
         None,
         None,
         body,
-        None,
+        mo,
         body_fns,
         st,
         freg,
@@ -190,7 +211,7 @@ fn lower_runner_loop(
         None,
         None,
         body,
-        None,
+        mo,
         body_fns,
         st,
         freg,
@@ -209,7 +230,7 @@ fn lower_runner_loop(
         None,
         None,
         body,
-        None,
+        mo,
         body_fns,
         st,
         freg,
@@ -403,15 +424,15 @@ fn lower_fn(
         mo: mo,
         donor: dn,
         entry: ent,
-        unwinds: fn_row_unwinds(row, st1.unw.ucx)
+        unwinds: fn_row_unwinds(row)
       }
     }
   }
 }
 
 # An open row, or none, may stand for an effect that unwinds.
-fn fn_row_unwinds(row: Option[RowExpr], ucx: UnwCx) : Bool = match row {
-  Some(r) -> unw_row_class(r, ucx) != 0
+fn fn_row_unwinds(row: Option[RowExpr]) : Bool = match row {
+  Some(r) -> unw_row_class(r) != 0
   None -> true
 }
 
@@ -508,7 +529,7 @@ fn lower_lam_fns(lams: [LamInfo], st0: LowerSt, acc: [KFn]) : [KFn] / Console = 
 }
 
 fn lower_lam_fn(l: LamInfo, st0: LowerSt, body_fns: [EFn]) : KFn / Console = match l {
-  LamInfo(_, _, _, _, params, caps, body, _, _) -> {
+  LamInfo(_, _, _, _, params, caps, body, mo, _) -> {
     let locals = kir_body_locals(lam_locals(l))
     let pids = param_ids(params)
     let st = kir_unw_enter(
@@ -541,7 +562,7 @@ fn lower_lam_fn(l: LamInfo, st0: LowerSt, body_fns: [EFn]) : KFn / Console = mat
           blocks: ls_finish(st2, KRet(val, kpos_of(body))),
           region_id: None,
           stateful: false,
-          mo: None,
+          mo: mo,
           donor: false,
           entry: false,
           unwinds: false
@@ -627,7 +648,7 @@ fn param_ids(params: [Param]) : [LocalId] = map(params, .binder.id)
 # (`PEnvCapture`, read from the Ev `env` array at the handle-union index).
 # The body lowers under the clause's own symbol, the scoping key of the
 # lambdas and handles nested in it.
-# `all_cls` is the whole program's clause list (threaded so each clause
+# `all_cls` is the unit's clause list (threaded so each clause
 # can resolve its handle's cross-clause capture union).
 fn lower_clause_fns(
   clauses: [ClauseInfo],
@@ -652,7 +673,7 @@ fn lower_clause_fn(
   st0: LowerSt,
   body_fns: [EFn]
 ) : KFn / Console = match c {
-  CI(site, _, head, params, body, stateful, enc_fn, caps, _, _) -> {
+  CI(site, _, head, params, body, stateful, enc_fn, caps, mo, _) -> {
     let is_fin = is_lifecycle_clause(head)
     let locals = kir_body_locals(clause_locals(c))
     let owned = if is_fin { [] } else { unw_clause_seeds(c) }
@@ -683,7 +704,7 @@ fn lower_clause_fn(
           blocks: ls_finish(st1, KRet(val, kpos_of(body))),
           region_id: None,
           stateful: stateful,
-          mo: None,
+          mo: mo,
           donor: false,
           entry: false,
           unwinds: false
@@ -736,53 +757,52 @@ fn lower_clause_params_idx(
 # its default node. A DEFAULT-carrying effect's handlers take the default-block
 # order, omitted ops filled with the default forwarder; every other handler
 # takes the effect's declaration order (the C backend's `Ev` struct layout).
-fn canon_handler_op_order(hs: [KHandlerDecl], decls: [Decl]) : [KHandlerDecl] = match hs {
-  [] -> []
-  [h, ...rest] -> [canon_one_handler(h, decls), ...canon_handler_op_order(rest, decls)]
+fn canon_handler_op_order(hs: [KHandlerDecl], effects: [EffectOrder]) : [KHandlerDecl] =
+  map(
+    hs,
+    h => match find(effects, e => effect_decl_matches(h, e.eff)) {
+      Some(e) -> canon_one_handler(h, e)
+      None -> h
+    }
+  )
+
+#[doc("The operations of the effect `eff` as its declaration lists them and, when it has a default block, as the block lays them out.")]
+pub(pkg) type EffectOrder = { eff: SymId, declared: [KDefOp], default: Option[[KDefOp]] }
+
+fn effect_orders(decls: [Decl]) : [EffectOrder] =
+  flat_map(
+    decls,
+    d => match d {
+      DEffect(_, esym, _, ops, _, _, _, _, _, _) ->
+        [
+          EffectOrder {
+            eff: esym,
+            declared: decl_op_names(ops),
+            default: map(kir_default_of_decl(esym, [d]), kdefault_ops)
+          }
+        ]
+      _ -> []
+    }
+  )
+
+fn kdefault_ops(d: KDefault) : [KDefOp] = match d {
+  KDef(_, ops) -> ops
 }
 
-# The default block is the one of the declaration the handler handles. It
-# orders the handler only when it covers the handler's ops; otherwise the
-# handler is laid out by the effect's declaration.
-fn canon_one_handler(h: KHandlerDecl, decls: [Decl]) : KHandlerDecl =
-  match kir_default_of_decl(h.eff_sym, decls) {
-    None -> canon_decl_order(h, decls)
-    Some(kd) -> match kd {
-      KDef(_, defops) ->
-        if op_thunks_covered_by(h.op_thunks, defops) {
-          KHandlerDecl { ...h, op_thunks: reorder_op_thunks(defops, h.op_thunks) }
-        } else {
-          canon_decl_order(h, decls)
-        }
+# The default block orders the handler only when it covers the handler's ops;
+# otherwise the handler is laid out by the effect's declaration. The typer
+# rejects a handler that omits an op, so a handler that is no permutation of
+# the declared ones stays as written.
+fn canon_one_handler(h: KHandlerDecl, e: EffectOrder) : KHandlerDecl = match e.default {
+  Some(defops) if op_thunks_covered_by(h.op_thunks, defops) ->
+    KHandlerDecl { ...h, op_thunks: reorder_op_thunks(defops, h.op_thunks) }
+  _ ->
+    if op_thunks_covered_by(h.op_thunks, e.declared)
+      and defops_handled_by(e.declared, h.op_thunks) {
+      KHandlerDecl { ...h, op_thunks: reorder_op_thunks(e.declared, h.op_thunks) }
+    } else {
+      h
     }
-  }
-
-# The typer rejects a handler that omits an op, so a handler of the effect is
-# a permutation of its declared ops; a decl it is not a permutation of belongs
-# to a homonym and leaves the handler as written.
-fn canon_decl_order(h: KHandlerDecl, decls: [Decl]) : KHandlerDecl =
-  match find_effect_ops(h, decls) {
-    None -> h
-    Some(ops) ->
-      if op_thunks_covered_by(h.op_thunks, ops) and defops_handled_by(ops, h.op_thunks) {
-        KHandlerDecl { ...h, op_thunks: reorder_op_thunks(ops, h.op_thunks) }
-      } else {
-        h
-      }
-  }
-
-# The handled effect's ops as `KDefOp`s in declaration order.
-fn find_effect_ops(h: KHandlerDecl, decls: [Decl]) : Option[[KDefOp]] = match decls {
-  [] -> None
-  [d, ...rest] -> match d {
-    DEffect(_, esym, _, ops, _, _, _, _, _, _) ->
-      if effect_decl_matches(h, esym) {
-        Some(decl_op_names(ops))
-      } else {
-        find_effect_ops(h, rest)
-      }
-    _ -> find_effect_ops(h, rest)
-  }
 }
 
 fn defops_handled_by(ops: [KDefOp], thunks: [KOpThunk]) : Bool = match ops {

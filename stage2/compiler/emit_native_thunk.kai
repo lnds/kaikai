@@ -10,38 +10,35 @@ model thunks. A direct call never goes through one.
 
 import compiler.emit_native_fn
 import compiler.emit_native_fx
-import compiler.emit_native_ops
 import compiler.emit_native_ops_calls
+import compiler.emit_native_term
 import compiler.emit_shared_syms
 import compiler.kir
 import compiler.kir_syms
 
-#[doc("Emits the value thunk of every declared fn and FFI shim in `fns`.")]
-pub fn nemit_fn_thunks(ctx: Handle, fns: [KFn], fx: NFnIndex) : Unit / Console = match fns {
+#[doc("Emits the value thunk of every row in `rows`; `own` says of a function's symbol whether its thunk stays inside this object.")]
+pub fn nemit_fn_thunks(
+  ctx: Handle,
+  rows: [NFnRow],
+  fx: NFnIndex,
+  own: (String) -> Bool
+) : Unit / Console = match rows {
   [] -> ()
-  [f, ...rest] -> {
-    match f.kind {
-      KFnNormal -> nemit_one_fn_thunk(ctx, f, fx)
-      # An FFI wrapper is a first-class value too (a caller can pass `puts`
-      # as a `KClosure`); it needs the same boxed thunk forwarder. Its KFn
-      # carries no raw slots (FFI is excluded from the raw classifier), so it
-      # takes the boxed bridge.
-      KFnFfi(_) -> nemit_one_fn_thunk(ctx, f, fx)
-      _ -> ()
-    }
-
-    nemit_fn_thunks(ctx, rest, fx)
+  [r, ...rest] -> {
+    nemit_one_fn_thunk(ctx, r.f, fx, own(r.sym))
+    nemit_fn_thunks(ctx, rest, fx, own)
   }
 }
 
 # Emit `_kaiu_<sym>_thunk`: a thunk-ABI forwarder to fn `f`. Boxed args come
 # in via `args[]`; the call to `f` adapts each arg to `f`'s param slot and
-# re-boxes a raw return.
-fn nemit_one_fn_thunk(ctx: Handle, f: KFn, fx: NFnIndex) : Unit / Console {
+# re-boxes a raw return. `own` keeps it to this object.
+fn nemit_one_fn_thunk(ctx: Handle, f: KFn, fx: NFnIndex, own: Bool) : Unit / Console {
   let callee = nfn_sym(fx.nm, f)
   let arity = list_length(f.params)
   let tsym = c_user_thunk_sym(kfn_sym(fx.nm, f))
   let thunkv = nemit_declare_thunk(ctx, tsym)
+  if own { nfn_mark_internal(thunkv) } else { () }
   let entry = llvm_append_block(native_ctx_m(ctx), thunkv, "entry")
   llvm_position_at_end(native_ctx_b(ctx), entry)
   let args_v = llvm_get_param(thunkv, 1)
@@ -118,10 +115,17 @@ fn nemit_unw_push_held(ctx: Handle, held: Handle) : Handle / Console {
     p,
     p,
     i64t,
-    nemit_unw_fiber(ctx),
+    nthunk_fiber(ctx),
     nemit_ptr_array(ctx, held),
     llvm_const_int(i64t, n)
   )
+}
+
+fn nthunk_fiber(ctx: Handle) : Handle {
+  let p = native_ctx_ptrt(ctx)
+  let slot = llvm_build_alloca_entry(ctx, p, "unw.fiber")
+  llvm_build_store(native_ctx_b(ctx), llvm_const_null(p), slot)
+  slot
 }
 
 fn nthunk_open_pad(ctx: Handle, thunkv: Handle, held: Handle) : Unit / Console {

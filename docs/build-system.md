@@ -63,8 +63,9 @@ auto-loaded stdlib core under `~/Library/Caches/kai/core/<toolchain-id>/`
   the core's lex+parse entirely;
 - **the native core object** (`ncore-<key>.o`, native backend) — the
   whole-program native build splits into a user object plus one prebuilt
-  object carrying the entire auto-loaded core (fns, their thunks, their
-  boxed proto adapters, core-lifted lambdas); a warm build links the
+  object carrying the entire auto-loaded core (fns, the lambdas and clauses
+  lifted out of them, the thunks of the fns they take as values, their
+  boxed proto adapters); a warm build links the
   stored object and feeds LLVM only the user partition. The key folds
   the projected core KIR, the toolchain id, the edition, the target
   triple, the opt level, the runtime-bitcode ids, and the core source
@@ -236,7 +237,7 @@ Traps:
 - **Two hops repair the boot's codegen only while `kaic2-a` still emits correct C.** The boot's codegen compiles `kaic2-a`; a boot bug that breaks the compiler's own C emission corrupts `stage2.c` itself, and no number of hops recovers from it — the way out is an earlier sound release or seed. `make kaic-boot-verify` detects it: each boot's `kaic2-a` and its `kaic2` must emit the same C for the compiler.
 - **A kaic2-class boot reads this tree's stdlib, never the tarball's.** The C is compiled against this tree's `runtime.h`, which pairs with this stdlib; a release's own stdlib declares that release's builtin effects, and a changed effect-op signature makes its C a hard `cc` error against the current runtime.
 - **The boot's codegen meets this tree's runtime.** A kaic2 boot emits the runtime calls its own codegen knows, and `stage2-a.c` is compiled against this tree's `runtime.h` — for the seed too: only the seed's own C is linked against the seed's `runtime.h`. A runtime change that drops or re-signs a function an older codegen still emits breaks the release and seed boots until the next release; an additive runtime keeps every recent release a valid boot. CI boots every PR from the release, so it gates the seed's codegen against this runtime as well.
-- **Dropping a runtime function an older codegen still emits.** Move it to a header under `stage2/boot_compat/` that `stage2/runtime.h` includes behind a `KAI_BOOT_COMPAT_*` macro. `tools/kaic-boot.sh` defines the macro only when compiling C a boot compiler older than the change emitted (`boot_needs_compat`: the `stage2-a.c` hop and a one-hop `stage2.c`, via `compat-flags`), so the runtime, the shipped `kaic2` and user programs never carry it. `compat-flags` picks `ctor_tags.h` by what the C file calls, since a tree's own `kaic2` may be the older one too: `bin/kai` and `kaic2-fast` ask it. Delete the header and its check once no supported boot predates the change.
+- **Dropping a runtime function an older codegen still emits.** Move it to a header under `stage2/boot_compat/` that `stage2/runtime.h` includes behind a `KAI_BOOT_COMPAT_*` macro. `tools/kaic-boot.sh` defines the macro only when compiling C a boot compiler older than the change emitted (`boot_needs_compat`: the `stage2-a.c` hop and a one-hop `stage2.c`, via `compat-flags`), so the runtime, the shipped `kaic2` and user programs never carry it. `compat-flags` picks `ctor_tags.h` and `dispatch_fiber.h` by what the C file calls, since a tree's own `kaic2` may be the older one too: `bin/kai` and `kaic2-fast` ask it. Delete the header and its check once no supported boot predates the change.
 - **A builtin core calls is declared in core.** The boot compiles this tree's stdlib core, and a `builtin_table` row (`stage2/compiler/builtins.kai`) exists only in the compiler that carries it, so core may call a row only once a published release (and its seed) knows it. A core module can instead declare the builtin itself, which any boot that understands the form compiles (outside the core modules and the stdlib modules named below, the same declaration is a compile error):
 
   ```kaikai-neg
@@ -446,7 +447,7 @@ Each runs in seconds with a built kaic2. Run the ones a change can touch; a red 
 | `make test-errno-audit` | a raw `errno` in the runtime sources (a fiber resumes on another thread, so a cached `errno` address reads the wrong thread's value) | read it with `kai_errno()` into a local, write it with `kai_set_errno()` |
 | `tools/test-check-parity.sh` | `--diags-json` disagreeing with `kai build` on a negative fixture | report the same diagnostic on both paths |
 | `make -C stage2 test-copy-policies` | a program whose behaviour depends on which copies of generic functions are made (`--copies none`, `default`, `all`); it runs `examples/copies`, `examples/mono_growth` and one in forty of the runnable fixtures, and `make copy-policies-full` runs them all | the shared copy lacks something its callers know: hand it over (`shared_copy.kai`), or settle the type parameter (`instance_params.kai`) |
-| `make -C stage2 test-unit-text` | a unit whose C changes when a module it never mentions is added, renamed or reordered | take the fact from the declaration the module names, or give it to the program unit (`program_unit.kai`) |
+| `make -C stage2 test-unit-text` | a unit whose C changes when a module it never mentions is added, renamed or reordered, or when one it calls rewrites a body too large to be pasted | take the fact from the declaration the module names (`back_door.kai`), or give it to the program unit (`program_unit.kai`) |
 | `tools/test-record-layout.sh` | a `layout:` line of `stage2/runtime/record_layout.h` disagreeing with the kaikai record it mirrors | fix the line or the enumerators that read the record by slot |
 | `make test-km-new-files` | a new file below `km score` C- | simplify or split along a cohesive seam |
 | `examples/cache/*.sh`, `tests/*.sh` | cache keys, memo and trim behaviour of the wrapper | run the ones next to the code touched |

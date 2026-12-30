@@ -371,7 +371,6 @@ KaiValue *kaix_dir_temp_dir_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_dir_walk_thunk(KaiValue *s, KaiValue **a, int n);
 static inline void *kaix_disp_enter(KaiFiber *f, void *node_v);
 static inline void kaix_disp_leave(KaiFiber *f, void *prev_v);
-static inline KaiFiber *kaix_dispatch_fiber(void);
 static inline KaiValue *kaix_div(KaiValue *a, KaiValue *b);
 static inline __attribute__((always_inline)) KaiReuse kaix_drop_reuse_token(KaiValue *v, int n);
 static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i);
@@ -429,6 +428,7 @@ KaiValue *kaix_flat_map_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_foreign(void *p);
 KaiValue *kaix_foreign_js(void *p);
 static inline void *kaix_foreign_ptr(KaiValue *v);
+static inline KaiFiber *kaix_frame_fiber(KaiFiber **cache);
 KaiHandlerId kaix_fresh_handler_id(void);
 KaiValue *kaix_ge(KaiValue *a, KaiValue *b);
 KaiValue *kaix_gt(KaiValue *a, KaiValue *b);
@@ -799,7 +799,6 @@ static inline void *kaix_disp_enter(KaiFiber *f, void *node_v) {
     return (void *) prev;
 }
 static inline void kaix_disp_leave(KaiFiber *f, void *prev_v) {f->in_dispatch_node = (KaiEvidence *) prev_v; }
-static inline KaiFiber *kaix_dispatch_fiber(void) {return kai_current_fiber(); }
 static inline KaiValue *kaix_div(KaiValue *a, KaiValue *b) {return kai_op_div(a, b); }
 static inline __attribute__((always_inline)) KaiReuse kaix_drop_reuse_token(KaiValue *v, int n) {return kai_drop_reuse_token(v, n); }
 static inline KaiReuse kaix_drop_slot_if_token(KaiReuse token, int32_t i) {
@@ -845,6 +844,7 @@ static inline int64_t kaix_fixed_val_field(KaiValue *v) {
 static inline int64_t kaix_fixed_vec_idx(int64_t i, int64_t n) {return kai_fixed_vec_idx(i, n); }
 static inline KaiValue *kaix_foreign(void *p) {return kai_foreign(p); }
 static inline void *kaix_foreign_ptr(KaiValue *v) {return kai_foreign_ptr(v); }
+static inline KaiFiber *kaix_frame_fiber(KaiFiber **cache) {return kai_frame_fiber(cache); }
 static inline int64_t kaix_idiv_chk(int64_t a, int64_t b) {return kai_idiv_chk(a, b); }
 static inline int64_t kaix_imod_chk(int64_t a, int64_t b) {return kai_imod_chk(a, b); }
 static inline KaiValue *kaix_incref(KaiValue *v) {return kai_incref(v); }

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """A module's emitted C does not change when modules it never mentions are added,
-renamed or reordered.
+renamed or reordered, when another module takes its functions as values or
+drops the continuations of its effect, or when a module it calls rewrites the
+body of a function too large to be pasted at the call.
 
 A small package is emitted unit by unit (`--emit=c-modular`) as it is and next
 to noise: modules that declare the same type, constructor, effect and function
 names, handle and perform the same effects, rebuild their own values in place
 and implement the same protocols. Every unit both programs hold must have the
 same text, the root apart: it is the module that changed, and it carries the
-program unit.
+program unit. So must a module whose own source is not the one edited.
 
 Usage: unit-text-gate.py <kaic2> [<kaic2 flag>...]
 """
@@ -47,6 +49,8 @@ fn dark(k: Int) : Color = if k > 3 { Green } else { Blue }
 
 pub fn grow(n: Int) : Tree = if n == 0 { Leaf } else { paint(Node(Red, grow(n - 1), n, Leaf)) }
 
+pub fn halvings(n: Int, seen: Int) : Int = if n < 2 { seen } else { halvings(n / 2, (seen * 31 + n * 7 - n / 3 + seen / 5 - n * n + seen * n) % 1009 + n % 3 + 1) }
+
 pub fn above(xs: [Int], floor: Int) : [Int] = filter(xs, x => x > floor)
 
 pub fn total(xs: [Int]) : Int {
@@ -60,8 +64,14 @@ pub fn logged(n: Int) : Int / Log {
   n + 1
 }
 
+pub fn tagged(s: String) : String / Log {
+  let t = "#{s}!"
+  Log.note(s)
+  t
+}
+
 pub fn quiet(n: Int) : Int =
-  handle { logged(n) } with Log { note(_m, resume) -> resume(()) }
+  handle { logged(n) + string_length(tagged("q")) } with Log { note(_m, resume) -> resume(()) }
 """
 
 USER = """
@@ -73,6 +83,8 @@ pub fn describe(s: shapes.Shape) : String = match s {
   Empty -> "nothing"
 }
 
+pub fn describe_color(c: shapes.Color) : String = shade(c)
+
 fn shade(c: shapes.Color) : String = match c {
   Red -> "red"
   _ -> "other"
@@ -81,7 +93,22 @@ fn shade(c: shapes.Color) : String = match c {
 pub fn corner(n: Int) : shapes.Point = shapes.Point { x: n, y: 0 - n, c: Green }
 
 pub fn sorted(ps: [shapes.Point]) : [shapes.Point] = sort(ps)
+
+pub fn planted(n: Int) : shapes.Tree {
+  let floor = shapes.total([n, shapes.halvings(n, 0)])
+  shapes.grow(if floor > n { n } else { floor })
+}
 """
+
+# Bodies that lend, take, trap, capture and rebuild otherwise, behind the same
+# signatures.
+REWRITTEN = [
+    ("  each(xs, x => { sum := sum + x })\n  sum\n", "  sum := foldl(xs, 1, (a, b) => a + b)\n  sum + list_length(xs)\n"),
+    ("halvings(n / 2, (seen * 31", "halvings(n / 3, (seen * 37"),
+    ("  Node(Red, l, k, r) -> Node(dark(k), l, k, r)", "  Node(Red, _, k, r) -> Node(dark(k / 2), r, k, Leaf)"),
+    ("if n == 0 { Leaf } else { paint(Node(Red, grow(n - 1), n, Leaf)) }",
+     "if above([n], 0) == [] { Leaf } else { paint(paint(Node(dark(n), Leaf, n, grow(n - 1)))) }"),
+]
 
 NOISE = """
 #[derive(Show, Eq, Ord)]
@@ -137,6 +164,21 @@ pub fn run(n: Int) : String {
 }
 """
 
+DROPPER = """
+import shapes
+
+fn waits() : Unit / Spawn = ()
+
+pub fn run(n: Int) : String =
+  handle { shapes.tagged("#{n}") } with shapes.Log { note(m, _resume) -> m }
+"""
+
+TAKER = """
+  let area = shapes.area
+  let named = user.describe_color
+  print("#{area(shapes.Empty)} #{named(shapes.Red)}")
+"""
+
 MAIN = """
 %s
 
@@ -145,6 +187,8 @@ fn main() : Unit / Stdout {
   print("#{shapes.total(shapes.above([1, 2, 3], 1))} #{shapes.area(shapes.Empty)}")
   print("#{user.sorted([user.corner(2), user.corner(1)])}")
   let _t = shapes.grow(3)
+  print(user.describe_color(shapes.Red))
+  let _p = user.planted(2)
 %s
 }
 """
@@ -152,11 +196,26 @@ fn main() : Unit / Stdout {
 # The same noise reaches the core functions it needs in every program, so a
 # core unit holds the same functions in all of them.
 PROGRAMS = {
-    "plain": (["zz_a", "shapes", "user"], ["zz_a"]),
-    "added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"]),
-    "reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"]),
+    "plain": (["zz_a", "shapes", "user"], ["zz_a"], ""),
+    "unrelated modules are added": (["zz_a", "shapes", "user", "zz_b"], ["zz_a", "zz_b"], ""),
+    "unrelated modules are reordered": (["aa_c", "zz_b", "user", "zz_a", "shapes"], ["zz_a", "zz_b", "aa_c"], ""),
+    "its functions are taken as values": (["zz_a", "shapes", "user"], ["zz_a"], TAKER),
+    "a module it calls rewrites its bodies": (["zz_a", "shapes", "user"], ["zz_a"], ""),
+    "a module drops its effect's continuation": (["zz_a", "shapes", "user", "dropper"], ["zz_a", "dropper"], ""),
 }
 SUBJECT = ["shapes", "user"]
+EDITED = "a module it calls rewrites its bodies"
+
+
+def shapes_of(program):
+    if program != EDITED:
+        return SHAPES
+    text = SHAPES
+    for old, new in REWRITTEN:
+        if old not in text:
+            sys.exit(f"unit-text: `shapes` has no body to rewrite: {old}")
+        text = text.replace(old, new)
+    return text
 
 
 def units(kaic2, src):
@@ -177,11 +236,11 @@ def main():
     kaic2 = [os.path.abspath(sys.argv[1]), *sys.argv[2:]]
     got = {}
     with tempfile.TemporaryDirectory() as d:
-        for name, (imports, noise) in PROGRAMS.items():
-            pkg = os.path.join(d, name)
+        for name, (imports, noise, extra) in PROGRAMS.items():
+            pkg = os.path.join(d, name.replace(" ", "_"))
             os.makedirs(pkg)
-            files = {"shapes": SHAPES, "user": USER, **{n: NOISE for n in noise}}
-            calls = "\n".join(f"  print({n}.run(1))" for n in noise)
+            files = {"shapes": shapes_of(name), "user": USER, **{n: DROPPER if n == "dropper" else NOISE for n in noise}}
+            calls = "\n".join([*(f"  print({n}.run(1))" for n in noise), extra])
             files["main"] = MAIN % ("\n".join(f"import {i}" for i in imports), calls)
             for f, text in files.items():
                 with open(os.path.join(pkg, f + ".kai"), "w") as h:
@@ -194,12 +253,12 @@ def main():
     compared, bad = 0, 0
     for name, other in got.items():
         for f in sorted(plain.keys() & other.keys()):
-            if "__root__" in f or "main" in f:
+            if "__root__" in f or "main" in f or (name == EDITED and "shapes" in f):
                 continue
             compared += 1
             if plain[f] != other[f]:
                 bad += 1
-                print(f"unit-text: {f} changes when unrelated modules are {name}:")
+                print(f"unit-text: {f} changes when {name}:")
                 for line in list(difflib.unified_diff(plain[f], other[f], "plain", name, lineterm="", n=0))[2:14]:
                     print("  " + line[:200])
     if bad:

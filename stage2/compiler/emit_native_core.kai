@@ -19,8 +19,7 @@ agree by construction.
             runtime.
   leaf TU — the fns homing to its module; what it takes from others is an
             external declaration.
-  Each TU carries the thunks of the fns it defines that are taken as
-  values (the core object, of all of them).
+  Each TU writes the thunks of the fns it takes as values.
 
 Each object is content-addressed, so a stale one cannot be linked. The
 partition that owns the program's singletons also keys on their text, read
@@ -39,7 +38,6 @@ import compiler.emit_native_proto
 import compiler.emit_shared_syms
 import compiler.enc_unit
 import compiler.fnreg
-import compiler.infer_index
 import compiler.kir
 import compiler.kir_syms
 import compiler.ncore_index
@@ -133,9 +131,8 @@ pub fn build_native_core_split(
 ) : [String] / Console + File {
   let emit_fns = kp.fns
   let stems = ncore_stems(core_names)
-  let nm = kp_names(kp)
   let cu = copy_units(kp)
-  let core_fns = ncore_core_fns(cu, nm, emit_fns, stems)
+  let core_fns = ncore_core_fns(cu, emit_fns, stems)
   if list_length(core_fns) == 0 {
     ncore_whole(kp, decls, pu, bmode, obj_path, src_path)
   } else if cfg.tag == "" {
@@ -157,7 +154,7 @@ pub fn build_native_core_split(
         pu,
         bmode,
         src_path,
-        ncore_user_fns(cu, nm, emit_fns, stems),
+        ncore_user_fns(cu, emit_fns, stems),
         obj_path,
         co,
         env
@@ -177,7 +174,7 @@ pub fn build_native_core_stored(
   cfg: NCoreCfg,
   core_names: [String]
 ) : Option[String] / Console + File {
-  let core_fns = ncore_core_fns(copy_units(kp), kp_names(kp), kp.fns, ncore_stems(core_names))
+  let core_fns = ncore_core_fns(copy_units(kp), kp.fns, ncore_stems(core_names))
   if list_length(core_fns) == 0 or cfg.tag == "" {
     None
   } else {
@@ -211,7 +208,7 @@ pub fn build_native_core_reuse(
   stats: Bool
 ) : [String] / Console {
   ncore_note(stats, "kaic2: native-core-obj: hit (core pruned)")
-  let user = ncore_user_fns(copy_units(kp), kp_names(kp), kp.fns, ncore_stems(core_names))
+  let user = ncore_user_fns(copy_units(kp), kp.fns, ncore_stems(core_names))
   ncore_emit_user(
     kp,
     decls,
@@ -236,11 +233,10 @@ pub fn ncore_prune_unreachable(
   let stems = ncore_stems(core_names)
   let runners = ncore_runner_syms(kp.runners)
   let live_runners = if nemit_is_runner_mode(bmode) { runners } else { [] }
-  let nm = kp_names(kp)
   let root = sym_owner(kp.tab, kp.entry)
   kir_reachable(
     kp,
-    f => ncore_is_core(nm, f, stems) or ncore_is_own(nm, f, root),
+    f => ncore_is_core(f, stems) or ncore_is_own(f, root),
     list_append(nproto_impl_syms(decls, kp.ids, fns), live_runners)
   )
 }
@@ -248,7 +244,7 @@ pub fn ncore_prune_unreachable(
 # A root-module fn the user wrote (not a lambda, clause, mono instance or
 # runner body, which are reached through their referrers), or an FFI wrapper
 # from any module.
-fn ncore_is_own(nm: KNames, f: KFn, root: SymId) : Bool = match f.kind {
+fn ncore_is_own(f: KFn, root: SymId) : Bool = match f.kind {
   KFnFfi(_) -> true
   KFnNormal -> match f.mo {
     None -> ncore_is_decl(f.unit) and (not enc_unit_is_copy(f.unit))
@@ -445,57 +441,19 @@ fn ncore_dots(s: String, i: Int, n: Int, acc: String) : String =
     ncore_dots(s, i + 1, n, cat2(acc, if c == "." { "_" } else { c }))
   }
 
-fn ncore_core_fns(cu: CopyUnits, nm: KNames, fns: [KFn], stems: [String]) : [KFn] =
-  with_copies(cu, filter(fns, f => ncore_is_core(nm, f, stems)))
+fn ncore_core_fns(cu: CopyUnits, fns: [KFn], stems: [String]) : [KFn] =
+  with_copies(cu, filter(fns, f => ncore_is_core(f, stems)))
 
-fn ncore_user_fns(cu: CopyUnits, nm: KNames, fns: [KFn], stems: [String]) : [KFn] =
-  with_copies(cu, filter(fns, f => not (kfn_is_copy(f) or ncore_is_core(nm, f, stems))))
+fn ncore_user_fns(cu: CopyUnits, fns: [KFn], stems: [String]) : [KFn] =
+  with_copies(cu, filter(fns, f => not (kfn_is_copy(f) or ncore_is_core(f, stems))))
 
-# A fn belongs to the core partition when it homes to a core module, or when
-# it is a lambda lifted from a core fn — a lambda's `mo` is None, but its
-# symbol (`_kaiu_lam_<enc_fn>_<line>_<col>`) embeds the enclosing fn's
-# module-mangled name, which is derived from the core source alone.
-#
-# A specialised copy is no partition's own: which copies exist depends on the
+# A fn belongs to the core partition when it homes to a core module. A
+# specialised copy is no partition's own: which copies exist depends on the
 # program, and each partition defines those it reaches.
-fn ncore_is_core(nm: KNames, f: KFn, stems: [String]) : Bool =
-  if enc_unit_is_copy(f.unit) {
-    false
-  } else {
-    match f.mo {
-      Some(m) -> list_has(stems, ncore_dots(m, 0, string_length(m), ""))
-      None -> match f.kind {
-        KFnLambda -> ncore_unit_is_core(nm, f.unit, stems)
-        _ -> false
-      }
-    }
-  }
-
-# A lifted body is core when the declaration it is lifted out of is: a
-# specialisation of a core fn is the program's, and so is what it holds.
-fn ncore_unit_is_core(nm: KNames, u: EncUnit, stems: [String]) : Bool = match u {
-  EuFn(fid) -> fnid_inst(fid) == spec_none()
-    and ncore_decl_is_core(idx_chain_sym(nm.reg, fnid_sym(fid)), fid, stems)
-  EuLam(o, _, _) -> ncore_unit_is_core(nm, o, stems)
-  EuClause(o, _, _) -> ncore_unit_is_core(nm, o, stems)
-  EuFinally(o, _) -> ncore_unit_is_core(nm, o, stems)
-  EuTail(o) -> ncore_unit_is_core(nm, o, stems)
-  EuPost(o, _) -> ncore_unit_is_core(nm, o, stems)
-  _ -> false
-}
-
-fn ncore_decl_is_core(chain: [EFn], fid: FnId, stems: [String]) : Bool = match chain {
-  [] -> false
-  [e, ...rest] -> match e {
-    EFn(_, _, mo, _, id) -> if fnid_eq(id, fid) {
-      match mo {
-        Some(m) -> list_has(stems, ncore_dots(m, 0, string_length(m), ""))
-        None -> false
-      }
-    } else {
-      ncore_decl_is_core(rest, fid, stems)
-    }
-  }
+fn ncore_is_core(f: KFn, stems: [String]) : Bool = match f.mo {
+  Some(m) ->
+    (not enc_unit_is_copy(f.unit)) and list_has(stems, ncore_dots(m, 0, string_length(m), ""))
+  None -> false
 }
 
 # ---- content key -------------------------------------------------------

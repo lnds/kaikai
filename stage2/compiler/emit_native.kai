@@ -39,6 +39,7 @@ import compiler.emit_native_unit
 import compiler.emit_shared_proto
 import compiler.emit_shared_syms
 import compiler.fn_index
+import compiler.fn_thunks
 import compiler.kir
 import compiler.modules_paths
 import compiler.program_unit
@@ -101,6 +102,12 @@ pub fn nrunner_in_mode(kind: KRunnerKind, bmode: BuildMode) : Bool = match bmode
     KRTest -> true
     _ -> false
   }
+}
+
+#[doc("The thunks the driver of a `bmode` build calls its blocks through.")]
+pub fn runner_thunks(rs: [KRunner], bmode: BuildMode) : [String] = match bmode {
+  BMCheck -> map(filter(rs, r => nrunner_in_mode(r.kind, bmode)), r => c_user_thunk_sym(r.sym))
+  _ -> []
 }
 
 fn nemit_runner_calls(ctx: Handle, runners: [KRunner], bmode: BuildMode) : Unit / Console =
@@ -238,7 +245,12 @@ pub fn nemit_build_module(
   ndi_debug_marker(ctx)
   let owns = nmod_owns_singletons(role)
   let owned = if owns { nemit_owned_syms(kp, pu, bmode) } else { [] }
-  let named = ndecl_reached(kp, env, define_fns, owned)
+  let thunked = unit_thunks(kp, env.fx, define_fns, if owns {
+    runner_thunks(kp.runners, bmode)
+  } else {
+    []
+  })
+  let named = ndecl_reached(kp, env, define_fns, list_append(map(thunked, .sym), owned))
   # Register the per-fn evidence-frame ABI under each fn's symbol, so
   # signature / call / perform resolve the same slots without threading.
   foreach(named, r => nframes_register_slots(ctx, r.sym, ndecl_slots(env, r.sym)))
@@ -263,19 +275,7 @@ pub fn nemit_build_module(
   # owns the runtime): the proto impl-table init, the default
   # install/teardown, and the synthetic `kai_main` runner driver. A leaf emits
   # none of them.
-  # A function's thunk lives beside the function, and only when the program
-  # takes the function as a value: a closure over it in another object
-  # resolves the one definition its own object carries, and a function added
-  # to a module leaves every other object as it was. The shared core object
-  # serves every program, so it carries them all.
-  nemit_fn_thunks(
-    ctx,
-    match role {
-      NModSplitCore -> define_fns
-      _ -> filter(define_fns, f => ndecl_thunked(kp, env, f))
-    },
-    env.fx
-  )
+  nemit_fn_thunks(ctx, thunked, env.fx, s => not thunk_is_shared(kp, s))
   if owns {
     native_build_runtime_hooks(
       ctx,

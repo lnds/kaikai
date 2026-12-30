@@ -10,7 +10,9 @@ import compiler.kir_sroa
 import compiler.kir_box_fold
 import compiler.kir_nullary
 import compiler.ast_ids
+import compiler.enc_unit
 import compiler.core_types
+import compiler.symtab
 
 # Canonical var-cell State handlers to slots.
 #
@@ -55,8 +57,7 @@ pub(pkg) fn kvs_program(kp: KProgram) : KProgram {
       tab: kp.tab,
       specs: kp.specs,
       reg: kp.reg,
-      ids: kp.ids,
-      reuse_ctors: kp.reuse_ctors
+      ids: kp.ids
     }
   }
 }
@@ -433,7 +434,7 @@ fn kvs_perform_rewrite(cells: [KvsCell], op: String, via: KVia, vargs: [KVal]) :
 
 # compiler/kir_inline.kai — small-function inlining on lowered KIR.
 #
-# Runs after `lower_to_kir`, so every pasted fragment carries the RC ops
+# Runs after `lower_unit`, so every pasted fragment carries the RC ops
 # Perceus already placed (dup/drop are KIR statements here, not marks to
 # re-derive) and the caller's TCO/TRMC shape is already fixed as typed
 # terminators (`KTcrecGoto`/`KTrmcStep`/`KTrmcApply`) the paste never
@@ -473,40 +474,49 @@ fn kin_max_loop_blocks() : Int = 8
 # A processed block list plus the threaded per-fn site counter.
 type KinBlksOut = KBO([KBlock], Int)
 
-#[doc("Inlines admitted small functions into their KLet call sites across a lowered KProgram (direct calls first, then indirect-call beta reduction over the exposed KClosure sites), then cancels the dup/drop pairs that leaves adjacent.")]
-pub(pkg) fn kir_inline_program(kp: KProgram) : KProgram =
-  kir_rc_pairs_program(
-    kir_box_fold_program(kir_nullary_program(kir_sroa_program(kin_program(kp))))
-  )
+#[doc("A unit after inlining, and `leaves` with the small leaves it offers the others.")]
+pub(pkg) type KinUnit = { kp: KProgram, leaves: KinTmpls }
 
-fn kin_program(kp: KProgram) : KProgram =
+#[doc("Inlines small functions into the call sites of the unit `kp`: its own and the `leaves` other units offer (direct calls first, then indirect-call beta reduction over the exposed KClosure sites), then cancels the dup/drop pairs that leaves adjacent.")]
+pub(pkg) fn kir_inline_unit(kp: KProgram, leaves: KinTmpls) : KinUnit {
+  let own = kin_collect(kp.fns, kp_names(kp), [])
+  KinUnit {
+    kp: kir_rc_pairs_program(
+      kir_box_fold_program(kir_nullary_program(kir_sroa_program(kin_unit(kp, own, leaves))))
+    ),
+    leaves: kin_tmpls_over(filter(own, kin_tmpl_is_leaf), leaves)
+  }
+}
+
+# A unit's interface holds a leaf within the ceilings of straight-line code. A
+# copy is in every unit that names it, so no unit asks another for one.
+fn kin_is_leaf(f: KFn) : Bool =
+  (not f.donor)
+    and (not kin_is_copy(f))
+    and kin_within(f.blocks, kin_max_blocks(), kin_max_stmts())
+
+fn kin_tmpl_is_leaf(t: KinTmpl) : Bool = match t {
+  KT(_, f) -> kin_is_leaf(f)
+}
+
+fn kin_unit(kp: KProgram, own: [KinTmpl], leaves: KinTmpls) : KProgram =
   if kin_max_stmts() <= 0 and kin_max_reuse_stmts() <= 0 {
     kp
   } else {
     let nm = kp_names(kp)
-    let all = kin_collect(kp.fns, nm, [])
-    let tmpls =
-      KinSets { all: kin_tmpls(all), plain: kin_tmpls(filter(all, t => not kin_tmpl_donor(t))) }
-    let fns1 = if tmpls.all.n == 0 { kp.fns } else { kin_fn_loop(kp.fns, nm, tmpls, []) }
+    let tmpls = KinSets {
+      all: kin_tmpls_over(own, leaves),
+      plain: kin_tmpls_over(filter(own, t => not kin_tmpl_donor(t)), leaves)
+    }
+    let fns1 = if tmpls.all.n == 0 {
+      kp.fns
+    } else {
+      kin_fn_loop(kp.fns, nm, tmpls, [])
+    }
     let lams = kin_tmpls(kin_lam_collect(fns1, nm, []))
-    let fns2 = if lams.n == 0 { fns1 } else { kin_beta_loop(fns1, lams, []) }
     kvs_program(KProgram {
-      types: kp.types,
-      fns: fns2,
-      handlers: kp.handlers,
-      install_order: kp.install_order,
-      defaults: kp.defaults,
-      runner_defaults: kp.runner_defaults,
-      synth_defaults: kp.synth_defaults,
-      regions: kp.regions,
-      runners: kp.runners,
-      exports: kp.exports,
-      entry: kp.entry,
-      tab: kp.tab,
-      specs: kp.specs,
-      reg: kp.reg,
-      ids: kp.ids,
-      reuse_ctors: kp.reuse_ctors
+      ...kp,
+      fns: if lams.n == 0 { fns1 } else { kin_beta_loop(fns1, lams, []) }
     })
   }
 
@@ -735,18 +745,24 @@ fn kin_term_ok(t: KTerm) : Bool = match t {
 
 # --- Caller walk ----------------------------------------------------------
 
-fn kin_fn_loop(fs: [KFn], nm: KNames, sets: KinSets, acc: [KFn]) : [KFn] = match fs {
+fn kin_fn_loop(
+  fs: [KFn],
+  nm: KNames,
+  sets: KinSets,
+  acc: [KFn]
+) : [KFn] = match fs {
   [] -> list_reverse(acc)
   [f, ...rest] -> {
     let tmpls = if kin_has_armtop(f.blocks) { sets.all } else { sets.plain }
-    kin_fn_loop(rest, nm, sets, [kin_fn(f, kfn_sym(nm, f), tmpls), ...acc])
+    let caller = KinCaller { sym: kfn_sym(nm, f), copy: kin_is_copy(f) }
+    kin_fn_loop(rest, nm, sets, [kin_fn(f, caller, tmpls), ...acc])
   }
 }
 
-fn kin_fn(f: KFn, sym: String, tmpls: KinTmpls) : KFn = match kin_fn_blocks(
+fn kin_fn(f: KFn, caller: KinCaller, tmpls: KinTmpls) : KFn = match kin_fn_blocks(
   f.blocks,
   tmpls,
-  sym,
+  caller,
   0,
   []
 ) {
@@ -756,7 +772,7 @@ fn kin_fn(f: KFn, sym: String, tmpls: KinTmpls) : KFn = match kin_fn_blocks(
 fn kin_fn_blocks(
   bs: [KBlock],
   tmpls: KinTmpls,
-  caller: String,
+  caller: KinCaller,
   c: Int,
   acc: [KBlock]
 ) : KinBlksOut = match bs {
@@ -771,7 +787,7 @@ fn kin_prepend_rev(xs: [KBlock], acc: [KBlock]) : [KBlock] = match xs {
   [x, ...rest] -> kin_prepend_rev(rest, [x, ...acc])
 }
 
-fn kin_block(b: KBlock, tmpls: KinTmpls, caller: String, c: Int) : KinBlksOut =
+fn kin_block(b: KBlock, tmpls: KinTmpls, caller: KinCaller, c: Int) : KinBlksOut =
   if kin_region_some(b.region_id) {
     KBO([b], c)
   } else {
@@ -795,7 +811,7 @@ fn kin_scan(
   ss: [KStmt],
   term: KTerm,
   tmpls: KinTmpls,
-  caller: String,
+  caller: KinCaller,
   c: Int,
   pre_rev: [KStmt],
   done_rev: [KBlock]
@@ -852,20 +868,33 @@ fn kin_scan(
 }
 
 # The site filter: a `KLet`-bound saturated direct call to an admitted
-# template other than the caller itself. An `SInt32` destination is the
-# one register kind the raw-literal init cannot seed, so it stays a call.
-fn kin_site(s: KStmt, tmpls: KinTmpls, caller: String) : Option[KFn] = match s {
+# template the caller may paste, other than the caller itself. An `SInt32`
+# destination is the one register kind the raw-literal init cannot seed, so
+# it stays a call.
+fn kin_site(s: KStmt, tmpls: KinTmpls, caller: KinCaller) : Option[KFn] = match s {
   KLet(_, slot, KCall(sym, cargs), _) ->
-    if sym == caller or kin_slot_is_i32(slot) {
+    if sym == caller.sym or kin_slot_is_i32(slot) {
       None
     } else {
-      and_then(
-        kin_tmpl_find(tmpls, sym),
-        f => if list_length(f.params) == list_length(cargs) { Some(f) } else { None }
-      )
+      match kin_tmpl_find(tmpls, sym) {
+        Some(f) if list_length(f.params) == list_length(cargs) and kin_sees(caller, f) -> Some(f)
+        _ -> None
+      }
     }
   _ -> None
 }
+
+# --- What a call may paste ------------------------------------------------
+
+# The function whose sites are scanned: its symbol, and whether it is, or is
+# lifted out of, a specialised copy.
+type KinCaller = { sym: String, copy: Bool }
+
+# A copy has the same code in every unit, so it draws on what every unit has.
+fn kin_sees(caller: KinCaller, f: KFn) : Bool =
+  (not caller.copy) or kin_is_copy(f) or kin_is_leaf(f)
+
+fn kin_is_copy(f: KFn) : Bool = enc_unit_is_copy(f.unit)
 
 fn kin_slot_is_i32(s: KSlot) : Bool = match s {
   SInt32 -> true

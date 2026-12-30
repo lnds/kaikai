@@ -311,12 +311,20 @@ static inline KaiFiber *kai_unw_push(KaiValue **base, intptr_t n) {
     return kai_unw_push_on(kai_current_fiber(), base, n);
 }
 
-/* `kai_unw_push` with the fiber looked up once per C frame: `*cache`
- * starts NULL and a frame never changes fiber. */
-static inline KaiFiber *kai_unw_push_c(KaiFiber **cache, KaiValue **base, intptr_t n) {
+/* The fiber looked up once per C frame: `*cache` starts NULL and a frame
+ * never changes fiber. */
+static inline KaiFiber *kai_frame_fiber(KaiFiber **cache) {
     KaiFiber *f = *cache;
     if (__builtin_expect(f == NULL, 0)) f = *cache = kai_current_fiber();
-    return kai_unw_push_on(f, base, n);
+    return f;
+}
+
+#ifdef KAI_BOOT_COMPAT_DISPATCH_FIBER
+#include "../boot_compat/dispatch_fiber.h"
+#endif
+
+static inline KaiFiber *kai_unw_push_c(KaiFiber **cache, KaiValue **base, intptr_t n) {
+    return kai_unw_push_on(kai_frame_fiber(cache), base, n);
 }
 
 static inline void kai_unw_pop(KaiFiber *f) { f->unw_top--; }
