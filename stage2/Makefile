@@ -6142,14 +6142,13 @@ test-collect-ground-1208: $(TARGET) bin-kai build
 	diff -q $$exp build/s2-cg1208.out > /dev/null \
 	  || { echo "collect-ground-1208 FAIL (output diff)"; diff $$exp build/s2-cg1208.out; exit 1; }; \
 	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cg1208.kir 2>/dev/null; \
-	awk '/^fn kaiu_(protocols__)?rmcv_loop__mono__Point.*__copy__/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
+	awk '/^fn kaiu_(protocols__)?range_map_collect_vec__mono__Point.*__copy__/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
 	test -s build/s2-cg1208-loop.kir \
-	  || { echo "collect-ground-1208 FAIL (no grounded collect loop emitted — return-only tparam not grounded)"; exit 1; }; \
-	grep -E -q '^fn kaiu_(protocols__)?rmcv_loop__mono__Point[^(]*__copy__[^(]*\(i_[0-9]+: i64' build/s2-cg1208-loop.kir \
+	  || { echo "collect-ground-1208 FAIL (no grounded collect emitted — return-only tparam not grounded)"; exit 1; }; \
+	grep -E -q '^    i_[0-9]+[^:]*\$$re: i64' build/s2-cg1208-loop.kir \
 	  || { echo "collect-ground-1208 FAIL (collect loop index not unboxed to i64)"; head -1 build/s2-cg1208-loop.kir; exit 1; }; \
-	if grep -F -q 'call_ind' build/s2-cg1208-loop.kir; then \
-	  echo "collect-ground-1208 FAIL (grounded collect loop still has a per-element indirect call)"; \
-	  grep -F 'call_ind' build/s2-cg1208-loop.kir; exit 1; \
+	if grep -E 'call_ind|rmcv_loop' build/s2-cg1208-loop.kir; then \
+	  echo "collect-ground-1208 FAIL (the grounded collect loop is not in place, or has a per-element indirect call)"; exit 1; \
 	fi; \
 	echo "collect-ground-1208 OK (sum matches; return-only element grounded from call site, collect loop unboxed with zero per-element call_ind)"
 

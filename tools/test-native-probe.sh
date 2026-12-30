@@ -10,14 +10,15 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 fake() { printf '#!/bin/sh\n%s\n' "$2" > "$T/$1"; chmod +x "$T/$1"; }
-fake emits 'touch probe.o'
+fake emits 'touch probe.o; echo probe.o'
+fake unwritten 'echo probe.o'
 fake crashes 'kill -SEGV $$'
 fake silent 'exit 0'
 
 fail=0
 "$PROBE" "$T/emits" 2> /dev/null \
   || { echo "native-probe FAIL — rejected a kaic2 that emits an object"; fail=1; }
-for k in crashes silent; do
+for k in crashes silent unwritten; do
   if "$PROBE" "$T/$k" 2> /dev/null; then
     echo "native-probe FAIL — accepted a kaic2 that $k"; fail=1
   fi
