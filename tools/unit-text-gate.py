@@ -11,6 +11,9 @@ and implement the same protocols. Every unit both programs hold must have the
 same text, the root apart: it is the module that changed, and it carries the
 program unit. So must a module whose own source is not the one edited.
 
+What the compiler reports about a module, place included, does not change
+either when a module it calls rewrites its bodies.
+
 Usage: unit-text-gate.py <kaic2> [<kaic2 flag>...]
 """
 import difflib
@@ -70,6 +73,10 @@ pub fn tagged(s: String) : String / Log {
   t
 }
 
+pub fn inverse(n: Int) : Int requires n > 0 = 1000 / n
+
+pub fn checked(n: Int) : Result[Int, String] = if n > 3 { Ok(n) } else { Err("small") }
+
 pub fn quiet(n: Int) : Int =
   handle { logged(n) + string_length(tagged("q")) } with Log { note(_m, resume) -> resume(()) }
 """
@@ -108,7 +115,31 @@ REWRITTEN = [
     ("  Node(Red, l, k, r) -> Node(dark(k), l, k, r)", "  Node(Red, _, k, r) -> Node(dark(k / 2), r, k, Leaf)"),
     ("if n == 0 { Leaf } else { paint(Node(Red, grow(n - 1), n, Leaf)) }",
      "if above([n], 0) == [] { Leaf } else { paint(paint(Node(dark(n), Leaf, n, grow(n - 1)))) }"),
+    ("= 1000 / n", "= if n > 9 { n } else { halvings(n, 1) }"),
+    ("if n > 3 { Ok(n) } else { Err(\"small\") }", "Ok(total([n, area(Circle(n))]))"),
 ]
+
+# One fault a program, so that no stage hides what a later one reports.
+FAULTS = {
+    "an argument of another type": 'pub fn run(_n: Int) : Int = shapes.total("abc")',
+    "a result of another type": "pub fn run(n: Int) : String = shapes.halvings(n, 0)",
+    "an effect it does not declare": "pub fn run(n: Int) : Int = shapes.logged(n)",
+    "a constructor it does not match": "pub fn run(_n: Int) : Int = match shapes.Red {\n  Red -> 1\n}",
+    "a contract it breaks": "pub fn run(_n: Int) : Int = shapes.inverse(0)",
+    "a function its owner keeps": "pub fn run(n: Int) : shapes.Color = shapes.dark(n)",
+    "a function its owner lacks": "pub fn run(n: Int) : Int = shapes.nothing(n)",
+    "a protocol its type lacks": 'pub fn run(n: Int) : String = "#{shapes.grow(n)}"',
+    "a result it discards": "pub fn run(n: Int) : Int {\n  shapes.checked(n)\n  n\n}",
+}
+
+FAULTY_MAIN = """
+import faulty
+
+fn main() : Unit / Stdout {
+  let _r = faulty.run(1)
+  print("done")
+}
+"""
 
 NOISE = """
 #[derive(Show, Eq, Ord)]
@@ -232,25 +263,52 @@ def units(kaic2, src):
     return out
 
 
+def write_package(pkg, files):
+    os.makedirs(pkg)
+    for f, text in files.items():
+        with open(os.path.join(pkg, f + ".kai"), "w") as h:
+            h.write(text)
+    return os.path.join(pkg, "main.kai")
+
+
+def report(kaic2, d, pkg, fault, program):
+    pkg = os.path.join(d, pkg)
+    files = {"shapes": shapes_of(program), "faulty": f"import shapes\n\n{fault}\n", "main": FAULTY_MAIN}
+    r = subprocess.run([*kaic2, "--check", write_package(pkg, files)], capture_output=True, text=True)
+    return (r.stdout + r.stderr + f"exit {r.returncode}\n").replace(pkg, "")
+
+
+def check_reports(kaic2, d):
+    """How many of FAULTS are reported otherwise when `shapes` is rewritten."""
+    bad = 0
+    for i, (name, fault) in enumerate(FAULTS.items()):
+        plain = report(kaic2, d, f"fault{i}_plain", fault, "plain")
+        other = report(kaic2, d, f"fault{i}_edited", fault, EDITED)
+        if "  --> " not in plain:
+            sys.exit(f"unit-text: {name} is not reported:\n{plain}")
+        if plain != other:
+            bad += 1
+            print(f"unit-text: the report of {name} changes when {EDITED}:")
+            print("".join(difflib.unified_diff(plain.splitlines(True), other.splitlines(True), "plain", EDITED, n=0)))
+    return bad
+
+
 def main():
     kaic2 = [os.path.abspath(sys.argv[1]), *sys.argv[2:]]
     got = {}
     with tempfile.TemporaryDirectory() as d:
         for name, (imports, noise, extra) in PROGRAMS.items():
             pkg = os.path.join(d, name.replace(" ", "_"))
-            os.makedirs(pkg)
             files = {"shapes": shapes_of(name), "user": USER, **{n: DROPPER if n == "dropper" else NOISE for n in noise}}
             calls = "\n".join([*(f"  print({n}.run(1))" for n in noise), extra])
             files["main"] = MAIN % ("\n".join(f"import {i}" for i in imports), calls)
-            for f, text in files.items():
-                with open(os.path.join(pkg, f + ".kai"), "w") as h:
-                    h.write(text)
-            got[name] = units(kaic2, os.path.join(pkg, "main.kai"))
+            got[name] = units(kaic2, write_package(pkg, files))
+        bad = check_reports(kaic2, d)
     plain = got.pop("plain")
     mine = {f"{s}.c" for s in SUBJECT}
     if not mine <= plain.keys():
         sys.exit(f"unit-text: the program has no unit of its own for {sorted(mine - plain.keys())}")
-    compared, bad = 0, 0
+    compared = 0
     for name, other in got.items():
         for f in sorted(plain.keys() & other.keys()):
             if "__root__" in f or "main" in f or (name == EDITED and "shapes" in f):
@@ -263,7 +321,7 @@ def main():
                     print("  " + line[:200])
     if bad:
         sys.exit(1)
-    print(f"unit-text OK: {compared} units keep their text")
+    print(f"unit-text OK: {compared} units keep their text, {len(FAULTS)} faults their report")
 
 
 main()
