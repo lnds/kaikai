@@ -444,8 +444,18 @@ def edit_cost_sees_a_cache_that_costs(tmp):
 
 
 @case
+def edit_cost_runs_on_a_native_compiler(_tmp):
+    tail = re.search(r"(?m)^daily-tail:(.*)$", read("Makefile")).group(1).split()
+    assert "test-edit-cost" not in tail, "daily-tail runs on the C-only kaic2, which cannot make a native build"
+    runs = [l for l in job("daily.yml", "edit-cost").splitlines() if "run: make" in l]
+    assert any("test-edit-cost" in l for l in runs), "the edit-cost job does not run test-edit-cost"
+    assert all("KAI_LLVM=1" in l for l in runs), "the edit-cost job may build a C-only kaic2"
+
+
+@case
 def cost_jobs_reach_their_aggregator(_tmp):
-    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release")):
+    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release"),
+                                             ("daily.yml", "daily", "edit-cost")):
         text = job(workflow, aggregator)
         assert measured in re.search(r"needs: \[(.*)\]", text).group(1).split(", "), f"{aggregator} does not wait for {measured}"
         assert f"needs.{measured}.result" in text, f"{aggregator} does not read the result of {measured}"
