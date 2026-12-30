@@ -10623,20 +10623,24 @@ test-modular-hermetic: $(TARGET) build
 CMODULAR_SELFHOST_CACHE := $(CURDIR)/build/cmodular-selfhost-cache
 
 # The WHOLE compiler built modularly, once per make invocation, for every check
-# that runs it. `-c` pins the C backend; `-default` takes the one $(TARGET)
-# defaults to. runtime.h's RC free-list pools (~159 MB) are file-local `static`
-# in the single-TU build; replicated into every TU they would overflow the
+# that runs it, on the backend the target names: a kaic2 that lacks it fails
+# the build. Only the C build takes COMPILER_DEFS: a native one gets the
+# libLLVM forwarders from the shim of stage2/kai.toml, and its runtime bitcode
+# is built without that macro.
+#
+# runtime.h's RC free-list pools (~159 MB) are file-local `static` in the
+# single-TU build; replicated into every TU they would overflow the
 # small-code-model link reach, so the shared-pool guard
 # (KAI_SEPARATE_COMPILATION / KAI_RUNTIME_OWNER) emits one copy, and a regression
 # of it fails this link.
-MODULAR_SELFHOST_BACKEND := $(if $(filter 1,$(KAI_LLVM)),default,c)
-.PHONY: modular-selfhost-bin-c modular-selfhost-bin-default
-modular-selfhost-bin-c modular-selfhost-bin-default: modular-selfhost-bin-%: $(TARGET) bin-kai build
+MODULAR_SELFHOST_BACKEND := $(if $(filter 1,$(KAI_LLVM)),native,c)
+.PHONY: modular-selfhost-bin-c modular-selfhost-bin-native
+modular-selfhost-bin-c modular-selfhost-bin-native: modular-selfhost-bin-%: $(TARGET) bin-kai build
 	@set -e; \
 	out=$$(pwd)/build/modular-selfhost-$*.bin; \
 	rm -f $$out; \
 	echo "== modular-selfhost-bin-$*: the full compiler links modularly =="; \
-	( cd .. && $(if $(filter c,$*),KAI_BACKEND=c) KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS) $(COMPILER_DEFS)" bin/kai build stage2/main.kai -o $$out ) \
+	( cd .. && KAI_BACKEND=$* KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS)$(if $(filter c,$*), $(COMPILER_DEFS))" bin/kai build stage2/main.kai -o $$out ) \
 	  2> build/modular-selfhost-$*.log \
 	  || { echo "modular-selfhost FAIL (build/link, $* backend)"; cat build/modular-selfhost-$*.log; exit 1; }; \
 	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced, $* backend)"; exit 1; }

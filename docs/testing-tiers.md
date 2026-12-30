@@ -623,7 +623,8 @@ only check of merged PRs combined. It runs on a timer, not per merge:
 
 `tools/ci-run-scope.sh` takes that decision in each workflow's `changes`
 job. A scheduled run that fails or times out opens or updates a
-`daily-failure` issue (`main-full-notify.yml`). A commit on `main` is
+`daily-failure` issue (`main-full-notify.yml`), as does a scheduled run of
+`tier1-mn-corpus`, `prune-differential` or `rc-native-census`. A commit on `main` is
 therefore untested as a combination until the next scheduled run; dispatch
 both workflows to check one at once, such as before a release.
 
@@ -659,18 +660,21 @@ Runs once a day on `main` HEAD, not on each PR. Its shards run with
 make tier1
 make daily-tail           # C selfhost + stress fixtures + coverage probe
                           # + BinSerialize budget + large-package test cost
+                          # + copy policies
+make test-edit-cost       # native: needs a kaic2 built with KAI_LLVM=1
 ```
 
-`make daily` runs both in series, locally. In CI
+`make daily` runs the three in series, locally. In CI
 (`.github/workflows/daily.yml`) one job builds `kaic2` and publishes it,
 then parallel jobs split the work: the `tier1-shard-N` targets,
 `tier1-unsharded` (the `tier1` phases no shard runs, among them the
 Perceus RC leak ledger, which on a PR rides the tier0 job) and
 `daily-tail`, which also runs every fixture with no copies of generic
 functions, the default and every copy (`tools/copy-policies.py`; a PR runs
-a sample, `test-copy-policies`). The union is `make daily`. `cost-ab-release` compares the
+a sample, `test-copy-policies`). `edit-cost` builds a native `kaic2` of its
+own and runs `test-edit-cost` on it. The union is `make daily`. `cost-ab-release` compares the
 compile cost with the release `benchmarks/BASE` names. A closing `daily`
-job fails unless every part and that comparison succeeded, and opens the
+job fails unless every part, `edit-cost` and that comparison succeeded, and opens the
 `daily-failure` issue.
 
 If Tier 2 fails, **`main` is not broken** — Tier 1 already gated every

@@ -84,6 +84,39 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.213.0 (2026-12-30)
+
+### Added
+
+- **compiler**: buy specialised copies from a budget, without the whole program
+
+### Fixed
+
+- **unwind**: read what a callee leaves from the call facts
+- **tail**: ask the program which calls are recursive
+- **compiler**: one name for a copy in every build, defined where it is used
+- **perceus**: release a boxed scalar whose word is written into a vec
+- **emit**: release the arguments a function passed by name does not take
+
+### Changed
+
+- **compiler**: reuse the interfaces the resolver read
+- **compiler**: build the interfaces of the program once a pass
+- **compiler**: collect the scoping tables from interfaces
+- **compiler**: type and check one unit at a time
+- **compiler**: resolve names one unit at a time
+- **compiler**: lower protocols one unit at a time
+- **compiler**: resolve kinds and aliases one unit at a time
+- **compiler**: run each back-half pass over every unit before the next
+- **emit**: look the fiber up once per frame
+- **compiler**: take each unit alone from unboxing to KIR
+- **unwind**: judge a call by the row of its callee alone
+- **kir**: inline only small leaves across units
+- **emit**: tell a core function by its home alone
+- **emit**: write lifted bodies and thunks in the unit that uses them
+- **compiler**: find a record by id in the lowering
+- **cli**: poll the compile slots from one waiting process only
+
 ## v0.212.0 (2026-12-28)
 
 ### BREAKING CHANGE

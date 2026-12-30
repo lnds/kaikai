@@ -145,9 +145,26 @@ def c_half_of_the_mn_corpus_runs_nightly_and_is_reported(_tmp):
     assert 'MN_CORPUS_BACKENDS="c native"' in deep, "the nightly run does not walk both backends"
     assert "MN_CORPUS_BACKENDS=native " in called, "a called run does not walk the native backend alone"
     watched = re.search(r"workflows: \[(.*)\]", read(".github/workflows/main-full-notify.yml")).group(1).split(", ")
-    for path in ("tier1.yml", "tier1-native.yml", "tier1-mn-corpus.yml"):
+    for path in ("tier1.yml", "tier1-native.yml", "tier1-mn-corpus.yml", "rc-native-census.yml"):
         name = re.search(r"(?m)^name: (.*)$", read(f".github/workflows/{path}")).group(1)
         assert name in watched, f"nobody hears a red scheduled run of {name}"
+
+
+@case
+def native_modular_selfhost_builds_natively_or_fails(tmp):
+    t = Tree(tmp)
+    names = "modular-selfhost-bin-c modular-selfhost-bin-native"
+    rule = recipe("stage2/Makefile", names).replace(":\n", ": modular-selfhost-bin-%:\n", 1)
+    t.write("stage2/Makefile", f"COMPILER_DEFS := -DKAI_LLVM_BRIDGE\n{rule}")
+    t.write("stage2/build/.keep", "")
+    link = 'echo : > "$4" && chmod +x "$4"\n'
+    macros = 'case "$KAI_BACKEND $CFLAGS" in c*) ;; *-DKAI_*) echo "bitcode macros differ" >&2; exit 1 ;; esac\n'
+    t.stub("bin/kai", macros + link)
+    for backend in ("c", "native"):
+        passes(t.run("make", f"modular-selfhost-bin-{backend}", cwd="stage2"), f"modular selfhost, {backend}")
+    # A kai without libLLVM falls back to C unless the backend is asked for by name.
+    t.stub("bin/kai", '[ "$KAI_BACKEND" != native ] || { echo "no native backend" >&2; exit 2; }\n' + link)
+    fails(t.run("make", "modular-selfhost-bin-native", cwd="stage2"), "a C-only kaic2", "no native backend")
 
 
 @case
@@ -444,8 +461,18 @@ def edit_cost_sees_a_cache_that_costs(tmp):
 
 
 @case
+def edit_cost_runs_on_a_native_compiler(_tmp):
+    tail = re.search(r"(?m)^daily-tail:(.*)$", read("Makefile")).group(1).split()
+    assert "test-edit-cost" not in tail, "daily-tail runs on the C-only kaic2, which cannot make a native build"
+    runs = [l for l in job("daily.yml", "edit-cost").splitlines() if "run: make" in l]
+    assert any("test-edit-cost" in l for l in runs), "the edit-cost job does not run test-edit-cost"
+    assert all("KAI_LLVM=1" in l for l in runs), "the edit-cost job may build a C-only kaic2"
+
+
+@case
 def cost_jobs_reach_their_aggregator(_tmp):
-    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release")):
+    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release"),
+                                             ("daily.yml", "daily", "edit-cost")):
         text = job(workflow, aggregator)
         assert measured in re.search(r"needs: \[(.*)\]", text).group(1).split(", "), f"{aggregator} does not wait for {measured}"
         assert f"needs.{measured}.result" in text, f"{aggregator} does not read the result of {measured}"

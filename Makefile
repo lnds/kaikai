@@ -201,6 +201,7 @@ test-pkg-cost: kaic2
 .PHONY: test-pkg-cost
 
 # After an edit the incremental cache never costs time, on packages of three sizes.
+# The builds are native, so it needs a kaic2 with libLLVM.
 test-edit-cost: kaic2
 	@python3 -I tools/edit-cost.py --sizes small,medium,large --fail-above 3 .
 
@@ -1634,9 +1635,9 @@ tier1-backend-parity: bin/kai
 # C half costs two whole compiler generations.
 #
 # CI splits `daily` across parallel jobs (.github/workflows/daily.yml): the
-# tier1 shards, `tier1-unsharded`, and `daily-tail`. A phase added here or to
-# `tier1` needs an owner among them.
-daily: tier1 daily-tail
+# tier1 shards, `tier1-unsharded`, `daily-tail`, and `edit-cost`, the only one
+# with a native kaic2. A phase added here or to `tier1` needs an owner among them.
+daily: tier1 daily-tail test-edit-cost
 	@echo "daily OK — tier1 + C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost + copy policies"
 
 # The whole corpus with no copies of generic functions, the default and every copy.
@@ -1644,8 +1645,8 @@ daily: tier1 daily-tail
 copy-policies-full: kaic2
 	@$(MAKE) -C stage2 copy-policies-full
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost test-edit-cost copy-policies-full
-	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + edit cost + copy policies"
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost copy-policies-full
+	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + copy policies"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.
 tier1-unsharded: demos-no-regression test-stage0 test-stage1 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-migrate test-mn-determinism test-runtime-global-audit rc-leak-gate
