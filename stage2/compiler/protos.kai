@@ -23,7 +23,10 @@ import compiler.modules_paths
 import compiler.modules_homes
 import compiler.proto_resolve
 import compiler.name_report
+import compiler.decl_iface
 import compiler.derive_reach
+import compiler.front_units
+import compiler.unit_groups
 import compiler.protos_registry
 import compiler.protos_impls
 import compiler.protos_derive_check
@@ -32,25 +35,19 @@ import compiler.protos_check
 import compiler.protos_find_impl
 
 # Validate: the orphan rule, single-impl-per-(P,T) coherence, and that
-# the impl's protocol name resolves to a protocol its module can see.
+# the impl's protocol name resolves to a protocol its module can see. `seen`
+# holds the keys of the impls met before, and comes back with those of `ds`.
 fn validate_impls(
   ds: [Decl],
   homes: [HomeAnchor],
   df: DiagFiles,
   target_mod: String,
-  ps: PScope
-) : [Diagnostic] =
-  list_reverse(
-    validate_impls_loop(
-      ds,
-      homes,
-      df,
-      target_mod,
-      ps,
-      [],
-      []
-    )
-  )
+  ps: PScope,
+  seen: [String]
+) : ([Diagnostic], [String]) {
+  let st = validate_impls_loop(ds, homes, df, target_mod, ps, seen, [])
+  (list_reverse(st.acc), st.seen)
+}
 
 fn validate_impls_loop(
   ds: [Decl],
@@ -60,10 +57,10 @@ fn validate_impls_loop(
   ps: PScope,
   seen: [String],
   acc: [Diagnostic]
-) : [Diagnostic] = match ds {
-  [] -> acc
+) : ImplSeen = match ds {
+  [] -> ImplSeen { seen: seen, acc: acc }
   [d, ...rest] -> match homes {
-    [] -> acc
+    [] -> ImplSeen { seen: seen, acc: acc }
     [h, ...hrest] -> match wrapped_decl(d) {
       Some(inner) ->
         validate_impls_loop([inner, ...rest], homes, df, target_mod, ps, seen, acc)
@@ -487,9 +484,9 @@ fn check_impl_method(
   }
 }
 
-#[doc("Result of pass A: the decl stream with impls lowered, the threaded ProtocolReg, an error count, the ids of the impl functions `#[derive]` minted, the table row of every function the lowering generated, and the declarations the derives expanded to.")]
-pub type LoweredProtocols = {
-  decls: [Decl],
+#[doc("Result of pass A: the units with their impls lowered, the threaded ProtocolReg, an error count, the ids of the impl functions `#[derive]` minted, the table row of every function the lowering generated, and the declarations the derives expanded to.")]
+pub(pkg) type LoweredProtocols = {
+  units: [FrontUnit],
   reg: ProtocolReg,
   errs: Int,
   diags: [Diagnostic],
@@ -500,8 +497,8 @@ pub type LoweredProtocols = {
 }
 
 #[doc("Pass A: expand #[derive], validate coherence, lower impls + emit dispatchers, strip protocol decls. `cores` names the stdlib core modules, whose protocols keep their bare dispatch identity; `imports` is each file's direct import list, the scope a bare protocol head resolves through.")]
-pub fn lower_protocols(
-  written_decls: [Decl],
+pub(pkg) fn lower_protocols(
+  written_units: [FrontUnit],
   df: DiagFiles,
   target_mod: String,
   cores: [String],
@@ -509,108 +506,104 @@ pub fn lower_protocols(
   ps: PScope
 ) : LoweredProtocols / Console + File {
   let bx = BoundCx { ps: ps, df: df, target: target_mod, cores: cores }
-  let settled = settle_bounds(bx, written_decls)
-  let decls = settled.decls
-  # Step 0 — validate `#derive(Eq/Hash)` on sum types: every
-  # variant field's head type must already have an impl reachable in
-  # this compilation unit. Reported errors short-circuit the typer
-  # via `proto_errs > 0` in the driver.
-  let gens = shaped_gens(decls)
-  let pre_diags = validate_derives(ps, gens, decls, df)
-  let pick_diags = derive_entry_diags(ps, gens, decls, df, [])
-  # Step 0b — validate the other derives *before* expansion, on the DDerive
-  # nodes, so an error names the offending field or payload.
-  let derive_diags = list_append(
-    validate_derive_ord(ps, gens, decls, df),
-    list_append(
-      validate_derive_binserialize(ps, decls, df),
-      list_append(
-        validate_derive_layout(ps, decls, df),
-        validate_derive_json(ps, decls, df)
-      )
-    )
-  )
-  # Step 1 — collect every protocol op into the registry, each entry
-  # tagged with its declaring module's home, and synthesise one
-  # dispatcher fn per op so the typer can resolve the call as ordinary
-  # polymorphic dispatch; the post-inference rewrite redirects each
-  # reachable call to the matching `__pimpl_*` direct call. A derive
-  # adds no protocol, and its bodies name the dispatchers by id.
-  let reg0 = reg_with_scope(collect_proto_decls(decls, proto_reg_empty(), ps), cores, imports, ps)
+  let settled = map(written_units, u => settle_bounds(bx, u.decls))
+  let units = fu_with(written_units, map(settled, .decls))
+  let all = fu_ifaces(units, ps_tab(ps))
+  let gens = shaped_gens(iface_decls(all))
+  # The derives are judged on the DDerive nodes, before expansion, so an
+  # error names the offending field or payload.
+  let impls = program_impls(ps, gens, all)
+  let pre_diags = fu_each(units, ds => validate_derives(ps, gens, ds, df, impls))
+  let pick_diags = fu_each(units, ds => derive_entry_diags(ps, gens, ds, df, []))
+  let ords = ord_providers(ps, gens, all)
+  let ord_diags = fu_each(units, ds => validate_derive_ord(ps, gens, ds, df, ords))
+  let binsers = binser_providers(ps, all)
+  let binser_diags = fu_each(units, ds => validate_derive_binserialize(ps, ds, df, binsers))
+  let layout_diags = fu_each(units, ds => validate_derive_layout(ps, ds, df))
+  let json_diags = fu_each(units, ds => validate_derive_json(ps, ds, df))
+  let shim_diags = json_shim_diags(ps, all, df)
+  # Every protocol op enters the registry tagged with its declaring module's
+  # home, with one dispatcher fn per op so the typer resolves the call as
+  # ordinary polymorphic dispatch; the post-inference rewrite redirects each
+  # reachable call to the matching `__pimpl_*` direct call. A derive adds no
+  # protocol, and its bodies name the dispatchers by id.
+  let reg0 =
+    reg_with_scope(collect_proto_decls(iface_decls(all), proto_reg_empty(), ps), cores, imports, ps)
   let disp_gen = generate_dispatchers(reg0)
-  let dispatchers = disp_gen.decls
-  # Step 2 — expand `#derive(...)` annotations into synthetic DImpl
-  # decls so subsequent steps see all impls uniformly. The home-anchor
-  # stream scopes the impl validations below, so it is computed once
-  # here.
-  let exp = expand_derives(
-    DeriveCx { ps: ps, gens: gens, ids: disp_gen.ids, cores: cores },
-    decls,
-    target_mod
-  )
-  let expanded = match exp {
-    Expanded(ds, _, _) -> ds
-  }
-  let derive_rows = match exp {
-    Expanded(_, _, rows) -> rows
-  }
+  let dx = DeriveCx { ps: ps, gens: gens, ids: disp_gen.ids, cores: cores }
+  let writers = collect_binser_types(ps, all)
+  let outs = map(units, u => expand_derives(dx, u.decls, target_mod, writers))
+  let expanded = fu_with(units, map(outs, expanded_decls))
+  let derive_rows = flat_map(list_reverse(outs), expanded_rows)
+  let minted = flat_map(list_reverse(outs), expanded_minted)
   # A derived impl's methods are told apart by the op label their rows carry.
   let ps1 = ps_with_rows(ps, derive_rows)
-  let homes = imports_home_anchors(expanded, target_mod, target_mod, [])
-  # Step 3 — coherence: orphan + duplicate-impl + protocol-visibility
-  # validation.
-  let coh_diags = validate_impls(expanded, homes, df, target_mod, ps1)
-  each(pick_diags, render_diag)
-  each(coh_diags, render_diag)
-  # Step 3b — validate each impl block against its
-  # protocol's declared operations (missing methods, wrong arity,
-  # head-name signature mismatch), resolved against the protocol the
-  # impl's own module sees — never a same-named one elsewhere.
-  let impl_diags = validate_impl_methods(expanded, homes, df, reg0, target_mod, ps1)
-  each(impl_diags, render_diag)
-  let carried =
-    carry_op_bounds(BoundCx { ...bx, ps: ps1 }, reg0.ops, expanded)
-  let bound_diags = list_append(settled.diags, carried.diags)
-  each(bound_diags, render_diag)
-  let diags = list_append(
-    pre_diags,
-    list_append(
-      derive_diags,
-      list_append(pick_diags, list_append(coh_diags, list_append(impl_diags, bound_diags)))
+  # Both impl validations read a declaration's home from its unit.
+  let homes = map(expanded, u => imports_home_anchors(u.decls, target_mod, fu_home(u), []))
+  let homed = zip(expanded, homes)
+  let coh_diags = concat(
+    each_unit(
+      homed,
+      [],
+      (u, seen) => validate_impls(u.fst.decls, u.snd, df, target_mod, ps1, seen)
     )
   )
-  let errs = list_length(diags)
-  # Step 4 — lower each DImpl method into a top-level DFn (mangled
-  # name) and record the (P, T) -> impl_fn entry in the registry.
-  let lower_res = lower_impls(carried.decls, reg0, ps1, [])
-  # Step 5 — drop DProtocol / DImpl / DDerive from the decl stream.
-  let stripped = strip_protocols(expanded)
+  each(pick_diags, render_diag)
+  each(coh_diags, render_diag)
+  # Each impl block is judged against the protocol its own module sees,
+  # never a same-named one elsewhere.
+  let impl_diags =
+    flat_map(homed, u => validate_impl_methods(u.fst.decls, u.snd, df, reg0, target_mod, ps1))
+  each(impl_diags, render_diag)
+  let carried = map(expanded, u => carry_op_bounds(BoundCx { ...bx, ps: ps1 }, reg0.ops, u.decls))
+  let bound_diags = list_append(flat_map(settled, .diags), flat_map(carried, .diags))
+  each(bound_diags, render_diag)
+  let diags = concat([
+    pre_diags,
+    ord_diags,
+    binser_diags,
+    layout_diags,
+    json_diags,
+    shim_diags,
+    pick_diags,
+    coh_diags,
+    impl_diags,
+    bound_diags
+  ])
+  # Each DImpl method becomes a top-level DFn of the unit, and its (P, T)
+  # entry joins those of the units before.
+  let (lowered, reg1) = each_unit_last(
+    map(carried, .decls),
+    reg0,
+    (ds, reg) => {
+      let r = lower_impls(ds, reg, ps1, [])
+      (r, r.reg)
+    }
+  )
+  let impl_rows = flat_map(lowered, .rows)
   # Two homonymous types' impls mint one symbol; the root entry's is
   # respelled so every impl function keeps a name of its own.
-  let renames = impl_symbol_renames(lower_res.reg.impls, st_of_entries(lower_res.rows), target_mod)
-  let final_decls =
-    decls_with_renames(list_append(stripped, list_append(lower_res.fns, dispatchers)), renames)
+  let renames = impl_symbol_renames(reg1.impls, st_of_entries(impl_rows), target_mod)
+  let done = map(
+    zip(expanded, lowered),
+    p => {
+      let fns = list_append(p.snd.fns, fu_own(p.fst, disp_gen.decls, target_mod))
+      fu_put(p.fst, decls_with_renames(list_append(strip_protocols(p.fst.decls), fns), renames))
+    }
+  )
   # Index the now-final impl table once; the post-inference rewrite's
   # per-spec scans consult it instead of walking `reg.impls` linearly.
-  let indexed_reg =
-    reg_with_ids(reg_with_impl_index(reg_with_renames(lower_res.reg, renames)), disp_gen.ids)
-  let derived = match exp {
-    Expanded(_, ds, _) -> derived_impl_syms(ds, reg0, ps1, renames)
-  }
-  let rows =
-    list_append(disp_gen.rows, list_append(derive_rows, rows_with_renames(lower_res.rows, renames)))
+  let indexed_reg = reg_with_ids(reg_with_impl_index(reg_with_renames(reg1, renames)), disp_gen.ids)
   LoweredProtocols {
-    decls: final_decls,
+    units: done,
     reg: indexed_reg,
-    errs: errs,
+    errs: list_length(diags),
     diags: diags,
-    derived: derived,
-    rows: rows,
-    minted: match exp {
-      Expanded(_, ds, _) -> ds
-    },
+    derived: derived_impl_syms(minted, reg0, ps1, renames),
+    rows: concat([disp_gen.rows, derive_rows, rows_with_renames(impl_rows, renames)]),
+    minted: minted,
     origins: map(
-      lower_res.origins,
+      flat_map(lowered, .origins),
       o => match o {
         ImplOrigin(f, i) -> ImplOrigin(impl_renamed(renames, f), i)
       }
