@@ -623,7 +623,8 @@ only check of merged PRs combined. It runs on a timer, not per merge:
 
 `tools/ci-run-scope.sh` takes that decision in each workflow's `changes`
 job. A scheduled run that fails or times out opens or updates a
-`daily-failure` issue (`main-full-notify.yml`). A commit on `main` is
+`daily-failure` issue (`main-full-notify.yml`), as does a scheduled run of
+`tier1-mn-corpus`, `prune-differential` or `rc-native-census`. A commit on `main` is
 therefore untested as a combination until the next scheduled run; dispatch
 both workflows to check one at once, such as before a release.
 
