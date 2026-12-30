@@ -595,15 +595,19 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 > 1. Lifted bodies and thunks in the unit that writes them.
 > 2. Only small leaves are inlined across units, and a call unwinds by the row of
 >    its callee alone.
-> 3. `back_unit` (`back_half.kai`) takes one unit from typed declarations to
->    tail-shaped KIR, and `back_program` runs it over the units, callee first.
->    What it reads of other units is `BackDoor` (`back_door.kai`): their
->    declarations, how their functions are called, their small leaves and which
->    may return a bounce. It holds no other body, so a pass cannot read one.
+> 3. Every pass from typed declarations to tail-shaped KIR takes one unit
+>    (`back_half.kai`), callee first. It reads other units through `BackDoor`
+>    (`back_door.kai`), which holds their declarations, and through what the same
+>    pass established of them: how their functions are called, their small leaves
+>    and which may return a bounce. No other body reaches a pass, so none can
+>    read one.
 >
 > It differs from this record in these points:
 >
 > - The core modules are one unit, because they see one another without imports.
+> - A pass goes over all the units before the next one starts, where the record
+>   takes a unit through all of them. Units are small, and changing pass at each
+>   one loads the code of the back half again from memory.
 > - A copy goes through the passes with every unit that reaches it, and comes out
 >   equal in all. The join keeps the first.
 > - The emitters receive the joined program and print it unit by unit, because
