@@ -659,8 +659,15 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 >   first changes one declaration at a time and reads only the impl registry. The
 >   other two read generic bodies, which an interface exports.
 
-> **Status (2026-12-30):** stages 5 and 6 go in five pull requests. The first
-> is done; each of the others deletes what it replaces:
+> **Status (2026-12-30):** stages 5 and 6 have five parts. The first is done,
+> and so is the second but for the core cuts. The rest is pending: the cuts in
+> #3800, interfaces in #3797, bitcode in #3798, scheduling in #3799 and the row
+> `llvm_emit_object` in #3801.
+>
+> The cuts stay because the store does not make up for them yet. With a full
+> store the empty program costs about 1.35 G instructions, and 0.72 G before
+> stage 5. A build reads of a clean unit only the functions it reaches
+> (`unit_load.kai`), but it still opens every module.
 >
 > 1. **The store of units for the native backend, and the library shipped
 >    compiled.** Deleted: the core object with its index, pre-keys and settle

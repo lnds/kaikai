@@ -54,15 +54,12 @@ CFLAGS="--target=wasm32-wasip1 -O2 -mllvm -wasm-enable-sjlj -mllvm -wasm-use-leg
         -D_WASI_EMULATED_GETPID -include shim.h -I stubs stubs.c \
         -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks \
         -lwasi-emulated-getpid -lsetjmp" \
-KAI_INCLUDE=<dir with the patched runtime.h> KAI_MODULAR=0 KAI_BACKEND=c \
+KAI_INCLUDE=<dir with the patched runtime.h> KAI_BACKEND=c \
   kai build app.kai -o app.wasm
 ```
 
-Two things in that line are forced, not chosen (M):
+One thing in that line is forced, not chosen (M):
 
-- `KAI_MODULAR=0`. The default modular C build fails at link: the wrapper adds
-  `-Wl,-stack_size,0x8000000` because the *host* is a Mac
-  (`stack_ldflags` in `tools/kai/cli_toolchain.kai`), and `wasm-ld` rejects it.
 - `-mllvm -wasm-use-legacy-eh=false`. Without it clang lowers `setjmp` to the
   legacy exception encoding, which wasmtime 49 refuses
   (`legacy_exceptions feature required for try instruction`).
@@ -910,7 +907,7 @@ What each kind of runner is honest for:
 - *Touches*: `tools/kai/cli_build.kai` (the flag), `cli_toolchain.kai` (a
   target in `Toolchain`; compiler, flags, `stack_ldflags`, `dead_strip` and the
   cache key follow the target, not `uname`), `cli_plan.kai` (the `nm` gate),
-  `cli_csingle.kai`, `cli_cmodular.kai`, a new `cli_wasm.kai`;
+  `cli_csingle.kai`, a new `cli_wasm.kai`;
   `scripts/build-release.sh` and `install.sh` (the host ships under
   `share/kaikai/web`); a new `tools/test-web.sh`; `tier1.yml`; a new
   `docs/info/wasm.md`.
