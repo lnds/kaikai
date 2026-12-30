@@ -65,7 +65,7 @@ static int64_t kai_llvm_set_musttail(void *call) { (void) call; kai_llvm_native_
 static KaiValue *kai_llvm_set_internal_linkage(void *fn) { (void) fn; kai_llvm_native_unavailable(); return kai_unit(); }
 static int64_t kai_native_target_abi(void) { kai_llvm_native_unavailable(); return 0; }
 /* Silent (no abort): "" is how a C-only kaic2 says it has no native
- * backend, to `--backend-tag` and to the split core-object cache. */
+ * backend, to `--backend-tag` and to the store of units. */
 static KaiValue *kai_llvm_backend_tag(void) { return kai_str(""); }
 static void *kai_llvm_build_trunc(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
 static void *kai_llvm_build_sext(void *b, void *v, void *ty) { (void) b; (void) v; (void) ty; return kai_llvm_native_unavailable(); }
@@ -122,7 +122,6 @@ static void *kai_llvm_build_switch(void *b, void *v, void *d, int64_t n) { (void
 static KaiValue *kai_llvm_add_case(void *sw, void *on, void *bb) { (void) sw; (void) on; (void) bb; kai_llvm_native_unavailable(); return kai_unit(); }
 static KaiValue *kai_llvm_build_unreachable(void *b) { (void) b; kai_llvm_native_unavailable(); return kai_unit(); }
 static void *kai_llvm_build_icmp_ne_zero(void *b, void *v, void *t) { (void) b; (void) v; (void) t; return kai_llvm_native_unavailable(); }
-static int64_t kai_llvm_emit_object(void *m, KaiValue *path) { (void) m; (void) path; kai_llvm_native_unavailable(); return 1; }
 static int64_t kai_llvm_emit_object_raw(void *m, KaiValue *path) { (void) m; (void) path; kai_llvm_native_unavailable(); return 1; }
 /* DWARF DI stubs: unreachable on the C-only path (the native walk
  * that calls them never runs), so they just satisfy the link. */

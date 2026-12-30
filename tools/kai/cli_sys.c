@@ -156,6 +156,10 @@ int kaicli_is_exec(const char *path) {
     return stat(path, &st) == 0 && !S_ISDIR(st.st_mode) && access(path, X_OK) == 0;
 }
 
+int kaicli_is_writable(const char *path) {
+    return access(path, W_OK) == 0;
+}
+
 /* ---- argv and per-child environment, consumed by the next spawn/exec ---- */
 
 typedef struct { char **items; int len; } StrList;

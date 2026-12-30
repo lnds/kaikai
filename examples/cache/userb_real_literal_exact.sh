@@ -81,8 +81,7 @@ tests() {
 }
 
 for spec in "c:KAI_BACKEND=c KAI_MODULAR=0" "c-modular:KAI_BACKEND=c KAI_MODULAR=1" \
-            "native:KAI_BACKEND=native KAI_NATIVE_MODULAR=0" \
-            "native-modular:KAI_BACKEND=native KAI_NATIVE_MODULAR=1"; do
+            "native:KAI_BACKEND=native"; do
   NAME="${spec%%:*}"; ENVS="${spec#*:}"
   case "$NAME" in native*)
     if [ "$native_capable" != "1" ]; then
@@ -90,7 +89,7 @@ for spec in "c:KAI_BACKEND=c KAI_MODULAR=0" "c-modular:KAI_BACKEND=c KAI_MODULAR
       continue
     fi ;;
   esac
-  export KAI_NATIVE_MODULAR_CACHE_DIR="$PROJ/$NAME-objs" KAI_MODULAR_CACHE_DIR="$PROJ/$NAME-objs" \
+  export KAI_UNITS_CACHE_DIR="$PROJ/$NAME-objs" KAI_MODULAR_CACHE_DIR="$PROJ/$NAME-objs" \
          KAI_CORE_CACHE_DIR="$PROJ/$NAME-core"
 
   package "$PROJ/$NAME-a" 9007199254740993.0

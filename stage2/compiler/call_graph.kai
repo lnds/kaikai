@@ -1,0 +1,101 @@
+#[doc("The graph of the calls of a program, put together from the ones of its units.")]
+
+import compiler.ast_ids
+import compiler.ctor_num
+import compiler.emit_shared_syms
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_syms
+
+#[doc("A call as the graph reads it: of a function by its symbol, the making of a closure, the naming of a handler's thunk, or a call through a closure.")]
+#[derive(BinSerialize)]
+pub(pkg) type CallTo = CtFn(String) | CtClosure(String) | CtThunk(String) | CtIndirect
+
+#[doc("A function of the graph: its symbol, the declaration it was made from, what it calls and the constructors it rebuilds in place.")]
+#[derive(BinSerialize)]
+pub(pkg) type CallNode = { sym: String, decl: SymId, calls: [CallTo], rebuilds: [CtorNum] }
+
+#[doc("The functions of `kp` as nodes of the graph.")]
+pub(pkg) fn call_nodes(kp: KProgram) : [CallNode] = map(
+  ksym_fns(kp_names(kp), kp.fns),
+  r => CallNode {
+    sym: r.sym,
+    decl: fnid_sym(kfn_fid(r.f)),
+    calls: flat_map(r.f.blocks, b => flat_map(b.stmts, stmt_call))
+      ++ map(kfn_thunks(r.f, kp.handlers), CtThunk),
+    rebuilds: kir_rebuilt([r.f])
+  }
+)
+
+fn stmt_call(s: KStmt) : [CallTo] = match s {
+  KLet(_, _, KCall(sym, _), _) -> [CtFn(sym)]
+  KLet(_, _, KClosure(sym, _, _), _) -> [CtClosure(sym)]
+  KLet(_, _, KCallIndirect(_, _), _) -> [CtIndirect]
+  KLet(_, _, KCallIndirectBorrow(_, _), _) -> [CtIndirect]
+  _ -> []
+}
+
+#[doc("A function by its place in the program.")]
+pub(pkg) type Called = { at: Int, row: CallNode }
+
+#[doc("The functions of a program in their order, by symbol, and by the symbol of the thunk a closure over a named function is made of.")]
+pub(pkg) type CallIndex = {
+  all: [Called],
+  priv fns: NameIndex[Called],
+  priv thunks: NameIndex[Called]
+}
+
+#[doc("The index of the functions `rows`.")]
+pub(pkg) fn call_index(rows: [CallNode]) : CallIndex {
+  let all = map_indexed(rows, (i, r) => Called { at: i, row: r })
+  # Filled from the last function, so the first of a symbol is the newest in its chain.
+  let rev = list_reverse(all)
+  CallIndex {
+    all: all,
+    fns: foldl(rev, idx_empty(), (ix, n) => idx_prepend(ix, n.row.sym, n)),
+    thunks: foldl(rev, idx_empty(), (ix, n) => idx_prepend(ix, c_user_thunk_sym(n.row.sym), n))
+  }
+}
+
+#[doc("The function emitted as `sym`.")]
+pub(pkg) fn called_fn(ix: CallIndex, sym: String) : Option[Called] =
+  find(idx_chain(ix.fns, sym), n => n.row.sym == sym)
+
+#[doc("The function `sym` calls or closes over: a closure stands for a lifted lambda by its symbol, for a named function by its thunk.")]
+pub(pkg) fn called_by(sym: String, ix: CallIndex) : Option[Called] = match called_fn(ix, sym) {
+  Some(n) -> Some(n)
+  None -> find(idx_chain(ix.thunks, sym), n => c_user_thunk_sym(n.row.sym) == sym)
+}
+
+#[doc("The constructors rebuilt in place by the functions of `ix` that those named `roots` reach, each once.")]
+pub(pkg) fn reached_rebuilds(ix: CallIndex, roots: [String]) : [CtorNum] =
+  reach(ix, flat_map(roots, s => target(s, ix)), array_make(list_length(ix.all), false), [])
+
+fn reach(
+  ix: CallIndex,
+  work: [Called],
+  seen: Array[Bool],
+  found: [CtorNum]
+) : [CtorNum] / Mutable = match work {
+  [] -> found
+  [n, ...rest] if array_get(seen, n.at) -> reach(ix, rest, seen, found)
+  [n, ...rest] -> {
+    let next = foldl(
+      n.row.calls,
+      rest,
+      (acc, c) => match c {
+        CtFn(s) -> target(s, ix) ++ acc
+        CtClosure(s) -> target(s, ix) ++ acc
+        CtThunk(s) -> target(s, ix) ++ acc
+        CtIndirect -> acc
+      }
+    )
+    let more = filter(n.row.rebuilds, r => not any(found, x => cnum_same(x, r)))
+    reach(ix, next, array_set(seen, n.at, true), more ++ found)
+  }
+}
+
+fn target(sym: String, ix: CallIndex) : [Called] = match called_by(sym, ix) {
+  Some(n) -> [n]
+  None -> []
+}

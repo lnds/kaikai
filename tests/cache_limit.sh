@@ -53,7 +53,7 @@ build() {
 # The stores the limit counts, in KiB on disk.
 taken() {
   n=0
-  for s in cmodular lto nmodular nativedep core pkg holds cc-id; do
+  for s in cmodular lto units nativedep core pkg holds cc-id; do
     [ -d "$xdg/kai/$s" ] || continue
     n=$((n + $(find "$xdg/kai/$s" -type f -exec du -k {} + | awk '{s += $1} END {print s + 0}')))
   done

@@ -1,4 +1,4 @@
-#[doc("The backends that turn the lowered program into an object, an object set or C text.")]
+#[doc("The C backend: the lowered program as C text or as a dump of its KIR.")]
 
 import compiler.emit_shared_syms
 import compiler.fn_iface
@@ -10,199 +10,21 @@ import compiler.symtab
 import compiler.modules_paths
 import compiler.driver_cli
 import compiler.kir
-import compiler.kir_lin
-import compiler.edition
-import compiler.cache_key
 import compiler.kir_syms
 import compiler.kir_dump
-import compiler.emit_native
-import compiler.emit_native_core
-import compiler.driver_modes
-import compiler.driver_front
+import compiler.kir_live
 import compiler.kir_c_fn
 import compiler.kir_c_modular
 import compiler.kir_c_prog
 import compiler.driver_back
-import compiler.driver_mono
 import compiler.driver_policy
-import compiler.driver_solve
-import compiler.core_cut
-import compiler.program_unit
 
-type NativeKir = { kp: KProgram, pu: ProgramUnit }
-
-fn native_kir(req: Req, cx: BackRun) : NativeKir / Console + File {
-  let tab = cx.cx.monoed.emit_tab
-  let decls = cx.out.decls.owned
-  let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
-  let nfns = register_fn_decls(decls, tab, cx.cx.monoed.specs, entry)
-  let kp = kir_lin_hook(
-    ncore_prune_unreachable(
-      cx.out.kp,
-      decls,
-      nfns,
-      build_mode(req.mode),
-      core_mod_names(req.core_mods, [])
-    ),
-    req.kir_verify
-  )
-  NativeKir {
-    kp: kp,
-    pu: program_unit(decls, tab, kp.ids, register_variants(decls, tab), nfns, kir_rebuilt(kp.fns))
-  }
-}
-
-fn build_mode(mode: Mode) : BuildMode = match mode_program(mode) {
+#[doc("The kind of program `mode` builds.")]
+pub(pkg) fn build_mode(mode: Mode) : BuildMode = match mode_program(mode) {
   MTest -> BMTest
   MBench -> BMBench
   MPropCheck -> BMCheck
   _ -> BMBuild
-}
-
-#[doc("""
-The core object of a program typed against the whole core, stored in the
-cache before the program is cut; none when this run does not store one.
-""")]
-pub(pkg) fn native_core_stored(
-  req: Req,
-  cx: BackRun
-) : Option[String] / Console + File + Mutable {
-  let core_cache = req.core_cache
-  let nsrcs = cx.cx.cutrun.nsrcs
-  if req.backend == BkNative
-    and (not cx.cx.inferrun.pruned)
-    and core_settles(req.mode, req.backend, core_cache, cx.cx.solved.core_hit)
-    and nsrcs != "" {
-    let nk = native_kir(req, cx)
-    let obj_path = native_object_in(core_cache.nmod_dir, req.path)
-    build_native_core_stored(
-      nk.kp,
-      cx.out.decls.owned,
-      nk.pu,
-      build_mode(req.mode),
-      obj_path,
-      req.path,
-      NCoreCfg {
-        dir: core_cache.dir,
-        toolchain: core_cache.toolchain,
-        edition: edition_key_text(req.edition),
-        tag: core_object_tag(),
-        srcs_hex: nsrcs,
-        stats: core_cache.stats,
-        pre: cx.cx.cutrun.npre
-      },
-      core_mod_names(req.core_mods, [])
-    )
-  } else {
-    None
-  }
-}
-
-#[doc("""
-The program cut against the core object just stored, as the compile of a
-later build with that object in the cache starts from it: its decls are
-the ones the program reaches, so a build's output does not depend on the
-cache holding the object beforehand. None when no object was stored or
-the cut leaves a reference behind.
-""")]
-pub(pkg) fn stage_settle(
-  req: Req,
-  mn: Monoed,
-  cx: BackRun
-) : Option[Monoed] / Console + File + Mutable =
-  and_then(native_core_stored(req, cx), co => settled_cut(req, mn, co))
-
-fn settled_cut(req: Req, mn: Monoed, co: String) : Option[Monoed] / Console =
-  match core_typed_cut(
-    mn.monoed.mono_decls,
-    core_mod_names(req.core_mods, []),
-    mn.checked.proto_reg,
-    []
-  ) {
-    TypedCut(ds, []) -> Some(Monoed {
-      ...mn,
-      solved: SolvedOut { ...mn.solved, core_hit: Some(co) },
-      inferrun: InferRunOut { ...mn.inferrun, pruned: true },
-      monoed: MonoedOut { ...mn.monoed, tcut: TypedCut(ds, []), mono_decls: ds }
-    })
-    TypedCut(_, _) -> None
-  }
-
-pub(pkg) fn emit_native(req: Req, cx: BackRun) : Int / Console + File + Mutable {
-  let bmode = build_mode(req.mode)
-  let core_cache = req.core_cache
-  let core_hit = cx.cx.solved.core_hit
-  let core_mods = req.core_mods
-  let edition = req.edition
-  let npre = cx.cx.cutrun.npre
-  let nsrcs = cx.cx.cutrun.nsrcs
-  let path = req.path
-  let perceus_decls = cx.out.decls.owned
-  let pruned = cx.cx.inferrun.pruned
-  # Build the module via the C API in memory and emit a native object. The
-  # output path is `<source>.o`; the `bin/kai` wrapper links it against the
-  # effects runtime.
-  let ncore_names = core_mod_names(core_mods, [])
-  let nk = native_kir(req, cx)
-  let kp = nk.kp
-  let obj_path = native_object_in(core_cache.nmod_dir, path)
-  # Core-object split: with the shared core cache
-  # available (dir + toolchain id) and a backend tag
-  # that allows it (libLLVM present, not a debug
-  # build), emit user + core as two raw objects and
-  # reuse the content-addressed core object across
-  # builds. Any missing ingredient falls back to the
-  # whole-program single object. One path per line on
-  # stdout; the wrapper links every listed object.
-  native_single_emit(
-    kp,
-    perceus_decls,
-    nk.pu,
-    bmode,
-    obj_path,
-    path,
-    ncore_names,
-    if pruned { core_hit } else { None },
-    NCoreCfg {
-      dir: core_cache.dir,
-      toolchain: core_cache.toolchain,
-      edition: edition_key_text(edition),
-      tag: core_object_tag(),
-      srcs_hex: nsrcs,
-      stats: core_cache.stats,
-      pre: npre
-    }
-  )
-}
-
-# Native separate compilation: partition the KIR by `KFn.mo` into N
-# content-addressed objects, reused by any build that projects the same
-# partition, and print one object path per line for the wrapper to link.
-pub(pkg) fn emit_native_modular(req: Req, cx: BackRun) : Int / Console + File + Mutable {
-  let core_cache = req.core_cache
-  let nk = native_kir(req, cx)
-  let obj_dir = if core_cache.nmod_dir == "" { dir_of(req.path) } else { core_cache.nmod_dir }
-  let objs = build_native_modular(
-    nk.kp,
-    cx.out.decls.owned,
-    nk.pu,
-    build_mode(req.mode),
-    obj_dir,
-    req.path,
-    ck_compose([
-      core_cache.toolchain,
-      edition_key_text(req.edition),
-      llvm_backend_tag(),
-      core_cache.object_env
-    ])
-  )
-  match objs {
-    [] -> 1
-    _ -> {
-      print(string_join(objs, "\n"))
-      0
-    }
-  }
 }
 
 pub(pkg) fn emit_c(req: Req, cx: BackRun) : Int / Console + File {
@@ -233,7 +55,7 @@ fn c_text(req: Req, cx: BackRun) : String {
   let nfns = register_fn_decls(decls, tab, cx.cx.monoed.specs, entry)
   let nvariants = register_variants(decls, tab)
   let bmode = build_mode(req.mode)
-  let kp = ncore_prune_unreachable(cx.out.kp, decls, nfns, bmode, [])
+  let kp = kir_live(cx.out.kp, decls, nfns, bmode)
   let ps = KcFnPrinters { def: kc_fn_def, proto: kc_fn_proto, thunk: kc_fn_thunk }
   match req.backend {
     BkCModular -> kc_modular_stream(

@@ -30,7 +30,7 @@ printf 'fn main() : Unit / Stdout = Stdout.print("hi")\n' > "$work/hello.kai"
 
 build() {
   env KAI_BACKEND=c KAI_BIN_MEMO=0 KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_THREADS=1 \
-    KAI_MODULAR_CACHE_DIR="$work/cache" KAI_NATIVE_MODULAR_CACHE_DIR="$work/ncache" \
+    KAI_MODULAR_CACHE_DIR="$work/cache" KAI_UNITS_CACHE_DIR="$work/ncache" \
     "$lay/bin/kai" build "$work/hello.kai" -o "$work/hello" 2>&1 | sed -n 's/.*cache hits=[0-9]* compiled=\([0-9]*\).*/\1/p'
 }
 

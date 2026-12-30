@@ -39,8 +39,6 @@ KAIC2="$ROOT/stage2/kaic2"
 # A flagless kaic2 runs the oldest edition; the repo's EDITION is what
 # this gate must exercise.
 EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
-RUNTIME_LLVM_BC="$ROOT/stage0/runtime_llvm.bc"
-[ -f "$RUNTIME_LLVM_BC" ] || RUNTIME_LLVM_BC=""
 
 # Read the baseline: the single non-comment, non-blank integer line.
 if [ ! -f "$BASELINE_FILE" ]; then
@@ -69,11 +67,12 @@ echo "native-selfhost-gate: native backend OK"
 # Compile the compiler with itself, native backend. Run from stage2/ so
 # `import compiler.driver` in main.kai resolves against compiler/*.kai
 # (the modular path kaic2 takes — kaic1's concatenated bundle is the
-# bootstrap path and is irrelevant here). The native spine derives the
-# object path from the source (main.kai -> main.o) and ignores -o, so we
-# pass no -o and clean main.o (+ any partial compiler/*.o) afterwards.
+# bootstrap path and is irrelevant here). The objects of its units go to
+# a directory of the gate, and their names to $OBJS.
 ERR="$(mktemp)"
-trap 'rm -f "$ERR" "$ROOT/stage2/main.o" "$ROOT/stage2/kaic2-native" "$ROOT/stage2/native-selfhost-shim.o"; find "$ROOT/stage2/compiler" -name "*.o" -delete 2>/dev/null || true' EXIT
+UNITS="$(mktemp -d)"
+OBJS="$UNITS/objects"
+trap 'rm -rf "$ERR" "$UNITS" "$ROOT/stage2/kaic2-native" "$ROOT/stage2/native-selfhost-shim.o"' EXIT
 
 # The self-compile is the heaviest process this repo runs: it holds the
 # whole program's AST and tables live for the duration. When the host runs
@@ -88,8 +87,8 @@ fi
 echo "native-selfhost-gate: compiling stage2/main.kai with --emit=native …"
 rc=0
 ( cd "$ROOT/stage2" \
-  && env KAI_NATIVE_RUNTIME_BC="$RUNTIME_LLVM_BC" \
-       "$KAIC2" $EDITION_FLAG --emit=native --path "$ROOT/stdlib" main.kai >/dev/null 2>"$ERR" ) & 
+  && "$KAIC2" $EDITION_FLAG --emit=native --native-obj-dir "$UNITS" --path "$ROOT/stdlib" main.kai \
+       >"$OBJS" 2>"$ERR" ) & 
 emit_pid=$!
 if [ -r /proc/meminfo ]; then
   ( peak=0
@@ -115,7 +114,7 @@ fi
 wait "$emit_pid" || rc=$?
 [ -n "${sampler_pid:-}" ] && kill "$sampler_pid" 2>/dev/null
 obj_produced=0
-[ -f "$ROOT/stage2/main.o" ] && obj_produced=1
+[ -s "$OBJS" ] && obj_produced=1
 
 count="$(grep -c 'unbound register' "$ERR" || true)"
 count="${count:-0}"
@@ -147,11 +146,11 @@ if [ "$count" -gt "$baseline" ]; then
   exit 1
 elif [ "$count" -eq 0 ]; then
   # COMPILE cleared: the native backend lowers the whole compiler with zero
-  # subset-gap aborts and produced main.o. Now assert LINK + RUN.
+  # subset-gap aborts and produced its objects. Now assert LINK + RUN.
   echo "native-selfhost-gate: COMPILE OK — the compiler lowers under the native backend with zero subset-gap aborts."
   echo "native-selfhost-gate: linking the native compiler object …"
   BIN="$ROOT/stage2/kaic2-native"
-  if ! LLVM_CONFIG="$LLVM_CONFIG" CC="$CC" "$ROOT/tools/native-selfhost-link.sh" "$ROOT/stage2/main.o" "$BIN" 2>&1; then
+  if ! LLVM_CONFIG="$LLVM_CONFIG" CC="$CC" "$ROOT/tools/native-selfhost-link.sh" "$OBJS" "$BIN" 2>&1; then
     echo "::error::native-selfhost-gate FAIL — the native compiler object did NOT link into an executable."
     exit 1
   fi

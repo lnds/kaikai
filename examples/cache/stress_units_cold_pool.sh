@@ -1,10 +1,10 @@
 #!/bin/sh
-# A cold native-modular build runs one emit job per partition on a thread pool,
+# A cold native build runs one emit job per unit on a thread pool,
 # and every job parses and rewrites its own copy of the runtime bitcode. Memory
 # a job frees while it still has a reference to it is another job's memory a
 # moment later, so a defect there shows as an occasional failed or corrupt
 # build that a quiet single build never meets. This gate repeats a cold build
-# of a 24-module package with an empty object cache, a wide pool and every
+# of a 24-module package with an empty store, a wide pool and every
 # core busy, and wants every run to build and print the same result.
 
 set -eu
@@ -12,7 +12,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KAI="$ROOT/bin/kai"
 KAIC2="$ROOT/stage2/kaic2"
-RUNS="${NMODULAR_STRESS_RUNS:-20}"
+RUNS="${UNITS_STRESS_RUNS:-20}"
 MODS=24
 
 PROJ="$(mktemp -d)"
@@ -23,15 +23,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-native_capable=0
-if [ -x "$KAIC2" ]; then
-  printf 'fn main() : Unit = ()\n' > "$PROJ/probe.kai"
-  "$KAIC2" --edition "$(cat "$ROOT/EDITION")" --emit=native --path "$ROOT/stdlib" --path "$PROJ" "$PROJ/probe.kai" \
-    >/dev/null 2>"$PROJ/native-probe.err" || true
-  grep -q "not built into this compiler" "$PROJ/native-probe.err" 2>/dev/null || native_capable=1
-fi
-if [ "$native_capable" != "1" ]; then
-  echo "stress_nmodular_cold_pool SKIP — kaic2 has no libLLVM native backend"
+if ! "$ROOT/tools/kaic2-native-capable.sh" "$KAIC2" > /dev/null 2>&1; then
+  echo "stress_units_cold_pool SKIP — kaic2 has no libLLVM native backend"
   exit 0
 fi
 
@@ -63,18 +56,18 @@ done
 want=""
 run=1
 while [ "$run" -le "$RUNS" ]; do
-  rm -rf "$PROJ/nmcache" "$PROJ/out"
+  rm -rf "$PROJ/units" "$PROJ/out"
   if ! KAI_NATIVE_JOBS=8 KAI_BIN_MEMO=0 KAI_BACKEND=native \
-       KAI_NATIVE_MODULAR_CACHE_DIR="$PROJ/nmcache" KAI_CORE_CACHE_DIR="$PROJ/core-cache" \
+       KAI_UNITS_CACHE_DIR="$PROJ/units" KAI_CORE_CACHE_DIR="$PROJ/core-cache" \
        "$KAI" build "$PROJ/main.kai" -o "$PROJ/out" >"$PROJ/build.out" 2>"$PROJ/build.err"; then
-    echo "stress_nmodular_cold_pool FAIL — cold build $run of $RUNS failed"
+    echo "stress_units_cold_pool FAIL — cold build $run of $RUNS failed"
     cat "$PROJ/build.err"
     exit 1
   fi
   got="$("$PROJ/out")"
   [ -n "$want" ] || want="$got"
-  [ "$got" = "$want" ] || { echo "stress_nmodular_cold_pool FAIL — cold build $run printed '$got', not '$want'"; exit 1; }
+  [ "$got" = "$want" ] || { echo "stress_units_cold_pool FAIL — cold build $run printed '$got', not '$want'"; exit 1; }
   run=$((run + 1))
 done
 
-echo "stress_nmodular_cold_pool OK — $RUNS cold builds under load, every one built and printed '$want'"
+echo "stress_units_cold_pool OK — $RUNS cold builds under load, every one built and printed '$want'"

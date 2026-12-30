@@ -1,0 +1,160 @@
+#[doc("""
+Native objects of a program compiled by units: one for each unit, with its
+functions and the copies it reaches, and one for the program unit, which holds
+the singletons and defines no function of the source.
+
+An object is named by the digest of all it is emitted from, so a stale one is
+never linked, and a unit is emitted from its own KIR and the signatures of the
+functions it names.
+""")]
+
+import compiler.ast_decl
+import compiler.cache_key
+import compiler.emit_native
+import compiler.emit_native_def
+import compiler.emit_native_fn
+import compiler.emit_native_owned
+import compiler.emit_native_term
+import compiler.emit_shared_proto
+import compiler.emit_shared_syms
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_syms
+import compiler.program_unit
+import compiler.util
+
+#[doc("The signatures the units offer, by symbol and by the symbol of the closure thunk.")]
+pub(pkg) type Heads = { priv ix: NameIndex[KSymFn] }
+
+#[doc("No signature.")]
+pub(pkg) fn heads_none() : Heads = Heads { ix: idx_empty() }
+
+#[doc("`hs` with the signatures of another unit.")]
+pub(pkg) fn heads_with(hs: Heads, rows: [KSymFn]) : Heads = Heads {
+  ix: foldl(
+    rows,
+    hs.ix,
+    (ix, r) => idx_prepend(idx_prepend(ix, r.sym, r), c_user_thunk_sym(r.sym), r)
+  )
+}
+
+#[doc("What the objects of a build share: where they go, the directories of objects that are only read, the files debug info names, the kind of program and all outside it that shapes one.")]
+pub(pkg) type UnitEmit = {
+  dir: String,
+  ahead: [String],
+  files: DebugFiles,
+  bmode: BuildMode,
+  ident: String
+}
+
+#[doc("The object of the unit `name`, whose KIR is `kp` and whose declarations are `own`; none when it cannot be emitted.")]
+pub(pkg) fn emit_unit_object(
+  em: UnitEmit,
+  name: String,
+  kp: KProgram,
+  own: [Decl],
+  heads: Heads,
+  frames: NFrames
+) : Option[String] / Console + File {
+  let named = ext_heads(heads, kp, flat_map(kp.fns, f => kfn_refs(f, kp.handlers)))
+  let env = ndecl_unit_env(kp, frames, list_append(kp.fns, named), own)
+  emit_object(em, Partition {
+    name: name,
+    kp: kp,
+    env: env,
+    pu: program_unit_none(),
+    role: NModLeaf,
+    owned: ""
+  })
+}
+
+#[doc("The object of the program unit `pu`: `kp` is the program without its functions, `heads` the signatures of all of them.")]
+pub(pkg) fn emit_program_object(
+  em: UnitEmit,
+  kp: KProgram,
+  pu: ProgramUnit,
+  heads: Heads,
+  frames: NFrames
+) : Option[String] / Console + File {
+  let refs = concat([
+    map(pu.impls, im => pimpl_csym(pu.fx, im.row)),
+    flat_map(nemit_entry_defaults(kp, em.bmode), ndef_op_syms),
+    map(kp.runners, .sym),
+    map(kp.exports, .sym)
+  ])
+  let named = ext_heads(heads, kp, refs)
+  let env = ndecl_unit_env(kp, frames, named, [])
+  let sigs = concat_all(map(named, f => ndecl_text(kp, env, f)))
+  emit_object(em, Partition {
+    name: "__program__",
+    kp: kp,
+    env: env,
+    pu: pu,
+    role: NModRoot,
+    owned: cat2(nowned_text(kp, [], pu, em.bmode), sigs)
+  })
+}
+
+# The functions of other units among `refs`, each once and in that order.
+fn ext_heads(heads: Heads, kp: KProgram, refs: [String]) : [KFn] {
+  let own = foldl(ksym_fns(kp_names(kp), kp.fns), idx_empty(), (ix, r) => {
+    idx_prepend(ix, r.sym, r.sym)
+  })
+  list_reverse(foldl(refs, Ext { seen: own, rev: [] }, (x, s) => ext_one(heads, x, s)).rev)
+}
+
+type Ext = { seen: NameIndex[String], rev: [KFn] }
+
+fn ext_one(heads: Heads, x: Ext, s: String) : Ext =
+  match find(idx_chain(heads.ix, s), r => r.sym == s or c_user_thunk_sym(r.sym) == s) {
+    Some(r) if not contains(idx_chain(x.seen, r.sym), r.sym) ->
+      Ext { seen: idx_prepend(x.seen, r.sym, r.sym), rev: [r.f, ...x.rev] }
+    _ -> x
+  }
+
+type Partition = {
+  name: String,
+  kp: KProgram,
+  env: NDeclEnv,
+  pu: ProgramUnit,
+  role: NModRole,
+  owned: String
+}
+
+#[doc("The directories an object of `em` may be in.")]
+pub(pkg) fn store_dirs(em: UnitEmit) : [String] = [em.dir, ...em.ahead]
+
+fn emit_object(em: UnitEmit, p: Partition) : Option[String] / Console + File {
+  let kc = nmodkey_ctx(p.kp, p.env, em.ident)
+  let tag = if nmod_owns_singletons(p.role) { "program" } else { "unit" }
+  let name = "#{nmodkey_of(kc, p.kp.fns, tag, cat2(p.owned, files_text(em.files, p.kp.fns)))}.o"
+  match find(store_dirs(em), d => ck_obj_sealed("#{d}/#{name}")) {
+    Some(d) -> Some("#{d}/#{name}")
+    None -> build_object(em, p, "#{em.dir}/#{name}")
+  }
+}
+
+# An object with debug info names the files of its functions.
+fn files_text(fs: DebugFiles, fns: [KFn]) : String =
+  if fs.root == "" {
+    ""
+  } else {
+    let files = if fns == [] { [fs.root] } else { map(fns, f => debug_file(fs, f.mo)) }
+    string_join(list_uniq(files), "\n")
+  }
+
+# The emitter publishes the object by renaming it into place, so a concurrent
+# build never reads it half written.
+fn build_object(em: UnitEmit, p: Partition, obj: String) : Option[String] / Console + File {
+  let m = llvm_module_new(cat2("kai_native_", join(split(p.name, "."), "_")))
+  let ctx = native_ctx_new(m)
+  nemit_build_module(ctx, p.kp, [], p.pu, em.bmode, em.files, p.kp.fns, p.role, p.env)
+  if native_ctx_ok(ctx) == 1 {
+    if llvm_emit_object_raw(m, obj) != 0 { None } else { Some(obj) }
+  } else {
+    eprint(
+      "native: unit #{p.name} not emitted — a KIR node is outside the current subset (see above)"
+    )
+    None
+  }
+}

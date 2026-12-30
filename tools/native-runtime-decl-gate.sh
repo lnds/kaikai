@@ -80,7 +80,7 @@ awk "$SIG_AWK" "$OUT/runtime.ll" | sort -u > "$OUT/runtime.sig"
 i=0
 for prog in "$@"; do
   i=$((i + 1))
-  KAI_NATIVE_DUMP_IR="$OUT/p$i.ll" KAI_NATIVE_MODULAR=0 KAI_NATIVE_CORE_OBJ=0 KAI_BACKEND=native \
+  KAI_NATIVE_DUMP_IR="$OUT/p$i.ll" KAI_BACKEND=native \
     "$ROOT/bin/kai" build "$prog" -o "$OUT/p$i" > "$OUT/p$i.err" 2>&1 \
     || { echo "native-runtime-decl-gate FAIL: $prog does not build"; cat "$OUT/p$i.err"; exit 1; }
   awk "$SIG_AWK" "$OUT/p$i.ll"

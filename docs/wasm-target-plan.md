@@ -334,7 +334,7 @@ numbers are left out on purpose; the function names are stable.
     `uname` into `os` and `arch`; `stack_ldflags` and `dead_strip` choose
     linker flags from the host; `host` folds the host into the object-cache
     key, so a WebAssembly runtime object is cached beside the host's under a
-    key that does not say which it is (M: it landed in `nmodular/runtime/`);
+    key that does not say which it is (M: it landed in `units/runtime/`);
     `reads_scheduler_tls` in `cli_plan.kai` runs the host's `nm`; `cli_build.kai`
     parses no `--target`. Nothing emits the JavaScript that loads the module,
     and `kai run` executes the output as a host binary.

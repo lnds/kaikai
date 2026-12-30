@@ -50,7 +50,7 @@ if [ -n "$("$ROOT/stage2/kaic2" --backend-tag 2>/dev/null)" ]; then
   printf 'fn main() : Unit / Stdout = Stdout.print(nope)\n' > "$tmp/bad.kai"
   mkdir -p "$tmp/holds"
   rc=0
-  KAI_NATIVE_MODULAR=1 KAI_HOLD_CACHE_DIR="$tmp/holds" "$KAI" build --backend=native "$tmp/bad.kai" -o "$tmp/bad" \
+  KAI_HOLD_CACHE_DIR="$tmp/holds" "$KAI" build --backend=native "$tmp/bad.kai" -o "$tmp/bad" \
     > "$tmp/out" 2> "$tmp/err" || rc=$?
   check "native: a compile error is an error" failed
   check "native: and leaves no hold behind" test -z "$(ls "$tmp/holds")"

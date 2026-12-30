@@ -6,24 +6,14 @@ in test / bench / check mode this emits `kai_main` as the driver that runs
 the runner fns and exits with the summary code, and a user `fn main` keeps
 its own symbol like any function.
 
-compiler/emit_native.kai — KIR → in-process libLLVM backend, the
-orchestration layer.
-
-`build_native_object` consumes a `KProgram` and constructs the LLVM
-module IN MEMORY by calling the libLLVM C API (via the raw-core
-prims in `native_prims.kai` / `runtime.h`), runs verify + codegen, and
-emits a native object file — one process, no `.ll` text, no `clang`.
-The driver then links that object against the effects runtime to
-produce the executable.
-
-This file is the orchestration: cache the LLVM types, declare up front
-every user function the module defines or names (so a call can
-forward-reference a fn defined later), walk each `KFn` (the per-fn walk
-lives in `emit_native_fn` / `emit_native_ops` / `emit_native_term`), emit
-the runtime-entry hooks, and — IFF every node lowered (`e.ok`) — verify +
-emit the object. A node that breaks a lowering invariant flips `e.ok` false
-(a loud `nemit_unsupported`), and `build_native_object` returns non-zero
-rather than emit a half-built module.
+`nemit_build_module` fills one LLVM module, a partition of the program, IN
+MEMORY by calling the libLLVM C API (the raw-core prims of
+`native_prims.kai`): cache the LLVM types, declare every function the
+partition defines or names (so a call can forward-reference one defined
+later), walk each `KFn` it defines (the per-fn walk lives in `emit_native_fn`,
+`emit_native_ops` and `emit_native_term`) and, in the program unit, emit the
+singletons. A node that breaks a lowering invariant clears `native_ctx_ok`
+(a loud `nemit_unsupported`), and the caller emits no object.
 """)]
 
 import compiler.ast_decl
@@ -41,9 +31,7 @@ import compiler.emit_shared_syms
 import compiler.fn_index
 import compiler.fn_thunks
 import compiler.kir
-import compiler.modules_paths
 import compiler.program_unit
-import compiler.util
 
 # True when the build mode runs a synthetic runner driver instead of the
 # user's `fn main`.
@@ -179,71 +167,30 @@ fn nemit_plain_register(ctx: Handle, sym: String, r: KRunner) : Unit / Console {
 pub fn nemit_entry_defaults(kp: KProgram, bmode: BuildMode) : [KDefault] =
   if nemit_is_runner_mode(bmode) { kp.runner_defaults } else { kp.defaults }
 
-# Build the LLVM module for `kp` in memory and emit it as an object at
-# `out_path`. Returns 0 on success, non-zero on a verify / codegen
-# failure OR an uncovered node (`nemit_unsupported`).
-#
-# Whole-program is the root-role emission over the full fn list: it defines
-# every fn and owns every whole-program singleton. The modular backend
-# (`emit_native_modular`) reuses `nemit_build_module` with a leaf role to
-# project a partition into its own object, so the shape stays single-sourced.
-pub fn build_native_object(
-  kp: KProgram,
-  decls: [Decl],
-  pu: ProgramUnit,
-  bmode: BuildMode,
-  out_path: String,
-  src_path: String
-) : Int / Console {
-  let m = llvm_module_new("kai_native")
-  let ctx = native_ctx_new(m)
-  nemit_build_module(
-    ctx,
-    kp,
-    decls,
-    pu,
-    bmode,
-    src_path,
-    kp.fns,
-    NModWhole,
-    ndecl_env(kp, decls)
-  )
-  if native_ctx_ok(ctx) == 1 {
-    llvm_emit_object(m, out_path)
-  } else {
-    eprint(
-      "native: module not emitted — one or more KIR nodes are outside the current subset (see above)"
-    )
-    1
-  }
-}
-
 # Populate one LLVM module: DECLARE the program fns it defines or names, each
-# with its evidence-frame ABI (so a cross-TU call forward-references its
-# callee's signature), then DEFINE only `define_fns` (the walk). A root TU
-# additionally mints the whole-program singletons; a leaf declares the default
-# globals as externals so its `perform` sites resolve the node the root defines.
-#
-# The per-module artefact is a PROJECTION of the whole-program computation:
-# `env` / `kp` are the SAME whole-program tables every TU sees, so the
-# emitted signatures agree across objects by construction — no serialised ABI
-# to drift.
+# with its evidence-frame ABI (so a call to another partition forward-references
+# its callee's signature), then DEFINE only `define_fns` (the walk). The program
+# unit additionally mints the singletons; a unit declares the default globals so
+# its `perform` sites resolve the node the program unit defines.
 pub fn nemit_build_module(
   ctx: Handle,
   kp: KProgram,
   decls: [Decl],
   pu: ProgramUnit,
   bmode: BuildMode,
-  src_path: String,
+  files: DebugFiles,
   define_fns: [KFn],
   role: NModRole,
   env: NDeclEnv
 ) : Unit / Console {
   # DWARF: a no-op unless KAI_BUILD_MODE=debug, so a release build is
   # byte-identical.
-  ndi_enable(ctx, src_path)
-  ndi_debug_marker(ctx)
   let owns = nmod_owns_singletons(role)
+  ndi_in_file(ctx, match define_fns {
+    [f, ..._] -> debug_file(files, f.mo)
+    [] -> files.root
+  })
+  if owns { ndi_debug_marker(ctx) } else { () }
   let owned = if owns { nemit_owned_syms(kp, pu, bmode) } else { [] }
   let thunked = unit_thunks(kp, env.fx, define_fns, if owns {
     runner_thunks(kp.runners, bmode)
@@ -266,49 +213,23 @@ pub fn nemit_build_module(
   nunit_define(ctx, pu, role)
   # The default-evidence globals: the owner DEFINES them, a leaf declares them
   # as an external so its `perform` site resolves the node the owner supplies.
-  # Whole-program keeps internal linkage; modular root uses external so the
-  # definition is visible across objects. `llvm_get_named_global` in the walk
-  # finds every shape.
   nemit_declare_default_globals_for(ctx, kp.tab, kp.synth_defaults, role)
-  nemit_walk_fns(ctx, define_fns, env.handlers, env.fx)
+  nemit_walk_fns(ctx, define_fns, files, env.handlers, env.fx)
   # The whole-program singletons live in exactly one TU (the owner, which also
   # owns the runtime): the proto impl-table init, the default
   # install/teardown, and the synthetic `kai_main` runner driver. A leaf emits
   # none of them.
   nemit_fn_thunks(ctx, thunked, env.fx, s => not thunk_is_shared(kp, s))
   if owns {
-    native_build_runtime_hooks(
-      ctx,
-      kp,
-      nemit_entry_defaults(kp, bmode),
-      pu,
-      nadapters_for(role, define_fns)
-    )
+    native_build_runtime_hooks(ctx, kp, nemit_entry_defaults(kp, bmode), pu)
     nemit_build_runner_driver(ctx, kp.runners, bmode)
     nemit_exports(ctx, kp.exports)
   } else {
     ()
   }
-  # The split core's share of the P3 boxed adapters (the split root registers
-  # every row and resolves these extern).
-  let _a = match role {
-    NModSplitCore ->
-      nproto_emit_adapters_of(ctx, pu, nemit_decls_of(define_fns))
-    _ -> ()
-  }
   # Resolve DWARF temporaries before verify (a no-op when DI is off).
   ndi_finalize(ctx)
 }
-
-# The adapter share of a singleton-owning TU: the split root defines only its
-# own partition's adapters; whole-program and the modular root define all.
-fn nadapters_for(role: NModRole, define_fns: [KFn]) : NAdapters = match role {
-  NModSplitRoot -> NAdaptOnly(nemit_decls_of(define_fns))
-  _ -> NAdaptAll
-}
-
-# The declarations among `fns`: an impl row is matched against them.
-fn nemit_decls_of(fns: [KFn]) : [FnId] = map(fns, kfn_fid)
 
 # The fns the owner of the singletons names outside any body: the impls its
 # table registers, the ops of the defaults it installs, the runners it drives.
@@ -398,13 +319,15 @@ fn nemit_declare_fns(
 fn nemit_walk_fns(
   ctx: Handle,
   fns: [KFn],
+  files: DebugFiles,
   handlers: [KHandlerDecl],
   fx: NFnIndex
 ) : Unit / Console = match fns {
   [] -> ()
   [f, ...rest] -> {
+    ndi_in_file(ctx, debug_file(files, f.mo))
     nemit_fn(ctx, f, handlers, fx)
-    nemit_walk_fns(ctx, rest, handlers, fx)
+    nemit_walk_fns(ctx, rest, files, handlers, fx)
   }
 }
 
@@ -419,35 +342,9 @@ fn native_build_runtime_hooks(
   ctx: Handle,
   kp: KProgram,
   defaults: [KDefault],
-  pu: ProgramUnit,
-  adapters: NAdapters
+  pu: ProgramUnit
 ) : Unit / Console {
   nemit_build_install_defaults(ctx, kp.tab, defaults)
   nemit_build_teardown_defaults(ctx)
-  nproto_build_init(ctx, pu, adapters)
+  nproto_build_init(ctx, pu)
 }
-
-# Derive the object-file path from the source path: `foo.kai` -> `foo.o`.
-# A path not ending in `.kai` just gets `.o` appended. The `bin/kai`
-# wrapper (or the test harness) links this object against the effects
-# runtime to the final executable.
-fn native_object_path(src_path: String) : String {
-  let n = string_length(src_path)
-  if n > 4 and string_slice(src_path, n - 4, 4) == ".kai" {
-    cat2(string_slice(src_path, 0, n - 4), ".o")
-  } else {
-    cat2(src_path, ".o")
-  }
-}
-
-#[doc("The object path for `src_path`: beside it when `dir` is empty, else `dir/<name>.o`.")]
-pub fn native_object_in(dir: String, src_path: String) : String =
-  if dir == "" {
-    native_object_path(src_path)
-  } else {
-    let cut = last_slash(src_path, string_length(src_path) - 1) + 1
-    cat2(
-      dir,
-      cat2("/", native_object_path(string_slice(src_path, cut, string_length(src_path) - cut)))
-    )
-  }

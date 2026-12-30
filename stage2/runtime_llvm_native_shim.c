@@ -83,8 +83,8 @@ void * kaix_core_llvm_const_int(void *i64ty, int64_t v) { return kai_llvm_const_
 void * kaix_core_llvm_const_i128_str(void *i128ty, KaiValue *s) { return kai_llvm_const_i128_str(i128ty, s); }
 void * kaix_core_llvm_const_null(void *ptr_t) { return kai_llvm_const_null(ptr_t); }
 void * kaix_core_llvm_const_real(void *f64ty, double d) { return kai_llvm_const_real(f64ty, d); }
-int64_t kaix_core_llvm_emit_object(void *m, KaiValue *path) { return kai_llvm_emit_object(m, path); }
 int64_t kaix_core_llvm_emit_object_raw(void *m, KaiValue *path) { return kai_llvm_emit_object_raw(m, path); }
+int64_t kaix_core_llvm_emit_object(void *m, KaiValue *path) { return kai_llvm_emit_object_raw(m, path); }
 void * kaix_core_llvm_float_type(void *m) { return kai_llvm_float_type(m); }
 void * kaix_core_llvm_fn_type_0(void *ret) { return kai_llvm_fn_type_0(ret); }
 void * kaix_core_llvm_fn_type_boxed(void *ptr_t, int64_t n) { return kai_llvm_fn_type_boxed(ptr_t, n); }

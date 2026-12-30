@@ -1,8 +1,8 @@
 #!/bin/sh
 # Edition cache-isolation smoke: shared-cache entries written under one
 # edition must never be served to a build under another. The isolation
-# lives in the cache KEY, not the directory layout — the native core
-# objects (ncore-*.o) fold the edition into their content key — so
+# lives in the cache KEY, not the directory layout — the objects of the
+# units fold the edition into their key — so
 # switching editions must create a sibling entry and leave the other
 # edition's entry untouched.
 #
@@ -28,7 +28,7 @@ PKG="$WORK/pkg"
 CACHE="$WORK/cache"
 mkdir -p "$PKG"
 cp "$FIXTURE/main.kai" "$PKG/main.kai"
-export KAI_CORE_CACHE_DIR="$CACHE"
+export KAI_CORE_CACHE_DIR="$CACHE" KAI_UNITS_CACHE_DIR="$CACHE/units"
 
 set_edition() {
   printf 'name = "edition_cache_invalidation"\nversion = "0.1.0"\nedition = "%s"\n' \
@@ -46,7 +46,7 @@ build() {
 }
 
 entries() {
-  find "$CACHE" -name "$1" 2>/dev/null | sed 's|.*/||' | sort
+  find "$CACHE" -name "$1" ! -path "*/runtime/*" 2>/dev/null | sed 's|.*/||' | sort
 }
 
 # One backend leg: three builds, asserting the per-edition entry sets.
@@ -116,7 +116,7 @@ rm -rf "$CACHE"
 
 set_edition "tongariki"
 if "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2"; then
-  check_layer "native" "ncore-*.o" "native NCO1"
+  check_layer "native" "*.o" "native units"
 else
-  echo "edition-cache-isolation SKIP (native NCO1): kaic2 has no native backend"
+  echo "edition-cache-isolation SKIP (native units): kaic2 has no native backend"
 fi

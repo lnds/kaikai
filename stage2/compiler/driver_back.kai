@@ -12,17 +12,32 @@ import compiler.driver_policy
 import compiler.extern_type_reg
 import compiler.emit_c_shims
 import compiler.ffi_layout_check
+import compiler.kir
+import compiler.kir_tail_report
 import compiler.modules_paths
 import compiler.symtab
+
+#[doc("A program after the back half, whole: its declarations, its KIR and the tail calls that could not be shaped.")]
+pub(pkg) type BackOut = { decls: UnitDecls, kp: KProgram, misses: [KtMiss] }
 
 #[doc("The run after the back half: `cx` is the program that entered it.")]
 pub(pkg) type BackRun = { cx: Monoed, out: BackOut }
 
 #[doc("Take every unit of the program from unboxing to the KIR the backends read.")]
 pub(pkg) fn stage_back(req: Req, cx: Monoed) : BackRun / Console + Mutable {
+  let door = program_door(req, cx)
+  let (made, _) = back_half(program_units(req, cx), known_none(door), door, back_opts(req.mode))
+  let joined = back_join(made, door)
+  BackRun {
+    cx: cx,
+    out: BackOut { decls: joined.decls, kp: joined.kp, misses: flat_map(made, .misses) }
+  }
+}
+
+#[doc("The door of the program.")]
+pub(pkg) fn program_door(req: Req, cx: Monoed) : BackDoor {
   let root = root_module_name(req.path)
-  let decls = cx.monoed.mono_decls
-  let door = back_door(decls, DoorIn {
+  back_door(cx.monoed.mono_decls, DoorIn {
     tab: cx.monoed.emit_tab,
     specs: cx.monoed.specs,
     ids: cx.checked.proto_reg.ids,
@@ -31,29 +46,29 @@ pub(pkg) fn stage_back(req: Req, cx: Monoed) : BackRun / Console + Mutable {
     entry: entry_id(root, runs_blocks(req.mode)),
     stamped: cx.stamprun.stamp_ids,
     unions: cx.stamprun.stamped.unions,
-    traps: is_native(req.backend)
+    traps: req.backend == BkNative
   })
-  let units = back_units(decls, root, core_mod_names(req.core_mods, []), cx.inferrun.tin.cycles)
-  BackRun { cx: cx, out: back_program(units, door, back_opts(req.mode)) }
 }
 
-# The symbol dump lists the calls as the program wrote them.
-fn back_opts(mode: Mode) : BackOpts = match mode {
+#[doc("The units of the program.")]
+pub(pkg) fn program_units(req: Req, cx: Monoed) : [BackUnit] = back_units(
+  cx.monoed.mono_decls,
+  root_module_name(req.path),
+  core_mod_names(req.core_mods, []),
+  cx.inferrun.tin.cycles
+)
+
+#[doc("The passes the back half runs in `mode`; the symbol dump lists the calls as the program wrote them.")]
+pub(pkg) fn back_opts(mode: Mode) : BackOpts = match mode {
   MEmitKirNoInline(_) -> BackOpts { inline: false, tails: false }
   MDumpSymIds -> BackOpts { inline: true, tails: false }
   _ -> BackOpts { inline: true, tails: true }
 }
 
-fn is_native(b: Backend) : Bool = match b {
-  BkNative -> true
-  BkNativeModular -> true
-  _ -> false
-}
-
 #[doc("Write the FFI header and its layout check where the request asks for them; the message of the first write that failed.")]
-pub(pkg) fn write_ffi_files(req: Req, cx: BackRun) : Result[Unit, String] / File {
-  let decls = cx.out.decls.owned
-  let tab = cx.cx.monoed.emit_tab
+pub(pkg) fn write_ffi_files(req: Req, cx: Monoed) : Result[Unit, String] / File {
+  let decls = cx.monoed.mono_decls
+  let tab = cx.monoed.emit_tab
   let reg = collect_extern_types(decls, tab)
   write_ffi_header(req.ffi_out, reg, tab)
     |> result.and_then(_u => write_ffi_check(req.ffi_out, decls, reg, tab))

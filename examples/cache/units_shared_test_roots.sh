@@ -1,48 +1,39 @@
 #!/bin/sh
-# Native-modular objects are shared by every entry of a package: each test
-# file under tests/ partitions like the entry does, and a partition two files
-# project identically is emitted once. The gate is on what each run adds to
-# the object cache: a second test file adds only its own partitions, a test
-# edit leaves the other files' objects alone, a module edit re-emits only that
-# module, and a module that shadows another is never served the shadowed one's
-# object.
+# Compiled units are shared by every entry of a package: each test file under
+# tests/ compiles by units like the entry does, and a unit two files use is
+# compiled once. The gate is on what each run adds to the store: a second test
+# file adds only its own units, a test edit leaves the other files' objects
+# alone, a module edit compiles only that module, and a module that shadows
+# another is never served the shadowed one's object.
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KAI="$ROOT/bin/kai"
 KAIC2="$ROOT/stage2/kaic2"
-EDITION_FLAG="--edition $(cat "$ROOT/EDITION")"
 PROJ="$(mktemp -d)"
 trap 'rm -rf "$PROJ"' EXIT INT TERM
 
-fail() { echo "nmodular_shared_test_roots FAIL — $1"; exit 1; }
+fail() { echo "units_shared_test_roots FAIL — $1"; exit 1; }
 
-native_capable=0
-if [ -x "$KAIC2" ]; then
-  printf 'fn main() : Unit = ()\n' > "$PROJ/probe.kai"
-  "$KAIC2" $EDITION_FLAG --emit=native --path "$ROOT/stdlib" --path "$PROJ" "$PROJ/probe.kai" \
-    >/dev/null 2>"$PROJ/native-probe.err" || true
-  grep -q "not built into this compiler" "$PROJ/native-probe.err" 2>/dev/null || native_capable=1
-fi
-if [ "$native_capable" != "1" ]; then
-  echo "nmodular_shared_test_roots SKIP — kaic2 has no libLLVM native backend"
+if ! "$ROOT/tools/kaic2-native-capable.sh" "$KAIC2" > /dev/null 2>&1; then
+  echo "units_shared_test_roots SKIP — kaic2 has no libLLVM native backend"
   exit 0
 fi
 
 PKG="$PROJ/pkg"
 mkdir -p "$PKG/lib" "$PKG/tests"
 printf 'name = "pkg"\nedition = "hanga-roa"\n' > "$PKG/kai.toml"
-# Recursive, so the inliner keeps each module's fn in its own partition.
+# Recursive, so the inliner keeps each module's fn in its own unit.
 mod_x() { printf 'pub fn twice(n: Int) : Int = if n <= 0 { %s } else { 2 + twice(n - 1) }\n' "$1" > "$2"; }
 mod_x 0 "$PKG/lib/x.kai"
 printf 'pub fn thrice(n: Int) : Int = if n <= 0 { 0 } else { 3 + thrice(n - 1) }\n' > "$PKG/lib/y.kai"
 printf 'import lib.x\n\ntest "a" {\n  assert x.twice(2) == 4\n}\n' > "$PKG/tests/a_test.kai"
 printf 'import lib.x\nimport lib.y\n\ntest "b" {\n  assert x.twice(1) + y.thrice(1) == 5\n}\n' > "$PKG/tests/b_test.kai"
 
-export KAI_NATIVE_MODULAR_CACHE_DIR="$PROJ/nmcache" KAI_CORE_CACHE_DIR="$PROJ/core-cache" KAI_BACKEND=native
+export KAI_UNITS_CACHE_DIR="$PROJ/units" KAI_CORE_CACHE_DIR="$PROJ/core-cache" KAI_BACKEND=native
 
-objs() { find "$PROJ/nmcache" -name '*.o' -not -path '*/runtime/*' 2>/dev/null | sort; }
+objs() { find "$PROJ/units" -name '*.o' -not -path '*/runtime/*' 2>/dev/null | sort; }
 
 # Run `kai test <file>` (must exit $2) and print how many objects it added.
 added() {
@@ -54,9 +45,9 @@ added() {
 }
 
 n=$(added tests/a_test.kai 0)
-[ "$n" -ge 2 ] || fail "a test file under tests/ did not partition ($n objects)"
+[ "$n" -ge 2 ] || fail "a test file under tests/ did not compile by units ($n objects)"
 n=$(added tests/b_test.kai 0)
-[ "$n" -eq 2 ] || fail "b_test added $n objects; want 2 (its root and lib.y) beside a_test's lib.x"
+[ "$n" -eq 3 ] || fail "b_test added $n objects; want 3 (its root, lib.y and its program unit) beside a_test's lib.x"
 n=$(added tests/a_test.kai 0)
 [ "$n" -eq 0 ] || fail "an unchanged rerun emitted $n objects"
 
@@ -77,4 +68,4 @@ mkdir -p "$PKG/tests/lib"
 mod_x 0 "$PKG/tests/lib/x.kai"
 added tests/a_test.kai 0 > /dev/null
 
-echo "nmodular_shared_test_roots OK — test files share the package's partition objects"
+echo "units_shared_test_roots OK — test files share the package's compiled units"

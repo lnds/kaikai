@@ -85,8 +85,14 @@ all() {
 }
 prints() { [ "$("$W/$1/out")" = "$2" ] || fail "$1 printed '$("$W/$1/out")', not '$2'"; }
 linked() { grep -q "$P/share/kaikai/prepared/$2" "$W/$1/cc"; }
-# The runtime and core objects a build made in its own cache.
-made() { find "$1" -name '*.o' \( -path '*/runtime/*' -o -name 'ncore-*' \) 2> /dev/null | grep .; }
+# The runtime objects a build made in its own cache.
+made() { find "$1" -name '*.o' -path '*/runtime/*' 2> /dev/null | grep .; }
+# The unit objects in that cache are as many as the program has units of its own.
+units_made() {
+  local n
+  n="$(find "$W/$1" -name '*.o' -path '*/units/*' ! -path '*/runtime/*' 2> /dev/null | wc -l | tr -d ' ')"
+  [ "$n" -eq "$2" ] || fail "$1 compiled $n units, not $2"
+}
 
 used() {
   build "$@"
@@ -122,11 +128,19 @@ other=$!
 
 all used with-default one.kai \; used with-debug one.kai --debug \; used with-release one.kai --release \; \
   used with-c one.kai --backend=c \; used with-package pkg/main.kai \;
-linked with-default ncore- || fail "a default build did not link the prepared core object"
+# The core object is the largest: a unit of the set stands for it below.
+OURS="$(cd "$PREP" && ls -S ./*.o | grep -v runtime- | while read -r o; do
+  if linked with-default "$(basename "$o")"; then basename "$o"; break; fi; done)"
+[ -n "$OURS" ] || fail "a default build did not link the prepared core object"
+# Its own module and what joins the program; the package has one module more.
+units_made with-default 2
+units_made with-release 2
+units_made with-package 3
 for verb in run test; do
   XDG_CACHE_HOME="$W/$verb" CC_LOG=/dev/null "$P/bin/kai" "$verb" "$W/src/one.kai" > "$W/$verb.out" 2>&1 || {
     cat "$W/$verb.out"; fail "kai $verb failed"; }
   if made "$W/$verb"; then fail "kai $verb made an object the set holds"; fi
+  units_made "$verb" 2
 done
 mv "$PREP" "$W/set"
 all build without-default one.kai \; build without-debug one.kai --debug \; build without-package pkg/main.kai \;
@@ -151,8 +165,8 @@ echo "prepared-files: the same programs with the set and without it"
 # itself, so refusing the set costs no compile.
 wait "$other" || { cat "$W/other.log"; fail "__prepare failed on the other version"; }
 OTHER="$Q/share/kaikai/prepared"
-OURS="$(basename "$(ls "$W"/set/ncore-*.o | head -n 1)")"
-THEIRS="$(cd "$OTHER" && for o in ncore-*.o; do [ -f "$W/set/$o" ] || echo "$o"; done | head -n 1)"
+THEIRS="$(cd "$OTHER" && ls -S ./*.o | grep -v runtime- | while read -r o; do
+  if [ ! -f "$W/set/$o" ]; then basename "$o"; break; fi; done)"
 [ -n "$THEIRS" ] || fail "the other version has the same core objects"
 
 # refused <case> <command...>: a prefix whose set the command breaks, run in
@@ -183,7 +197,13 @@ swap_runtime() { cp "$OTHER"/runtime-*.o "$(basename "$W"/set/runtime-*.o)"; }
 swap_all() { rm -f ./*; cp "$OTHER"/* .; }
 
 refused_each() { local f; for f in "$@"; do refused "damaged-$f" flip "$f"; done; }
-names=(); for f in "$W"/set/*; do names+=("$(basename "$f")"); done
+# The manifest seals every file in one way, so one of each kind stands for it.
+(cd "$W/set" && ls | grep -v '^MANIFEST$') > "$W/files"
+sed '1d;$d' "$W/set/MANIFEST" | cut -d' ' -f2 | sort | cmp - <(sort "$W/files") || fail "the manifest does not name every file"
+names=(MANIFEST "$OURS" "$OURS.sum" "$(grep '^runtime-' "$W/files")")
+for e in '^core-.*[.]kab$' '[.]unit$' '[.]front$' '[.]o$'; do
+  names+=("$(grep "$e" "$W/files" | grep -vxF -e "$OURS" | grep -v '^runtime-' | tail -n 1)")
+done
 n=${#names[@]}; q=$(((n + 3) / 4))
 all refused_each "${names[@]:0:q}" \; refused_each "${names[@]:q:q}" \; \
   refused_each "${names[@]:2*q:q}" \; refused_each "${names[@]:3*q}" \;

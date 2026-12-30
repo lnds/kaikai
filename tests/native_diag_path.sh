@@ -1,19 +1,10 @@
 #!/bin/sh
-# Diagnostics on the native build paths, end to end.
-#
-# `kai` compiles a COPY of the entry file on both native paths (the
-# whole-program copy under $tmp, the native-modular copy under the
-# content-addressed cache dir), because kaic2 derives the object path and
-# the cache keys from the path it is handed. Left uncorrected, every
-# diagnostic attributed to the entry names that copy: a path the user
-# cannot click, under a directory whose name changes between builds. The
-# C path never copies and has always named the real file.
+# Diagnostics on the native build path, end to end.
 #
 # Three things are pinned:
-#   1. the rendered path is the user's file, on both native paths, from a
-#      project directory whose name carries `.`, `*`, `[`, `&` and `\`;
-#   2. a compile error on the native-modular path is reported ONCE: the
-#      fallback to whole-program must not print the diagnostics again;
+#   1. the rendered path is the user's file, from a project directory whose
+#      name carries `.`, `*`, `[`, `&` and `\`;
+#   2. a compile error is reported once;
 #   3. a relative entry is named as written, as the C path names it.
 #
 # That a compile error does not kill `kai watch` is gated separately, by
@@ -93,10 +84,8 @@ mkdir -p "$proj"
 cp "$FX/main.kai" "$FX/helper.kai" "$FX/solo.kai" "$proj/"
 
 echo "native-diag-path:"
-# main.kai imports a local module, which routes the build onto the
-# partitioned path; solo.kai imports none and takes whole-program.
-check_entry_path native-modular main.kai 1
-check_entry_path whole-program solo.kai 1
+check_entry_path importing main.kai 1
+check_entry_path alone solo.kai 1
 
 # A relative entry is named as the user wrote it, exactly as the C path
 # names it, never as the absolute path it resolves to.
@@ -115,8 +104,8 @@ check_relative() {
     echo "  ok   $_desc names a relative entry as the C path does"
   fi
 }
-check_relative native-modular main.kai
-check_relative whole-program solo.kai
+check_relative importing main.kai
+check_relative alone solo.kai
 
 if [ "$fail" -gt 0 ]; then
   echo "native-diag-path FAIL ($fail check(s))"

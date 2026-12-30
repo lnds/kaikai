@@ -70,9 +70,9 @@ rel_size=$(wc -c < "$WORK/rel")
 "$WORK/rel" >/dev/null 2>&1 || true   # must still run (panics, so non-zero is fine)
 echo "build-modes check: release $rel_size < default $def_size bytes (stripped) OK"
 
-# --- default and --release must not share a cached core object ---
+# --- default and --release must not share a cached object ---
 # They emit at different codegen levels, so their objects differ. The shared
-# core-object cache is keyed by the backend tag; if the tag omitted the
+# store of units is keyed by the backend tag; if the tag omitted the
 # codegen level, whichever profile built first would serve its object to the
 # other and silently hand a release build unoptimised core code. Interleaving
 # the profiles must not perturb either one's output.
@@ -87,11 +87,11 @@ echo "build-modes check: release $rel_size < default $def_size bytes (stripped) 
 def_warm=$(wc -c < "$WORK/probe_w"); rel_warm=$(wc -c < "$WORK/rel_w")
 "$KAI" build "$SRC" -o "$WORK/probe2" 2>"$WORK/probe2.err" || fail "default rebuild after release errored: $(cat "$WORK/probe2.err")"
 "$KAI" build --release "$SRC" -o "$WORK/rel2" 2>"$WORK/rel2.err" || fail "release rebuild after default errored: $(cat "$WORK/rel2.err")"
-[ "$(wc -c < "$WORK/probe2")" -eq "$def_warm" ] || fail "default build changed size after a release build interleaved (core-object cache key ignores the codegen level)"
-[ "$(wc -c < "$WORK/rel2")" -eq "$rel_warm" ] || fail "release build changed size after a default build interleaved (core-object cache key ignores the codegen level)"
+[ "$(wc -c < "$WORK/probe2")" -eq "$def_warm" ] || fail "default build changed size after a release build interleaved (unit key ignores the codegen level)"
+[ "$(wc -c < "$WORK/rel2")" -eq "$rel_warm" ] || fail "release build changed size after a default build interleaved (unit key ignores the codegen level)"
 [ "$rel_warm" -ne "$def_warm" ] || fail "release and default produced identical-size binaries (the codegen level is not reaching the emitter)"
 echo "$("$WORK/probe2" 2>&1 || true)" | grep -q "panic: boom" || fail "default rebuild did not panic"
-echo "build-modes check: default and release keep distinct core objects across interleaved builds OK"
+echo "build-modes check: default and release keep distinct objects across interleaved builds OK"
 
 # --- --debug: DWARF present + panic prints a .kai:line stack trace ---
 "$KAI" build --debug "$SRC" -o "$WORK/dbg" 2>"$WORK/dbg.err" || fail "debug build errored: $(cat "$WORK/dbg.err")"
@@ -174,7 +174,7 @@ echo "build-modes check: --debug generates code at the fast level OK"
 # --- --debug: a breakpoint on a self-recursive function stops at every call ---
 # Its body is a loop, and a line on the branch that enters the loop would take
 # the breakpoint out of it.
-KAI_NATIVE_DUMP_IR="$WORK/loop.ll" KAI_NATIVE_MODULAR=0 KAI_NATIVE_CORE_OBJ=0 \
+KAI_NATIVE_DUMP_IR="$WORK/loop.ll" \
   "$KAI" build --backend=native --debug "$SRC" -o "$WORK/loop" 2>"$WORK/loop.err" || fail "debug build with an IR dump errored: $(cat "$WORK/loop.err")"
 loc=$(awk '/^define .*panic_trace__inner\(/ { f = 1 } f && /^  br label/ { sub(/.*!dbg /, ""); print; exit }' "$WORK/loop.ll")
 [ -n "$loc" ] || fail "found no entry branch with a location in inner"

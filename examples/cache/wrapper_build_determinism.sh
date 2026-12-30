@@ -69,7 +69,7 @@ if [ "$NATIVE" = 1 ]; then
   mkdir -p "$off/a" "$off/b/deeper/place"
   cp -R "$WORK/one/pkg" "$off/b/deeper/place/pkg"
   for pair in "a:$WORK/one/pkg" "b:$off/b/deeper/place/pkg"; do
-    (cd "${pair#*:}" && KAI_BIN_MEMO=0 KAI_NATIVE_CORE_OBJ=0 KAI_CACHE=0 KAI_CORE_CACHE_DIR="$off/cc" \
+    (cd "${pair#*:}" && KAI_BIN_MEMO=0 KAI_CACHE=0 KAI_CORE_CACHE_DIR="$off/cc" \
        "$KAI" build --backend=native . -o "$off/${pair%%:*}/out" > "$off/log" 2>&1) \
       || { cat "$off/log"; fail "switches-off build failed"; }
   done

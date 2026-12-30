@@ -627,8 +627,8 @@ static int kai_llvm_debug_build(void) {
  * emitted-code speed outranks compile time.
  *
  * `KAI_NATIVE_CGLEVEL` overrides the choice: `0` is `None`, any other value
- * `Default`. The level rides the backend tag that keys the shared
- * core-object cache, so a fast-emit object cannot be served to a build that
+ * `Default`. The level rides the backend tag that keys every
+ * cached object, so a fast-emit object cannot be served to a build that
  * did not ask for one. */
 static const char *kai_llvm_cgen_level_id(void) {
     const char *e = getenv("KAI_NATIVE_CGLEVEL");
@@ -641,44 +641,22 @@ static LLVMCodeGenOptLevel kai_llvm_cgen_level(void) {
         ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault;
 }
 /* Identity of what shapes an emitted native object besides the KIR: target
- * triple, opt level, codegen level and runtime bitcodes (the host CPU and
- * features are not in it). It keys the shared core object, so a change in any
- * of those cannot resurrect a stale one. `unshared` when the split must not
- * engage: KAI_NATIVE_CORE_OBJ=0, a debug build, or a runtime bitcode without
- * its inline twin (a partition would leave every `kaix_*` op an out-of-line
- * call). The empty tag means this compiler cannot emit objects for the
- * target. */
-#define KAI_LLVM_TAG_UNSHARED "unshared"
+ * triple, opt level, codegen level, runtime bitcode and debug info (the host
+ * CPU and features are not in it). It keys every cached object, so a change in
+ * any of those cannot resurrect a stale one. Empty when this compiler cannot
+ * emit objects for the target. */
 static KaiValue *kai_llvm_backend_tag(void) {
 #ifndef KAI_LLVM_WEBASSEMBLY
     if (kai_llvm_wasm_target()) return kai_str("");
 #endif
-    const char *off = getenv("KAI_NATIVE_CORE_OBJ");
-    if (off && strcmp(off, "0") == 0) return kai_str(KAI_LLVM_TAG_UNSHARED);
-    /* A debug build's DWARF names the program's own source file, so its core
-     * object is never program-invariant: it is not shared. */
-    if (kai_llvm_debug_build()) return kai_str(KAI_LLVM_TAG_UNSHARED);
-    /* The opt level keys the object: each level gets its own shared core
-     * object, so `kai run` (1) and `kai test` (0) reuse one too. */
     const char *lvl = getenv("KAI_NATIVE_OPT");
     if (!lvl || !lvl[0]) lvl = "2";
-    static char bc_id[64], inlbc_id[64];
+    static char inlbc_id[64];
     char tag[512];
-    const char *bc = kai_llvm_bc_id("KAI_NATIVE_RUNTIME_BC", bc_id, sizeof bc_id);
     const char *inlbc = kai_llvm_bc_id("KAI_NATIVE_RUNTIME_INLINE_BC", inlbc_id, sizeof inlbc_id);
-    if (strcmp(bc, "none") != 0 && strcmp(inlbc, "none") == 0) {
-        static int noted = 0;
-        if (!noted) {
-            noted = 1;
-            kai_eprintf("kai: native runtime inline bitcode unavailable — "
-                    "skipping the core-object split, using the whole-program "
-                    "runtime merge (slower build, runtime ops stay inlined)\n");
-        }
-        return kai_str(KAI_LLVM_TAG_UNSHARED);
-    }
     char *triple = kai_llvm_target_triple();
-    snprintf(tag, sizeof tag, "%s|O%s|cg:%s|bc:%s|inlbc:%s",
-             triple ? triple : "?", lvl, kai_llvm_cgen_level_id(), bc, inlbc);
+    snprintf(tag, sizeof tag, "%s|O%s|cg:%s|inlbc:%s%s", triple ? triple : "?", lvl,
+             kai_llvm_cgen_level_id(), inlbc, kai_llvm_debug_build() ? "|debug" : "");
     if (triple) LLVMDisposeMessage(triple);
     return kai_str(tag);
 }

@@ -26,7 +26,7 @@ trap 'rm -rf "$work"' EXIT INT TERM
 
 # Through a pipe, each partition's dump follows the one before it.
 KAI_NATIVE_JOBS=1 KAI_NATIVE_DUMP_IR=/dev/stderr \
-  "$KAIC2" --edition "$(cat "$ROOT/EDITION")" --emit=native-modular --native-obj-dir "$work" \
+  "$KAIC2" --edition "$(cat "$ROOT/EDITION")" --emit=native --native-obj-dir "$work" \
   --path "$ROOT/stdlib" --path "$FX" "$FX/main.kai" 2>&1 >"$work/objs" | cat >"$work/ir"
 
 awk '

@@ -138,7 +138,7 @@ target_build() {
     [ "$TARGET_BACKEND" = native ] && verify="$2.kv"
     local flags=""
     [ "$NATIVE_PARITY_DEBUG" = 1 ] && flags="--debug"
-    KAI_CORPUS_BUILD_FLAGS="$flags" kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0
+    KAI_CORPUS_BUILD_FLAGS="$flags" kai_corpus_build "$1" "$2" ${nopt:+KAI_NATIVE_OPT="$nopt"} ${verify:+KAI_KIR_VERIFY="$verify"} KAI_BACKEND="$TARGET_BACKEND"
   fi
 }
 
@@ -360,12 +360,6 @@ process_one() {
     return 0
   fi
 
-  # Pin whole-program for the native target: this ratchet proves native-vs-C
-  # SEMANTIC parity over hundreds of one-shot fixtures, and the partitioned path
-  # would pay partition + per-object codegen + bc-merge on every one with no
-  # cache to amortise it (a 30-min shard timeout). The modular path's own
-  # equivalence is proved byte-for-byte by `test-native-modular`; this harness
-  # need not re-pay for it. (KAI_NATIVE_MODULAR is a no-op on the C oracle.)
   if ! target_build "$f" "$t_bin" >"$t_blog" 2>&1; then
     if { [ "$TARGET_BACKEND" = wasi ] || [ "$WASM_BACKEND" = native ]; } && grep -q 'target cannot run' "$t_blog"; then
       printf 'R\n' >> "$results"

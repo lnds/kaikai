@@ -1363,7 +1363,7 @@ test-lsp: kaic2
 
 # The native paths compile a copy of the entry file, so a diagnostic
 # attributed to the entry must still name the user's source and not the
-# copy — and a failed native-modular compile must report it once, not
+# copy — and a failed native compile must report it once, not
 # once per fallback.
 test-native-diag-path: kaic2
 	@./tests/native_diag_path.sh
@@ -1668,10 +1668,10 @@ stress-fixtures: kaic2
 	    || { echo "stress FAIL $$name (binary exit non-zero)"; cat /tmp/stress-$$name.out; exit 1; }; \
 	done
 
-# Cold native-modular builds under CPU load with the default pool: a defect in the
-# per-partition emit shows as an occasional failure, never in a quiet single build.
-stress-nmodular-pool: bin/kai
-	@sh examples/cache/stress_nmodular_cold_pool.sh
+# Cold native builds under CPU load with the default pool: a defect in the
+# per-unit emit shows as an occasional failure, never in a quiet single build.
+stress-units-pool: bin/kai
+	@sh examples/cache/stress_units_cold_pool.sh
 
 # Coverage probe: every section of the runtime / language docs has a
 # fixture; if not, alarm. Implemented as a shell script so it can run

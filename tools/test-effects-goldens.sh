@@ -101,7 +101,7 @@ check_contract() {
   [ -f "$base.status.expected" ] && want_rc="$(tr -d '[:space:]' < "$base.status.expected")"
 
   nopt="$(kai_corpus_meta "$f" KAI_NATIVE_OPT)" || nopt=""
-  if ! env ${nopt:+KAI_NATIVE_OPT="$nopt"} KAI_BACKEND="$TARGET_BACKEND" KAI_NATIVE_MODULAR=0 "$KAI" build "$f" -o "$bin" >"$tmp/${slug}.build.log" 2>&1; then
+  if ! env ${nopt:+KAI_NATIVE_OPT="$nopt"} KAI_BACKEND="$TARGET_BACKEND" "$KAI" build "$f" -o "$bin" >"$tmp/${slug}.build.log" 2>&1; then
     tail -10 "$tmp/${slug}.build.log" > "$detail"
     echo "$f — $TARGET_BACKEND build failed:"
     return 0

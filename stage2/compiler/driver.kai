@@ -29,7 +29,8 @@ import compiler.modules_paths
 import compiler.edition
 import compiler.driver_policy
 import compiler.driver_modes
-import compiler.driver_backend
+import compiler.driver_plan
+import compiler.driver_units
 import compiler.driver_core_load
 import compiler.pass_clock
 
@@ -48,7 +49,8 @@ fn compile_req(req: Req) : Int / Console + File + Mutable + PassClock + Env = ma
 }
 
 fn compile_cut(req: Req, loaded: Loaded) : Int / Console + File + Mutable + PassClock + Env {
-  let cut = pass_tick("precut", stage_precut(req, loaded))
+  let read = pass_tick("plan", stage_plan(req, loaded))
+  let cut = pass_tick("precut", stage_precut(req, loaded, read))
   let tabled = pass_tick("tables", stage_tables(req, cut))
   let scoped = pass_tick("scope", stage_scope(req, tabled))
   compile_front(req, pass_tick("access", stage_access(req, scoped)))
@@ -135,24 +137,29 @@ fn compile_mono(req: Req, checked: Checked) : Int / Console + File + Mutable + P
     Halt(code) -> code
     Go(monoed) -> match emit_refused(req, monoed) {
       Some(code) -> code
-      None -> {
-        let done = pass_tick("back", stage_back(req, monoed))
-        match stage_settle(req, monoed, done) {
-          Some(cut) -> compile_emit(req, pass_tick("back", stage_back(req, cut)))
-          None -> compile_emit(req, done)
+      None if builds_units(req) -> match write_ffi_files(req, monoed) {
+        Err(msg) -> ffi_unwritten(req, msg)
+        Ok(_) -> match pass_tick("units", stage_units(req, monoed)) {
+          UnitsMade(code) -> code
+          UnitsStale(names, noisy) -> compile_req(
+            Req { ...req, quiet: true, stale: list_append(names, req.stale), noisy: noisy }
+          )
         }
       }
+      None -> compile_emit(req, pass_tick("back", stage_back(req, monoed)))
     }
   }
 
 fn compile_emit(req: Req, done: BackRun) : Int / Console + File + Mutable + PassClock + Env =
-  match write_ffi_files(req, done) {
-    Err(msg) -> {
-      eprint("kaic2: cannot write the FFI header #{req.ffi_out}: #{msg}")
-      1
-    }
+  match write_ffi_files(req, done.cx) {
+    Err(msg) -> ffi_unwritten(req, msg)
     Ok(_) -> pass_tick("emit", stage_emit(req, done))
   }
+
+fn ffi_unwritten(req: Req, msg: String) : Int / Console {
+  eprint("kaic2: cannot write the FFI header #{req.ffi_out}: #{msg}")
+  1
+}
 
 # Internal batch driver. Loads (lexes + parses) the core module set
 # ONCE and compiles every listed input against that shared
@@ -160,8 +167,7 @@ fn compile_emit(req: Req, done: BackRun) : Int / Console + File + Mutable + Pass
 # the whole batch instead of once per file. The per-file typecheck and
 # codegen still run fresh — only the core load is amortised — so each
 # output is byte-identical to a standalone build. Each input's `.c` is
-# written to its paired output (native writes its `.o` to
-# `native_object_path(input)`). Returns the count of inputs that failed
+# written to its paired output. Returns the count of inputs that failed
 # to compile; 0 means the whole batch is clean.
 fn run_batch_list(listfile: String, opts: CliOptions) : Int / Console + File + PassClock + Env =
   match __file_read(listfile) {
@@ -241,7 +247,9 @@ fn batch_req(
     kir_verify: "",
     inputs_out: "",
     ffi_out: "",
-    quiet: false
+    quiet: false,
+    stale: [],
+    noisy: []
   }
 }
 
@@ -401,6 +409,7 @@ fn compile_path(opts: CliOptions, p: String) : Int / Console + File + PassClock 
     CoreCacheOpt {
       ...cc_opt_off(),
       nmod_dir: opts.core_cache.nmod_dir,
+      nmod_read: opts.core_cache.nmod_read,
       object_env: opts.core_cache.object_env
     }
   } else {
@@ -444,7 +453,9 @@ fn compile_path(opts: CliOptions, p: String) : Int / Console + File + PassClock 
           kir_verify: opts.kir_verify,
           inputs_out: opts.inputs_out,
           ffi_out: opts.ffi_out,
-          quiet: false
+          quiet: false,
+          stale: [],
+          noisy: []
         })
       )
       Err(msg) -> {

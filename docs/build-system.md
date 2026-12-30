@@ -55,23 +55,17 @@ used as is. Gate: `make test-kai-cli`.
 ### The shared core cache
 
 Every `bin/kai` build passes `--core-cache-dir` + `--toolchain-id` to
-kaic2, enabling two persistent, content-addressed cache layers for the
+kaic2, enabling a persistent, content-addressed cache for the
 auto-loaded stdlib core under `~/Library/Caches/kai/core/<toolchain-id>/`
 (Linux: `~/.cache/kai/core/…`; `XDG_CACHE_HOME` honoured):
 
 - **post-parse blobs** (KAB2, one per core module) — a warm build skips
   the core's lex+parse entirely;
-- **the native core object** (`ncore-<key>.o`, native backend) — the
-  whole-program native build splits into a user object plus one prebuilt
-  object carrying the entire auto-loaded core (fns, the lambdas and clauses
-  lifted out of them, the thunks of the fns they take as values, their
-  boxed proto adapters); a warm build links the
-  stored object and feeds LLVM only the user partition. The key folds
-  the projected core KIR, the toolchain id, the edition, the target
-  triple, the opt level, the runtime-bitcode ids, and the core source
-  hashes. `KAI_NATIVE_CORE_OBJ=0` disables just this layer; `--debug`
-  (non-default opt level) skips it automatically. Test:
-  `make -C stage2 KAI_LLVM=1 test-native-core-obj`.
+- **the memo of the linked binary** and the other files a build of the
+  package keeps, in a bucket of their own.
+
+Objects are not here: the native backend keeps them in
+[the store of units](#the-store-of-units).
 
 The directory embeds the toolchain id (kaic2 mtime+size), so a rebuilt
 compiler never reads another build's entries; entries are additionally
@@ -94,20 +88,62 @@ cache: `kaic2: core-parse-cache: hit (N modules)`, `kaic2:
 core-parse-cache: miss (parsed N of M modules)`, or `kaic2:
 core-parse-cache: off` (cache dir empty/unavailable). This line format
 is a stable contract other tooling may grep for. `bin/kai` forwards
-`--core-cache-stats` on every backend, including native and
-native-modular, whose kaic2 stderr it otherwise captures to a file and
-only surfaces on failure — the stats line is re-emitted to the user's
+`--core-cache-stats` on every backend, including native, whose kaic2
+stderr it otherwise captures to a file and only surfaces on failure — the stats line is re-emitted to the user's
 stderr on success too so it is never silently swallowed there.
+
+### The store of units
+
+The native backend compiles one object for each *unit*, a module or a whole
+import cycle (the core modules are one), and one for the *program unit*, which
+joins them. They live in `<cache root>/units`, shared by every project
+(`KAI_UNITS_CACHE_DIR` moves it). Four kinds of file:
+
+| File | Holds | Its name is a digest of |
+|---|---|---|
+| `<key>.front` | the digest of a unit's text, what it shows to the others, what it was answered, and the name of its `.unit` | the kind of build, the unit's name and files, and what the build made of its test blocks |
+| `<key>.unit` | the record of the object: what the unit asked of the others with the answers, and what it tells them | the unit's typed code and the kind of build |
+| `<key>.o`, `.o.sum` | the object and its digest | the unit's typed code, the kind of build and the answers it got |
+| `runtime/<key>.o` | the runtime owner object | its sources, flags, C compiler and target |
+
+The *kind of build* is the compiler, the edition, the target, the copy policy
+and every `KAI_*` variable the emitter could read (`object_env.kai`).
+
+- **A clean unit is read as its interface.** `unit_plan.kai` tells, before any
+  pass reads code, the units whose text, imports and answers are what they were
+  when their object was written. The bodies of their declarations are dropped,
+  so no pass looks at them, and their objects are linked as they are. When a
+  later pass finds that a unit's answers changed after all, the front end runs
+  again with that unit whole.
+- **Some units are always read whole:** the one with the root file, and one that
+  gave a warning, so that it gives it again.
+- **An edit compiles** the unit edited, and the units that use what changed in
+  what it shows: a signature, a generic function, a small leaf. The test is
+  `tools/random-edits.py --objects`: after each edit the objects equal those of
+  an empty store, byte for byte.
+- **A damaged object is noticed** by its digest and made again. Files are
+  written under another name and renamed, so builds share the store without a
+  lock. A store that cannot be written is still read.
+- **These builds keep nothing:** `--coverage`, `--kir-verify`, and `kaic2`
+  called with no `--toolchain-id`.
+
+`kaic2` takes the store as `--native-obj-dir <dir>`, and directories that are
+only read as `--native-obj-read <dir>`. `KAI_NATIVE_DUMP_IR=<file>` writes the
+module of every unit there, and `tools/ir-unit.sh <file> <function>` prints the
+one that defines a function. Tests: `examples/cache/units_*.sh` and
+`native_*.sh`.
 
 ### The prepared files of a release
 
 A release tarball carries, in `share/kaikai/prepared/`, what every user's
 first build would otherwise make: the runtime owner object, the parsed core
-blobs, and the native core objects of the profiles whose keys differ (`build`,
-`build --release`, `run`, `test`, `bench`, `check`). `--debug` and the C
-backend need only the first two. `scripts/build-release.sh` makes them with
-`kai __prepare`, which runs those commands on a sample with an empty cache and
-collects what the cache then holds. A checkout has none.
+blobs, the units of the whole standard library for `build` and `build
+--release`, and the core unit for the profiles that build it another way (`run`,
+`test`, `bench`, `check`). `--debug` and the C backend find only the first two,
+because debug information names the directory of the sources.
+`scripts/build-release.sh` makes them with `kai __prepare`, which runs those
+commands on a sample, and on a program that imports every module, with an empty
+cache, and collects what the cache then holds. A checkout has none.
 
 - **Used whole or not at all.** `MANIFEST` lists each file with its digest and
   ends with a seal over that list and `kaic2`'s digest. A file damaged,
@@ -115,7 +151,7 @@ collects what the cache then holds. A checkout has none.
   own as without the set (`tools/kai/cli_prepared.kai`). The digests are kept
   in the shared cache under each file's state, so only the first build reads
   the files.
-- **Found by content.** The core entries are read by `kaic2` through
+- **Found by content.** The core blobs and the units are read by `kaic2` through
   `--prepared-dir`, before the cache, under the toolchain id they were made
   with (`--prepared-id`); every other part of their keys is content. The
   runtime object's name is a digest of its sources, flags and target. It
@@ -134,14 +170,14 @@ time. The release runs it on the prefix it is about to pack.
 ### Cache lifetime — recency, trim, `kai clean`
 
 The shared caches under `~/Library/Caches/kai` (`$XDG_CACHE_HOME/kai`,
-else `~/.cache/kai`) — `cmodular`, `lto`, `nmodular`, `nativedep`, `core`, `pkg`
+else `~/.cache/kai`) — `cmodular`, `lto`, `units`, `nativedep`, `core`, `pkg`
 — are content-addressed and keyed by compiler identity, so every new
 `kaic2` mints new keys. They are bounded by recency, as in Go's build
 cache, and by size:
 
 - **A hit refreshes its entry's mtime** (a `utimensat`, skipped when the
   mtime is under a minute old): a c-modular object, a nativedep object and
-  its dependency list, the objects a native-modular link uses, and the
+  its dependency list, the units a native link uses, and the
   checkout of each fetched dependency a build resolves. In
   `core/<toolchain id>`, and in a bucket inside it (`{pkg,loose}/<hash>`),
   each parsed blob and memo file is refreshed by the compile or check that
@@ -416,7 +452,7 @@ A dev build (`kai build`, `kai run`, `kai test`) links without LTO and never run
 
 ## The pruning differential — `KAI_CORE_PRUNE=off`
 
-Every layer of core pruning (the early cut, demand-driven typing, the typed cut, native-modular partition pruning, lazily completed core impl bodies) is off when kaic2 runs with `--full-core` or with `KAI_CORE_PRUNE=off` in the environment. The variable is a test knob, not a user flag: it reaches kaic2 through `bin/kai` unchanged, and the wrapper's binary memo and the core-object pre-key both fold every `KAI_*` variable, so a whole-core build never shares a cached artefact with a pruned one.
+Every layer of core pruning (the early cut, demand-driven typing, the typed cut, lazily completed core impl bodies) is off when kaic2 runs with `--full-core` or with `KAI_CORE_PRUNE=off` in the environment. The variable is a test knob, not a user flag: it reaches kaic2 through `bin/kai` unchanged, and the wrapper's binary memo and the store of units both fold every `KAI_*` variable, so a whole-core build never shares a cached artefact with a pruned one.
 
 `tools/prune-differential.sh` compiles and runs each program both ways and fails on any difference in exit code, stdout or stderr (paths normalised), and on any `references a core function pruning dropped` in the pruned build even when the whole-core build fails too. Sets: `corpus` (every `examples/**` program with an `.out.expected`, run, tested and under `--json --coverage` where it has test blocks), `combos` (every pair of demand routes from `tools/prune-combos.sh`: operators on primitives, united values, lists, tuples and Option; `sum`/`product`/`max`/`min`/`sort`/`contains`; interpolation; protocol calls; derived `Eq`/`Show`/`Ord`; closures over operators) and `combos-subset`. `make test-prune-differential` runs the subset; `make prune-differential-combos` sweeps every pair on both backends and runs in `daily-tail` as a diagnostic; `make prune-differential` adds the whole corpus and runs in the nightly `prune-differential` workflow, which uploads its report. A program that cannot be compared (nondeterministic output) is listed in `tools/prune-differential-skips.txt`.
 
@@ -563,7 +599,7 @@ The layout follows 32-bit pointers through two rules: the evidence blob and node
 - **`runtime.h` has TWO copies** (`stage0/runtime.h` + `stage2/runtime.h`). A runtime prim/handler added to one must be added to BOTH; they change together.
 - **`stage2/runtime.h` is an umbrella over `stage2/runtime/*.h`.** The parts are fragments with no guards of their own; anything that reads the runtime by path (tarball, bootstrap seed, bitcode staleness key, `runtime-global-audit`, build-cache keys) takes the umbrella and every part, and `cli_runtime_headers` is the one helper the `kai` caches key through. The compiler's own libLLVM C-API glue (`llvm_bridge.h` and the files it includes, plus `llvm_wasm_eh.cpp`) lives in `stage2/llvm/`, outside the user runtime: `runtime.h` includes the bridge only under `KAI_LLVM` or `-DKAI_LLVM_BRIDGE`, which `stage2/Makefile` passes (`COMPILER_DEFS`) to every build of kaic2 itself and no user build sets; the installed `share/kaikai/include` does not carry the directory. The bootstrap seed ships `llvm/` beside `runtime.h` because its C-only build of the compiler needs the stubs. Anything that reads the compiler's runtime text (bitcode staleness key, `runtime-global-audit`, the namespace gates, the seed) takes `stage2/llvm/*.h` too.
 - **Header prerequisites are hand-declared.** Stage 1 and stage 2 compile a *generated* `.c` whose `#include "runtime.h"` make cannot see, so each rule names the header it actually binds under its own `-I` order (`stage2` → `stage2/runtime.h`, `stage1` → `stage0/runtime.h`). Adding a rule that compiles either translation unit means adding that prerequisite too, and only that one — naming a header the TU never reaches turns unrelated edits into a ~70 s `-O2` rebuild. `make test-header-deps` (tier 0) asserts both directions.
-- **The native paths compile a COPY of the entry file**, not the file the user named — the whole-program path under the run's `$tmp`, the native-modular path under the content-addressed cache dir — because `kaic2` derives the object path and the cache keys from the path it is handed. Anything that renders that path back to the user (diagnostics, DWARF) must map it to the real source: `kai` corrects the captured stderr (`cli_plan.rewrite_paths`), and `KAI_DEBUG_SRC` does the same for the DIFile. The C path never copies. Gate: `make test-native-diag-path` (tier 1, and the tier1-native shard 2).
+- **The native paths compile a COPY of the entry file**, not the file the user named — under the run's `$tmp` — because `kaic2` derives the object path and the cache keys from the path it is handed. Anything that renders that path back to the user (diagnostics, DWARF) must map it to the real source: `kai` corrects the captured stderr (`cli_plan.rewrite_paths`), and `KAI_DEBUG_SRC` does the same for the DIFile. The C path never copies. Gate: `make test-native-diag-path` (tier 1, and the tier1-native shard 2).
 - **A `KAI_LLVM=1` link does not prove native works.** A `kaic2` compiled by `kaic2` can link libLLVM and still crash emitting native, and neither `selfhost` nor a C-backend run notices. The link recipe runs `tools/native-probe.sh` (a one-line `--emit=native`) on the fresh binary and deletes it when the probe fails; `KAI_NATIVE_PROBE=0` skips the probe to keep a broken binary for diagnosis. Gate: `make test-native-probe` (tier 0).
 - **mtime trap**: make decides rebuilds by timestamps, which don't survive a checkout or artifact download. After such, the binary chain may look stale; `make` rebuilds what it thinks is needed.
 - **Doc-only changes** (diff confined to `docs/`, root `*.md`, `LICENSE`) skip every tier locally and in CI (`paths-ignore`). Code paths always trigger tiers.

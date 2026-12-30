@@ -40,8 +40,7 @@ configure() {
   case "$AXIS" in
     c)              CHECK=c_build; LABEL="namespace-collisions" ;;
     neg)            CHECK=c_reject ;;
-    native)         CHECK=kai_build; KAI_ENV="KAI_BACKEND=native KAI_NATIVE_MODULAR=0" ;;
-    native-modular) CHECK=kai_build; KAI_ENV="KAI_BACKEND=native KAI_NATIVE_MODULAR=1" ;;
+    native)         CHECK=kai_build; KAI_ENV="KAI_BACKEND=native" ;;
     neg-native)     CHECK=kai_reject; KAI_ENV="KAI_BACKEND=native" ;;
     modular)        CHECK=kai_build; KAI_ENV="KAI_MODULAR=1"; KAI_ARGS="--backend=c" ;;
     neg-modular)    CHECK=kai_reject; KAI_ENV="KAI_MODULAR=1"; KAI_ARGS="--backend=c" ;;

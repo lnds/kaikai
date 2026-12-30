@@ -13,7 +13,7 @@ import compiler.user_cache
 import compiler.edition
 import compiler.build_target
 import compiler.core_cut
-import compiler.ncore_index
+import compiler.object_env
 import compiler.module_table
 import compiler.ast
 import compiler.ast_decl
@@ -228,11 +228,12 @@ pub(pkg) fn loops_on(m: Mode) : Bool = match m {
 # build-shape (build / test / bench / prop-check) plus every read-only
 # dump; `Backend` carries the destination, so `--emit=native --test`
 # composes. `BkC` is the default (bootstrap + parity oracle); `BkNative`
-# is the in-process libLLVM destination `kai build`/`run` default to;
+# is the in-process libLLVM destination `kai build`/`run` default to, one
+# object for each unit;
 # `BkCModular` is the separate-compilation C path; `BkCOwner` prints one
 # C unit that links against the runtime owner object instead of compiling
 # the runtime in.
-pub type Backend = BkC | BkNative | BkCModular | BkNativeModular | BkCOwner
+pub type Backend = BkC | BkNative | BkCModular | BkCOwner
 
 # Shared core-cache configuration. `dir` is the writable cache
 # directory bin/kai resolves (empty = caching off); `toolchain` is an
@@ -245,10 +246,11 @@ pub type Backend = BkC | BkNative | BkCModular | BkNativeModular | BkCOwner
 # deriving a project cache from the entry's own directory lands in a
 # scratch dir that is never read back; an empty value falls back to that
 # derivation, which is correct whenever the entry is compiled in place.
-# `nmod_dir` holds the native-modular partition objects; empty puts them
-# next to the entry. `full_core` keeps the core functions the program
-# cannot reach. `inputs` are the arguments and environment a cached native
-# core object may depend on (`ncore_build_inputs`). `prepared` is a read-only
+# `nmod_dir` holds the native objects; empty puts them next to the entry.
+# `nmod_read` are directories of objects to link as they are, never written.
+# `full_core` keeps the core functions the program cannot reach. `object_env`
+# is the environment an object depends on, and `debug_src`, empty but in a
+# debug build, the path debug info gives the entry file. `prepared` is a read-only
 # directory of entries made ahead of time under the toolchain id `prepared_id`
 # (empty = none): it is read before `dir` and never written.
 pub(pkg) type CoreCacheOpt = {
@@ -259,10 +261,11 @@ pub(pkg) type CoreCacheOpt = {
   stats: Bool,
   proj_dir: String,
   nmod_dir: String,
+  nmod_read: [String],
   full_core: Bool,
   early_cut: EarlyCut,
-  inputs: String,
-  object_env: String
+  object_env: String,
+  debug_src: String
 }
 
 #[doc("The core cache options of a run that caches nothing.")]
@@ -275,10 +278,11 @@ pub(pkg) fn cc_opt_off() : CoreCacheOpt =
     stats: false,
     proj_dir: "",
     nmod_dir: "",
+    nmod_read: [],
     full_core: false,
     early_cut: EcOn,
-    inputs: "",
-    object_env: ""
+    object_env: "",
+    debug_src: ""
   }
 
 #[doc("Parsed CLI configuration: mode, target path, search paths, edition, and feature flags. Produced by parse_cli, consumed by run.")]
@@ -419,9 +423,15 @@ pub(pkg) fn cli_with_early_cut(opts: CliOptions, ec: EarlyCut) : CliOptions =
 pub(pkg) fn cli_with_user_cache_dir(opts: CliOptions, d: String) : CliOptions =
   cli_with_cc_opt(opts, CoreCacheOpt { ...opts.core_cache, proj_dir: d })
 
-#[doc("Set the directory of the native-modular partition objects.")]
+#[doc("Set the directory of the native objects.")]
 pub(pkg) fn cli_with_nmod_dir(opts: CliOptions, d: String) : CliOptions =
   cli_with_cc_opt(opts, CoreCacheOpt { ...opts.core_cache, nmod_dir: d })
+
+#[doc("Add a directory of native objects that is read and never written.")]
+pub(pkg) fn cli_push_nmod_read(opts: CliOptions, d: String) : CliOptions = cli_with_cc_opt(
+  opts,
+  CoreCacheOpt { ...opts.core_cache, nmod_read: list_append(opts.core_cache.nmod_read, [d]) }
+)
 
 #[doc("Set the input file.")]
 pub fn cli_with_path(opts: CliOptions, p: String) : CliOptions =
@@ -555,16 +565,16 @@ pub(pkg) fn warn_if_edition_ahead(e: Edition) : Unit / Console =
 pub(pkg) fn cli_push_unstable_optin(opts: CliOptions, pkg: String) : CliOptions =
   CliOptions { ...opts, unstable_optins: list_append(opts.unstable_optins, [pkg]) }
 
-#[doc("Record the arguments and `KAI_*` environment this run was started with, which a cached native core object is keyed by before typing.")]
-pub fn with_build_inputs(
-  opts: CliOptions,
-  argv: [String],
-  env: [(String, String)]
-) : CliOptions =
+#[doc("Record what an emitted object takes from the environment this run was started with.")]
+pub fn with_object_env(opts: CliOptions, env: [(String, String)]) : CliOptions =
   cli_with_cc_opt(opts, CoreCacheOpt {
     ...opts.core_cache,
-    inputs: ncore_build_inputs(argv, env, opts.path ?? ""),
-    object_env: ncore_object_env(env)
+    object_env: object_env(env),
+    debug_src: if env_debug(env) {
+      map(find(env, kv => kv.fst == "KAI_DEBUG_SRC"), .snd) ?? opts.path ?? ""
+    } else {
+      ""
+    }
   })
 
 #[doc("Apply the test knobs the environment carries: `KAI_CORE_PRUNE=off` compiles against the whole core, as `--full-core` does.")]
@@ -606,13 +616,16 @@ pub fn usage() : Unit / Console {
   )
   eprint("  --test-plan <file>      write each --test-root's test-block run order to <file>")
   eprint(
-    "  --native-obj-dir <dir>  keep --emit=native / native-modular objects under <dir> (default: the entry's directory)"
+    "  --native-obj-dir <dir>  keep --emit=native objects under <dir> (default: the entry's directory)"
+  )
+  eprint(
+    "  --native-obj-read <dir> link the units --native-obj-dir lacks from <dir>; never written"
   )
   eprint(
     "  --toolchain-id <id>     opaque toolchain id folded into core-cache keys (bin/kai supplies it)"
   )
   eprint(
-    "  --prepared-dir <dir>    read core entries made ahead of time from <dir>, before the core cache; never written"
+    "  --prepared-dir <dir>    read core entries and units made ahead of time from <dir>; never written"
   )
   eprint("  --prepared-id <id>      the toolchain id the entries of --prepared-dir were made under")
   eprint("  --core-cache-stats      print one core-cache hit/miss line per layer to stderr")
@@ -818,7 +831,9 @@ pub(pkg) type Req = {
   kir_verify: String,
   inputs_out: String,
   ffi_out: String,
-  quiet: Bool
+  quiet: Bool,
+  stale: [String],
+  noisy: [String]
 }
 
 #[doc("The outcome of one compile stage: the exit code to stop with, or the value the next stage takes.")]

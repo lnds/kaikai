@@ -53,10 +53,6 @@ export ASAN_OPTIONS="abort_on_error=0:halt_on_error=1:detect_leaks=0"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 export RUN_TIMEOUT="${RC_CENSUS_TIMEOUT:-60}"
 
-# The cached core object is emitted for the separate-compilation model and
-# link-fails against the legacy (bitcode-less) runtime this census forces.
-export KAI_NATIVE_CORE_OBJ=0
-
 # GNU timeout on Linux, gtimeout via coreutils on macOS; empty runs unbounded.
 export TIMEOUT_CMD="$(command -v timeout || command -v gtimeout || true)"
 

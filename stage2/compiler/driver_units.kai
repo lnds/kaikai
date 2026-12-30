@@ -1,0 +1,403 @@
+#[doc("""
+The stage that compiles a program by units: a unit whose record still answers
+for it is taken from the store, and the others go through the back half and
+the emitter, in batches.
+
+A unit waits for the units it names only while its record has to be checked
+against them, so a build with an empty store is one batch.
+""")]
+
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.back_door
+import compiler.back_half
+import compiler.back_units
+import compiler.call_graph
+import compiler.cache_key
+import compiler.driver_back
+import compiler.driver_backend
+import compiler.driver_cli
+import compiler.driver_mono
+import compiler.driver_plan
+import compiler.emit_native_def
+import compiler.emit_native_proto
+import compiler.emit_native_term
+import compiler.emit_native_units
+import compiler.emit_shared_syms
+import compiler.fn_iface
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_lin
+import compiler.kir_syms
+import compiler.kir_tail_report
+import compiler.modules_paths
+import compiler.perceus_decl
+import compiler.program_unit
+import compiler.proto_ids
+import compiler.spec_names
+import compiler.symtab
+import compiler.unit_ask
+import compiler.unit_code
+import compiler.unit_plan
+import compiler.unit_record
+import compiler.unwind_operands
+import compiler.written
+
+#[doc("True when `req` builds one object for each unit.")]
+pub(pkg) fn builds_units(req: Req) : Bool = req.backend == BkNative
+  and (match req.mode {
+    MCheckSiteIds -> false
+    MCheckWrittenEq -> false
+    MDumpPurity -> false
+    MDumpSymIds -> false
+    _ -> true
+  })
+
+# What every unit of a build is compiled with. `plan` is there when the
+# build keeps its objects, `chosen` tells each unit what the compiler chose
+# over the program, and `noisy` are the files that gave a warning.
+type Build = {
+  door: BackDoor,
+  opts: BackOpts,
+  emit: UnitEmit,
+  frames: NFrames,
+  told: Told,
+  specs: SpecNames,
+  root: String,
+  ident: String,
+  plan: Option[UnitPlan],
+  chosen: [(String, String)],
+  noisy: [String]
+}
+
+# A unit at its place in the order: the name of its record, what it names and
+# what is planned for it, if the build keeps its objects.
+type Placed = {
+  at: Int,
+  unit: BackUnit,
+  code: String,
+  named: [SymId],
+  plan: Option[PlannedUnit]
+}
+
+# A unit that is done, with the path of its object.
+type Done = { at: Int, root: Bool, object: String, tells: UnitTells }
+
+# The build so far. `waiting` are the units to compile, last first, and
+# `awaited` the functions they declare. An object that cannot be emitted
+# clears `ok`. `stale` are the clean units whose record does not stand.
+type Progress = {
+  known: Known,
+  facts: FactIndex,
+  heads: Heads,
+  done: [Done],
+  made: [UnitMade],
+  waiting: [Placed],
+  awaited: NameIndex[SymId],
+  stale: [String],
+  ok: Bool
+}
+
+#[doc("How a build by units ended: with an exit code, or finding that the units named had to be read whole, with the files that gave a warning so far.")]
+pub(pkg) type UnitsEnd = UnitsMade(Int) | UnitsStale([String], [String])
+
+#[doc("Compile the program `cx` by units and print the path of each object.")]
+pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Mutable {
+  let b = build_of(req, cx)
+  let start = Progress {
+    known: known_none(b.door),
+    facts: fact_index_none(),
+    heads: heads_none(),
+    done: [],
+    made: [],
+    waiting: [],
+    awaited: idx_empty(),
+    stale: [],
+    ok: true
+  }
+  let p = compile_waiting(
+    b,
+    foldl(enumerate(program_units(req, cx)), start, (acc, u) => {
+      take_unit(b, acc, place(b, u.fst, u.snd))
+    })
+  )
+  if p.stale != [] {
+    UnitsStale(p.stale, cx.checked.noisy)
+  } else {
+    UnitsMade(if p.ok { finish(req, cx, b, p) } else { 1 })
+  }
+}
+
+fn build_of(req: Req, cx: Monoed) : Build {
+  let door = program_door(req, cx)
+  let opts = back_opts(req.mode)
+  let decls = cx.monoed.mono_decls
+  let frame = door.lowering.frame
+  let plan = cx.cutrun.plan
+  Build {
+    door: door,
+    opts: opts,
+    emit: UnitEmit {
+      dir: units_dir(req),
+      ahead: if is_some(plan) { units_read(req) } else { [] },
+      files: cx.cutrun.files,
+      bmode: build_mode(req.mode),
+      ident: ck_key("BUILD1", [build_ident(req), "#{opts.inline} #{opts.tails}"])
+    },
+    frames: ndecl_frame_env(frame, decls),
+    told: told_by(decls, door.tab),
+    specs: cx.monoed.specs,
+    root: root_module_name(req.path),
+    ident: exports_text(frame.exports),
+    plan: plan,
+    chosen: match plan {
+      Some(p) -> choices_told(p, choices_of(cx, door))
+      None -> []
+    },
+    noisy: map(cx.checked.noisy, abspath)
+  }
+}
+
+# What the compiler chose for the declarations of the whole program.
+fn choices_of(cx: Monoed, door: BackDoor) : [Chosen] {
+  let of = (why, ids) => map(
+    ids,
+    s => Chosen {
+      why: why,
+      id: s,
+      name: written_text(sym_name(door.tab, s))
+    }
+  )
+  concat([
+    of("stamped", cx.stamprun.stamp_ids),
+    of("union", cx.stamprun.stamped.unions),
+    of("shared", shared_ctors(door.tab))
+  ])
+}
+
+fn exports_text(es: [KExport]) : String {
+  let bytes = bin_list_to_bytes(es, e => to_bytes(e))
+  bytes_get_string(bytes, 0, array_length(bytes))
+}
+
+# A clean unit is known by its record, any other by its code.
+fn place(b: Build, at: Int, u: BackUnit) : Placed = match b.plan || (p => planned(p, u.name)) {
+  None -> Placed { at: at, unit: u, code: "", named: [], plan: None }
+  Some(p) -> match p.front {
+    Some(f) -> Placed { at: at, unit: u, code: f.code, named: f.named, plan: Some(p) }
+    None -> Placed {
+      at: at,
+      unit: u,
+      code: ck_key("UNITS1", [
+        b.emit.ident,
+        b.ident,
+        if u.root { ids_text([b.door.entry]) } else { "" },
+        u.name,
+        p.asked,
+        if b.emit.files.root == "" {
+          ""
+        } else {
+          ck_compose(map(p.text.srcs, s => debug_file(b.emit.files, Some(s.mod))))
+        },
+        chosen_for(b, u.name),
+        unit_code(u, b.specs),
+        caps_text(b, u.decls)
+      ]),
+      named: named_by(b.told, u.decls),
+      plan: Some(p)
+    }
+  }
+}
+
+fn chosen_for(b: Build, unit: String) : String =
+  map(find(b.chosen, c => c.fst == unit), .snd) ?? ""
+
+# Whether a written type is a capability depends on what its file sees.
+fn caps_text(b: Build, ds: [Decl]) : String = string_join(
+  flat_map(
+    ds,
+    d => match d {
+      DFn(_, _, _, ps, _, _, _, _, _, _, _, mo) ->
+        [int_to_string(list_length(pcap_param_names(b.door.owning.caps, mo, ps)))]
+      _ -> []
+    }
+  ),
+  " "
+)
+
+# --- one unit ------------------------------------------------------------
+
+fn take_unit(b: Build, p: Progress, u: Placed) : Progress / Console + File + Mutable =
+  match if is_some(u.plan) { records(b, u) } else { [] } {
+    [] if is_clean(u) -> stale(p, u)
+    [] -> wait(p, u)
+    [first, ...rest] -> {
+      let ready =
+        if any(u.named, s => idx_chain_sym(p.awaited, s) != []) { compile_waiting(b, p) } else { p }
+      let asked = answers(b.told, ready.facts, u.at, u.named)
+      match find([first, ...rest], k => k.record.asked == asked) {
+        Some(k) if stands(b, u) -> {
+          note_front(b, u)
+          reuse(ready, u, k)
+        }
+        _ if is_clean(u) -> reuse(stale(ready, u), u, first)
+        _ -> wait(ready, u)
+      }
+    }
+  }
+
+# A record and the directory it is kept in with its object.
+type Kept = { dir: String, record: UnitRecord }
+
+fn records(b: Build, u: Placed) : [Kept] / Console + File = flat_map(
+  store_dirs(b.emit),
+  d => match record_read(d, u.code) {
+    Some(r) -> [Kept { dir: d, record: r }]
+    None -> []
+  }
+)
+
+fn reuse(p: Progress, u: Placed, k: Kept) : Progress = add_done(
+  Progress { ...p, known: known_with(p.known, k.record.tells) },
+  Done { at: u.at, root: u.unit.root, object: "#{k.dir}/#{k.record.object}", tells: k.record.tells }
+)
+
+fn is_clean(u: Placed) : Bool = match u.plan {
+  Some(p) -> is_some(p.front)
+  None -> false
+}
+
+# Whether the compiler still chooses for a clean unit what it chose for its object.
+fn stands(b: Build, u: Placed) : Bool = match u.plan || .front {
+  Some(f) -> f.chosen == chosen_for(b, u.unit.name)
+  None -> true
+}
+
+# A clean unit has no code to compile here. What its old record tells goes on
+# to the units after it, so that one reading finds as many as it can.
+fn stale(p: Progress, u: Placed) : Progress =
+  Progress { ...p, stale: [u.unit.name, ...p.stale] }
+
+# Leave the next build what tells that `u` is clean. A unit with a warning is
+# read whole each time, so that it gives it again.
+fn note_front(b: Build, u: Placed) : Unit / Console + File = match (u.plan, b.plan) {
+  (Some(p), Some(plan)) if is_none(p.front) and (not u.unit.root) and (not is_noisy(b, p)) ->
+    front_write(p, UnitFront {
+      sources: p.sources,
+      aliases: plan.aliases,
+      shown: p.shown.mods,
+      asked: p.asked,
+      chosen: chosen_for(b, u.unit.name),
+      code: u.code,
+      named: u.named
+    })
+  _ -> ()
+}
+
+fn is_noisy(b: Build, p: PlannedUnit) : Bool =
+  any(p.text.srcs, s => contains(b.noisy, abspath(s.file)))
+
+fn wait(p: Progress, u: Placed) : Progress = Progress {
+  ...p,
+  waiting: [u, ...p.waiting],
+  awaited: foldl(
+    u.unit.decls,
+    p.awaited,
+    (ix, d) => match d {
+      DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if not bu_is_copy(d) ->
+        idx_prepend_sym(ix, fnid_sym(fid), fnid_sym(fid))
+      _ -> ix
+    }
+  )
+}
+
+fn add_done(p: Progress, d: Done) : Progress = Progress {
+  ...p,
+  facts: fact_index_with(p.facts, d.at, d.tells),
+  heads: heads_with(p.heads, d.tells.heads),
+  done: [d, ...p.done]
+}
+
+# --- a batch -------------------------------------------------------------
+
+fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable = match p.waiting {
+  [] -> p
+  _ -> {
+    let units = list_reverse(p.waiting)
+    let (made, known) = back_half(map(units, .unit), p.known, b.door, b.opts)
+    let kept = if is_some(b.plan) { p.made } else { list_append(p.made, made) }
+    foldl(
+      zip(units, made),
+      Progress { ...p, known: known, made: kept, waiting: [], awaited: idx_empty() },
+      (acc, um) => emit_made(b, acc, um.fst, um.snd)
+    )
+  }
+}
+
+fn emit_made(b: Build, p: Progress, u: Placed, m: UnitMade) : Progress / Console + File {
+  let tells = tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root)
+  match emit_unit_object(b.emit, u.unit.name, m.kp, m.decls.owned, p.heads, b.frames) {
+    None -> Progress { ...p, ok: false }
+    Some(path) -> {
+      if is_some(u.plan) {
+        let asked = answers(b.told, p.facts, u.at, u.named)
+        record_write(b.emit.dir, u.code, UnitRecord {
+          asked: asked,
+          object: path_last(path),
+          tells: tells
+        })
+        note_front(b, u)
+      }
+      add_done(p, Done { at: u.at, root: u.unit.root, object: path, tells: tells })
+    }
+  }
+}
+
+# --- the program unit ----------------------------------------------------
+
+fn finish(req: Req, cx: Monoed, b: Build, p: Progress) : Int / Console + File {
+  let done = sort_by(p.done, (x, y) => x.at - y.at)
+  let tells = map(done, .tells)
+  let frame = b.door.lowering.frame
+  let kp = KProgram { ...frame, runners: flat_map(tells, .runners) }
+  report_tails(kp, tells)
+  if req.kir_verify != "" {
+    let _k = kir_lin_hook(back_join(p.made, b.door).kp, req.kir_verify)
+  } else {
+    ()
+  }
+  match emit_program_object(b.emit, kp, program_of(cx, b, done), p.heads, b.frames) {
+    None -> 1
+    Some(program) -> {
+      print(string_join([program, ...map(done, .object)], "\n"))
+      0
+    }
+  }
+}
+
+# A cycle of calls may pass through a closure another unit runs, so what is
+# recursive is asked of the program.
+fn report_tails(kp: KProgram, tells: [UnitTells]) : Unit / Console =
+  match flat_map(tells, .misses) {
+    [] -> ()
+    ms -> kt_report(kp.tab, flat_map(tells, .nodes), ms)
+  }
+
+# A constructor some code of the program rebuilds in place is not interned, so
+# only the functions the program can run are asked, whatever their units hold.
+fn program_of(cx: Monoed, b: Build, done: [Done]) : ProgramUnit {
+  let tells = map(done, .tells)
+  let tab = b.door.tab
+  let types = filter(cx.monoed.mono_decls, d => declared_fn(d) == [])
+  let decls = list_append(types, flat_map(tells, .impls))
+  let ids = b.door.lowering.frame.ids
+  let fns = register_fn_decls(decls, tab, b.specs, b.door.entry)
+  let roots = concat([
+    flat_map(done, d => if d.root { map(d.tells.nodes, .sym) } else { [] }),
+    map(flat_map(tells, .runners), .sym),
+    nproto_impl_syms(decls, ids, fns),
+    map(b.door.lowering.frame.exports, .sym)
+  ])
+  let rebuilt = reached_rebuilds(call_index(flat_map(tells, .nodes)), roots)
+  program_unit(decls, tab, ids, register_variants(decls, tab), fns, rebuilt)
+}

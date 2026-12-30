@@ -681,8 +681,8 @@ KAI_RT_SHARED_INLINE int32_t kai_head_tag(KaiValue *v) {
 static int       kai_op_truthy(KaiValue *v);
 
 /* Runtime tracing counters are READ across functions (the report, live-peak
- * tracking). Under separate compilation the native-modular merge would inline
- * counter-touching helpers into partitions, giving each its own copy and
+ * tracking). Under separate compilation the native merge would inline
+ * counter-touching helpers into units, giving each its own copy and
  * fragmenting the telemetry KAI_TRACE_RC prints. So they are ONE shared
  * instance (external, owner-defined) under sep-comp, like the runtime's other
  * cross-function state. `KAI_RT_COUNTER(decl, init)` expands to the right

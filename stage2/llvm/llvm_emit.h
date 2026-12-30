@@ -1,45 +1,4 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
-/* The program-emitted entry points the runtime OWNER object (cc-compiled
- * runtime_llvm.c) calls into this whole-program object: they MUST stay external
- * through the internaliser or the final cc link cannot resolve them. */
-static int kai_llvm_is_owner_entry_point(const char *nm) {
-    if (!nm) return 0;
-    return strcmp(nm, "main") == 0                       /* OS entry (owner-defined) */
-        || strcmp(nm, "kai_main") == 0                   /* program body the owner's main runs */
-        || strcmp(nm, "_kai_proto_init_llvm") == 0       /* proto table init */
-        || strcmp(nm, "kai_main_install_defaults") == 0  /* default-handler install */
-        || strcmp(nm, "kai_main_teardown_defaults") == 0;/* default-handler teardown */
-}
-
-/* The C entry of an `extern "C" fn` with a body is called from C objects of
- * the link, so it stays external. Every such entry, and nothing else, calls
- * `kaix_export_call`. */
-static void kai_llvm_externalize_c_exports(LLVMModuleRef m) {
-    LLVMValueRef door = LLVMGetNamedFunction(m, "kaix_export_call");
-    for (LLVMUseRef u = door ? LLVMGetFirstUse(door) : NULL; u; u = LLVMGetNextUse(u)) {
-        LLVMValueRef call = LLVMIsAInstruction(LLVMGetUser(u));
-        if (call) LLVMSetLinkage(LLVMGetBasicBlockParent(LLVMGetInstructionParent(call)), LLVMExternalLinkage);
-    }
-}
-
-static void kai_llvm_internalize_except_main(LLVMModuleRef m) {
-    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
-        if (LLVMIsDeclaration(f)) continue;            /* nothing to internalise */
-        if (kai_llvm_is_owner_entry_point(LLVMGetValueName(f))) continue;
-        LLVMSetLinkage(f, LLVMInternalLinkage);
-    }
-    kai_llvm_externalize_c_exports(m);
-    /* Globals defined by the runtime (string/variant-head tables, the
-     * default-evidence blobs) are referenced only from inside this now-merged
-     * module; internalise them too so globalDCE under O2 can drop the unused
-     * ones. A global the emitted code still references survives (it has a
-     * user); one the inliner folded away does not. */
-    for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g)) {
-        if (LLVMIsDeclaration(g)) continue;
-        LLVMSetLinkage(g, LLVMInternalLinkage);
-    }
-}
-
 /* The program unit's constants arrive as zeroed globals and one function that
  * stores their values: make each store its global's initialiser and drop the
  * function, so a read folds wherever the definition is in sight. A module
@@ -72,75 +31,12 @@ static int kai_llvm_bc_arch_clash(LLVMModuleRef src, const char *dst_triple, con
     return 1;
 }
 
-/* --- runtime bitcode link ---
- * Link the runtime bitcode at KAI_NATIVE_RUNTIME_BC into the module so the opt
- * pipeline sees the bodies behind the `kaix_*` calls and can inline them; a
- * no-op when the variable is unset. Run it AFTER the target triple and data
- * layout are set (they are copied onto the source) and BEFORE the passes.
- * Returns 0 on success or no-op, non-zero on a read, parse or link failure. */
-static int64_t kai_llvm_link_runtime_bc(void *m) {
-    const char *bc_path = getenv("KAI_NATIVE_RUNTIME_BC");
-    if (!bc_path || !bc_path[0]) return 0;             /* opt-out: legacy cc-links path */
-
-    LLVMMemoryBufferRef buf = NULL;
-    char *err = NULL;
-    if (LLVMCreateMemoryBufferWithContentsOfFile(bc_path, &buf, &err)) {
-        /* File named but unreadable — not a no-op situation (the driver set
-         * the var, so it expected a bitcode). Fail loudly. */
-        kai_eprintf("kai: native runtime bitcode unreadable (%s): %s\n",
-                bc_path, err ? err : "?");
-        if (err) LLVMDisposeMessage(err);
-        return 1;
-    }
-
-    /* Parse INTO the destination module's context — LLVMLinkModules2 rejects
-     * a cross-context source. LLVMParseIRInContext takes ownership of `buf`. */
-    LLVMContextRef ctx = LLVMGetModuleContext((LLVMModuleRef) m);
-    LLVMModuleRef src = NULL;
-    err = NULL;
-    if (LLVMParseIRInContext(ctx, buf, &src, &err)) {
-        kai_eprintf("kai: native runtime bitcode parse failed (%s): %s\n",
-                bc_path, err ? err : "?");
-        if (err) LLVMDisposeMessage(err);
-        return 1;
-    }
-    if (kai_llvm_bc_arch_clash(src, LLVMGetTarget((LLVMModuleRef) m), bc_path)) return 1;
-
-    /* Reconcile the source's triple + data layout to the destination's BEFORE
-     * the link. The bitcode was produced by `clang -O2` with its own SDK
-     * triple (e.g. `arm64-apple-macosx16.0.0`), while the in-process module
-     * carries `LLVMGetDefaultTargetTriple()` (e.g. `...-darwin25.5.0`). The
-     * two are ABI-identical (same arch, same host LLVM), but a literal string
-     * mismatch makes LLVMLinkModules2 emit a noisy "different target triples"
-     * warning and would, on a real cross-target difference, keep the
-     * destination's silently. We set them equal so the link is clean and the
-     * match is guaranteed on every platform regardless of how the bitcode was
-     * generated. The destination's triple/layout were set by the caller from
-     * the emit TargetMachine just above this call. */
-    {
-        const char *dst_triple = LLVMGetTarget((LLVMModuleRef) m);
-        if (dst_triple) LLVMSetTarget(src, dst_triple);
-        LLVMSetModuleDataLayout(src, LLVMGetModuleDataLayout((LLVMModuleRef) m));
-    }
-
-    /* LLVMLinkModules2 consumes (and disposes) `src`. Returns 1 on error. */
-    if (LLVMLinkModules2((LLVMModuleRef) m, src)) {
-        kai_eprintf("kai: native runtime bitcode link failed (%s)\n", bc_path);
-        return 1;
-    }
-
-    kai_llvm_internalize_except_main((LLVMModuleRef) m);
-    return 0;
-}
-
 /* Modular runtime-bc merge: link the SEPARATE-COMPILATION runtime bitcode (its
  * state globals are `external`, owned by the one runtime TU at link) into a
  * partition so O2 inlines the `kaix_*` hot ops, WITHOUT duplicating runtime
  * STATE across the N partition objects.
  *
- * The whole-program path internalises everything-but-main, which would strip
- * the external linkage a cross-partition user call depends on. This path
- * relinks only the RUNTIME functions the merge brought in — a function is
+ * Only the RUNTIME functions the merge brought in are relinked: a function is
  * "from the runtime" iff it was NOT defined in the partition before the
  * merge. The user's own fns keep their linkage, and the runtime's state
  * globals stay `external` references resolved by the runtime owner, so one
@@ -433,26 +329,79 @@ static void kai_obj_seal(const char *obj, const char *dest) {
     if (!wrote || rename(tmp, sum) != 0) unlink(tmp);
 }
 
+/* Partition emit pool. With KAI_NATIVE_JOBS > 1 a partition's verify, runtime
+ * merge, O2 and emit run on a worker while the walk builds the next partition.
+ * A partition owns its LLVMContext, so a worker shares no LLVM state with the
+ * walk or another worker, and it never touches the kaikai heap. The `exit`
+ * prim drains the queue, so every queued object is published before the
+ * process exits; a failed one exits 1. */
+typedef struct KaiEmitJob { LLVMModuleRef m; char *out; struct KaiEmitJob *next; } KaiEmitJob;
+
+#define KAI_EMIT_MAX_WORKERS 64
+#if defined(KAI_SEPARATE_COMPILATION)
+extern pthread_mutex_t kai_emit_mu;
+extern pthread_cond_t kai_emit_work_cv;
+extern pthread_cond_t kai_emit_idle_cv;
+extern KaiEmitJob *kai_emit_head;
+extern KaiEmitJob *kai_emit_tail;
+extern pthread_t kai_emit_threads[KAI_EMIT_MAX_WORKERS];
+extern int kai_emit_nworkers;
+extern int kai_emit_started;
+extern int kai_emit_busy;
+extern int kai_emit_failed;
+extern int kai_emit_stop;
+extern int kai_emit_dumped;
+extern char **kai_emit_outs;
+extern size_t kai_emit_nouts;
+extern size_t kai_emit_capouts;
+#endif
+#if KAI_LLVM_STATE_HERE
+KAI_LLVM_STATE pthread_mutex_t kai_emit_mu = PTHREAD_MUTEX_INITIALIZER;
+KAI_LLVM_STATE pthread_cond_t kai_emit_work_cv = PTHREAD_COND_INITIALIZER;
+KAI_LLVM_STATE pthread_cond_t kai_emit_idle_cv = PTHREAD_COND_INITIALIZER;
+KAI_LLVM_STATE KaiEmitJob *kai_emit_head = NULL;
+KAI_LLVM_STATE KaiEmitJob *kai_emit_tail = NULL;
+KAI_LLVM_STATE pthread_t kai_emit_threads[KAI_EMIT_MAX_WORKERS];
+KAI_LLVM_STATE int kai_emit_nworkers = -1;
+KAI_LLVM_STATE int kai_emit_started = 0;
+KAI_LLVM_STATE int kai_emit_busy = 0;
+KAI_LLVM_STATE int kai_emit_failed = 0;
+KAI_LLVM_STATE int kai_emit_stop = 0;
+KAI_LLVM_STATE int kai_emit_dumped = 0;
+KAI_LLVM_STATE char **kai_emit_outs = NULL;
+KAI_LLVM_STATE size_t kai_emit_nouts = 0;
+KAI_LLVM_STATE size_t kai_emit_capouts = 0;
+#endif
+
+/* Print `m` to `path`, after the modules this process printed there before. */
+static void kai_llvm_dump_ir(LLVMModuleRef m, const char *path) {
+    char *text = LLVMPrintModuleToString(m);
+    pthread_mutex_lock(&kai_emit_mu);
+    FILE *f = fopen(path, kai_emit_dumped ? "ab" : "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+        kai_emit_dumped = 1;
+    }
+    pthread_mutex_unlock(&kai_emit_mu);
+    LLVMDisposeMessage(text);
+}
+
 /* Verify the module, link the runtime bitcode, optimise, and emit a native
- * object at `out`, in process. `link_runtime`: 1 = whole-program, 2 = modular
- * partition. Returns 0 on success, non-zero on a verify, link, pass or codegen
+ * object at `out`, in process. Returns 0 on success, non-zero on a verify, link, pass or codegen
  * failure. */
-static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runtime) {
+static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
     int64_t rc = 0;
     char *err = NULL;
 
     kai_llvm_settle_consts((LLVMModuleRef) m);
 
-    /* Debug hook (KIR native walk): dump the in-memory module IR to the
-     * path in KAI_NATIVE_DUMP_IR before verify, so a malformed module can
+    /* Debug hook (KIR native walk): dump the in-memory IR of every module to
+     * the file KAI_NATIVE_DUMP_IR names before verify, so a malformed module can
      * be inspected. Off by default; never affects the emitted object. */
     {
         const char *ir_path = getenv("KAI_NATIVE_DUMP_IR");
-        if (ir_path && ir_path[0]) {
-            char *ir_err = NULL;
-            LLVMPrintModuleToFile((LLVMModuleRef) m, ir_path, &ir_err);
-            if (ir_err) LLVMDisposeMessage(ir_err);
-        }
+        if (ir_path && ir_path[0]) kai_llvm_dump_ir((LLVMModuleRef) m, ir_path);
     }
 
     if (LLVMVerifyModule((LLVMModuleRef) m, LLVMReturnStatusAction, &err)) {
@@ -479,12 +428,9 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
     /* Link the runtime as bitcode BEFORE opt, so the passes see the `kaix_*`
      * bodies; needs the triple and data layout set above.
      *
-     * `link_runtime`: 1 = whole-program (merge the full runtime bc, internalise
-     * all but the entry points); 2 = modular partition (merge the
-     * SEPARATE-COMPILATION runtime bc, whose state globals are external, and
-     * internalise only the merged FUNCTIONS, so runtime state is not
-     * duplicated nor cross-TU user linkage stripped). */
-    if (link_runtime == 2 ? kai_llvm_link_runtime_bc_modular(m) : kai_llvm_link_runtime_bc(m)) {
+     * Only the merged FUNCTIONS are internalised, so neither runtime state is
+     * duplicated nor the linkage of the partition's own functions stripped. */
+    if (kai_llvm_link_runtime_bc_modular(m)) {
         LLVMDisposeTargetMachine(tm);
         LLVMDisposeMessage(triple);
         return 1;
@@ -542,7 +488,7 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
             unlink(tmp_out);
             rc = 1;
         } else {
-            if (link_runtime == 2) kai_obj_seal(tmp_out, out);
+            kai_obj_seal(tmp_out, out);
             if (rename(tmp_out, out) != 0) {
                 kai_eprintf("kai: native object publish failed: %s -> %s\n", tmp_out, out);
                 unlink(tmp_out);
@@ -555,48 +501,6 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out, int link_runt
     LLVMDisposeMessage(triple);
     return rc;
 }
-
-/* Partition emit pool. With KAI_NATIVE_JOBS > 1 a partition's verify, runtime
- * merge, O2 and emit run on a worker while the walk builds the next partition.
- * A partition owns its LLVMContext, so a worker shares no LLVM state with the
- * walk or another worker, and it never touches the kaikai heap. The `exit`
- * prim drains the queue, so every queued object is published before the
- * process exits; a failed one exits 1. */
-typedef struct KaiEmitJob { LLVMModuleRef m; char *out; struct KaiEmitJob *next; } KaiEmitJob;
-
-#define KAI_EMIT_MAX_WORKERS 64
-#if defined(KAI_SEPARATE_COMPILATION)
-extern pthread_mutex_t kai_emit_mu;
-extern pthread_cond_t kai_emit_work_cv;
-extern pthread_cond_t kai_emit_idle_cv;
-extern KaiEmitJob *kai_emit_head;
-extern KaiEmitJob *kai_emit_tail;
-extern pthread_t kai_emit_threads[KAI_EMIT_MAX_WORKERS];
-extern int kai_emit_nworkers;
-extern int kai_emit_started;
-extern int kai_emit_busy;
-extern int kai_emit_failed;
-extern int kai_emit_stop;
-extern char **kai_emit_outs;
-extern size_t kai_emit_nouts;
-extern size_t kai_emit_capouts;
-#endif
-#if KAI_LLVM_STATE_HERE
-KAI_LLVM_STATE pthread_mutex_t kai_emit_mu = PTHREAD_MUTEX_INITIALIZER;
-KAI_LLVM_STATE pthread_cond_t kai_emit_work_cv = PTHREAD_COND_INITIALIZER;
-KAI_LLVM_STATE pthread_cond_t kai_emit_idle_cv = PTHREAD_COND_INITIALIZER;
-KAI_LLVM_STATE KaiEmitJob *kai_emit_head = NULL;
-KAI_LLVM_STATE KaiEmitJob *kai_emit_tail = NULL;
-KAI_LLVM_STATE pthread_t kai_emit_threads[KAI_EMIT_MAX_WORKERS];
-KAI_LLVM_STATE int kai_emit_nworkers = -1;
-KAI_LLVM_STATE int kai_emit_started = 0;
-KAI_LLVM_STATE int kai_emit_busy = 0;
-KAI_LLVM_STATE int kai_emit_failed = 0;
-KAI_LLVM_STATE int kai_emit_stop = 0;
-KAI_LLVM_STATE char **kai_emit_outs = NULL;
-KAI_LLVM_STATE size_t kai_emit_nouts = 0;
-KAI_LLVM_STATE size_t kai_emit_capouts = 0;
-#endif
 
 static int kai_emit_pool_on(void) {
     if (kai_emit_nworkers < 0) {
@@ -617,7 +521,7 @@ static void *kai_emit_worker(void *arg) {
         kai_emit_head = job->next;
         if (!kai_emit_head) kai_emit_tail = NULL;
         pthread_mutex_unlock(&kai_emit_mu);
-        int64_t rc = kai_llvm_emit_object_impl(job->m, job->out, 2);
+        int64_t rc = kai_llvm_emit_object_impl(job->m, job->out);
         free(job->out);
         free(job);
         pthread_mutex_lock(&kai_emit_mu);
@@ -700,14 +604,6 @@ static int64_t kai_emit_pool_submit(LLVMModuleRef m, const char *out) {
     return 0;
 }
 
-/* Whole-program object: merge the runtime bitcode + internalise so O2 inlines
- * the `kaix_*` bodies. The default single-TU native path. */
-static int64_t kai_llvm_emit_object(void *m, KaiValue *path) {
-    int64_t rc = kai_llvm_emit_object_impl(m, path->as.s.bytes, 1);
-    kai_decref(path);
-    return rc;
-}
-
 /* One partition of a modular build. With KAI_NATIVE_RUNTIME_INLINE_BC set,
  * merges the separate-compilation runtime bc so O2 inlines the `kaix_*` hot
  * ops into this partition (runtime state stays external, owned by the runtime
@@ -727,7 +623,7 @@ static void kai_llvm_merge_copies(LLVMModuleRef m) {
 static int64_t kai_llvm_emit_object_raw(void *m, KaiValue *path) {
     kai_llvm_merge_copies((LLVMModuleRef) m);
     int64_t rc = kai_emit_pool_on() ? kai_emit_pool_submit((LLVMModuleRef) m, path->as.s.bytes)
-                                    : kai_llvm_emit_object_impl(m, path->as.s.bytes, 2);
+                                    : kai_llvm_emit_object_impl(m, path->as.s.bytes);
     kai_decref(path);
     return rc;
 }

@@ -396,15 +396,16 @@ static void *kai_llvm_add_global_extern_decl(void *m, void *ty, KaiValue *name) 
  * off-RC `KaiNativeCtx` (a `DIBuilderRef` must never ride a kaikai record or
  * list); the per-node LLVM sequence stays in C.
  *
- * One DIFile + DICompileUnit per module, one DISubprogram per fn with a
+ * One DICompileUnit per module, one DISubprogram per fn, in the DIFile of the
+ * module the fn homes to, with a
  * void() subroutine type: enough for line tables, parameter and local types
  * are not described. Every prim is a NO-OP when DI was never enabled
  * (`c->dib == NULL`), so a non-debug module is unaffected. */
 
-/* Enable DWARF for module `m`'s ctx: build the DIBuilder, the DIFile from
- * (filename, directory), and the compile unit, and set the module's DWARF
- * version + debug-info-version flags (without them the backend drops the
- * metadata silently). Idempotent — a second call is a no-op.
+/* Put the functions built next in the source (filename, directory). The first
+ * call enables DWARF for the ctx: it builds the DIBuilder and the compile
+ * unit, and sets the module's DWARF version + debug-info-version flags
+ * (without them the backend drops the metadata silently).
  *
  * Gated on KAI_BUILD_MODE=debug, read HERE in C, so the emit_native walk calls
  * this unconditionally and needs no env-var prim; in a non-debug build
@@ -412,7 +413,13 @@ static void *kai_llvm_add_global_extern_decl(void *m, void *ty, KaiValue *name) 
 static KaiValue *kai_native_di_enable(void *cv, KaiValue *fnamev, KaiValue *dirv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     if (!kai_llvm_debug_build()) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
-    if (c->dib) { kai_decref(fnamev); kai_decref(dirv); return kai_unit(); }
+    const char *fname = fnamev->as.s.bytes, *dir = dirv->as.s.bytes;
+    if (c->dib) {
+        c->difile = LLVMDIBuilderCreateFile((LLVMDIBuilderRef) c->dib,
+            fname, strlen(fname), dir, strlen(dir));
+        kai_decref(fnamev); kai_decref(dirv);
+        return kai_unit();
+    }
     LLVMModuleRef m = (LLVMModuleRef) c->m;
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     /* DWARF needs these module flags; emit them once. Values match what
@@ -425,25 +432,6 @@ static KaiValue *kai_native_di_enable(void *cv, KaiValue *fnamev, KaiValue *dirv
     LLVMAddModuleFlag(m, LLVMModuleFlagBehaviorWarning, "Debug Info Version", 18, di_ver);
 
     c->dib = LLVMCreateDIBuilder(m);
-    /* The kaikai-side path is the entry file kaic2 saw — which `bin/kai`
-     * copied to $tmp, so it is ephemeral. KAI_DEBUG_SRC carries the user's
-     * ORIGINAL absolute path; prefer it so the DIFile + comp_dir point at the
-     * real source `lldb`/`gdb` can open. Split it into (dir, base) here. */
-    const char *fname = fnamev->as.s.bytes;
-    const char *dir = dirv->as.s.bytes;
-    char dirbuf[4096];
-    const char *real = getenv("KAI_DEBUG_SRC");
-    if (real && real[0]) {
-        const char *slash = strrchr(real, '/');
-        if (slash) {
-            size_t dl = (size_t) (slash - real);
-            if (dl >= sizeof dirbuf) dl = sizeof dirbuf - 1;
-            memcpy(dirbuf, real, dl); dirbuf[dl] = '\0';
-            dir = dirbuf; fname = slash + 1;
-        } else {
-            fname = real;
-        }
-    }
     c->difile = LLVMDIBuilderCreateFile((LLVMDIBuilderRef) c->dib,
         fname, strlen(fname), dir, strlen(dir));
     c->dicu = LLVMDIBuilderCreateCompileUnit((LLVMDIBuilderRef) c->dib,

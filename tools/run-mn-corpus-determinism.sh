@@ -115,7 +115,7 @@ buildfail="$TMP/buildfail"; : > "$buildfail"
 build_one() {
   local backend="$1" fixture="$2" out
   out="$BIN/$(mn_slug_of "$fixture").$backend"
-  if ! KAI_BACKEND="$backend" KAI_NATIVE_MODULAR=0 "$KAI" build "$fixture" -o "$out" >/dev/null 2>&1; then
+  if ! KAI_BACKEND="$backend" "$KAI" build "$fixture" -o "$out" >/dev/null 2>&1; then
     printf '%s [%s]\n' "$fixture" "$backend" >> "$buildfail"
     rm -f "$out"
   fi

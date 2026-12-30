@@ -40,22 +40,13 @@ expect dropped --emit=c-modular --core-cache-dir @CC --toolchain-id @TID
 
 if "$KAIC2" --emit=native "$WORK/main.kai" > /dev/null 2> "$WORK/probe.err"; then
   expect dropped --emit=native
-  expect off     --emit=native --core-cache-dir @CC --toolchain-id @TID
-  # A second build under the same cache finds the core object before typing.
-  WARM="$WORK/warm"; mkdir -p "$WARM"
-  cp "$WORK/main.kai" "$WARM/main.kai"
-  for run in cold warm; do
-    (cd "$WARM" && "$KAIC2" $EDITION_FLAG --core-cache-stats --emit=native --core-cache-dir "$WARM" \
-       --toolchain-id "$TID" main.kai > out 2> "$run.err") || { cat "$WARM/$run.err"; fail "native $run build failed"; }
-  done
-  grep -q "core-prune: off" "$WARM/cold.err" || fail "cold native build with a core cache pruned"
-  grep -q "core-prune: dropped" "$WARM/warm.err" || { cat "$WARM/warm.err"; fail "warm native build did not prune on a core-object hit"; }
-  expect dropped --emit=native-modular
+  # The core's unit is one for every program, so a build that keeps it has all of it.
+  expect off     --emit=native --core-cache-dir @CC --toolchain-id @TID --native-obj-dir @UC
   # The reusable-tags table reads only the functions a program runs, so a
   # build's RC ledger is the same whether it lowered the whole core or not.
   FIX="$ROOT/examples/perceus/next_tier_rc_fix.kai"
   for run in cold warm; do
-    KAI_BIN_MEMO=0 KAI_CORE_CACHE_DIR="$WORK/ledger" "$ROOT/bin/kai" build --backend=native "$FIX" \
+    KAI_BIN_MEMO=0 KAI_CORE_CACHE_DIR="$WORK/ledger" KAI_UNITS_CACHE_DIR="$WORK/ledger-units" "$ROOT/bin/kai" build --backend=native "$FIX" \
       -o "$WORK/ledger-$run" 2> "$WORK/ledger-$run.err" || { cat "$WORK/ledger-$run.err"; fail "native $run build of the ledger fixture failed"; }
   done
   KAI_BIN_MEMO=0 KAI_CORE_CACHE=0 "$ROOT/bin/kai" build --backend=native "$FIX" -o "$WORK/ledger-uncached" 2> /dev/null \
@@ -63,11 +54,8 @@ if "$KAIC2" --emit=native "$WORK/main.kai" > /dev/null 2> "$WORK/probe.err"; the
   for run in cold warm uncached; do
     KAI_THREADS=1 KAI_TRACE_RC=1 "$WORK/ledger-$run" 2>&1 > /dev/null | grep '^\[KAI_TRACE_RC\]' > "$WORK/ledger-$run.rc" || true
   done
-  KAI_BIN_MEMO=0 KAI_NATIVE_MODULAR=1 KAI_NATIVE_MODULAR_CACHE_DIR="$WORK/ledger-nmod" "$ROOT/bin/kai" build --backend=native "$FIX" \
-    -o "$WORK/ledger-modular" 2> /dev/null || fail "modular native build of the ledger fixture failed"
-  KAI_THREADS=1 KAI_TRACE_RC=1 "$WORK/ledger-modular" 2>&1 > /dev/null | grep '^\[KAI_TRACE_RC\]' > "$WORK/ledger-modular.rc" || true
   [ -s "$WORK/ledger-cold.rc" ] || fail "the ledger fixture printed no RC ledger"
-  for run in warm uncached modular; do
+  for run in warm uncached; do
     cmp -s "$WORK/ledger-cold.rc" "$WORK/ledger-$run.rc" || { diff "$WORK/ledger-cold.rc" "$WORK/ledger-$run.rc"; fail "RC ledger differs between a cold and a $run native build"; }
   done
 else

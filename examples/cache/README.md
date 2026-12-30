@@ -10,7 +10,7 @@ tests.
 Two targets run them, both in tier 1:
 
     make -C stage2 test-user-cache   # userb_*.sh, ids_*.sh
-    make -C stage2 test-core-cache   # corec_*, emitc_*, wrapper_*, ncoreobj_*, nmodular_*
+    make -C stage2 test-core-cache   # corec_*, emitc_*, wrapper_*, units_*
 
 Run one alone with `sh examples/cache/<name>.sh`.
 
@@ -86,16 +86,16 @@ surface change misses.
 - `corec_core_prune_flags.sh` — core pruning versus every cache the
   compiler can write.
 
-## Wrapper and native objects (`wrapper_*`, `ncoreobj_*`, `nmodular_*`)
+## Wrapper and compiled units (`wrapper_*`, `units_*`)
 
 What `bin/kai` routes and caches around the compiler: whether kaic2 has
 the native backend, the same for every build mode, core-cache hit
 stats through the wrapper, c-modular routing and shared-cache soundness,
-ThinLTO under `--release`, read-only caches, the cached native core
-object (build mode, closure specialisations, the inline-bitcode
-fallback), and native-modular object caching (toolchain identity, the
-C compiler's identity, shared test roots, dotted-import routing, a planted
-object rebuilt, the optimisation level in the key).
+ThinLTO under `--release`, and the store of compiled units: build modes and
+optimisation levels keep objects apart, closure specialisations, the
+toolchain's and the C compiler's identity, shared test roots, a read-only
+store, a planted object rebuilt, the core's object shared by every program,
+and diagnostics replayed for a unit that is not compiled again.
 
-`stress_nmodular_cold_pool.sh` builds cold native-modular projects under
-CPU load; it runs from `make stress-nmodular-pool`, not tier 1.
+`stress_units_cold_pool.sh` builds cold native projects under
+CPU load; it runs from `make stress-units-pool`, not tier 1.

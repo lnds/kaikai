@@ -1,0 +1,220 @@
+#[doc("""
+What a unit asks of the rest of the program, apart from its own code: the
+functions and constants its bodies name, how each of those is declared, and
+every other declaration.
+
+Only a constant and the body of a default handler keep their positions: lines
+that move in another unit change no other answer.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.cache_key
+import compiler.core_refs
+import compiler.expr_positions
+import compiler.fn_iface
+import compiler.infer_index
+import compiler.symtab
+
+# The functions and constants named so far, each once and last first.
+type Named = { seen: NameIndex[SymId], rev: [SymId] }
+
+#[doc("The functions and constants of other units that the unit `ds` may call or read by name: those its bodies name, those of the constants among them, and those the compiler calls on its own.")]
+pub(pkg) fn named_by(t: Told, ds: [Decl]) : [SymId] {
+  let own = foldl(flat_map(ds, declared_fn), idx_empty(), (ix, s) => idx_prepend_sym(ix, s, s))
+  let direct = list_reverse(in_bodies(ds, foldl(t.implied, no_names(), name_one)).rev)
+  let all = list_reverse(through_consts(t, direct, foldl(direct, no_names(), name_one)).rev)
+  filter(all, s => idx_chain_sym(own, s) == [])
+}
+
+fn no_names() : Named = Named { seen: idx_empty(), rev: [] }
+
+#[doc("The function `d` declares, if it declares one.")]
+pub(pkg) fn declared_fn(d: Decl) : [SymId] = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> [fnid_sym(fid)]
+  _ -> []
+}
+
+fn in_bodies(ds: [Decl], n: Named) : Named =
+  foldl(ds, n, (acc, d) => foldl(decl_bodies(d), acc, in_expr))
+
+# A constant is lowered where it is read, so its reader names what it names.
+fn through_consts(t: Told, work: [SymId], n: Named) : Named = match work {
+  [] -> n
+  [s, ...rest] -> match idx_chain_sym(t.sigs, s) {
+    [DConst(p, c, ty, init, mo, l, k, nl, nk), ..._] -> {
+      let told = in_bodies([DConst(p, c, ty, init, mo, l, k, nl, nk)], no_names()).rev
+      let fresh = filter(told, x => idx_chain_sym(n.seen, x) == [])
+      through_consts(t, list_append(fresh, rest), foldl(fresh, n, name_one))
+    }
+    _ -> through_consts(t, rest, n)
+  }
+}
+
+fn in_expr(n: Named, e: Expr) : Named {
+  let here = match e.kind {
+    ESym(s, _) -> name_one(n, s)
+    EMark(MkProtoOp(ss)) -> foldl(ss, n, name_one)
+    _ -> n
+  }
+  foldl(xp_children(e), here, in_expr)
+}
+
+fn name_one(n: Named, s: SymId) : Named = match idx_chain_sym(n.seen, s) {
+  [] -> Named { seen: idx_prepend_sym(n.seen, s, s), rev: [s, ...n.rev] }
+  _ -> n
+}
+
+# --- what the program declares beside its functions ----------------------
+
+#[doc("How the functions and constants of a program are declared, and the functions the compiler may call on its own.")]
+pub(pkg) type Told = { priv sigs: NameIndex[Decl], implied: [SymId], priv tab: SymTab }
+
+#[doc("What the program `decls` tells its units.")]
+pub(pkg) fn told_by(decls: [Decl], tab: SymTab) : Told {
+  let rest = flat_map(decls, bare_decl)
+  Told {
+    sigs: foldl(decls, idx_empty(), add_sig),
+    implied: list_append(core_fn_ids(), list_reverse(in_bodies(rest, no_names()).rev)),
+    tab: tab
+  }
+}
+
+fn core_fn_ids() : [SymId] = flat_map(
+  core_fns_all(),
+  cf => match core_fn_id(cf) {
+    Some(s) -> [s]
+    None -> []
+  }
+)
+
+#[doc("The ids `ss` as text, in no order of theirs.")]
+pub(pkg) fn ids_text(ss: [SymId]) : String =
+  string_join(sort_by(map(ss, sym_raw), (a, b) => a - b) | (n => int_to_string(n)), " ")
+
+fn bytes_text(d: Decl) : String = value_text(to_bytes(d))
+
+fn value_text(bytes: Array[Byte]) : String = bytes_get_string(bytes, 0, array_length(bytes))
+
+fn add_sig(ix: NameIndex[Decl], d: Decl) : NameIndex[Decl] = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if fnid_inst(fid) == spec_none() ->
+    idx_prepend_sym(ix, fnid_sym(fid), d)
+  DConst(_, s, _, _, _, _, _, _, _) -> idx_prepend_sym(ix, s, d)
+  _ -> ix
+}
+
+#[doc("How the functions and constants `ss` are declared: what a unit that names one reads of it, and nothing for one the program lacks.")]
+pub(pkg) fn sigs_text(t: Told, ss: [SymId]) : String = ck_compose(
+  map(
+    ss,
+    s => match idx_chain_sym(t.sigs, s) {
+      [d, ..._] -> cat_sig(t.tab, s, d)
+      [] -> ""
+    }
+  )
+)
+
+fn cat_sig(tab: SymTab, s: SymId, d: Decl) : String =
+  string_concat(value_text(to_bytes(sym_mint(tab, s))), bytes_text(bare_sig(d)))
+
+#[doc("The function `d` as its callers read it: no position, and a body only when that says what kind of function it is.")]
+pub(pkg) fn bare_sig(d: Decl) : Decl = match d {
+  DFn(p, fid, tps, ps, ret, row, body, _, _, _, _, mo) ->
+    DFn(
+      p,
+      fid,
+      map(tps, bare_tbinder),
+      map(ps, bare_param),
+      map(ret, bare_type),
+      bare_row(row),
+      match fn_sig_of(d, sym_none()) {
+        Some(s) if s.form != FmPlain -> Expr { ...body, line: 0, col: 0, site: 0 }
+        _ -> mk_expr(EUnit, 0, 0)
+      },
+      0,
+      0,
+      0,
+      0,
+      mo
+    )
+  # Its reader runs the initialiser, whose positions a message may print.
+  DConst(p, s, ty, init, mo, _, _, _, _) -> DConst(p, s, bare_type(ty), init, mo, 0, 0, 0, 0)
+  _ -> d
+}
+
+# --- declarations without positions --------------------------------------
+
+# The bodies a declaration keeps are run by the units that name it, so they
+# keep the positions a message may print.
+fn bare_decl(d: Decl) : [Decl] = match d {
+  DFn(_, _, _, _, _, _, _, _, _, _, _, _) -> []
+  DTest(_, _, _, _, _) -> []
+  DBench(_, _, _, _, _) -> []
+  DCheck(_, _, _, _, _, _) -> []
+  DConst(_, _, _, _, _, _, _, _, _) -> []
+  DImport(_, _, _) -> []
+  DModuleDoc(_, _, _, _) -> []
+  DMustUse(_, _) -> []
+  DSpecialize(_) -> []
+  DImpl(r, args, target, _, _, _, tbs, id) ->
+    [DImpl(r, map(args, bare_type), bare_type(target), [], 0, 0, map(tbs, bare_tbinder), id)]
+  DType(p, s, tbs, body, _, _, _, _, mo, ks) ->
+    [DType(p, s, map(tbs, bare_tbinder), bare_body(body), 0, 0, 0, 0, mo, ks)]
+  DEffect(p, s, tbs, ops, block, _, _, _, _, mo) ->
+    [DEffect(p, s, map(tbs, bare_tbinder), map(ops, bare_op), block, 0, 0, 0, 0, mo)]
+  DProtocol(p, s, tbs, ops, _, _, _, _, mo) ->
+    [DProtocol(p, s, map(tbs, bare_tbinder), map(ops, bare_proto_op), 0, 0, 0, 0, mo)]
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> bare_decl(inner)
+    None -> [d]
+  }
+}
+
+fn bare_body(b: TypeBody) : TypeBody = match b {
+  TBAlias(t) -> TBAlias(bare_type(t))
+  TBRecord(fs) -> TBRecord(
+    map(
+      fs,
+      f => match f {
+        FD(p, n, t, attrs, _, _) -> FD(p, n, bare_type(t), attrs, 0, 0)
+      }
+    )
+  )
+  TBSum(vs) -> TBSum(
+    map(
+      vs,
+      v => match v {
+        Var(s, ts, _, _) -> Var(s, map(ts, bare_type), 0, 0)
+      }
+    )
+  )
+  TBEffectAlias(ls) -> TBEffectAlias(map(ls, bare_label))
+}
+
+fn bare_op(o: EffectOp) : EffectOp = match o {
+  EffOp(n, tbs, ps, ret, _, _) ->
+    EffOp(n, map(tbs, bare_tbinder), map(ps, bare_param), bare_type(ret), 0, 0)
+}
+
+fn bare_proto_op(o: ProtoOp) : ProtoOp = match o {
+  POp(n, tbs, ps, ret, _, _) ->
+    POp(n, map(tbs, bare_tbinder), map(ps, bare_param), bare_type(ret), 0, 0)
+}
+
+fn bare_type(t: TypeExpr) : TypeExpr = te_placed(t, 0, 0)
+
+fn bare_param(p: Param) : Param = Param { ...p, ptype: map(p.ptype, bare_type), pline: 0, pcol: 0 }
+
+fn bare_tbinder(b: TBinder) : TBinder = TBinder { ...b, line: 0, col: 0 }
+
+fn bare_label(l: RowLabel) : RowLabel = match l {
+  RL(r, ts) -> RL(r, map(ts, bare_type))
+}
+
+fn bare_row(r: RowExpr) : RowExpr = match r {
+  REmpty -> REmpty
+  RClosed(ls) -> RClosed(map(ls, bare_label))
+  ROpen(v, ls) -> ROpen(v, map(ls, bare_label))
+}

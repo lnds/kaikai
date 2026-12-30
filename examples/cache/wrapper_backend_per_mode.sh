@@ -11,8 +11,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-unset KAI_BACKEND KAI_BUILD_MODE KAI_NATIVE_OPT KAI_NATIVE_CORE_OBJ KAI_NATIVE_TARGET \
-  KAI_NATIVE_MODULAR KAI_NATIVE_MODULAR_CACHE_DIR KAI_CORE_CACHE_DIR KAI_BIN_MEMO
+unset KAI_BACKEND KAI_BUILD_MODE KAI_NATIVE_OPT KAI_NATIVE_TARGET \
+  KAI_UNITS_CACHE_DIR KAI_CORE_CACHE_DIR KAI_BIN_MEMO
 
 D="$WORK/dev"
 mkdir -p "$D/bin" "$D/stage0" "$D/stage2"
@@ -40,15 +40,14 @@ fail() { echo "wrapper_backend_per_mode FAIL — $1"; cat "$run/err"; exit 1; }
 
 # $1: build kind, $2: label.
 build() {
-  knob=PROBE_NONE=1 flag=
+  flag=
   case "$1" in
     debug | release) flag="--$1" ;;
-    no-core-object) knob=KAI_NATIVE_CORE_OBJ=0 ;;
   esac
   : > "$run/log"
   rm -f "$run/h"
   # shellcheck disable=SC2086
-  (cd "$run" && env XDG_CACHE_HOME="$run/cache" PROBE_LOG="$run/log" "$knob" \
+  (cd "$run" && env XDG_CACHE_HOME="$run/cache" PROBE_LOG="$run/log" \
     "$D/bin/kai" build $flag h.kai -o h) > /dev/null 2> "$run/err" || fail "$2: the build failed"
   [ "$("$run/h")" = ran ] || fail "$2: the binary did not run"
   notes="$(grep -c 'native backend unavailable' "$run/err" || true)"
@@ -62,7 +61,7 @@ build() {
   fi
 }
 
-KINDS="default debug release no-core-object"
+KINDS="default debug release"
 
 # $1: the kind of the first build from an empty cache.
 first_then_each() {
