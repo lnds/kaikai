@@ -10454,10 +10454,8 @@ test-issue-1870-derive-json-contested-field: $(TARGET) build
 
 # `home_tu` per-case partition: one fixture whose c-modular split lands
 # each symbol in the TU `home_tu` names. Asserts every decl-to-TU case
-# from one stream — a root pub fn in main.c, a root private fn + main +
-# lambdas in __root__.c, an imported pub fn in lib__widget.c (`lib.widget`'s home), and its
-# program-dependent mono spec in __root__.c (module TUs stay
-# program-independent for the core-TU cache) — then runs the
+# from one stream — the root module's functions in main.c and an imported
+# one in lib__widget.c (`lib.widget`'s home) — then runs the
 # whole-program build to pin the output. A shift in any case (the
 # empty-TU regression an over-broad `home_tu` causes) fails an
 # assertion; the run pins the partition link-correct.
@@ -10473,7 +10471,7 @@ test-home-tu-partition: $(TARGET) build
 	  echo "home-tu OK: $$1 -> $$3"; }; \
 	assert_tu "root pub fn"        "^int64_t kaiu_main__badge"       "main.c"; \
 	assert_tu "root private fn"    "^int64_t kaiu_main__helper"       "main.c"; \
-	assert_tu "fn main"            "^KaiValue [*] kai_main"       "__root__.c"; \
+	assert_tu "fn main"            "^KaiValue [*] kai_main"       "main.c"; \
 	$(KAIC2) --path ../stdlib --path $$fx $$fx/main.kai > build/home_tu_partition.c; \
 	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/home_tu_partition.c -o build/home_tu_partition $(LDLIBS_M); \
 	./build/home_tu_partition > build/home_tu_partition.out; \
@@ -10555,15 +10553,12 @@ test-unit-text: $(TARGET)
 	@python3 ../tools/unit-text-gate.py $(KAIC2) --path ../stdlib
 
 # Per-module emit hermeticity — the property the .o cache reuse rests on:
-# an edit to one module must leave every sibling module's emitted .c AND
-# every sibling's header slices byte-identical (variant tags are
-# name-keyed, lambda symbols are (enc_fn, line, col)-keyed, spec order
-# is name-sorted — none of them global counters; header slices carry
-# only referenced declarations). Three edit shapes are pinned: a
-# body-only edit (only that module's TU changes), a new sum type (only
-# that module's TU + __root__.c's registration tables change — the new
-# type's structs are referenced nowhere, so no slice moves), and a new
-# fn with a lambda (that module's TU + __root__.c + their decls slices).
+# an edit to one module must leave every sibling module's emitted .c
+# byte-identical (variant tags are name-keyed, lambda symbols are
+# (enc_fn, line, col)-keyed, spec order is name-sorted — none of them global
+# counters; a unit declares only what it names). Three edit shapes are pinned:
+# a body-only edit (only that module's TU changes), and a new sum type and a
+# new fn with a lambda (that module's TU + the tables of __program__.c).
 # `square` recurses without a tail call so the inliner keeps it a function of math.c: a body
 # that is inlined into its callers legitimately changes their TUs too.
 test-modular-hermetic: $(TARGET) build
@@ -10603,13 +10598,13 @@ test-modular-hermetic: $(TARGET) build
 	printf '%s\n' "$$base_math" > $$src/math.kai; \
 	printf '\npub type HermProbe = HPA | HPB\n' >> $$src/math.kai; \
 	emit_split sum; \
-	assert_only sum math.c __root__.c; \
-	echo "modular-hermetic OK sum-add (only math.c/__root__.c changed; no header slice moved)"; \
+	assert_only sum math.c __program__.c; \
+	echo "modular-hermetic OK sum-add (only math.c/__program__.c changed)"; \
 	printf '%s\n' "$$base_math" > $$src/math.kai; \
 	printf '\npub fn herm_lam(xs: [Int]) : [Int] = map(xs, (x) => x + 1)\n' >> $$src/math.kai; \
 	emit_split lam; \
-	assert_only lam math.c __root__.c kai_decls_math.h kai_decls___root__.h; \
-	echo "modular-hermetic OK lambda-add (only math.c/__root__.c + their decls slices changed)"; \
+	assert_only lam math.c __program__.c; \
+	echo "modular-hermetic OK lambda-add (only math.c/__program__.c changed)"; \
 	echo "modular-hermetic OK"
 
 # The store of the units of the full-compiler self-host. Build-local

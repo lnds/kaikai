@@ -109,7 +109,7 @@ split oracle; split edited; split impl_added
 for p in edited impl_added; do
   for f in "$PROJ"/oracle.tu/*; do
     u="$(basename "$f")"
-    case "$u" in *__root__*|*main*|*edited*|*impl_added*) continue ;; esac
+    case "$u" in *__program__*|*main*|*edited*|*impl_added*) continue ;; esac
     [ -f "$PROJ/$p.tu/$u" ] || fail "unit $u is missing from $p.kai"
     cmp -s "$f" "$PROJ/$p.tu/$u" || fail "unit $u changed in $p.kai (a core unit must not depend on the program's edits)"
   done
