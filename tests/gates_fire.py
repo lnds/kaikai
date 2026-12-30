@@ -520,12 +520,18 @@ def copy_policies_see_a_program_that_changes(tmp):
     t.write("stage2/keep", "")
     t.write("examples/copies/one.kai", "fn main() : Unit = ()\n")
     t.write("examples/copies/one.out.expected", "1\n")
-    program = 'echo "#include <stdio.h>"; echo "int main(void) { puts(\\"%s\\"); return 0; } /* $2 */"\n'
-    t.stub("steady", program % "1")
+    # The unit is named by its text, as the compiler names one by its content.
+    program = (
+        'copies=$2; while [ "$1" != --native-obj-dir ]; do shift; done\n'
+        'unit="$2/{0}.c"\n'
+        'printf \'#include <stdio.h>\\nint main(void) {{ puts("%s"); return 0; }}\\n\' "{0}" > "$unit"\n'
+        'echo "$unit"\n'
+    )
+    t.stub("steady", program.format("1"))
     passes(t.run("python3", "tools/copy-policies.py", "./steady"), "copy policies")
-    t.stub("changing", program % "$2")
+    t.stub("changing", program.format("$copies"))
     fails(t.run("python3", "tools/copy-policies.py", "./changing"), "a program its copies change", "one.kai: --copies")
-    t.stub("partial", '[ "$2" = none ] && exit 1\n' + program % "1")
+    t.stub("partial", '[ "$2" = none ] && exit 1\n' + program.format("1"))
     fails(t.run("python3", "tools/copy-policies.py", "./partial"), "a program that needs its copies", "not with --copies none")
 
 

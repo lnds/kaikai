@@ -38,8 +38,10 @@ if [ $# -gt 0 ]; then
 else
   "$ROOT/tools/kaic2-native-capable.sh" "$ROOT/stage2/kaic2" || {
     echo "prepared-files SKIP: kaic2 has no native backend"; exit 0; }
-  lay "$P"
-  "$P/bin/kai" __prepare > "$W/prepare.log" 2>&1 || { cat "$W/prepare.log"; fail "__prepare failed"; }
+  # Prepared in one place and used in another, as a release is.
+  lay "$W/made"
+  "$W/made/bin/kai" __prepare > "$W/prepare.log" 2>&1 || { cat "$W/prepare.log"; fail "__prepare failed"; }
+  mv "$W/made" "$P"
 fi
 PREP="$P/share/kaikai/prepared"
 [ -f "$PREP/MANIFEST" ] || fail "the installation has no prepared files"
