@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 HEAD = """import m{prev}
+import seq as sq
 
 pub type Shape{i} = Dot{i} | Box{i}(Int, Int)
 
@@ -58,6 +59,9 @@ PARTS = {
     "same": ["pub fn same@i(a: Pt@i, b: Pt@i) : Bool = a == b\n"],
     "clash": ["", "pub fn helper(n: Int) : Int = n + @i\n", "fn list_reverse(n: Int) : Int = n\n",
               "fn foldr(n: Int) : Int = n + 1\n"],
+    # Forms whose calls the compiler writes: no text names what they reach.
+    "forms": ["", "pub fn lazy@i(n: Int) : Int = match lazy [n..] {\n  [a, ..._] -> a\n  [] -> 0\n}\n",
+              "pub fn even@i(n: Int) : Bool = n % 2 == 0\n\npub fn held@i(n: Int) : Int = {\n  var x: Int where even@i(self) := n * 2\n  x\n}\n"],
     "warn": ["", "fn unused@i(n: Int) : Int = n\n"],
     "total": ["pub fn total@i(n: Int) : Int = @p + leaf@i(n) + twice@i((k) => k + hidden@i(n), n) + pick@i([n, 2], 0)\n",
               "pub fn total@i(n: Int) : Int = {\n  let up = @p\n  if same@i(Pt@i { x: n, y: 1 }, Pt@i { x: n, y: 2 }) { up + 1 } else { up + twice@i(leaf@i, n) }\n}\n",
