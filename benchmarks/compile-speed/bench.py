@@ -140,6 +140,8 @@ def measure(tool, src, work, primed, kai, runs, seen):
         p = Project(tool, src, work, primed, kai)
         samples["scratch"].append(p.build())
     check(p, "scratch")
+    if TOOLS[tool][1][0] == "rustc":  # no incremental state: every build is the scratch one
+        return summary(samples)
     leaf, base = edit_targets(src, lang)
     samples["no change"] = [p.build() for _ in range(runs)]
     for case, where in (("leaf edit", leaf), ("base edit", base)):
@@ -149,6 +151,10 @@ def measure(tool, src, work, primed, kai, runs, seen):
             p.edit(where, k)
             samples[case].append(p.build())
             check(p, "%s %d" % (case, k))
+    return summary(samples)
+
+
+def summary(samples):
     return {c: {key: statistics.median(s[key] for s in v) for key in v[0]}
             for c, v in samples.items() if v}
 
