@@ -1,0 +1,127 @@
+#[doc("The macOS link without the compiler driver: the `ld` line `clang -###` prints is kept per toolchain and run with the build's objects.")]
+
+import cli_budget
+import cli_caches
+import cli_fs
+import cli_gc
+import cli_hash
+import cli_proc
+import cli_sys
+import fs.file as fio
+
+# Stands for the program's objects and its output in a kept line.
+const OBJECTS : String = "<objects>"
+
+const OUTPUT : String = "<output>"
+
+#[doc("One link: the driver command and environment, its objects in order, its output, a scratch dir and the directory the lines are kept in.")]
+pub type Job = {
+  argv: [String],
+  set: [(String, String)],
+  objs: [String],
+  out: String,
+  tmp: String,
+  memo: String
+}
+
+#[doc("Link `j` by running `ld` itself. False when there is no line to run or it fails: the driver then links and reports.")]
+pub fn linked(j: Job) : Bool / Env + File + Ffi {
+  let line = kept_line(j)
+  match line {
+    [ld, ...rest] if string.ends_with(ld, "/ld") -> {
+      let err = "#{j.tmp}/ld.err"
+      let sp = cli_proc.Spawn { ...cli_proc.inherit(), err: err, set: j.set }
+      let ok = cli_budget.run([ld, ...filled(rest, j)], sp) == 0
+      if ok and cli_sys.size(err) > 0 { cli_sys.copy_to_stderr(err) }
+      ok
+    }
+    _ -> false
+  }
+}
+
+fn filled(line: [String], j: Job) : [String] =
+  line |> flat_map(a => if a == OBJECTS { j.objs } else if a == OUTPUT { [j.out] } else { [a] })
+
+# Everything that shapes the line: the driver and its linker, the SDK, the
+# system the line names the version of, the flags and the variables read.
+fn key(j: Job) : String / Env + Ffi {
+  let clang = list.head(j.argv) ?? ""
+  let ld = string.drop_suffix(clang, "clang") ?? clang
+  let sdk = j.set |> list.foldl("", (acc, e) => if e.fst == "SDKROOT" { e.snd } else { acc })
+  let stats = [
+    clang, "#{ld}ld", "#{sdk}/SDKSettings.json", "/System/Library/CoreServices/SystemVersion.plist"
+  ]
+    |> list.map(f => "#{f} #{cli_sys.stat_id(f)}")
+  let flags = j.argv |> list.filter(a => a != j.out and (not list.any(j.objs, o => o == a)))
+  let vars = [
+    "LIBRARY_PATH", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "CCC_OVERRIDE_OPTIONS",
+    "CCC_ADD_ARGS"
+  ]
+    |> list.map(v => "#{v}=#{cli_caches.env_or(v, "")}")
+  let env = j.set |> list.map(e => "#{e.fst}=#{e.snd}")
+  cli_hash.digest([cli_hash.lines(stats ++ flags ++ vars ++ env)])
+}
+
+# The kept line, asked of the driver when there is none. An empty one is kept
+# too: a toolchain whose line cannot be replayed is not asked again.
+fn kept_line(j: Job) : [String] / Env + File + Ffi {
+  let file = "#{j.memo}/ld-#{key(j)}"
+  if cli_gc.refresh(file) {
+    string.split(cli_fs.read_or_empty(file), "\n") |? (a => a != "")
+  } else {
+    let line = asked(j)
+    keep(j.memo, file, string.join(line, "\n") ++ "\n")
+    line
+  }
+}
+
+fn keep(dir: String, file: String, text: String) : Unit / File + Ffi {
+  let part = "#{file}.#{cli_sys.getpid()}"
+  if cli_fs.mkdir_p(dir) {
+    let stored = match fio.write(part, text) {
+      Ok(_) -> fio.rename(part, file) |> is_ok()
+      Err(_) -> false
+    }
+    if not stored {
+      let _ = fio.delete(part)
+    }
+  }
+}
+
+# `-###` prints each command the driver would run, quoted, on a line that
+# starts with a space. Only a driver that would run `ld` alone is replayed.
+fn asked(j: Job) : [String] / Env + File + Ffi {
+  let err = "#{j.tmp}/ld.line"
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), out: "/dev/null", err: err, set: j.set }
+  let rc = cli_proc.run(j.argv ++ ["-###"], sp)
+  let commands =
+    string.split(cli_fs.read_or_empty(err), "\n") |? (l => string.starts_with(l, " \""))
+  match commands {
+    [only] if rc == 0 and (not string_contains(only, "\\")) -> template(unquoted(only), j)
+    _ -> []
+  }
+}
+
+fn unquoted(command: String) : [String] {
+  let inner = string.drop_suffix(string.drop_prefix(command, " \"") ?? "", "\"") ?? ""
+  string.split(inner, "\" \"")
+}
+
+# The line with the output and the run of objects replaced by their marks;
+# empty when the driver placed them any other way. `-lm` and `-ldl` are left
+# out: both name `libSystem`, which the line links already.
+fn template(line: [String], j: Job) : [String] {
+  let marked = line
+    |> list.map(
+      a => if a == j.out { OUTPUT } else if list.any(j.objs, o => o == a) { OBJECTS } else { a }
+    )
+  let collapsed = collapse(marked)
+  if filled(collapsed, j) == line { collapsed |? (a => a != "-lm" and a != "-ldl") } else { [] }
+}
+
+fn collapse(line: [String]) : [String] =
+  match line {
+    [] -> []
+    [a, b, ...rest] if a == OBJECTS and b == OBJECTS -> collapse([b, ...rest])
+    [a, ...rest] -> [a, ...collapse(rest)]
+  }

@@ -564,14 +564,15 @@ static void kai_emit_pool_drain(int code) {
     pthread_cond_broadcast(&kai_emit_work_cv);
     while (kai_emit_busy > 0) pthread_cond_wait(&kai_emit_idle_cv, &kai_emit_mu);
     int failed = kai_emit_failed;
+    int started = kai_emit_started;
     kai_emit_started = 0;
     pthread_mutex_unlock(&kai_emit_mu);
-    for (int i = 0; i < kai_emit_nworkers; i++) pthread_join(kai_emit_threads[i], NULL);
+    for (int i = 0; i < started; i++) pthread_join(kai_emit_threads[i], NULL);
     if (failed && code == 0) { fflush(NULL); _exit(1); }
 }
 
 /* Workers block SIGCHLD so the reactor's wake signal stays on the scheduler. */
-static void kai_emit_pool_start(void) {
+static void kai_emit_worker_start(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, (size_t) 64 << 20);
@@ -579,16 +580,14 @@ static void kai_emit_pool_start(void) {
     sigemptyset(&block_set);
     sigaddset(&block_set, SIGCHLD);
     pthread_sigmask(SIG_BLOCK, &block_set, &prev_set);
-    for (int i = 0; i < kai_emit_nworkers; i++) {
-        kai_rc_go_mt();
-        if (pthread_create(&kai_emit_threads[i], &attr, kai_emit_worker, NULL) != 0) {
-            kai_eprintf("kai: native emit pthread_create failed: %s\n", strerror(errno));
-            _exit(1);
-        }
+    kai_rc_go_mt();
+    if (pthread_create(&kai_emit_threads[kai_emit_started], &attr, kai_emit_worker, NULL) != 0) {
+        kai_eprintf("kai: native emit pthread_create failed: %s\n", strerror(errno));
+        _exit(1);
     }
     pthread_sigmask(SIG_SETMASK, &prev_set, NULL);
     pthread_attr_destroy(&attr);
-    kai_emit_started = 1;
+    kai_emit_started++;
 }
 
 /* An object already queued is not queued again: outputs are content-addressed,
@@ -605,7 +604,6 @@ static int kai_emit_seen(const char *out) {
 
 static int64_t kai_emit_pool_submit(LLVMModuleRef m, const char *out) {
     pthread_mutex_lock(&kai_emit_mu);
-    if (!kai_emit_started) kai_emit_pool_start();
     if (kai_emit_seen(out)) { pthread_mutex_unlock(&kai_emit_mu); return 0; }
     KaiEmitJob *job = (KaiEmitJob *) malloc(sizeof(KaiEmitJob));
     job->m = m;
@@ -614,6 +612,9 @@ static int64_t kai_emit_pool_submit(LLVMModuleRef m, const char *out) {
     if (kai_emit_tail) kai_emit_tail->next = job; else kai_emit_head = job;
     kai_emit_tail = job;
     kai_emit_busy++;
+    /* A worker per job in flight, up to the limit: one object needs one thread. */
+    if (kai_emit_started < kai_emit_nworkers && kai_emit_busy > kai_emit_started)
+        kai_emit_worker_start();
     pthread_cond_signal(&kai_emit_work_cv);
     pthread_mutex_unlock(&kai_emit_mu);
     /* Test hook: an exit taken while partitions are in flight. */

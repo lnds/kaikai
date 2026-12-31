@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -799,6 +800,93 @@ int kaicli_sha_pieces(void *h, const char *path) {
     }
     free(p.sums);
     return !p.bad;
+}
+
+/* The state of every entry of `dir` and of `extra`, as one digest, stat'ed on
+   several threads. Empty when one cannot be stat'ed or was written in the
+   last two seconds. */
+typedef struct {
+    char **paths;
+    struct stat *stats;
+    size_t n, first, step;
+    int failed;
+} StatRun;
+
+static void *stat_stride(void *arg) {
+    StatRun *r = arg;
+    for (size_t i = r->first; i < r->n; i += r->step)
+        if (stat(r->paths[i], &r->stats[i]) != 0) r->failed = 1;
+    return arg;
+}
+
+static int by_bytes(const void *a, const void *b) {
+    return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+#define STATTERS 4
+
+const char *kaicli_dir_state(const char *dir, const char *extra) {
+    static char hex[65];
+    DIR *d = opendir(dir);
+    if (!d) return "";
+    size_t n = 0, cap = 2048;
+    char **paths = malloc(cap * sizeof *paths);
+    if (!paths) abort();
+    paths[n++] = strdup(extra);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (n == cap) {
+            cap *= 2;
+            paths = realloc(paths, cap * sizeof *paths);
+            if (!paths) abort();
+        }
+        size_t len = strlen(dir) + strlen(e->d_name) + 2;
+        paths[n] = malloc(len);
+        if (!paths[n]) abort();
+        snprintf(paths[n++], len, "%s/%s", dir, e->d_name);
+    }
+    closedir(d);
+    qsort(paths + 1, n - 1, sizeof *paths, by_bytes);
+    struct stat *stats = malloc(n * sizeof *stats);
+    if (!stats) abort();
+    StatRun runs[STATTERS];
+    pthread_t threads[STATTERS];
+    int started = 0;
+    for (int i = 0; i < STATTERS; i++)
+        runs[i] = (StatRun){ paths, stats, n, (size_t) i, STATTERS, 0 };
+    while (started < STATTERS - 1 &&
+           pthread_create(&threads[started], NULL, stat_stride, &runs[started + 1]) == 0)
+        started++;
+    stat_stride(&runs[0]);
+    for (int i = started + 1; i < STATTERS; i++) stat_stride(&runs[i]);
+    int failed = 0;
+    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    for (int i = 0; i < STATTERS; i++) failed |= runs[i].failed;
+    time_t now = time(NULL);
+    Sha *s = kaicli_sha_new();
+    for (size_t i = 0; i < n; i++) {
+        const struct stat *st = &stats[i];
+        if (!failed && (st->st_mtime + 2 >= now || st->st_ctime + 2 >= now)) failed = 1;
+        if (!failed) {
+#ifdef __APPLE__
+            long long mn = st->st_mtimespec.tv_nsec, cn = st->st_ctimespec.tv_nsec;
+#else
+            long long mn = st->st_mtim.tv_nsec, cn = st->st_ctim.tv_nsec;
+#endif
+            char row[160];
+            snprintf(row, sizeof row, "\t%lld %lld.%09lld %lld.%09lld %llu\n",
+                     (long long) st->st_size, (long long) st->st_mtime, mn,
+                     (long long) st->st_ctime, cn, (unsigned long long) st->st_ino);
+            kaicli_sha_str(s, paths[i]);
+            kaicli_sha_str(s, row);
+        }
+        free(paths[i]);
+    }
+    free(paths);
+    free(stats);
+    memcpy(hex, kaicli_sha_hex(s), sizeof hex);
+    free(s);
+    return failed ? "" : hex;
 }
 
 /* File digests queued by `kaicli_digest_add`, taken together by
