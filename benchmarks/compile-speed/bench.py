@@ -3,7 +3,9 @@
 
 Builds the program generate.py writes with every toolchain and prints a markdown
 table. "Scratch" means toolchain and standard library warm, nothing of the
-project built. Every binary is run and all toolchains must print the same."""
+project built. Every binary is run and all toolchains must print the same.
+Wall times are of the toolchain alone; on macOS kaikai's instructions retired
+come from a second, counted pass, which is not timed."""
 import argparse, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -54,9 +56,10 @@ def instructions(text):
 
 
 class Project:
-    def __init__(self, tool, src, work, primed, kai):
+    def __init__(self, tool, src, work, primed, kai, counted=False):
         self.lang, self.cmd = TOOLS[tool]
         self.kai = kai
+        self.counted = counted
         # A fresh directory each time: a build may still be writing to its cache after it returns.
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work, exist_ok=True)
@@ -73,9 +76,8 @@ class Project:
     def build(self):
         env = dict(os.environ)
         env[CACHE_VAR[self.lang]] = self.cache
-        counted = self.lang == "kaikai" and sys.platform == "darwin"
         cmd = [a.format(kai=self.kai, out=self.out) for a in self.cmd]
-        if counted:
+        if self.counted:
             open(self.icount, "w").close()
             env["BENCH_ICOUNT"] = self.icount
             cmd = ["/usr/bin/time", "-l"] + cmd
@@ -87,7 +89,7 @@ class Project:
         if r.returncode:
             fail("build failed: %s\n%s" % (" ".join(cmd), r.stderr[-3000:]))
         instr = 0
-        if counted:
+        if self.counted:
             with open(self.icount) as f:
                 instr = instructions(r.stderr) + instructions(f.read())
         cpu = (after.children_user - before.children_user
@@ -129,7 +131,7 @@ def edit_targets(src, lang):
     return max(mods)[1], base
 
 
-def measure(tool, src, work, primed, kai, runs, seen):
+def measure(tool, src, work, primed, kai, runs, seen, counted=False):
     def check(project, state):
         got = project.run()
         want = seen.setdefault(state, (got, tool))
@@ -139,7 +141,7 @@ def measure(tool, src, work, primed, kai, runs, seen):
     lang = TOOLS[tool][0]
     samples = {c: [] for c in CASES}
     for _ in range(runs):
-        p = Project(tool, src, work, primed, kai)
+        p = Project(tool, src, work, primed, kai, counted)
         samples["scratch"].append(p.build())
     check(p, "scratch")
     if TOOLS[tool][1][0] == "rustc":  # no incremental state: every build is the scratch one
@@ -227,10 +229,14 @@ def main():
     work = os.path.abspath(args.work)
     os.makedirs(work, exist_ok=True)
     kai = os.path.abspath(args.kai)
-    if sys.platform == "darwin":
-        kai = counting_kai(kai, work)
     tools = args.tools.split(",")
     primed = {lang: prime(lang, work, kai) for lang in {TOOLS[t][0] for t in tools}}
+    counted_kai = None
+    if sys.platform == "darwin" and "kaikai" in primed:
+        counted_work = os.path.join(work, "counted")
+        os.makedirs(counted_work, exist_ok=True)
+        counted_kai = counting_kai(kai, counted_work)
+        counted_primed = prime("kaikai", counted_work, counted_kai)
 
     print("Compile speed, median of %d. Load average at start: %.1f, %d cores."
           % (args.runs, os.getloadavg()[0], os.cpu_count()))
@@ -250,6 +256,11 @@ def main():
             lang = TOOLS[tool][0]
             results = measure(tool, src, os.path.join(work, "run"), primed[lang], kai,
                               args.runs, seen)
+            if lang == "kaikai" and counted_kai:
+                count = measure(tool, src, os.path.join(work, "run"), counted_primed, counted_kai,
+                                1, {}, counted=True)
+                for case in results:
+                    results[case]["instr"] = count[case]["instr"]
             raw["%s/%s" % (label, tool)] = results
             print("| %s | %s | %s | %s |" % (label, lines, tool,
                   " | ".join(cell(results, c, lang) for c in CASES)), flush=True)
