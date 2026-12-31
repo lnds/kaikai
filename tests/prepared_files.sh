@@ -73,7 +73,7 @@ build() {
   shift 2
   mkdir -p "$run"
   : > "$run/cc"
-  CC_LOG="$run/cc" XDG_CACHE_HOME="${CACHE:-$run/xdg}" KAI_BIN_MEMO=0 KAI_CORE_CACHE_STATS=1 \
+  CC_LOG="$run/cc" XDG_CACHE_HOME="${CACHE:-$run/xdg}" KAI_BIN_MEMO=0 KAI_CORE_CACHE_STATS=1 KAI_PASS_CLOCK=1 \
     "$P/bin/kai" build "$src" -o "$run/out" "$@" > "$run/err" 2>&1 || {
     cat "$run/err"; fail "the build of $src failed ($run)"; }
 }
@@ -139,6 +139,10 @@ units_made with-default 2
 units_made with-c 2
 units_made with-release 2
 units_made with-package 3
+# A clean unit of the set that lacks what its record names sends kaic2 round again.
+for n in with-default with-debug with-release with-c with-package; do
+  [ "$(grep -c '^pass-clock mono ' "$W/$n/err")" -eq 1 ] || fail "$n ran the front end more than once"
+done
 for verb in run test; do
   XDG_CACHE_HOME="$W/$verb" CC_LOG=/dev/null "$P/bin/kai" "$verb" "$W/src/one.kai" > "$W/$verb.out" 2>&1 || {
     cat "$W/$verb.out"; fail "kai $verb failed"; }
