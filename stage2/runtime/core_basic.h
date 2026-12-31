@@ -298,6 +298,18 @@ KAI_RT_SHARED KaiValue *kai_list_to_string(KaiValue *v) {
     kai_decref(acc); return c;
 }
 
+/* Written by hand: `snprintf` takes the locale lock, which threads that
+ * format numbers at once contend for. */
+static inline KaiValue *kai_int_text(int64_t n) {
+    char buf[24];
+    char *end = buf + sizeof(buf);
+    char *p = end;
+    uint64_t u = n < 0 ? 0 - (uint64_t) n : (uint64_t) n;
+    do { *--p = (char) ('0' + u % 10); u /= 10; } while (u != 0);
+    if (n < 0) *--p = '-';
+    return kai_str_from_bytes(p, (size_t) (end - p));
+}
+
 KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
     if (!v) return kai_str("<null>");
     char buf[64];
@@ -305,15 +317,13 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
      * `v->tag` would dereference the fake pointer and crash. Render it
      * as the decoded integer before touching the header. */
     if (kai_is_value(v)) {
-        snprintf(buf, sizeof(buf), "%lld", (long long) kai_intf(v));
-        return kai_str_dyn(buf);
+        return kai_int_text(kai_intf(v));
     }
     switch ((KaiTag) v->tag) {
         case KAI_UNIT: return kai_str("()");
         case KAI_BOOL: return kai_str(v->as.b ? "true" : "false");
         case KAI_INT:
-            snprintf(buf, sizeof(buf), "%lld", (long long) kai_intf(v));
-            return kai_str_dyn(buf);
+            return kai_int_text(kai_intf(v));
         case KAI_REAL:
             kai_real_text(buf, sizeof(buf), v->as.r);
             return kai_str_dyn(buf);
@@ -701,9 +711,7 @@ static KaiValue *kai_core_exit(KaiValue *code) {
 /* ---------- core: conversions ---------- */
 
 static KaiValue *kai_core_int_to_string(KaiValue *v) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%lld", (long long) kai_intf(v));
-    KaiValue *r = kai_str_dyn(buf);
+    KaiValue *r = kai_int_text(kai_intf(v));
     kai_decref(v);
     return r;
 }
