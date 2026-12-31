@@ -4,8 +4,10 @@ import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.copies
+import compiler.copy_chunks
 import compiler.copy_inst
 import compiler.copy_policy
+import compiler.decl_pieces
 import compiler.core_builtins
 import compiler.ctor_ix
 import compiler.diag
@@ -94,39 +96,52 @@ type Ready = {
   marked: [SymId]
 }
 
-type Half = Bought(InstCx, Copies) | Checked([[Diagnostic]])
+type Job = Buy(Int, [Decl]) | Check
+
+type Half = Bought(Piece) | Checked([[Diagnostic]])
 
 # Buying and checking read the same program and neither reads the other's
-# answer, so they run at once. What instances are made in is built by the
-# thread that fills it.
+# answer, so the checks and the pieces of the purchase run at once. What
+# instances are made in is built by the thread that fills it.
 fn bought_and_checked(
   typed: TypedProgram,
   fx: FrontCx,
   r: Ready,
   policy: CopyPolicy
 ) : (InstCx, Copies, [[Diagnostic]]) / Console + File + Mutable {
+  let base = inst_cx(
+    r.prog.decls,
+    r.needs,
+    r.insts,
+    r.polys,
+    r.marked,
+    fx.reg,
+    ps_tab(fx.ps),
+    fx.root
+  )
+  let jobs = [Check, ...map(pieces_of(r.prog.decls), p => Buy(p.fst, p.snd))]
   let halves = __par_map(
-    [
-      () => {
-        let cx = inst_cx(
-          r.prog.decls,
-          r.needs,
-          r.insts,
-          r.polys,
-          r.marked,
-          fx.reg,
-          ps_tab(fx.ps),
-          fx.root
-        )
-        Bought(cx, buy_copies(cx, policy, r.prog.decls))
-      },
-      () => Checked(checks(typed, fx, r))
-    ],
-    half => half()
+    jobs,
+    job => match job {
+      Buy(at, ds) -> Bought(buy_piece(base, policy, at, ds))
+      Check -> Checked(checks(typed, fx, r))
+    }
   )
   match halves {
-    [Bought(cx, got), Checked(found)] -> (cx, got, found)
-    _ -> panic("copies: a half of the front is missing")
+    [Checked(found), ...bought] -> {
+      let (cx, got) = joined(
+        base,
+        flat_map(
+          bought,
+          h => match h {
+            Bought(p) -> [p]
+            Checked(_) -> []
+          }
+        )
+      )
+      (cx, got, found)
+    }
+    _ -> panic("copies: the checks of the front are missing")
   }
 }
 
