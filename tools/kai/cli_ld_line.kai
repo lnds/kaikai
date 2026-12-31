@@ -1,4 +1,4 @@
-#[doc("The macOS link without the compiler driver: the `ld` line `clang -###` prints is kept per toolchain and run with the build's objects.")]
+#[doc("The macOS link without the compiler driver: the `ld` line `clang -###` prints is kept per toolchain and run with the build's objects, against a list of only the `libSystem` symbols linked so far.")]
 
 import cli_budget
 import cli_caches
@@ -14,6 +14,12 @@ const OBJECTS : String = "<objects>"
 
 const OUTPUT : String = "<output>"
 
+# The line's library argument the symbol list replaces.
+const SYSTEM : String = "-lSystem"
+
+# What `nm -m` prints after a symbol bound to it.
+const FROM_SYSTEM : String = " (from libSystem)"
+
 #[doc("One link: the driver command and environment, its objects in order, its output, a scratch dir and the directory the lines are kept in.")]
 pub type Job = {
   argv: [String],
@@ -26,18 +32,99 @@ pub type Job = {
 
 #[doc("Link `j` by running `ld` itself. False when there is no line to run or it fails: the driver then links and reports.")]
 pub fn linked(j: Job) : Bool / Env + File + Ffi {
-  let line = kept_line(j)
-  match line {
+  let id = key(j)
+  match kept_line(j, id) {
     [ld, ...rest] if string.ends_with(ld, "/ld") -> {
-      let err = "#{j.tmp}/ld.err"
-      let sp = cli_proc.Spawn { ...cli_proc.inherit(), err: err, set: j.set }
-      let ok = cli_budget.run([ld, ...filled(rest, j)], sp) == 0
-      if ok and cli_sys.size(err) > 0 { cli_sys.copy_to_stderr(err) }
-      ok
+      let args = filled(rest, j)
+      if list.any(args, a => a == SYSTEM) {
+        narrowed(j, ld, args, "#{j.memo}/libsystem-#{id}.tbd")
+      } else {
+        ran(j, [ld, ...args])
+      }
     }
     _ -> false
   }
 }
+
+# Reading the SDK's description of `libSystem` is a third of a small link, so
+# the symbol list stands for it; a program that needs a symbol the list lacks
+# fails there, links against the SDK's and adds it.
+fn narrowed(j: Job, ld: String, args: [String], stub: String) : Bool / Env + File + Ffi {
+  let short = args |> list.map(a => if a == SYSTEM { stub } else { a })
+  if cli_gc.refresh(stub) and ran(j, [ld, ...short]) {
+    true
+  } else if ran(j, [ld, ...args]) {
+    learn(j, ld, args, stub)
+    true
+  } else {
+    false
+  }
+}
+
+fn ran(j: Job, argv: [String]) : Bool / Env + File + Ffi {
+  let err = "#{j.tmp}/ld.err"
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), err: err, set: j.set }
+  let ok = cli_budget.run(argv, sp) == 0
+  if ok and cli_sys.size(err) > 0 { cli_sys.copy_to_stderr(err) }
+  ok
+}
+
+fn learn(j: Job, ld: String, args: [String], stub: String) : Unit / Env + File + Ffi {
+  let listing = "#{j.tmp}/ld.syms"
+  let nm = "#{string.drop_suffix(ld, "/ld") ?? ""}/nm"
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), out: listing, err: "/dev/null", set: j.set }
+  if cli_proc.run([nm, "-mu", j.out], sp) == 0 {
+    let found = string.split(cli_fs.read_or_empty(listing), "\n")
+      |? (l => string.ends_with(l, FROM_SYSTEM))
+      |> list.map(l => symbol_of(l))
+    let known = listed(cli_fs.read_or_empty(stub))
+    let added = found |? (s => not list.any(known, k => k == s))
+    keep(j.memo, stub, described(args, known ++ added))
+  }
+}
+
+fn symbol_of(line: String) : String {
+  let bound = string.drop_suffix(line, FROM_SYSTEM) ?? line
+  list.last(string.split(bound, " ")) ?? ""
+}
+
+# The symbols a list written by `described` holds, one to a line.
+fn listed(text: String) : [String] =
+  string.split(text, "\n")
+    |? (l => string.starts_with(l, "'"))
+    |> list.map(l => string.drop_suffix(string.drop_suffix(l, ",") ?? l, "'") ?? l)
+    |> list.map(l => string.drop_prefix(l, "'") ?? l)
+
+# The text-based stub `ld` reads in place of the SDK's, under the same install
+# name and version.
+fn described(args: [String], symbols: [String]) : String / File {
+  let arch = value_of(args, "-arch")
+  let sdk = value_of(args, "-syslibroot")
+  let version = string.split(cli_fs.read_or_empty("#{sdk}/usr/lib/libSystem.tbd"), "\n")
+    |? (l => string.starts_with(l, "current-version:"))
+  let quoted = symbols |> list.map(s => "'#{s}'")
+  let text = [
+    "--- !tapi-tbd",
+    "tbd-version: 4",
+    "targets: [ #{arch}-macos ]",
+    "install-name: '/usr/lib/libSystem.B.dylib'",
+    list.head(version) ?? "",
+    "exports:",
+    "  - targets: [ #{arch}-macos ]",
+    "    symbols: [",
+    string.join(quoted, ",\n"),
+    "    ]",
+    "..."
+  ]
+  string.join(text, "\n") ++ "\n"
+}
+
+fn value_of(args: [String], flag: String) : String =
+  match args {
+    [a, b, ..._] if a == flag -> b
+    [_, ...rest] -> value_of(rest, flag)
+    [] -> ""
+  }
 
 fn filled(line: [String], j: Job) : [String] =
   line |> flat_map(a => if a == OBJECTS { j.objs } else if a == OUTPUT { [j.out] } else { [a] })
@@ -64,8 +151,8 @@ fn key(j: Job) : String / Env + Ffi {
 
 # The kept line, asked of the driver when there is none. An empty one is kept
 # too: a toolchain whose line cannot be replayed is not asked again.
-fn kept_line(j: Job) : [String] / Env + File + Ffi {
-  let file = "#{j.memo}/ld-#{key(j)}"
+fn kept_line(j: Job, id: String) : [String] / Env + File + Ffi {
+  let file = "#{j.memo}/ld-#{id}"
   if cli_gc.refresh(file) {
     string.split(cli_fs.read_or_empty(file), "\n") |? (a => a != "")
   } else {

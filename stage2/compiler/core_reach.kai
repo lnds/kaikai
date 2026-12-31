@@ -11,14 +11,18 @@ import compiler.symtab
 import compiler.util
 import compiler.written
 
-type RSt = { seen: NameIndex[Bool], work: [String], nodes: NameIndex[Decl], tab: SymTab }
+type RSt = { seen: NameIndex[String], work: [String], nodes: NameIndex[Decl], tab: SymTab }
 
 #[doc("The core modules whose functions the compiler writes into a program by name: they are never left out.")]
 pub(pkg) fn reach_pinned_modules() : [String] =
   map([CmArray, CmVec, CmProtocols, CmLoop], core_module_name)
 
 #[doc("The names of the core functions the compiler writes into a program after its text is read.")]
-pub(pkg) fn reach_minted_names() : [String] = map(core_fns_all(), core_fn_name)
+pub(pkg) fn reach_minted_names() : [String] =
+  ["ignore", "ensure", "panic", "complex", "from_literal", ...map(core_fns_all(), core_fn_name)]
+
+#[doc("The library modules whose functions the compiler calls for a derived codec, or by identity for a lazy literal.")]
+pub(pkg) fn reach_called_modules() : [String] = ["seq", "encoding__json", "encoding__json_bind"]
 
 #[doc("The module `d` is declared in, or none for a declaration that has no home.")]
 pub(pkg) fn reach_home(d: Decl) : Option[String] = match decl_transparent_inner(d) {
@@ -44,7 +48,7 @@ pub(pkg) fn core_reach(
   roots: [Decl],
   nodes: [Decl],
   seeds: [String]
-) : NameIndex[Bool] {
+) : NameIndex[String] {
   let ix = foldl(nodes, idx_empty(), (acc, d) => idx_prepend(acc, reach_fn_name(tab, d), d))
   let st0 = RSt { seen: idx_empty(), work: [], nodes: ix, tab: tab }
   let st1 = foldl(roots, foldl(seeds, st0, rc_name), (acc, d) => rc_decl(acc, d))
@@ -52,10 +56,8 @@ pub(pkg) fn core_reach(
 }
 
 #[doc("True when `name` was reached.")]
-pub(pkg) fn reach_has(seen: NameIndex[Bool], name: String) : Bool = match idx_chain(seen, name) {
-  [] -> false
-  _ -> true
-}
+pub(pkg) fn reach_has(seen: NameIndex[String], name: String) : Bool =
+  contains(idx_chain(seen, name), name)
 
 #[doc("The core functions a program cannot reach: their ids, and an index of them.")]
 pub(pkg) type CoreGone = { syms: [SymId], ix: NameIndex[SymId] }
@@ -71,7 +73,11 @@ pub(pkg) fn core_gone(
   let pinned = reach_pinned_modules()
   let is_core_node = d => precut_droppable(pc, d) and (not rc_in(pinned, reach_home(d)))
   let core_nodes = filter(core, is_core_node)
-  let lib_nodes = filter(precut_lib_fns(surface, lib_mods), d => precut_droppable(pc, d))
+  let lib_nodes =
+    filter(
+      precut_lib_fns(surface, lib_mods),
+      d => precut_droppable(pc, d) and (not rc_in(reach_called_modules(), reach_home(d)))
+    )
   let node_ix = foldl(
     list_append(core_nodes, lib_nodes),
     idx_empty(),
@@ -122,12 +128,15 @@ fn rc_name(st: RSt, n: String) : RSt =
   if reach_has(st.seen, n) {
     st
   } else {
-    RSt { ...st, seen: idx_prepend(st.seen, n, true), work: [n, ...st.work] }
+    RSt { ...st, seen: idx_prepend(st.seen, n, n), work: [n, ...st.work] }
   }
 
 fn rc_drain(st: RSt) : RSt = match st.work {
   [] -> st
-  [n, ...rest] -> rc_drain(foldl(idx_chain(st.nodes, n), RSt { ...st, work: rest }, rc_decl))
+  [n, ...rest] -> {
+    let named = filter(idx_chain(st.nodes, n), d => reach_fn_name(st.tab, d) == n)
+    rc_drain(foldl(named, RSt { ...st, work: rest }, rc_decl))
+  }
 }
 
 fn rc_decl(st: RSt, d: Decl) : RSt =
