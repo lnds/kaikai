@@ -190,6 +190,12 @@ cp bin/kai             "$STAGE/bin/kai"
 chmod +x               "$STAGE/bin/kai"
 cp stage2/kaic2        "$STAGE/libexec/kaikai/kaic2"
 chmod +x               "$STAGE/libexec/kaikai/kaic2"
+# kaic2 under this name is the linker of a Linux debug build.
+if [ "$OS" = linux ]; then
+  mkdir -p "$STAGE/libexec/kaikai/ld"
+  ln -s ../kaic2 "$STAGE/libexec/kaikai/ld/ld.lld"
+  "$STAGE/libexec/kaikai/ld/ld.lld" --version >&2
+fi
 cp tools/kai-pkg/kai-pkg "$STAGE/libexec/kaikai/kai-pkg"
 chmod +x               "$STAGE/libexec/kaikai/kai-pkg"
 cp tools/kai-lsp/kai-lsp "$STAGE/libexec/kaikai/kai-lsp"
