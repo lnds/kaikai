@@ -689,12 +689,33 @@ static void *kai_native_ctx_pad(void *cv) { return ((KaiNativeCtx *) cv)->pad; }
 static void *kai_llvm_get_insert_block(void *b) {
     return (void *) LLVMGetInsertBlock((LLVMBuilderRef) b);
 }
+/* Runtime entries that never unwind, sorted. Unoptimised codegen cannot see
+ * their bodies, and every `invoke` sends FastISel back to SelectionDAG. */
+static int kai_llvm_name_cmp(const void *k, const void *e) {
+    return strcmp((const char *) k, *(const char *const *) e);
+}
+static int kai_llvm_never_unwinds(LLVMValueRef fn) {
+    static const char *const names[] = {
+        "kaix_byte", "kaix_closure", "kaix_cons", "kaix_core_list_length",
+        "kaix_core_string_length_raw", "kaix_field_at", "kaix_field_take_dup_at",
+        "kaix_int", "kaix_int_field", "kaix_internal_drop", "kaix_internal_dup",
+        "kaix_is_cons", "kaix_is_nil", "kaix_nil", "kaix_record_s",
+        "kaix_static_closure", "kaix_str_n", "kaix_unit", "kaix_variant_arg",
+        "kaix_variant_fresh", "kaix_variant_masked",
+    };
+    size_t len = 0;
+    const char *name = LLVMGetValueName2(fn, &len);
+    return len > 5 && strncmp(name, "kaix_", 5) == 0 &&
+        bsearch(name, names, sizeof names / sizeof names[0], sizeof names[0],
+                kai_llvm_name_cmp) != NULL;
+}
 static void *kai_native_build_call(void *cv, void *fn, void *fnty, void *buf) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     KaiLlvmBuf *bf = (KaiLlvmBuf *) buf;
     LLVMBuilderRef b = (LLVMBuilderRef) c->b;
     LLVMBasicBlockRef here = LLVMGetInsertBlock(b);
-    if (!c->pad || LLVMGetBasicBlockParent((LLVMBasicBlockRef) c->pad) != LLVMGetBasicBlockParent(here))
+    if (!c->pad || LLVMGetBasicBlockParent((LLVMBasicBlockRef) c->pad) != LLVMGetBasicBlockParent(here) ||
+        (kai_llvm_cgen_level() == LLVMCodeGenLevelNone && kai_llvm_never_unwinds((LLVMValueRef) fn)))
         return (void *) LLVMBuildCall2(b, (LLVMTypeRef) fnty, (LLVMValueRef) fn,
                                        (LLVMValueRef *) bf->xs, (unsigned) bf->n, "");
     LLVMBasicBlockRef next = LLVMAppendBasicBlockInContext(
