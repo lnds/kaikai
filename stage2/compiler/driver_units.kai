@@ -189,15 +189,22 @@ fn split_after(units: [BackUnit], name: String, acc: [BackUnit]) : ([BackUnit], 
   }
 
 # The parts of a build that read the typed program without reading each other.
-type Part = DoorPart(BackDoor) | ChosenPart([(String, String)]) | UnitsPart([BackUnit])
+type Part
+  = DoorPart(BackDoor, NFrames, Told)
+  | ChosenPart([(String, String)])
+  | UnitsPart([BackUnit])
 
 # What a build compiles its units with, and the units.
 fn build_of(req: Req, cx: Monoed) : (Build, [BackUnit]) / Console + File + Mutable {
   let plan = cx.cutrun.plan
+  let decls = cx.monoed.mono_decls
   let parts = __par_map(
     [0, 1, 2],
     k => match k {
-      0 -> DoorPart(program_door(req, cx))
+      0 -> {
+        let door = program_door(req, cx)
+        DoorPart(door, ndecl_frame_env(door.lowering.frame, decls), told_by(decls, door.tab))
+      }
       1 -> ChosenPart(
         match plan {
           Some(p) -> choices_told(p, choices_of(cx))
@@ -207,9 +214,8 @@ fn build_of(req: Req, cx: Monoed) : (Build, [BackUnit]) / Console + File + Mutab
       _ -> UnitsPart(program_units(req, cx))
     }
   )
-  let [DoorPart(door), ChosenPart(chosen), UnitsPart(units)] = parts
+  let [DoorPart(door, frames, told), ChosenPart(chosen), UnitsPart(units)] = parts
   let opts = back_opts(req)
-  let decls = cx.monoed.mono_decls
   let frame = door.lowering.frame
   let build = Build {
     door: door,
@@ -226,8 +232,8 @@ fn build_of(req: Req, cx: Monoed) : (Build, [BackUnit]) / Console + File + Mutab
         _ -> UfObject
       }
     },
-    frames: ndecl_frame_env(frame, decls),
-    told: told_by(decls, door.tab),
+    frames: frames,
+    told: told,
     specs: cx.monoed.specs,
     root: root_module_name(req.path),
     ident: exports_text(frame.exports),
@@ -465,7 +471,8 @@ fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable 
   [] -> p
   _ -> {
     let units = list_reverse(p.waiting)
-    let owning = levels_of(units, asks_after)
+    # The two orders read the same units and not each other.
+    let [owning, by_level] = __par_map([asks_after, declares_body], h => levels_of(units, h))
     let ready = __par_map(concat(owning), u => unbox_step(b, u))
     let owned = foldl(
       split_levels(ready, owning, []),
@@ -473,7 +480,6 @@ fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable 
       (acc, ready_level) => own_level(b, acc, ready_level)
     )
     let lowered = __par_map(concat(list_reverse(owned.levels)), s => lower_step(b, s))
-    let by_level = levels_of(units, declares_body)
     compile_levels(
       b,
       Progress { ...p, waiting: [], awaited: idx_empty() },
