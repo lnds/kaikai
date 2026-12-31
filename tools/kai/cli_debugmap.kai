@@ -1,0 +1,60 @@
+#[doc("""
+A debug build on macOS writes no dSYM: the executable's debug map names the
+linked objects, and `atos` and `lldb` read the DWARF from them. They are linked
+where the caches keep them, and each output of `kai build` leaves a record of
+its objects that the cache trim spares while the output exists.
+""")]
+
+import cli_caches
+import cli_fs
+import cli_hash
+import cli_gc
+import cli_sys
+import cli_toolchain
+import fs.file as fio
+
+#[doc("Whether this build leaves its DWARF in the objects.")]
+pub fn active(t: Toolchain) : Bool / Env =
+  cli_caches.env_or("KAI_BUILD_MODE", "default") == "debug" and t.os == "Darwin" and t.target == ""
+
+#[doc("What the linker runs with: a debug map without object times, so marking a cached object as used keeps it readable.")]
+pub fn link_env(t: Toolchain) : [(String, String)] / Env =
+  if active(t) { [("ZERO_AR_DATE", "1")] } else { [] }
+
+#[doc("Whether every object outlives the build whose scratch dir is `tmp`.")]
+pub fn lasting(tmp: String, objs: [String]) : Bool =
+  not list.any(objs, o => string.starts_with(o, "#{tmp}/"))
+
+#[doc("Where a build lists the objects its executable's debug map names.")]
+pub fn list_path(tmp: String) : String = "#{tmp}/debug.objs"
+
+#[doc("List `objs` as the ones the build's executable names.")]
+pub fn note(tmp: String, objs: [String]) : Unit / File + Ffi {
+  let lines = objs | (o => cli_fs.absolute(o))
+  let _ = fio.write(list_path(tmp), string.join(lines, "\n"))
+}
+
+#[doc("Whether every object `listing` names is still there, marking each as used; true without a listing.")]
+pub fn alive(listing: String) : Bool / File + Ffi =
+  string.split(cli_fs.read_or_empty(listing), "\n") |> list.all(o => o == "" or cli_gc.refresh(o))
+
+fn records(os: String) : String / Env = "#{cli_caches.base(os)}/debug-outputs"
+
+fn record_of(os: String, out: String) : String / Env + Ffi =
+  "#{records(os)}/#{cli_hash.digest([cli_hash.lines([cli_fs.absolute(out)])])}"
+
+#[doc("Record that `out` names the objects of `listing`; without a listing, that it names none.")]
+pub fn claim(os: String, out: String, listing: String) : Unit / Env + File + Ffi {
+  let file = record_of(os, out)
+  let objs = cli_fs.read_or_empty(listing)
+  if objs == "" {
+    if cli_sys.is_file(file) {
+      let _ = fio.delete(file)
+    }
+  } else if cli_fs.mkdir_p(records(os)) {
+    let part = "#{file}.#{cli_sys.getpid()}.part"
+    if fio.write(part, "#{cli_fs.absolute(out)}\n#{objs}\n") |> is_ok() {
+      let _ = fio.rename(part, file)
+    }
+  }
+}

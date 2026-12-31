@@ -875,6 +875,7 @@ test-kai-cli: kaic2
 	@tests/own_lint.sh
 	@tests/bin_memo.sh
 	@tests/cache_trim.sh
+	@tests/debug_map.sh
 	@tests/cache_limit.sh
 	@tests/header_digest.sh
 	@tests/sha_nested.sh

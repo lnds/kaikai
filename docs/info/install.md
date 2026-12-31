@@ -105,8 +105,11 @@ kai build --debug   app.kai    # -O0, full DWARF line tables, source debug
   the default. Ship this.
 - **`--debug`** — `-O0` (fast compile, no inlining) and full DWARF keyed to
   the `.kai` source. `lldb`/`gdb` break on kaikai lines, and a panic prints
-  a `<file>.kai:<line>` stack trace. On macOS the DWARF lands in a `.dSYM`
-  bundle next to the binary; on Linux it stays in the executable.
+  a `<file>.kai:<line>` stack trace. On Linux the DWARF stays in the
+  executable. On macOS it stays in the objects kai keeps in its cache, which
+  the executable names, so traces and `lldb` need that cache: `kai clean --cache`
+  or copying the binary to another machine loses the line numbers. Run
+  `dsymutil <binary>` to get a self-contained `.dSYM`.
 
 ## Platforms
 

@@ -20,6 +20,7 @@ again, and starts no compiler.
 """)]
 
 import os.env
+import cli_debugmap
 import cli_ffi_check
 import cli_file_digest
 import cli_fs
@@ -34,7 +35,7 @@ import cli_sys
 import cli_toolchain
 import fs.file
 
-const FORMAT : String = "kai-bin-memo 7"
+const FORMAT : String = "kai-bin-memo 8"
 
 # Entries kept per toolchain; the least recently used go first.
 const KEEP : Int = 24
@@ -61,7 +62,7 @@ pub fn built(
     build(p)
   } else {
     let book = cli_memo_book.path(dir, fixed_of(p, backend, dir))
-    match kept(dir, book, p.job) {
+    match kept(dir, book, p.t.os, p.job) {
       Some(hit) -> {
         let _ = cli_sys.touch(book)
         cli_memo_place.replay_diags(hit.fst)
@@ -78,11 +79,16 @@ fn signed_name(job: Job) : String = if job.verb == "build" { cli_fs.basename(job
 
 # The entry of the newest build in `book` whose sources are the ones on
 # disk now, put where the build would have written it.
-fn kept(dir: String, book: String, job: Job) : Option[(String, Meta)] / File + Ffi {
+fn kept(
+  dir: String,
+  book: String,
+  os: String,
+  job: Job
+) : Option[(String, Meta)] / Env + File + Ffi {
   let known = cli_memo_book.known(book)
   let now = cli_memo_book.state(cli_memo_book.entry(job.src), cli_memo_book.paths(known))
   match known |> list.find(k => cli_memo_book.within(k.inputs, now)) {
-    Some(k) -> restore("#{dir}/#{k.key}", job.verb, job.out) | (m => ("#{dir}/#{k.key}", m))
+    Some(k) -> restore("#{dir}/#{k.key}", os, job) | (m => ("#{dir}/#{k.key}", m))
     None -> None
   }
 }
@@ -121,7 +127,7 @@ fn rebuilt(
     match cli_memo_book.seen(entry, listed, mark) {
       Some(inputs) -> {
         let key = key_of(book, inputs)
-        keep("#{dir}/#{key}", job.verb, job.out, diags, (not before) and cli_sys.no_llvm())
+        keep("#{dir}/#{key}", job, diags, (not before) and cli_sys.no_llvm())
         cli_memo_book.note(book, cli_memo_book.Known { key: key, inputs: inputs })
       }
       None -> ()
@@ -223,14 +229,17 @@ fn feed_link(
 # entry is a miss, and whether the build fell back to C.
 type Meta = { bin: Int, plan: Int, degraded: Bool }
 
-fn restore(entry: String, verb: String, out: String) : Option[Meta] / File + Ffi =
+# An entry whose debug map names an object the cache has since removed is a miss.
+fn restore(entry: String, os: String, job: Job) : Option[Meta] / Env + File + Ffi =
   match meta(entry) {
     None -> None
     Some(m) -> if m.bin == cli_sys.size("#{entry}/bin")
       and m.plan == cli_sys.size("#{entry}/plan")
-      and cli_memo_place.put(verb, "#{entry}/bin", out)
-      and (m.plan < 0 or cli_sys.copy_file("#{entry}/plan", "#{out}.plan"))
+      and cli_debugmap.alive("#{entry}/objs")
+      and cli_memo_place.put(job.verb, "#{entry}/bin", job.out)
+      and (m.plan < 0 or cli_sys.copy_file("#{entry}/plan", "#{job.out}.plan"))
       and cli_sys.touch("#{entry}/meta") {
+      if job.verb == "build" { cli_debugmap.claim(os, job.out, "#{entry}/objs") }
       Some(m)
     } else {
       None
@@ -254,17 +263,14 @@ fn meta(entry: String) : Option[Meta] / File =
   }
 
 # Written aside and renamed into place, so a reader sees a whole entry or none.
-fn keep(
-  entry: String,
-  verb: String,
-  out: String,
-  diags: String,
-  degraded: Bool
-) : Unit / File + Ffi {
+fn keep(entry: String, job: Job, diags: String, degraded: Bool) : Unit / File + Ffi {
   let part = "#{entry}.#{cli_sys.getpid()}.part"
+  let out = job.out
+  let objs = cli_debugmap.list_path(job.tmp)
   let plan = "#{out}.plan"
   let staged = cli_fs.mkdir_p(part)
-    and cli_memo_place.put(verb, out, "#{part}/bin")
+    and cli_memo_place.put(job.verb, out, "#{part}/bin")
+    and ((not cli_sys.is_file(objs)) or cli_sys.copy_file(objs, "#{part}/objs"))
     and ((not cli_sys.is_file(plan)) or cli_sys.copy_file(plan, "#{part}/plan"))
     and cli_memo_place.keep_diags(diags, part)
     and (file.write(

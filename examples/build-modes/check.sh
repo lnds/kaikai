@@ -96,12 +96,21 @@ echo "build-modes check: default and release keep distinct objects across interl
 # --- --debug: DWARF present + panic prints a .kai:line stack trace ---
 "$KAI" build --debug "$SRC" -o "$WORK/dbg" 2>"$WORK/dbg.err" || fail "debug build errored: $(cat "$WORK/dbg.err")"
 
-# DWARF presence: dwarfdump over the binary (ELF: in-binary) or its .dSYM
-# (Mach-O: dsymutil bundle). The line table must name the .kai source.
+# The file that holds a debug binary's DWARF: the binary (ELF), or on Mach-O a
+# bundle collected from the objects its debug map names.
+dwarf_of() {
+  if [ "$(uname -s)" = Darwin ]; then
+    dsymutil -o "$1.check.dSYM" "$1" >/dev/null 2>&1 || true
+    echo "$1.check.dSYM"
+  else
+    echo "$1"
+  fi
+}
+
+# DWARF presence: the line table must name the .kai source.
 dw=""
 if command -v dwarfdump >/dev/null 2>&1; then
-  if [ -d "$WORK/dbg.dSYM" ]; then dw=$(dwarfdump --debug-line "$WORK/dbg.dSYM" 2>/dev/null || true)
-  else dw=$(dwarfdump --debug-line "$WORK/dbg" 2>/dev/null || true); fi
+  dw=$(dwarfdump --debug-line "$(dwarf_of "$WORK/dbg")" 2>/dev/null || true)
 elif command -v objdump >/dev/null 2>&1; then
   dw=$(objdump --dwarf=decodedline "$WORK/dbg" 2>/dev/null || true)
 elif command -v readelf >/dev/null 2>&1; then
@@ -143,7 +152,7 @@ echo "build-modes check: --debug trace places a closure call at its own line OK"
 # --- --debug: a `todo!` is placed at its own line in the line table ---
 "$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \
   || fail "debug build of todo_line.kai errored: $(cat "$WORK/todo.err")"
-if [ -d "$WORK/todo.dSYM" ]; then dbg_bin="$WORK/todo.dSYM"; else dbg_bin="$WORK/todo"; fi
+dbg_bin=$(dwarf_of "$WORK/todo")
 if command -v dwarfdump >/dev/null 2>&1; then rows=$(dwarfdump --debug-line "$dbg_bin" | awk '/^0x/ { print $2 }')
 elif command -v objdump >/dev/null 2>&1; then rows=$(objdump --dwarf=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }')
 else rows=$(readelf --debug-dump=decodedline "$dbg_bin" | awk '$1 == "todo_line.kai" { print $2 }'); fi

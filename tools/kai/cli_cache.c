@@ -248,6 +248,35 @@ static void write_due(const char *stamp) {
     fclose(f);
 }
 
+/* A record names an executable and then the objects its debug map reads: they
+   count as used while the executable is there, and the record goes with it. */
+static void pin_outputs(const char *base) {
+    char dir[PATH_MAX], rec[PATH_MAX], line[PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s/debug-outputs", base) >= (int) sizeof dir) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (snprintf(rec, sizeof rec, "%s/%s", dir, e->d_name) >= (int) sizeof rec) continue;
+        FILE *f = fopen(rec, "r");
+        if (!f) continue;
+        struct stat st;
+        int live = 0;
+        if (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\n")] = '\0';
+            live = stat(line, &st) == 0;
+        }
+        while (live && fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\n")] = '\0';
+            (void) utimensat(AT_FDCWD, line, NULL, 0);
+        }
+        fclose(f);
+        if (!live) unlink(rec);
+    }
+    closedir(d);
+}
+
 static void trim(const char *base, int64_t max_age, int64_t max_bytes) {
     char lock[PATH_MAX], running[PATH_MAX], stamp[PATH_MAX];
     if (snprintf(lock, sizeof lock, "%s/trim-lock", base) >= (int) sizeof lock) return;
@@ -257,6 +286,7 @@ static void trim(const char *base, int64_t max_age, int64_t max_bytes) {
     if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) return;
     trim_now = time(NULL);
     trim_cutoff = trim_now - (time_t) max_age;
+    pin_outputs(base);
     if (max_bytes > 0) cut_to_size(max_age, max_bytes);
     spare_running(running);
     trim_walk(1);
