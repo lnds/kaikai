@@ -430,7 +430,7 @@ else
 fi
 # Every name a release installs is reserved, whether or not this prefix has it.
 for name in $(sed -n -E 's#.*"\$STAGE/(bin|libexec/kaikai)/([^"]+)".*#\2#p' "$ROOT/scripts/build-release.sh" \
-  | sed 's#.*/##' | LC_ALL=C sort -u); do
+  | tr '/' '\n' | grep -E '^[a-z][a-z0-9_-]*$' | LC_ALL=C sort -u); do
   mkdir -p "$TMP/reserved/$name"
   printf 'name = "%s"\n' "$name" > "$TMP/reserved/$name/kai.toml"
   printf 'fn main() : Int = 0\n' > "$TMP/reserved/$name/main.kai"
