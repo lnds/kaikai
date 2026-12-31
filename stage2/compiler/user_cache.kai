@@ -1,9 +1,8 @@
-# compiler/user_cache.kai - the user-file parse cache.
+# compiler/user_cache.kai - the stored modules of user source files.
 #
-# Extends the KAB2 post-parse [Decl] codec (compiler.cache) to *user* source
-# files so an unchanged module is deserialised instead of re-parsed. The codec
-# is reused verbatim from compiler.cache; this module owns the *cache key*, the
-# hit/miss decision, and the atomic on-disk write.
+# An unchanged module is read from its interface file (compiler.iface_file)
+# instead of parsed. This module owns the *cache key*, the hit/miss decision,
+# and the atomic on-disk write.
 #
 # The blob is what `parse_program` and the doc strip make of one file's text
 # under its home: imports are only recorded (DImport nodes), and resolution,
@@ -18,14 +17,14 @@
 # drift and corruption are rejected by the KAB2 header (cache_read_header), so
 # a stale blob is never deserialised into wrong decls.
 #
-# This layer caches the parse only.
+# Nothing typed or resolved is stored.
 #
 # string_hash is a non-cryptographic 64-bit digest and may be negative; it only
 # needs to change when the content does.
 
 import compiler.ast_decl
-import compiler.cache
 import compiler.cache_key
+import compiler.iface_file
 import compiler.symtab
 import compiler.lex
 import compiler.modules_paths
@@ -110,16 +109,17 @@ pub type UcLookup
 #[doc("Look up the cache for a file from its source. The key is the content over a key version, `home` and src; a hit hands back the deserialised decls and rows, a miss (absent, version or format drift, corruption) the key to write the blob under after parsing. Never parses.")]
 pub fn uc_lookup(cache_dir: String, home: String, src: String) : UcLookup / Console + File {
   # The blob holds ids derived from the home the file was parsed under.
-  let content_hex = ck_hex(concat_all(["parse-v2\n", home, "\n", src]))
+  let content_hex = ck_hex(concat_all(["iface-v1\n", home, "\n", src]))
   let blob_path = uc_blob_path(cache_dir, content_hex)
   match __file_read_bytes(blob_path) {
     Err(_) -> UcMiss(content_hex)
-    Ok(blob) -> match cache_deserialize_module(blob, uc_header_sha(content_hex)) {
+    Ok(blob) -> match iface_open(blob, uc_header_sha(content_hex)) {
       None -> UcMiss(content_hex)
-      Some(cds) -> match cds {
-        CDs(decls, rows, _) -> {
+      Some(f) -> match iface_all(f) {
+        None -> UcMiss(content_hex)
+        Some(decls) -> {
           cache_touch(blob_path)
-          UcHit(decls, rows)
+          UcHit(decls, f.rows)
         }
       }
     }
@@ -194,14 +194,14 @@ fn cache_drop_tmp(tmp: String) : Unit / File {
   let _ = __file_delete(tmp)
 }
 
-#[doc("Write decls to the cache for the given content key: serialise via the reused KAB2 codec and publish the blob atomically to its content-addressed path in `cache_dir`, which must already exist (bin/kai creates it before invoking kaic2). Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]
+#[doc("Write decls to the cache for the given content key: encode the interface file and publish the blob atomically to its content-addressed path in `cache_dir`, which must already exist (bin/kai creates it before invoking kaic2). Any IO failure is swallowed - a cache that cannot be written is a performance loss, never a correctness one.")]
 pub fn uc_write(
   cache_dir: String,
   content_hex: String,
   decls: [Decl],
   rows: [NEnt]
 ) : Unit / Console + File {
-  let blob = cache_serialize_module(decls, rows, uc_header_sha(content_hex))
+  let blob = iface_encode(decls, rows, uc_header_sha(content_hex))
   cache_publish_bytes(uc_blob_path(cache_dir, content_hex), blob)
 }
 
