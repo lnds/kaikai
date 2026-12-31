@@ -29,12 +29,13 @@ import compiler.written
 #[derive(Eq, BinSerialize)]
 pub(pkg) type Place = { line: Int, col: Int }
 
-#[doc("A declaration as the other units see it. `names` are the names it answers to, for an impl the head of its target; `proto` is the protocol an impl gives. Only the unit that declares it reaches a row that is not `shown`.")]
+#[doc("A declaration as the other units see it. `names` are the names it answers to, for an impl the head of its target; `proto` is the protocol an impl gives. Only the unit that declares it reaches a row that is not `shown`. A build reads a `kept` row whether or not a name reaches it.")]
 #[derive(BinSerialize)]
 pub(pkg) type SurfaceRow = {
   names: [String],
   proto: String,
   shown: Bool,
+  kept: Bool,
   text: String,
   refs: [String]
 }
@@ -43,12 +44,13 @@ pub(pkg) type SurfaceRow = {
 #[derive(BinSerialize)]
 pub(pkg) type FnText = { id: SymId, digest: String }
 
-#[doc("What a module shows. `writes` are all the names its text spells, `open` the functions that keep their body and `fns` the text of every function.")]
+#[doc("What a module shows. `writes` are all the names its text spells, `blocks` those the heads of its checks spell, `open` the functions that keep their body and `fns` the text of every function.")]
 #[derive(BinSerialize)]
 pub(pkg) type ModSurface = {
   mod: String,
   rows: [SurfaceRow],
   writes: [String],
+  blocks: [String],
   open: [Place],
   fns: [FnText]
 }
@@ -77,12 +79,13 @@ type Part = {
   names: [String],
   proto: String,
   shown: Bool,
+  kept: Bool,
   head: [Token],
   run: [Token],
   fns: [FnPart]
 }
 
-type ModParts = { from: SurfaceSrc, toks: [Token], parts: [Part] }
+type ModParts = { from: SurfaceSrc, toks: [Token], parts: [Part], blocks: [Token] }
 
 #[doc("What each module of the unit `srcs` shows; none when one does not parse. `is_fn_type` tells the names that stand for a function type.")]
 pub(pkg) fn unit_surface(
@@ -108,6 +111,7 @@ fn mod_surface(m: ModParts, open: NameIndex[Place]) : ModSurface = ModSurface {
   mod: m.from.mod,
   rows: map(m.parts, p => surface_row(m.from, p, open)),
   writes: names_in(m.from.src, m.toks),
+  blocks: names_in(m.from.src, m.blocks),
   open: map(filter(flat_map(m.parts, .fns), f => is_open(open, m.from, f)), .place),
   fns: map(flat_map(m.parts, .fns), f => fn_text(m.from.src, f))
 }
@@ -128,6 +132,7 @@ fn surface_row(from: SurfaceSrc, p: Part, open: NameIndex[Place]) : SurfaceRow {
     names: p.names,
     proto: p.proto,
     shown: p.shown,
+    kept: p.kept,
     text: ck_key("ROW1", [
       ck_compose(map(heads, t => token_text(from.src, t))),
       ck_compose(map(placed, t => placed_text(from.src, t)))
@@ -233,10 +238,12 @@ fn mod_parts(s: SurfaceSrc, is_fn_type: (String) -> Bool) : Option[ModParts] / C
     | (ds => {
       let placed = filter(ds, d => decl_line(d) > 0)
       let cuts = cut_at(cx.src, solid, map(placed, decl_line))
+      let cut = zip(placed, cuts)
       ModParts {
         from: s,
         toks: solid,
-        parts: flat_map(zip(placed, cuts), p => decl_part(cx, p.fst, p.snd))
+        parts: flat_map(cut, p => decl_part(cx, p.fst, p.snd)),
+        blocks: flat_map(cut, p => check_head(p.fst, p.snd))
       }
     })
 }
@@ -317,11 +324,30 @@ fn nesting(t: Token) : Int = match t.kind {
 
 # --- a declaration -------------------------------------------------------
 
+# The parameters of a check name types its body is not there to name.
+fn check_head(d: Decl, toks: [Token]) : [Token] = match d {
+  DCheck(_, _, _, _, _, _) -> to_body(toks, 0, []).fst
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> check_head(inner, toks)
+    None -> []
+  }
+}
+
 # A runner block, an import and an opened effect show nothing.
 fn decl_part(cx: ReadCx, d: Decl, toks: [Token]) : [Part] = match d {
   DFn(shown, _, _, _, _, _, _, _, _, _, _, _) -> {
     let f = fn_part(cx, d, toks)
-    [Part { names: [f.name], proto: "", shown: shown, head: [], run: [], fns: [f] }]
+    [
+      Part {
+        names: [f.name],
+        proto: "",
+        shown: shown,
+        kept: false,
+        head: [],
+        run: [],
+        fns: [f]
+      }
+    ]
   }
   DImpl(_, _, _, _, _, _, _, _) -> [impl_part(cx, d, toks)]
   DTest(_, _, _, _, _) -> []
@@ -331,6 +357,7 @@ fn decl_part(cx: ReadCx, d: Decl, toks: [Token]) : [Part] = match d {
   DUse(_, _, _) -> []
   DUseKind(_, _, _, _) -> []
   DModuleDoc(_, _, _, _) -> []
+  DDerive(_, inner, _, _) -> map(decl_part(cx, inner, toks), p => Part { ...p, kept: true })
   _ -> match decl_transparent_inner(d) {
     Some(inner) -> decl_part(cx, inner, toks)
     None -> {
@@ -340,6 +367,7 @@ fn decl_part(cx: ReadCx, d: Decl, toks: [Token]) : [Part] = match d {
           names: decl_names(cx.tab, d),
           proto: "",
           shown: decl_shown(d),
+          kept: not decl_prunes(d),
           head: head,
           run: run,
           fns: []
@@ -347,6 +375,17 @@ fn decl_part(cx: ReadCx, d: Decl, toks: [Token]) : [Part] = match d {
       ]
     }
   }
+}
+
+#[doc("Whether a build may leave `d` out when no name reaches it: a constant, or a sum or record type.")]
+pub(pkg) fn decl_prunes(d: Decl) : Bool = match d {
+  DConst(_, _, _, _, _, _, _, _, _) -> true
+  DType(_, _, _, body, _, _, _, _, _, _) -> match body {
+    TBSum(_) -> true
+    TBRecord(_) -> true
+    _ -> false
+  }
+  _ -> false
 }
 
 # The initialiser of a constant, unless it is one literal, and the default
@@ -400,7 +439,8 @@ fn proto_op_name(o: ProtoOp) : String = match o {
   POp(n, _, _, _, _, _) -> n
 }
 
-fn name_of(tab: SymTab, s: SymId) : String = written_text(sym_name(tab, s))
+#[doc("The name `s` is written as.")]
+pub(pkg) fn name_of(tab: SymTab, s: SymId) : String = written_text(sym_name(tab, s))
 
 # --- functions and impls -------------------------------------------------
 
@@ -478,6 +518,7 @@ fn impl_part(cx: ReadCx, d: Decl, toks: [Token]) : Part = match d {
       names: [type_head(cx.tab, target)],
       proto: ref_name(cx.tab, p),
       shown: true,
+      kept: true,
       head: head,
       run: [],
       fns: map(fns, f => FnPart { ...f, shown: true, copied: f.copied or generic })
