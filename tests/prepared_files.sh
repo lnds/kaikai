@@ -136,6 +136,7 @@ OURS="$(cd "$PREP" && ls -S ./*.o | grep -v runtime- | while read -r o; do
 [ -n "$OURS" ] || fail "a default build did not link the prepared core object"
 # Its own module and what joins the program; the package has one module more.
 units_made with-default 2
+units_made with-c 2
 units_made with-release 2
 units_made with-package 3
 for verb in run test; do
@@ -168,7 +169,7 @@ echo "prepared-files: the same programs with the set and without it"
 wait "$other" || { cat "$W/other.log"; fail "__prepare failed on the other version"; }
 OTHER="$Q/share/kaikai/prepared"
 THEIRS="$(cd "$OTHER" && ls -S ./*.o | grep -v runtime- | while read -r o; do
-  if [ ! -f "$W/set/$o" ]; then basename "$o"; break; fi; done)"
+  if [ -f "$o.sum" ] && [ ! -f "$W/set/$o" ]; then basename "$o"; break; fi; done)"
 [ -n "$THEIRS" ] || fail "the other version has the same core objects"
 
 # refused <case> <command...>: a prefix whose set the command breaks, run in

@@ -23,9 +23,13 @@ const SEPARATE : String = "-DKAI_SEPARATE_COMPILATION=1"
 
 const PER_FN_SECTIONS : String = "-ffunction-sections"
 
-# A unit to compile: its C text, the object of this build, the name of its
-# object in a store, and the defines it compiles with.
-type CUnit = { c: String, mine: String, name: String, defs: [String] }
+# A unit to compile: its C text, the object of this build, the names of its
+# object in a store and among the prepared files, and the defines it compiles with.
+type CUnit = { c: String, mine: String, name: String, ahead: String, defs: [String] }
+
+# The parts of a unit's names all C units of a build share. `ahead` leaves the C
+# compiler out: objects of the platform's compilers link with each other.
+type Keys = { own: String, ahead: String }
 
 # The compiler's own sources call the libLLVM forwarders; without libLLVM their stubs stand in.
 fn bridge_defs(t: Toolchain, c: String) : [String] / File + Ffi {
@@ -39,29 +43,48 @@ fn bridge_defs(t: Toolchain, c: String) : [String] / File + Ffi {
 }
 
 # What an object depends on beside the text of its unit.
-fn shared_key(t: Toolchain, dir: String) : String / Env + File + Ffi =
-  cli_hash.digest([
-    cli_hash.lines([
-      t.cc,
-      string.join(t.cflags_compile, " "),
-      SEPARATE,
-      PER_FN_SECTIONS,
-      cli_toolchain.host(t),
-      cli_plan.cc_identity(t),
-      ...cli_toolchain.cc_env()
-    ]),
+fn shared_keys(t: Toolchain, dir: String) : Keys / Env + File + Ffi {
+  let flags = [
+    string.join(t.cflags_compile, " "),
+    SEPARATE,
+    PER_FN_SECTIONS,
+    cli_toolchain.host(t)
+  ]
+  let decls = cli_hash.Bytes("#{t.inc_c}/runtime/runtime_llvm_decls.h")
+  let own = cli_hash.digest([
+    cli_hash.lines([t.cc, ...flags, cli_plan.cc_identity(t), ...cli_toolchain.cc_env()]),
     cli_runtime_headers.kept(dir, t.inc_c),
-    cli_hash.Bytes("#{t.inc_c}/runtime/runtime_llvm_decls.h")
+    decls
   ])
+  let ahead = cli_hash.digest([
+    cli_hash.lines(flags),
+    cli_runtime_headers.portable(dir, t.inc_c),
+    decls
+  ])
+  Keys { own, ahead }
+}
 
-fn unit_of(t: Toolchain, tmp: String, shared: String, c: String) : CUnit / File + Ffi {
+fn unit_of(t: Toolchain, tmp: String, keys: Keys, c: String) : CUnit / File + Ffi {
   let defs = [SEPARATE] ++ bridge_defs(t, c)
-  let key = cli_hash.digest([
-    cli_hash.lines([shared, string.join(defs, " ")]),
-    cli_hash.Bytes(c)
-  ])
+  let joined = string.join(defs, " ")
+  let text = cli_hash.Bytes(c)
+  let key = cli_hash.digest([cli_hash.lines([keys.own, joined]), text])
+  let ahead = cli_hash.digest([cli_hash.lines([keys.ahead, joined]), text])
   let stem = string.drop_suffix(cli_fs.basename(c), ".c") ?? key
-  CUnit { c, mine: "#{tmp}/#{stem}.o", name: "c-#{key}.o", defs }
+  CUnit { c, mine: "#{tmp}/#{stem}.o", name: "c-#{key}.o", ahead: "c-ahead-#{ahead}.o", defs }
+}
+
+#[doc("""
+The C objects `dir` keeps of the unit texts in it, each with the name it is
+prepared under.
+""")]
+pub fn prepared(t: Toolchain, dir: String) : [(String, String)] / Env + File + Ffi {
+  let keys = shared_keys(t, dir)
+  dir_list_dir(dir)
+    |? (n => string.ends_with(n, ".c"))
+    | (n => unit_of(t, dir, keys, "#{dir}/#{n}"))
+    |? (u => cli_sys.is_file("#{dir}/#{u.name}"))
+    | (u => ("#{dir}/#{u.name}", u.ahead))
 }
 
 # The path of a source is part of its object, so the text is compiled by its bare
@@ -98,6 +121,15 @@ fn reused(u: CUnit, dirs: [String]) : Bool / File + Ffi = match dirs {
       reused(u, rest)
     }
   }
+}
+
+# A prepared object needs no digest of its own: the whole set is sealed.
+fn shipped(t: Toolchain, u: CUnit) : Bool / Env + File + Ffi {
+  let obj = "#{t.prepared}/#{u.ahead}"
+  t.prepared != ""
+    and cli_toolchain.default_cc(t)
+    and cli_sys.is_file(obj)
+    and (cli_native.hold_one(obj, u.mine) |> is_some())
 }
 
 # The object is in place only after its digest is.
@@ -175,9 +207,9 @@ fn objects(
   s: UnitStore,
   texts: [String]
 ) : Result[[String], Int] / Stderr + Env + File + Ffi {
-  let shared = shared_key(t, s.dir)
-  let units = texts | (c => unit_of(t, tmp, shared, c))
-  let todo = units |? (u => not reused(u, [s.dir, ...s.read]))
+  let keys = shared_keys(t, s.dir)
+  let units = texts | (c => unit_of(t, tmp, keys, c))
+  let todo = units |? (u => not (reused(u, [s.dir, ...s.read]) or shipped(t, u)))
   let failed = pool(t, s.dir, cli_budget.slots(), todo, [], 0)
   report(list.length(units), list.length(todo))
   if failed > 0 { cli_err.die("C backend compile failed") } else { Ok(units | .mine) }
