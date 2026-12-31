@@ -18,11 +18,16 @@ import subprocess
 import sys
 import tempfile
 
+# `lazy` needs the module of `Seq`, and a use of its import keeps the module
+# free of warnings, so that it is not read whole in every build.
 HEAD = """import m{prev}
+import seq as sq
 
 pub type Shape{i} = Dot{i} | Box{i}(Int, Int)
 
 pub type Pt{i} = {{ x: Int, y: Int }}
+
+pub fn ones{i}() : [Int] = sq.to_list(sq.take(sq.from(1), 2))
 
 """
 
