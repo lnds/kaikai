@@ -28,7 +28,7 @@ static int kai_names_equal(const KaiNamesEntry *e, int n, const char **names) {
     return 1;
 }
 
-static const char **kai_names_intern(int n, const char **names) {
+KAI_RT_SHARED const char **kai_names_intern(int n, const char **names) {
     if (n == 0) return NULL;
     _Atomic(KaiNamesEntry *) *bucket = &kai_names_buckets[kai_names_hash(n, names) % KAI_NAMES_BUCKETS];
     KaiNamesEntry *head = atomic_load_explicit(bucket, memory_order_acquire);

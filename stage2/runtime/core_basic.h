@@ -1,7 +1,7 @@
 /* Fragment of runtime.h; include runtime.h, never this file. */
 /* ---------- to-string ---------- */
 
-static KAI_RC_NOINLINE KaiValue *kai_string_concat(KaiValue *a, KaiValue *b);
+KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_string_concat(KaiValue *a, KaiValue *b);
 
 #if !KAI_SCHED_DECL_ONLY
 /* 10^e * 2^(125 - floor(e * log2 10)) as a 126-bit word pair, rounded up unless
@@ -396,7 +396,7 @@ KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
     return kai_str("?");
 }
 
-static KAI_RC_NOINLINE KaiValue *kai_string_concat(KaiValue *a, KaiValue *b) {
+KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_string_concat(KaiValue *a, KaiValue *b) {
     size_t la = (a && kai_is_ptr(a) && a->tag == KAI_STR) ? a->as.s.len : 0;
     size_t lb = (b && kai_is_ptr(b) && b->tag == KAI_STR) ? b->as.s.len : 0;
     KaiValue *v = kai_alloc(KAI_STR);
@@ -1022,20 +1022,20 @@ static KaiValue *kai_unit_product(KaiValue *factors) {
     return v;
 }
 
-static KaiValue *kai_core_string_concat(KaiValue *a, KaiValue *b) {
+KAI_RT_SHARED KaiValue *kai_core_string_concat(KaiValue *a, KaiValue *b) {
     KaiValue *r = kai_string_concat(a, b);
     if (a) kai_decref(a);
     if (b) kai_decref(b);
     return r;
 }
 
-static KaiValue *kai_core_string_concat_all(KaiValue *xs) {
+KAI_RT_SHARED KaiValue *kai_core_string_concat_all(KaiValue *xs) {
     KaiValue *r = kai_string_concat_all_impl(xs);
     if (xs) kai_decref(xs);
     return r;
 }
 
-static KaiValue *kai_core_string_join(KaiValue *xs, KaiValue *sep) {
+KAI_RT_SHARED KaiValue *kai_core_string_join(KaiValue *xs, KaiValue *sep) {
     KaiValue *r = kai_string_join_impl(xs, sep);
     if (xs) kai_decref(xs);
     if (sep) kai_decref(sep);

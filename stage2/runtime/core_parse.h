@@ -3,7 +3,7 @@
 
 /* The following helpers consume their args: compute the result, then decref
  * before the constructor allocates. */
-static KaiValue *kai_core_string_to_int(KaiValue *s) {
+KAI_RT_SHARED KaiValue *kai_core_string_to_int(KaiValue *s) {
     int ok = 0;
     int64_t value = 0;
     if (s && s->tag == KAI_STR && s->as.s.len > 0 && s->as.s.len < 64) {
@@ -178,7 +178,7 @@ static KaiValue *kai_core_string_reverse(KaiValue *s) {
 /* ASCII case fold in one allocation: bytes >= 0x80 are untouched, so a
  * multibyte sequence round-trips exact. `lo`..`hi` is the range shifted by
  * `delta`. Returns `s` itself when no byte changes. */
-static KaiValue *kai_string_fold_ascii(KaiValue *s, unsigned char lo, unsigned char hi, int delta) {
+KAI_RT_SHARED KaiValue *kai_string_fold_ascii(KaiValue *s, unsigned char lo, unsigned char hi, int delta) {
     if (!s || s->tag != KAI_STR) {
         if (s) kai_decref(s);
         return kai_str("");
@@ -488,7 +488,7 @@ static int64_t kai_str_rfind(KaiValue *s, KaiValue *sub) {
     return -1;
 }
 
-static KaiValue *kai_core_string_contains(KaiValue *s, KaiValue *sub) {
+KAI_RT_SHARED KaiValue *kai_core_string_contains(KaiValue *s, KaiValue *sub) {
     int yes = kai_str_find(s, sub) >= 0;
     if (s)   kai_decref(s);
     if (sub) kai_decref(sub);
