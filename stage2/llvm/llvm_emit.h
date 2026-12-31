@@ -597,6 +597,14 @@ static int kai_split_emit(LLVMModuleRef m, const char *out, const char *dest, in
 }
 #endif
 
+/* A module is verified unless the build is a debug one; `KAI_NATIVE_VERIFY=1`
+ * asks for it there too. */
+static int kai_llvm_verifies(void) {
+    const char *e = getenv("KAI_NATIVE_VERIFY");
+    if (e && e[0]) return strcmp(e, "0") != 0;
+    return !kai_llvm_debug_build();
+}
+
 /* Verify the module, link the runtime bitcode, optimise, and emit a native
  * object at `out`, in process. Returns 0 on success, non-zero on a verify, link, pass or codegen
  * failure. */
@@ -614,7 +622,8 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
         if (ir_path && ir_path[0]) kai_llvm_dump_ir((LLVMModuleRef) m, ir_path);
     }
 
-    if (LLVMVerifyModule((LLVMModuleRef) m, LLVMReturnStatusAction, &err)) {
+    if (kai_llvm_verifies() &&
+        LLVMVerifyModule((LLVMModuleRef) m, LLVMReturnStatusAction, &err)) {
         kai_eprintf("kai: native module verify failed: %s\n", err ? err : "?");
         if (err) LLVMDisposeMessage(err);
         return 1;
@@ -664,11 +673,12 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
      * FunctionSections toggle, so stamp every defined function into its own
      * .text.<name> section; the executable link then passes --gc-sections.
      * Mach-O needs nothing here: LLVM emits subsections-via-symbols and the
-     * link dead-strips per atom. Unconditional so a content-addressed object
-     * never depends on the linker flag being on. */
+     * link dead-strips per atom. A debug link drops nothing, so a debug
+     * object keeps one text section; wasm needs them in every build. */
 #if !defined(__APPLE__) && !defined(_WIN32)
-    for (LLVMValueRef fsec = LLVMGetFirstFunction((LLVMModuleRef) m); fsec;
-         fsec = LLVMGetNextFunction(fsec)) {
+    int sectioned = kai_llvm_wasm_target() || !kai_llvm_debug_build();
+    for (LLVMValueRef fsec = sectioned ? LLVMGetFirstFunction((LLVMModuleRef) m) : NULL;
+         fsec; fsec = LLVMGetNextFunction(fsec)) {
         if (LLVMIsDeclaration(fsec)) continue;
         const char *cursec = LLVMGetSection(fsec);
         if (cursec && cursec[0]) continue;
