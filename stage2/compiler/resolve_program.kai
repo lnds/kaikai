@@ -19,7 +19,6 @@ import compiler.builtins
 import compiler.refine_types
 import compiler.resolve_names
 import compiler.resolve
-import compiler.unit_groups
 import compiler.util
 import compiler.written
 import compiler.type_text
@@ -154,12 +153,8 @@ fn resolve_run(
   }
   let e1 = add_all(e0, core_names())
   let e2 = use_file_opens(register_decls(e1, all, target), all)
-  let (walked, last) = each_unit_last(
-    units,
-    ResAt { env: e2, index: 0 },
-    (u, at) => chk_files_loop(at.env, u.decls, df, target, at.index, [])
-  )
-  let e3 = last.env
+  # A push folds a crowded outermost scope into its index; done here, it is done once for all units.
+  let (walked, e3) = walk_units(env_pop(env_push(e2)), units, df, target)
   let out = fu_with(units, walked)
   let arities = collect_effect_arities(all)
   let checks = list_append(
@@ -176,6 +171,83 @@ fn resolve_run(
     known: known
   }
 }
+
+# The walk of a unit reads the environment of the program's names and no other unit's, so the
+# units walk muted on every thread and what each recorded is joined in unit order. A program with
+# diagnostics walks again one unit at a time, which prints them in source order.
+fn walk_units(
+  e: Env,
+  units: [FrontUnit],
+  df: DiagFiles,
+  target: String
+) : ([[Decl]], Env) / Console + File {
+  let (starts, _) = foldl(units, ([], 0), (acc, u) => {
+    let (got, at) = acc
+    ([(u.decls, at), ...got], at + list_length(u.decls))
+  })
+  let parts = list_reverse(starts)
+  let muted = Env { ...e, muted: true }
+  let walked = __par_map(
+    parts,
+    p => match chk_files_loop(muted, p.fst, df, target, p.snd, []) {
+      (ds, at) -> (ds, walk_notes(muted, at.env))
+    }
+  )
+  if any(walked, w => w.snd.had_error or w.snd.diags != []) {
+    walk_in_order(e, parts, df, target, [])
+  } else {
+    (map(walked, .fst), foldl(walked, e, (acc, w) => join_notes(acc, w.snd)))
+  }
+}
+
+fn walk_in_order(
+  e: Env,
+  parts: [([Decl], Int)],
+  df: DiagFiles,
+  target: String,
+  acc: [[Decl]]
+) : ([[Decl]], Env) / Console + File = match parts {
+  [] -> (list_reverse(acc), e)
+  [p, ...rest] -> match chk_files_loop(e, p.fst, df, target, p.snd, []) {
+    (ds, at) -> walk_in_order(at.env, rest, df, target, [ds, ...acc])
+  }
+}
+
+# What the walk of one unit added to the environment it started in.
+type WalkNotes = {
+  had_error: Bool,
+  diags: [Diagnostic],
+  params: [ParamIds],
+  cells: [LocalId],
+  vars: Bool,
+  aliased: Bool,
+  nursery_used: Bool
+}
+
+fn walk_notes(start: Env, end: Env) : WalkNotes = WalkNotes {
+  had_error: end.had_error,
+  diags: take(end.diags, list_length(end.diags) - list_length(start.diags)),
+  params: take(end.params, list_length(end.params) - list_length(start.params)),
+  cells: take(end.rs.cells, list_length(end.rs.cells) - list_length(start.rs.cells)),
+  vars: end.rs.vars,
+  aliased: end.rs.aliased,
+  nursery_used: end.rs.nursery_used
+}
+
+fn join_notes(e: Env, n: WalkNotes) : Env =
+  Env {
+    ...e,
+    had_error: e.had_error or n.had_error,
+    diags: list_append(n.diags, e.diags),
+    params: list_append(n.params, e.params),
+    rs: ResState {
+      ...e.rs,
+      cells: list_append(n.cells, e.rs.cells),
+      vars: e.rs.vars or n.vars,
+      aliased: e.rs.aliased or n.aliased,
+      nursery_used: e.rs.nursery_used or n.nursery_used
+    }
+  }
 
 # Locals count from a base the declaration's identity sets, so a body numbers the same whatever is
 # declared around it. A block has no identity and takes its base from its place in the stream, below
@@ -202,13 +274,13 @@ fn local_overflow(e: Env, d: Decl, i: Int) : Env / Console + File =
       DFn(_, fid, _, _, _, _, _, l, c, _, _, _) -> {
         let msg = "`#{decl_name(e.preds.tab, fnid_sym(fid))}` binds more than 65535 locals"
         let d = mk_diag(SevError, e.file, l, c, msg, [])
-        render_diag(d)
+        env_render(e, d)
         env_mark_err(env_push_diag(e, d))
       }
       _ -> {
         let msg = "a declaration binds more than 65535 locals"
         let d = mk_diag(SevError, e.file, 1, 1, msg, [])
-        render_diag(d)
+        env_render(e, d)
         env_mark_err(env_push_diag(e, d))
       }
     }
