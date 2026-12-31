@@ -164,15 +164,19 @@ static int open_lock(const char *dir, const char *kind, int64_t i) {
 }
 
 /* `kept`, when given, holds the descriptors of the first MAX_KEPT slots from one
-   scan to the next (-1: not open): an open costs many times a failed flock. */
-static int64_t try_flock(const char *dir, int64_t n, int *kept) {
+   scan to the next (-1: not open): an open costs many times a failed flock.
+   `from`, when given, is where the scan starts and is left after the slot taken. */
+static int64_t try_flock(const char *dir, int64_t n, int *kept, int64_t *from) {
     int64_t lockable = 0;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = from ? *from : 0; i < n; i++) {
         int *keep = kept && i < MAX_KEPT ? &kept[i] : NULL;
         int f = keep && *keep >= 0 ? *keep : open_lock(dir, "slot", i);
         if (keep) *keep = -1;
         if (f < 0) continue;
-        if (flock(f, LOCK_EX | LOCK_NB) == 0) return record(f, 0);
+        if (flock(f, LOCK_EX | LOCK_NB) == 0) {
+            if (from) *from = i + 1;
+            return record(f, 0);
+        }
         if (errno == EWOULDBLOCK) lockable++;
         if (keep) *keep = f;
         else close(f);
@@ -227,7 +231,7 @@ static int64_t wait_flock(const char *dir, int64_t n) {
             mkdir(dir, 0755);
             opened = seconds();
         }
-        h = try_flock(dir, n, kept);
+        h = try_flock(dir, n, kept, NULL);
         if (h != SLOT_NONE) break;
         if (polling) sleep_ms(SCAN_MS);
     }
@@ -237,10 +241,12 @@ static int64_t wait_flock(const char *dir, int64_t n) {
 }
 
 /* A slot handle (>= 0), -1 when every slot is held, -2 when no slot can be locked (read-only dir). */
+static int64_t try_from = 0;
+
 int64_t kaicli_slot_try(const char *dir, int64_t n) {
     if (jobserver()) return try_jobserver();
     mkdir(dir, 0755);
-    return try_flock(dir, n, NULL);
+    return try_flock(dir, n, NULL, &try_from);
 }
 
 /* Waits for a slot; call only when holding none. A negative result means build without one. */
@@ -254,6 +260,7 @@ int64_t kaicli_slot_wait(const char *dir, int64_t n) {
 void kaicli_slot_release(int64_t h) {
     if (h < 0 || h >= MAX_HELD || !in_use[h]) return;
     in_use[h] = 0;
+    try_from = 0;
     if (held[h].fd < 0 && held[h].tok == 0) implicit_taken = 0;
     give_back(&held[h]);
 }
