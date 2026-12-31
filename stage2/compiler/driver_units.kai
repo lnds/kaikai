@@ -92,7 +92,8 @@ type Placed = {
 type Done = { at: Int, name: String, object: String, tells: UnitTells }
 
 # The build so far. `waiting` are the units to compile, last first, and
-# `awaited` the functions they declare. An object that cannot be emitted
+# `awaited` the functions they declare. `unemitted` are the units compiled
+# whose objects are still to be emitted. An object that cannot be emitted
 # clears `ok`. `stale` are the clean units whose record does not stand.
 type Progress = {
   known: Known,
@@ -102,6 +103,7 @@ type Progress = {
   made: [UnitMade],
   waiting: [Placed],
   awaited: NameIndex[SymId],
+  unemitted: [Unemitted],
   stale: [String],
   ok: Bool
 }
@@ -120,6 +122,7 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
     made: [],
     waiting: [],
     awaited: idx_empty(),
+    unemitted: [],
     stale: [],
     ok: true
   }
@@ -128,9 +131,9 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
   # Reading a record checks its object against its digest, so the units are
   # read on every thread.
   let read = __par_map(placed, u => looked_up(b, u))
-  let p = compile_waiting(
+  let p = emit_unemitted(
     b,
-    foldl(read, start, (acc, r) => take_unit(b, acc, r))
+    compile_waiting(b, foldl(read, start, (acc, r) => take_unit(b, acc, r)))
   )
   if p.stale != [] {
     UnitsStale(p.stale, cx.checked.noisy)
@@ -419,9 +422,18 @@ fn add_done(p: Progress, d: Done) : Progress = Progress {
 
 # --- a level --------------------------------------------------------------
 
-# What a unit gives the build: what it tells, its object, and the unit itself
-# when no record of it is kept.
-type Compiled = { tells: UnitTells, object: Option[String], made: [UnitMade] }
+# What a unit gives the build once lowered: what it tells, and the unit.
+type Compiled = { tells: UnitTells, lowered: UnitMade }
+
+# A unit compiled and what its object is emitted under: the facts and the
+# signatures of the levels below it.
+type Unemitted = {
+  unit: Placed,
+  made: Compiled,
+  facts: FactIndex,
+  heads: Heads,
+  emits: Bool
+}
 
 # A function of a waiting unit and the level of that unit.
 type AtLevel = { id: SymId, level: Int }
@@ -478,80 +490,111 @@ fn compile_level(
   units: [Placed]
 ) : Progress / Console + File + Mutable {
   let known = p.known
-  let heads = p.heads
   # A stale pass lacks the heads of its stale units: what it emits would be
   # kept under the name of the whole program's.
   let emits = p.stale == []
-  # No unit of a level names one before it in the same level, so the facts of
-  # the levels below answer for each.
-  let facts = p.facts
-  let one = (u: Placed) => kept_unit(b, facts, emits, u, compile_unit(b, known, heads, emits, u))
+  let one = (u: Placed) => compile_unit(b, known, u)
   let made = match units {
     [u] -> [one(u)]
     _ -> __par_map(units, one)
   }
-  foldl(zip(units, made), p, (acc, um) => take_compiled(acc, um.fst, um.snd))
+  # No unit of a level names one before it in the same level, so the facts of
+  # the levels below answer for each.
+  foldl(
+    zip(units, made),
+    p,
+    (acc, um) => take_compiled(
+      b,
+      acc,
+      Unemitted {
+        unit: um.fst,
+        made: um.snd,
+        facts: p.facts,
+        heads: p.heads,
+        emits: emits
+      }
+    )
+  )
 }
 
 fn compile_unit(
   b: Build,
   known: Known,
-  heads: Heads,
-  emits: Bool,
   u: Placed
 ) : Compiled / Console + File + Mutable {
   let (made, _) = back_half([u.unit], known, b.door, b.opts)
   match made {
-    [m, ..._] -> {
-      let tells = tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root)
-      let object = if emits {
-        emit_unit_object(b.emit, u.unit.name, m.kp, m.decls.owned, heads, b.frames)
-      } else {
-        Some("")
-      }
-      Compiled { tells: tells, object: object, made: if is_some(b.plan) { [] } else { [m] } }
+    [m, ..._] -> Compiled {
+      tells: tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root),
+      lowered: m
     }
     [] -> panic("the back half lost the unit #{u.unit.name}")
   }
 }
 
-# Leave the record of a unit just compiled for the builds after this one.
+# The objects of the units compiled, all at once: an object names nothing but
+# what its unit was lowered under, so none waits for another.
+fn emit_unemitted(b: Build, p: Progress) : Progress / Console + File + Mutable {
+  let paths = __par_map(list_reverse(p.unemitted), one => kept_unit(b, one))
+  let held = foldl(
+    paths,
+    idx_empty(),
+    (ix, o) => match o {
+      (name, Some(path)) -> idx_prepend(ix, name, (name, path))
+      (_, None) -> ix
+    }
+  )
+  Progress {
+    ...p,
+    unemitted: [],
+    ok: p.ok and all(paths, o => is_some(o.snd)),
+    done: map(
+      p.done,
+      d => match find(idx_chain(held, d.name), e => e.fst == d.name) {
+        Some(e) -> Done { ...d, object: e.snd }
+        None -> d
+      }
+    )
+  }
+}
+
+# Emit the object of a unit just compiled and leave its record for the builds
+# after this one.
 fn kept_unit(
   b: Build,
-  facts: FactIndex,
-  emits: Bool,
-  u: Placed,
-  c: Compiled
-) : Compiled / Console + File {
-  match c.object {
-    Some(path) if is_some(u.plan) and emits -> {
+  one: Unemitted
+) : (String, Option[String]) / Console + File {
+  let u = one.unit
+  let m = one.made.lowered
+  let object = if one.emits {
+    emit_unit_object(b.emit, u.unit.name, m.kp, m.decls.owned, one.heads, b.frames)
+  } else {
+    Some("")
+  }
+  match object {
+    Some(path) if is_some(u.plan) and one.emits -> {
       record_write(b.emit.dir, u.code, UnitRecord {
-        asked: answers(b.told, facts, u.at, u.named),
+        asked: answers(b.told, one.facts, u.at, u.named),
         object: path_last(path),
-        tells: c.tells
+        tells: one.made.tells
       })
-      note_front(b, u, c.tells)
+      note_front(b, u, one.made.tells)
     }
     _ -> ()
   }
-  c
+  (u.unit.name, object)
 }
 
-fn take_compiled(p: Progress, u: Placed, c: Compiled) : Progress {
+fn take_compiled(b: Build, p: Progress, one: Unemitted) : Progress {
+  let u = one.unit
+  let c = one.made
   let next = Progress {
     ...p,
     known: known_with(p.known, c.tells),
-    made: list_append(p.made, c.made)
+    made: if is_some(b.plan) { p.made } else { list_append(p.made, [c.lowered]) },
+    unemitted: [one, ...p.unemitted]
   }
-  match c.object {
-    None -> Progress { ...next, ok: false }
-    Some(path) -> add_done(next, Done {
-      at: u.at,
-      name: u.unit.name,
-      object: path,
-      tells: c.tells
-    })
-  }
+  add_done(next, Done { at: u.at, name: u.unit.name, object: "", tells: c.tells })
 }
 
 # --- the program unit ----------------------------------------------------
