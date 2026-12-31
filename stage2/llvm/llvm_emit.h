@@ -181,7 +181,7 @@ static void kai_llvm_copy_fn_str_attr(LLVMValueRef dst, LLVMValueRef src,
     if (a) LLVMAddAttributeAtIndex(dst, LLVMAttributeFunctionIndex, a);
 }
 
-/* Give every emitted program function the SAME `target-cpu`/`target-features`
+/* Give every emitted program function the SAME `target-cpu`/`tune-cpu`/`target-features`
  * the linked runtime bitcode carries, so the inliner sees caller ⊇ callee and
  * folds the `kaix_*` ops into the hot path — without this the featureless
  * program function is not a superset of the featured runtime callee and
@@ -203,6 +203,8 @@ static void kai_llvm_stamp_host_features(LLVMModuleRef m) {
     for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
         if (LLVMIsDeclaration(f)) continue;
         kai_llvm_copy_fn_str_attr(f, donor, "target-cpu", 10);
+        /* A tuning is a set of features too: a callee tuned past its caller is not inlined. */
+        kai_llvm_copy_fn_str_attr(f, donor, "tune-cpu", 8);
         kai_llvm_copy_fn_str_attr(f, donor, "target-features", 15);
     }
 }
