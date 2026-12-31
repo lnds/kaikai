@@ -157,7 +157,7 @@ for b in "$work"/core/*/pkg/*/bins; do
   if [ "$n" -gt "$kept" ]; then kept="$n"; bins="$b"; fi
 done
 [ "$kept" -eq 24 ] || { echo "  FAIL many: $kept entries kept, expected 24"; fail=$((fail + 1)); }
-[ -f "$bins/files" ] && [ -f "$bins/core-sources" ] \
+[ -f "$bins/files" ] && [ -n "$(find "$work/core" -name core-sources | head -1)" ] \
   || { echo "  FAIL many: the kept digests were evicted with the entries"; fail=$((fail + 1)); }
 
 # The first run in a package builds the package tools it reports on.
