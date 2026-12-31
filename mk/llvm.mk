@@ -1,11 +1,11 @@
 # LLVM static prep — factored out of the root Makefile so the prebuilt
-# libLLVM asset is named after this file and scripts/llvm-prebuilt.sh,
-# nothing else. Editing a test target in the root Makefile must not name a
+# libLLVM asset is named after this file and the scripts llvm-prebuilt.sh
+# hashes with it, nothing else. Editing a test target in the root Makefile must not name a
 # new asset and force a ~25-min libLLVM build; only a real change here
 # (version, cmake flags, target list) should. Keep everything that governs
 # the libLLVM build in this file.
 
-.PHONY: llvm-info llvm-fetch llvm-configure llvm-build llvm-size llvm-clean \
+.PHONY: llvm-info llvm-fetch llvm-configure llvm-compile llvm-build llvm-size llvm-clean \
         llvm-prebuilt llvm-pack
 
 # ---- LLVM static prep (libLLVM for the in-process native backend) ----
@@ -24,7 +24,12 @@
 LLVM_VERSION ?= 22.1.8
 LLVM_THIRD_PARTY := stage0/third_party
 LLVM_SRC_DIR := $(LLVM_THIRD_PARTY)/llvm
-LLVM_BUILD_DIR := $(LLVM_SRC_DIR)/build
+LLVM_BUILD_NAME ?= build
+LLVM_BUILD_DIR := $(LLVM_SRC_DIR)/$(LLVM_BUILD_NAME)
+# The compiler of the archives and its extra flags; empty takes cmake's own.
+LLVM_CC ?=
+LLVM_CXX ?=
+LLVM_OPT_FLAGS ?=
 # LLVM publishes one source tarball for the whole monorepo. The llvm tree
 # reaches its siblings by relative path (`../cmake`, `../third-party`), so
 # those three are extracted side by side and nothing else is.
@@ -123,8 +128,10 @@ LLVM_BUILD_TYPE := $(if $(filter Darwin,$(shell uname -s)),MinSizeRel,Release)
 llvm-configure: llvm-fetch
 	@command -v cmake >/dev/null 2>&1 || { echo "llvm-configure FAIL — cmake not in PATH"; exit 2; }
 	@command -v ninja >/dev/null 2>&1 || { echo "llvm-configure FAIL — ninja not in PATH"; exit 2; }
-	cd $(LLVM_SRC_DIR) && cmake -B build -G Ninja \
+	cd $(LLVM_SRC_DIR) && cmake -B $(LLVM_BUILD_NAME) -G Ninja \
 	  -DCMAKE_BUILD_TYPE=$(LLVM_BUILD_TYPE) \
+	  $(if $(LLVM_CC),-DCMAKE_C_COMPILER="$(LLVM_CC)" -DCMAKE_CXX_COMPILER="$(LLVM_CXX)") \
+	  $(if $(LLVM_OPT_FLAGS),-DCMAKE_C_FLAGS="$(LLVM_OPT_FLAGS)" -DCMAKE_CXX_FLAGS="$(LLVM_OPT_FLAGS)") \
 	  -DLLVM_TARGETS_TO_BUILD="X86;AArch64;WebAssembly" \
 	  -DLLVM_ENABLE_PROJECTS="$(LLVM_PROJECTS)" \
 	  -DLLVM_BUILD_TOOLS=OFF \
@@ -142,21 +149,29 @@ llvm-configure: llvm-fetch
 	  -DLLVM_ENABLE_OCAMLDOC=OFF \
 	  -DLLVM_ENABLE_BINDINGS=OFF \
 	  -DLLVM_ENABLE_ASSERTIONS=OFF
-	@echo "llvm-configure OK — build/ ready under $(LLVM_SRC_DIR)"
+	@echo "llvm-configure OK — $(LLVM_BUILD_NAME)/ ready under $(LLVM_SRC_DIR)"
 
-# llvm-build: actually compile the static libs. This is the long step
+# llvm-compile: actually compile the static libs. This is the long step
 # (10-30 min cold). The target list is narrow on purpose; expanding it
-# raises the linked binary size in L3 roughly linearly. Prebuilt archives
-# for this exact configuration are the same output, so they are left alone.
+# raises the linked binary size in L3 roughly linearly.
+llvm-compile: llvm-configure
+	cd $(LLVM_SRC_DIR) && cmake --build $(LLVM_BUILD_NAME) --target $(LLVM_CMAKE_TARGETS) $(LLVM_LLD_TARGETS)
+
+# llvm-build: the archives a release links. On Linux they are built twice,
+# the second time from a profile (scripts/llvm-pgo.sh). Prebuilt or already
+# built archives for this exact configuration are left alone.
 llvm-build:
-	@if [ "$$(cat $(LLVM_BUILD_DIR)/.prebuilt 2>/dev/null)" = "$$(scripts/llvm-prebuilt.sh name)" ]; then \
+	@name="$$(scripts/llvm-prebuilt.sh name)"; \
+	if [ "$$(cat $(LLVM_BUILD_DIR)/.prebuilt 2>/dev/null)" = "$$name" ]; then \
 	  echo "llvm-build: prebuilt archives in place under $(LLVM_BUILD_DIR), nothing to build"; \
 	  exit 0; \
 	fi; \
-	$(MAKE) llvm-configure \
-	  && (cd $(LLVM_SRC_DIR) && cmake --build build --target $(LLVM_CMAKE_TARGETS) $(LLVM_LLD_TARGETS)) \
-	  && echo "llvm-build OK — static .a archives under $(LLVM_BUILD_DIR)/lib" \
-	  && $(MAKE) llvm-size
+	if [ "$$(cat $(LLVM_BUILD_DIR)/.built 2>/dev/null)" != "$$name" ]; then \
+	  if [ "$$(uname -s)" = Linux ]; then MAKE="$(MAKE)" scripts/llvm-pgo.sh; else $(MAKE) llvm-compile; fi \
+	    && echo "$$name" > $(LLVM_BUILD_DIR)/.built || exit 1; \
+	fi; \
+	echo "llvm-build OK — static .a archives under $(LLVM_BUILD_DIR)/lib"; \
+	$(MAKE) llvm-size
 
 # llvm-prebuilt: the same archives without the compile. Fetches the asset
 # published for this host and configuration; where none exists (a fork, a
