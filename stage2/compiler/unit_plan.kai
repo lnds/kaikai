@@ -16,6 +16,7 @@ import compiler.infer_index
 import compiler.symtab
 import compiler.unit_groups
 import compiler.unit_load
+import compiler.unit_memo
 import compiler.unit_reach
 import compiler.unit_record
 import compiler.unit_strip
@@ -71,7 +72,9 @@ pub(pkg) type PlannedUnit = {
 pub(pkg) type UnitPlan = {
   units: [PlannedUnit],
   aliases: String,
-  reach: Reach,
+  dir: String,
+  shows: String,
+  reach: Option[Reach],
   priv by_name: NameIndex[PlannedUnit]
 }
 
@@ -178,14 +181,24 @@ fn read_of(
 fn surface_text(ms: [ModSurface]) : String =
   ck_compose(flat_map(ms, m => [m.mod, ...map(m.rows, r => "#{r.text} #{r.shown}")]))
 
-fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan {
-  let reach = reach_of(map(filter(units, u => not u.text.core), .shown))
-  let told = ck_compose(map(filter(units, .text.core), u => surface_text(u.shown.mods)))
-  let answers = text_answers(reach)
+fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan / Console + File {
+  let shows = ck_key(
+    "SHOWS1",
+    [p.ident, aliases, ...flat_map(units, u => shows_parts(u.text, u.shown))]
+  )
+  let (reach, asks) = match memo_read(p.dir, shows) {
+    Some(rows) -> (None, rows)
+    None -> {
+      let reach = reach_of(map(filter(units, u => not u.text.core), .shown))
+      let rows = asks_of(reach, units)
+      memo_write(p.dir, shows, rows)
+      (Some(reach), rows)
+    }
+  }
   let moved = moved_pasted(units)
+  let asked_of = answer_index(asks)
   let planned = map(units, u => {
-    let asked =
-      if u.text.core { "" } else { ck_key("ASKS1", [told, answer_to(answers, u.shown, false)]) }
+    let asked = answer_in(asked_of, u.text.name)
     PlannedUnit {
       text: u.text,
       path: u.path,
@@ -205,6 +218,8 @@ fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan {
   UnitPlan {
     units: planned,
     aliases: aliases,
+    dir: p.dir,
+    shows: shows,
     reach: reach,
     by_name: foldl(planned, idx_empty(), (ix, u) => idx_prepend(ix, u.text.name, u))
   }
@@ -236,6 +251,34 @@ fn fn_texts(ms: [ModSurface]) : NameIndex[FnText] = foldl(
 fn text_of_fn(ix: NameIndex[FnText], s: SymId) : String =
   ck_compose(map(idx_chain_sym(ix, s), .digest))
 
+fn shows_parts(t: UnitText, u: UnitShown) : [String] = [
+  t.name,
+  if t.core { "core" } else { "" },
+  ...map(u.mods, m => bytes_text(to_bytes(m)))
+]
+
+fn bytes_text(b: Array[Byte]) : String = bytes_get_string(b, 0, array_length(b))
+
+# What each unit is asked: the core's interface, and what it reaches beyond itself.
+fn asks_of(reach: Reach, units: [ReadUnit]) : [UnitAnswer] {
+  let told = ck_compose(map(filter(units, .text.core), u => surface_text(u.shown.mods)))
+  let answers = text_answers(reach)
+  map(units, u => {
+    let asked =
+      if u.text.core { "" } else { ck_key("ASKS1", [told, answer_to(answers, u.shown, false)]) }
+    UnitAnswer { unit: u.text.name, answer: asked }
+  })
+}
+
+fn answer_index(rows: [UnitAnswer]) : NameIndex[UnitAnswer] =
+  foldl(rows, idx_empty(), (ix, r) => idx_prepend(ix, r.unit, r))
+
+fn answer_in(ix: NameIndex[UnitAnswer], name: String) : String =
+  match find(idx_chain(ix, name), r => r.unit == name) {
+    Some(r) -> r.answer
+    None -> ""
+  }
+
 #[doc("The unit of `p` called `name`.")]
 pub(pkg) fn planned(p: UnitPlan, name: String) : Option[PlannedUnit] =
   find(idx_chain(p.by_name, name), u => u.text.name == name)
@@ -246,18 +289,32 @@ pub(pkg) fn planned(p: UnitPlan, name: String) : Option[PlannedUnit] =
 pub(pkg) type Chosen = { why: String, id: SymId, name: String }
 
 #[doc("What `picks` say to each unit of `p`, by name: those among the declarations it can see. One no unit shows is told to all.")]
-pub(pkg) fn choices_told(p: UnitPlan, picks: [Chosen]) : [(String, String)] {
-  let texts = foldl(
-    sort_by(picks, (a, b) => sym_raw(a.id) - sym_raw(b.id)),
-    idx_empty(),
-    (ix, c) => idx_prepend(ix, c.name, c)
-  )
+pub(pkg) fn choices_told(p: UnitPlan, picks: [Chosen]) : [(String, String)] / Console + File {
+  let ordered = sort_by(picks, (a, b) => sym_raw(a.id) - sym_raw(b.id))
+  let key = ck_key("CHOSEN1", [p.shows, ...map(ordered, c => "#{c.why}#{sym_raw(c.id)} #{c.name}")])
+  let rows = match memo_read(p.dir, key) {
+    Some(rows) -> rows
+    None -> {
+      let rows = chosen_of(p, ordered)
+      memo_write(p.dir, key, rows)
+      rows
+    }
+  }
+  map(rows, r => (r.unit, r.answer))
+}
+
+fn chosen_of(p: UnitPlan, picks: [Chosen]) : [UnitAnswer] {
+  let texts = foldl(picks, idx_empty(), (ix, c) => idx_prepend(ix, c.name, c))
   let rows = flat_map(p.units, u => flat_map(u.shown.mods, m => flat_map(m.rows, .names)))
   let is_shown = names_test(rows)
   let loose = map(filter(picks, c => not is_shown(c.name)), c => "#{c.why}#{sym_raw(c.id)}")
   let rest = string_join(sort(loose), " ")
+  let reach = match p.reach {
+    Some(r) -> r
+    None -> reach_of(map(filter(p.units, u => not u.text.core), u => u.shown))
+  }
   let answers = answers_by(
-    p.reach,
+    reach,
     r => string_join(
       flat_map(
         r.names,
@@ -268,7 +325,7 @@ pub(pkg) fn choices_told(p: UnitPlan, picks: [Chosen]) : [(String, String)] {
   )
   map(p.units, u => {
     let own = if u.text.core { "" } else { answer_to(answers, u.shown, true) }
-    (u.text.name, ck_key("CHOICES1", [rest, own]))
+    UnitAnswer { unit: u.text.name, answer: ck_key("CHOICES1", [rest, own]) }
   })
 }
 
