@@ -22,18 +22,33 @@ static void kai_freeze_slots(KaiFreezeStack *st, KaiVarSlot *slots, int n, uint3
         if (kai_var_slot_kind(mask, i) == KAI_VAR_SLOT_PTR) kai_freeze_push(st, slots[i].ptr);
 }
 
+/* What the threads that freeze one list together hand on: the ranges, which
+ * are expanded in place and so belong to a single thread. */
+typedef struct {
+    pthread_mutex_t lock;
+    KaiFreezeStack  ranges;
+} KaiFreezeShared;
+
 /* Make every cell reachable from `root` immortal. It is never freed again.
  * A cell under the atomic count (a fiber, a pid, an owning foreign box) is
  * already shareable and keeps it. No `default:`, so a new tag has to be
  * classified here. */
-static void kai_freeze(KaiFreezeStack *st, KaiValue *root) {
+static void kai_freeze(KaiFreezeStack *st, KaiValue *root, KaiFreezeShared *shared) {
     kai_freeze_push(st, root);
     while (st->len > 0) {
         KaiValue *v = st->items[--st->len];
         if (kai_rc_load(v) >= KAI_RC_SPECIAL) continue;
         /* A reader expands a range in place: expand it before it is shared. */
-        if (v->tag == KAI_RANGE) v = kai_seq_norm(v);
-        v->rc = INT32_MAX;
+        if (v->tag == KAI_RANGE) {
+            if (shared) {
+                pthread_mutex_lock(&shared->lock);
+                kai_freeze_push(&shared->ranges, v);
+                pthread_mutex_unlock(&shared->lock);
+                continue;
+            }
+            v = kai_seq_norm(v);
+        }
+        atomic_store_explicit((_Atomic int32_t *) &v->rc, INT32_MAX, memory_order_relaxed);
         switch ((KaiTag) v->tag) {
             case KAI_CONS:
                 kai_freeze_push(st, v->as.cons.tail);
@@ -80,11 +95,7 @@ static void kai_freeze(KaiFreezeStack *st, KaiValue *root) {
 typedef struct KaiFrozenRoot { KaiValue *xs, *f; struct KaiFrozenRoot *next; } KaiFrozenRoot;
 static _Atomic(KaiFrozenRoot *) kai_frozen_roots;
 
-static void kai_freeze_job(KaiValue *xs, KaiValue *f) {
-    KaiFreezeStack st = { NULL, 0, 0 };
-    kai_freeze(&st, f);
-    kai_freeze(&st, xs);
-    free(st.items);
+static void kai_freeze_root(KaiValue *xs, KaiValue *f) {
     KaiFrozenRoot *r = (KaiFrozenRoot *) malloc(sizeof *r);
     if (!r) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
     r->xs   = xs;
@@ -93,17 +104,46 @@ static void kai_freeze_job(KaiValue *xs, KaiValue *f) {
     while (!atomic_compare_exchange_weak(&kai_frozen_roots, &r->next, r)) { }
 }
 
+/* A list this long is frozen item by item on every thread. */
+#define KAI_FREEZE_SPLIT 32
+
 typedef struct {
     KaiValue         *f;
     KaiValue        **in;
     KaiValue        **out;
     int64_t           n;
     _Atomic int64_t   next;
+    KaiFreezeShared  *freezing;
+    _Atomic int64_t   freeze_next, frozen;
+    _Atomic int       ranges_taken, ranges_done;
 } KaiParJob;
+
+/* No item may run before all of them are frozen: a thread that finds a cell
+ * marked does not know that its children are. A claimed item is in the hands
+ * of a running thread and freezing never parks, so the wait ends. */
+static void kai_par_freeze(KaiParJob *job) {
+    KaiFreezeStack st = { NULL, 0, 0 };
+    for (;;) {
+        int64_t i = atomic_fetch_add_explicit(&job->freeze_next, 1, memory_order_relaxed);
+        if (i >= job->n) break;
+        kai_freeze(&st, job->in[i], job->freezing);
+        atomic_fetch_add_explicit(&job->frozen, 1, memory_order_release);
+    }
+    while (atomic_load_explicit(&job->frozen, memory_order_acquire) < job->n) sched_yield();
+    if (atomic_exchange_explicit(&job->ranges_taken, 1, memory_order_relaxed) == 0) {
+        KaiFreezeStack *r = &job->freezing->ranges;
+        for (size_t i = 0; i < r->len; ++i) kai_freeze(&st, r->items[i], NULL);
+        atomic_store_explicit(&job->ranges_done, 1, memory_order_release);
+    } else {
+        while (!atomic_load_explicit(&job->ranges_done, memory_order_acquire)) sched_yield();
+    }
+    free(st.items);
+}
 
 /* Take items until none is left. An item is claimed by index, so the list
  * needs no split into batches and an expensive item holds up no other. */
 static void kai_par_drain(KaiParJob *job) {
+    if (job->freezing) kai_par_freeze(job);
     while (!atomic_load_explicit(&kai_current_fiber()->cancel_requested, memory_order_relaxed)) {
         int64_t i = atomic_fetch_add_explicit(&job->next, 1, memory_order_relaxed);
         if (i >= job->n) return;
@@ -145,10 +185,26 @@ KAI_SCHED_FN KaiValue *kai_core___par_map(KaiValue *xs, KaiValue *f)
 {
     /* A region's cells are freed with it, so they cannot be made immortal. */
     if (kai_nthreads <= 1 || kai_region_open()) return kai_core_map(xs, f);
-    kai_freeze_job(xs, f);
+    kai_freeze_root(xs, f);
 
     KaiParJob job = { .f = f };
-    for (KaiValue *c = xs; c->tag == KAI_CONS; c = c->as.cons.tail) job.n++;
+    for (KaiValue *c = xs;; c = c->as.cons.tail) {
+        if (c->tag == KAI_RANGE) c = kai_seq_norm(c);
+        if (c->tag != KAI_CONS) break;
+        job.n++;
+    }
+    KaiFreezeStack st = { NULL, 0, 0 };
+    kai_freeze(&st, f, NULL);
+    KaiFreezeShared shared = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    if (job.n >= KAI_FREEZE_SPLIT) {
+        job.freezing = &shared;
+        /* The cells of the list itself; its items are left to the threads. */
+        for (KaiValue *c = xs; c->tag == KAI_CONS && kai_rc_load(c) < KAI_RC_SPECIAL; c = c->as.cons.tail)
+            c->rc = INT32_MAX;
+    } else {
+        kai_freeze(&st, xs, NULL);
+    }
+    free(st.items);
     if (job.n == 0) return kai_nil();
     KaiValue **cells = (KaiValue **) calloc((size_t) job.n * 2, sizeof *cells);
     if (!cells) { kai_eprintf("kai: out of memory\n"); kai_exit(1); }
@@ -162,6 +218,7 @@ KAI_SCHED_FN KaiValue *kai_core___par_map(KaiValue *xs, KaiValue *f)
     kai_par_spawn_helpers(&job, threads - 1);
     kai_par_drain(&job);
     kai_nursery_close();
+    free(shared.ranges.items);
 
     KaiValue *out = kai_nil();
     for (int64_t i = job.n; i-- > 0;) out = kai_cons(job.out[i], out);
