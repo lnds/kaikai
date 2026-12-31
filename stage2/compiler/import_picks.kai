@@ -14,17 +14,16 @@ import compiler.import_unit
 import compiler.scope_view
 import compiler.symtab
 import compiler.ast_ids
+import compiler.infer_index
 
 type PickCx = {
   scopes: [ModScope],
   global: [ModuleEntry],
-  homes: [PickHome],
+  homes: NameIndex[ModuleEntry],
   names: ModNamesIndex,
-  derived: [NEnt],
+  derived: NameIndex[NEnt],
   root: String
 }
-
-type PickHome = PickHome(SymId, ModuleEntry)
 
 #[doc("One diagnostic per name an `import m.{…}` picks that `m` does not export; `rows` are the declarations lowering minted and `root` the root file's path.")]
 pub fn unexported_picks(
@@ -40,27 +39,31 @@ pub fn unexported_picks(
     let cx = PickCx {
       scopes: scopes,
       global: global,
-      homes: map(global, pick_home),
+      homes: foldl(list_reverse(global), idx_empty(), pick_home),
       names: ledger.names_ix,
-      derived: filter(rows, is_derived),
+      derived: foldl(rows, idx_empty(), derived_row),
       root: root
     }
     flat_map(sels, s => sel_unexported(s, cx))
   }
 }
 
-fn pick_home(me: ModuleEntry) : PickHome = match me {
-  ME(home, _, _, _, _) -> PickHome(st_module_id(home), me)
+fn pick_home(ix: NameIndex[ModuleEntry], me: ModuleEntry) : NameIndex[ModuleEntry] = match me {
+  ME(home, _, _, _, _) -> idx_prepend_sym(ix, st_module_id(home), me)
 }
 
-fn pick_module(homes: [PickHome], m: SymId) : Option[ModuleEntry] = match homes {
+fn pick_module(homes: NameIndex[ModuleEntry], m: SymId) : Option[ModuleEntry] =
+  pick_in(idx_chain_sym(homes, m), m)
+
+fn pick_in(chain: [ModuleEntry], m: SymId) : Option[ModuleEntry] = match chain {
   [] -> None
-  [PickHome(id, me), ...rest] -> if sym_same(id, m) { Some(me) } else { pick_module(rest, m) }
+  [ME(home, a, b, c, d), ...rest] ->
+    if sym_same(st_module_id(home), m) { Some(ME(home, a, b, c, d)) } else { pick_in(rest, m) }
 }
 
-fn is_derived(e: NEnt) : Bool = match e {
-  NEnt(_, _, _, _, NmDerived) -> true
-  _ -> false
+fn derived_row(ix: NameIndex[NEnt], e: NEnt) : NameIndex[NEnt] = match e {
+  NEnt(_, n, _, _, NmDerived) -> idx_prepend(ix, n, e)
+  _ -> ix
 }
 
 fn sel_unexported(s: SelImport, cx: PickCx) : [Diagnostic] = match s {
@@ -81,7 +84,7 @@ fn pick_unexported(
     Some(ME(home, _, origin, _, _)) -> match mod_names_find(cx.names, origin) {
       None -> []
       Some(MNames(_, known, _)) ->
-        if list_has(known, n) or any(cx.derived, e => row_is(e, n, m)) {
+        if list_has(known, n) or any(idx_chain(cx.derived, n), e => row_is(e, n, m)) {
           []
         } else {
           [

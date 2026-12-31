@@ -50,6 +50,12 @@ type Use = { callee: Decl, tys: [Ty] }
 
 type User = { decl: Decl, uses: [Use] }
 
+# A call or a value naming the generic `callee`, its instance not yet read.
+type Site = { callee: Decl, node: Expr }
+
+# A declaration and the generics its bodies name, each of its bodies apart.
+type Naming = { decl: Decl, bodies: [[Site]] }
+
 type Pass = { table: SentTable, grew: Bool }
 
 #[doc("The errors for every value that stays on its fiber and reaches another one in some instantiation of `ds`, which `cx` resolves the calls of. `program` declares the types, `target` is the root module. One per site: a generic's instances report once.")]
@@ -159,17 +165,10 @@ fn sent_by_calls(cx: NeedCx, sent: [(Decl, [Sent])], ds: [Decl]) : [Sent] {
   if all(sent, p => idx_chain_sym(direct, poly_decl_sym(p.fst)) == []) {
     []
   } else {
-    let users =
-      map(
-        ds,
-        d => User {
-          decl: d,
-          uses: flat_map(
-            decl_bodies(d),
-            b => body_uses(cx, iix_in(cx.insts, decl_home_module(d)), b, [])
-          )
-        }
-      )
+    let named =
+      map(ds, d => Naming { decl: d, bodies: map(decl_bodies(d), b => body_sites(cx, b, [])) })
+    let senders = sender_closure(named, direct)
+    let users = map(named, n => user_of(cx, senders, n))
     let table = settle(filter(users, u => sig_type_names(u.decl) != [] and u.uses != []), direct)
     flat_map(users, u => flat_map(u.uses, x => sent_at(table, x)))
   }
@@ -177,25 +176,72 @@ fn sent_by_calls(cx: NeedCx, sent: [(Decl, [Sent])], ds: [Decl]) : [Sent] {
 
 fn is_open(s: Sent) : Bool = ty_vars(s.ty) != []
 
-fn body_uses(cx: NeedCx, insts: InstIndex, e: Expr, acc: [Use]) : [Use] {
-  let sm = subst_map_empty()
-  let here = match e.kind {
-    ECall(f, args) -> match generic_of(cx, f) {
-      Some(d) -> add_use(d, resolve_call_inst(insts, d, f, args, e.ty, sm), acc)
-      None -> acc
-    }
-    ESym(_, _) -> match generic_of(cx, e) {
-      Some(d) -> add_use(d, resolve_value_inst(insts, d, e, sm), acc)
-      None -> acc
-    }
-    _ -> acc
+fn body_sites(cx: NeedCx, e: Expr, acc: [Site]) : [Site] {
+  let named = match e.kind {
+    ECall(f, _) -> generic_of(cx, f)
+    ESym(_, _) -> generic_of(cx, e)
+    _ -> None
   }
-  foldl(xp_children(e), here, (us, x) => body_uses(cx, insts, x, us))
+  let here = match named {
+    Some(d) -> [Site { callee: d, node: e }, ...acc]
+    None -> acc
+  }
+  foldl(xp_children(e), here, (ss, x) => body_sites(cx, x, ss))
 }
 
-fn add_use(d: Decl, inst: Option[MonoInstPair], acc: [Use]) : [Use] = match inst {
-  Some(MIPair(tys, _)) if tys != [] -> [Use { callee: d, tys: tys }, ...acc]
-  _ -> acc
+# The generics that send something of their own, or name one that does.
+fn sender_closure(named: [Naming], senders: SentTable) : SentTable {
+  let r = foldl(named, Pass { table: senders, grew: false }, sender_step)
+  if r.grew { sender_closure(named, r.table) } else { r.table }
+}
+
+fn sender_step(p: Pass, n: Naming) : Pass =
+  if sends(p.table, n.decl)
+    or sig_type_names(n.decl) == []
+    or (not any(n.bodies, b => any(b, s => sends(p.table, s.callee)))) {
+    p
+  } else {
+    Pass { table: idx_prepend_sym(p.table, poly_decl_sym(n.decl), []), grew: true }
+  }
+
+fn sends(table: SentTable, d: Decl) : Bool =
+  match idx_chain_sym(table, poly_decl_sym(d)) {
+    [] -> false
+    _ -> true
+  }
+
+# A use of a generic that sends nothing adds nothing, so only the others have their instance read.
+fn user_of(cx: NeedCx, senders: SentTable, n: Naming) : User = User {
+  decl: n.decl,
+  uses: flat_map(
+    n.bodies,
+    b => site_uses(iix_in(cx.insts, decl_home_module(n.decl)), senders, b, [])
+  )
+}
+
+# `sites` is last first, and so are the uses a body gives.
+fn site_uses(insts: InstIndex, senders: SentTable, sites: [Site], acc: [Use]) : [Use] =
+  match sites {
+    [] -> list_reverse(acc)
+    [s, ...rest] -> site_uses(
+      insts,
+      senders,
+      rest,
+      if sends(senders, s.callee) { add_use(s, insts, acc) } else { acc }
+    )
+  }
+
+fn add_use(s: Site, insts: InstIndex, acc: [Use]) : [Use] {
+  let e = s.node
+  let sm = subst_map_empty()
+  let inst = match e.kind {
+    ECall(f, args) -> resolve_call_inst(insts, s.callee, f, args, e.ty, sm)
+    _ -> resolve_value_inst(insts, s.callee, e, sm)
+  }
+  match inst {
+    Some(MIPair(tys, _)) if tys != [] -> [Use { callee: s.callee, tys: tys }, ...acc]
+    _ -> acc
+  }
 }
 
 fn settle(users: [User], table: SentTable) : SentTable {
@@ -246,9 +292,12 @@ fn sent_of(table: SentTable, d: Decl) : [Sent] =
 
 # What `u` sends: what its callee does at those types. An impl sends nothing, since no protocol operation
 # performs an effect.
-fn sent_at(table: SentTable, u: Use) : [Sent] {
-  let sm = build_subst_map(u.callee, u.tys, [])
-  map(sent_of(table, u.callee), s => Sent { ...s, ty: subst_ty(s.ty, sm) })
+fn sent_at(table: SentTable, u: Use) : [Sent] = match sent_of(table, u.callee) {
+  [] -> []
+  held -> {
+    let sm = build_subst_map(u.callee, u.tys, [])
+    map(held, s => Sent { ...s, ty: subst_ty(s.ty, sm) })
+  }
 }
 
 # ---- diagnostics ----
