@@ -28,7 +28,8 @@ pub type QueuedScan = {
   decls: [Decl],
   bindings: [ModuleEntry],
   targets: [ImportTarget],
-  table: ModNamesIndex
+  table: ModNamesIndex,
+  memo: ScanMemo
 }
 
 #[doc("What the import check gathers while the unit loads: each loaded module's names, the files still to scan and each scanned file, newest first.")]
@@ -91,7 +92,8 @@ pub fn ledger_queue_scan(
     decls: decls,
     bindings: bindings,
     targets: targets,
-    table: l.names_ix
+    table: l.names_ix,
+    memo: []
   }
   ImportLedger { ...l, rev_queued: [q, ...l.rev_queued] }
 }
@@ -99,26 +101,49 @@ pub fn ledger_queue_scan(
 # Fewer files than this are scanned on the calling thread.
 const SCAN_PAR : Int = 8
 
-#[doc("Scan every queued file, on every thread. A token scan is read from its cache directory when an earlier build ran it; the hits and misses are counted.")]
+#[doc("Scan every queued file, on every thread. A token scan is kept in the cache directory for the next build of the same root; the hits and misses are counted.")]
 pub fn ledger_scanned(l: ImportLedger) : ImportLedger / Console + File {
+  # The root finished loading last, so it is the newest.
+  let memo_path = match l.rev_queued {
+    [q, ..._] if q.cache_dir != "" -> scan_memo_path(q.cache_dir, q.origin)
+    _ -> ""
+  }
+  let memo = if memo_path == "" { [] } else { scan_memo_read(memo_path) }
+  let queued = map(l.rev_queued, q => QueuedScan { ...q, memo: memo })
   # Newest first: the root, the costliest scan, is claimed before the rest.
-  let found = if list_length(l.rev_queued) < SCAN_PAR {
-    map(l.rev_queued, scan_queued)
+  let found = if list_length(queued) < SCAN_PAR {
+    map(queued, scan_queued)
   } else {
-    __par_map(l.rev_queued, scan_queued)
+    __par_map(queued, scan_queued)
+  }
+  let misses = list_length(filter(found, r => r.kind == ScanMiss))
+  if misses > 0 {
+    scan_memo_write(
+      memo_path,
+      flat_map(
+        found,
+        r => match r.row {
+          Some(row) -> [row]
+          None -> []
+        }
+      )
+    )
   }
   ImportLedger {
     ...l,
     rev_queued: [],
-    rev_files: list_append(map(found, .fst), l.rev_files),
-    scan_hits: l.scan_hits + list_length(filter(found, r => r.snd == ScanHit)),
-    scan_misses: l.scan_misses + list_length(filter(found, r => r.snd == ScanMiss))
+    rev_files: list_append(map(found, .file), l.rev_files),
+    scan_hits: l.scan_hits + list_length(filter(found, r => r.kind == ScanHit)),
+    scan_misses: l.scan_misses + misses
   }
 }
 
-fn scan_queued(q: QueuedScan) : (FileImports, ScanKind) / Console + File =
-  file_imports_cached(
-    q.cache_dir,
+type MemoScan = { file: FileImports, kind: ScanKind, row: Option[ScanRow] }
+
+fn scan_queued(q: QueuedScan) : MemoScan / Console + File {
+  let (file, kind, row) = file_imports_cached(
+    q.memo,
+    q.cache_dir != "",
     q.origin,
     q.path,
     q.src,
@@ -128,6 +153,8 @@ fn scan_queued(q: QueuedScan) : (FileImports, ScanKind) / Console + File =
     q.targets,
     q.table
   )
+  MemoScan { file: file, kind: kind, row: row }
+}
 
 #[doc("Count what each derived declaration of `minted` refers to as a mention in the file it is homed in. A derive's expansion is source the scan never read.")]
 pub fn ledger_note_derived(l: ImportLedger, minted: [Decl], df: DiagFiles) : ImportLedger =

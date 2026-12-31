@@ -130,12 +130,11 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
   }
   let units = enumerate(with_unreached(program, b.plan))
   let placed = __par_map(units, u => place(b, u.fst, u.snd))
-  # Reading a record checks its object against its digest, so the units are
-  # read on every thread.
   let read = __par_map(placed, u => looked_up(b, u))
+  let sealed = seeded(start, read, store_dirs(b.emit))
   let p = compile_waiting(
     b,
-    foldl(read, seeded(start, read), (acc, r) => take_unit(b, acc, r))
+    foldl(sealed.fst, sealed.snd, (acc, r) => take_unit(b, acc, r))
   )
   if p.stale != [] {
     # What was compiled before a unit was found stale is kept for the next build.
@@ -345,16 +344,30 @@ type LookedUp = { unit: Placed, kept: [Kept] }
 fn looked_up(b: Build, u: Placed) : LookedUp / Console + File =
   LookedUp { unit: u, kept: if is_some(u.plan) { records(b, u) } else { [] } }
 
-# A record and the directory its object is in.
+# A record and the directory it was read from, which `checked` replaces with
+# the one its object is in.
 type Kept = { dir: String, record: UnitRecord }
 
 fn records(b: Build, u: Placed) : [Kept] / Console + File = flat_map(
   store_dirs(b.emit),
-  d => match record_read(d, u.code, store_dirs(b.emit)) {
-    Some(found) -> [Kept { dir: found.fst, record: found.snd }]
+  d => match record_read(d, u.code) {
+    Some(r) -> [Kept { dir: d, record: r }]
     None -> []
   }
 )
+
+# The records of `found` whose object is whole.
+fn checked(found: LookedUp, objects: [String]) : LookedUp / Console + File =
+  LookedUp {
+    unit: found.unit,
+    kept: flat_map(
+      found.kept,
+      k => match record_object(k.dir, found.unit.code, k.record, objects) {
+        Some(d) -> [Kept { ...k, dir: d }]
+        None -> []
+      }
+    )
+  }
 
 # The record of a clean unit that has only one: it is reused whatever it
 # answers, so what it tells is known before the units are taken in order.
@@ -371,27 +384,69 @@ type Seed
   | LeafSeed(KinTmpls)
   | TailSeed(TailFacts)
   | HeadSeed(Heads)
+  | Checked(LookedUp)
 
-# `start` with what the sole records of `read` tell. The indices read nothing
-# of each other, so each is built on its own thread.
-fn seeded(start: Progress, read: [LookedUp]) : Progress {
-  let held = flat_map(
-    read,
-    f => match sole_record(f) {
-      Some(k) -> [Told1 { at: f.unit.at, tells: k.record.tells }]
-      None -> []
+type SeedJob = Index(Int) | Check(LookedUp)
+
+# `read` with each record's object checked against its digest, and `start` with
+# what the sole records tell. The indices and the checks read nothing of each
+# other, so each is made on its own thread. The indices take the records as
+# read: they are built again when a check drops one.
+fn seeded(
+  start: Progress,
+  read: [LookedUp],
+  objects: [String]
+) : ([LookedUp], Progress) / Console + File {
+  let held = sole_told(read)
+  let none = start.known
+  let jobs = list_append(
+    map([0, 1, 2, 3, 4], j => Index(j)),
+    map(read, f => Check(f))
+  )
+  let parts = __par_map(jobs, j => seed_job(j, none, held, objects))
+  let [FactSeed(facts), CallSeed(calls), LeafSeed(leaves), TailSeed(tails), HeadSeed(heads), ...checks] =
+    parts
+  let sealed = flat_map(
+    checks,
+    c => match c {
+      Checked(f) -> [f]
+      _ -> []
     }
   )
-  let none = start.known
-  let parts = __par_map([0, 1, 2, 3, 4], j => seed_of(j, none, held))
-  let [FactSeed(facts), CallSeed(calls), LeafSeed(leaves), TailSeed(tails), HeadSeed(heads)] = parts
-  Progress {
-    ...start,
-    facts: facts,
-    heads: heads,
-    known: Known { calls: calls, leaves: leaves, tails: tails }
+  if same_records(read, sealed) {
+    (
+      sealed,
+      Progress {
+        ...start,
+        facts: facts,
+        heads: heads,
+        known: Known { calls: calls, leaves: leaves, tails: tails }
+      }
+    )
+  } else {
+    seeded(start, sealed, objects)
   }
 }
+
+fn same_records(a: [LookedUp], b: [LookedUp]) : Bool = match (a, b) {
+  ([x, ...xs], [y, ...ys]) ->
+    list_length(x.kept) == list_length(y.kept) and same_records(xs, ys)
+  _ -> true
+}
+
+fn sole_told(read: [LookedUp]) : [Told1] = flat_map(
+  read,
+  f => match sole_record(f) {
+    Some(k) -> [Told1 { at: f.unit.at, tells: k.record.tells }]
+    None -> []
+  }
+)
+
+fn seed_job(j: SeedJob, none: Known, held: [Told1], objects: [String]) : Seed / Console + File =
+  match j {
+    Index(n) -> seed_of(n, none, held)
+    Check(f) -> Checked(checked(f, objects))
+  }
 
 fn seed_of(j: Int, none: Known, held: [Told1]) : Seed = match j {
   0 -> FactSeed(
@@ -771,6 +826,7 @@ fn kept_unit(
       record_write(b.emit.dir, u.code, UnitRecord {
         asked: answers(b.told, one.facts, u.at, u.named),
         object: path_last(path),
+        stamp: "",
         tells: one.made.tells
       })
       note_front(b, u, one.made.tells)
