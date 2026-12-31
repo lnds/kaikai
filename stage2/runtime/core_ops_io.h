@@ -461,6 +461,33 @@ static KaiValue *kai_core_stdlib_path(void) {
     return kai_str(KAI_STDLIB_PATH);
 }
 
+/* A process that does not change the files it names, nor its directory, may
+ * set KAI_ABSPATH_MEMO to have realpath answers kept per thread. Failures are
+ * never kept. */
+#define KAI_REALPATH_SLOTS 256
+static _Thread_local struct { char *path; char *real; } kai_realpath_memo[KAI_REALPATH_SLOTS];
+
+static const char *kai_realpath(const char *path, char *resolved) {
+    static _Thread_local int memo = -1;
+    if (memo < 0) memo = getenv("KAI_ABSPATH_MEMO") != NULL;
+    if (!memo) return realpath(path, resolved);
+    uint32_t h = 2166136261u;
+    for (const char *p = path; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    size_t i = h % KAI_REALPATH_SLOTS;
+    if (kai_realpath_memo[i].path && strcmp(kai_realpath_memo[i].path, path) == 0)
+        return kai_realpath_memo[i].real;
+    if (!realpath(path, resolved)) return NULL;
+    free(kai_realpath_memo[i].path);
+    free(kai_realpath_memo[i].real);
+    kai_realpath_memo[i].path = strdup(path);
+    kai_realpath_memo[i].real = strdup(resolved);
+    if (!kai_realpath_memo[i].real) {
+        free(kai_realpath_memo[i].path);
+        kai_realpath_memo[i].path = NULL;
+    }
+    return resolved;
+}
+
 /* Canonicalise a filesystem path via realpath(3). Returns the input
  * unchanged when the path does not yet exist (caller's "first_try"
  * candidate path before stat), so the dedup logic at the load site
@@ -473,11 +500,15 @@ static KaiValue *kai_core_abspath(KaiValue *path) {
     }
     char pbuf[KAI_PATH_BUF];
     char resolved[KAI_PATH_BUF];
-    if (kai_str_to_cstr(path, pbuf, sizeof(pbuf)) != 0 || realpath(pbuf, resolved) == NULL) {
+    if (kai_str_to_cstr(path, pbuf, sizeof(pbuf)) != 0) {
+        return path;
+    }
+    const char *real = kai_realpath(pbuf, resolved);
+    if (real == NULL) {
         return path;
     }
     kai_decref(path);
-    return kai_str_dyn(resolved);
+    return kai_str_dyn(real);
 }
 
 /* ---------- core: mailbox runtime ---------- */

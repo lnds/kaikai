@@ -344,6 +344,11 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved) : Flow[InferRun] / Console + File 
   }
 }
 
+type CheckPart
+  = CkFound([Diagnostic])
+  | CkNeeds([Diagnostic], Option[ProgramNeeds], [Diagnostic])
+  | CkNames(NrReport)
+
 pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File + Mutable {
   let core_mods = req.core_mods
   let diag_ctx = cx.tablesrun.diag_ctx
@@ -363,12 +368,9 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   let typed_prog0 = cx.inferrun.typed_prog0
   let typed_tab = cx.inferrun.typed_tab
   let in_units = tp => fu_typed(cx.stamprun.rd.units, tp.decls, target_mod_name)
-  # Contracts are discharged against the typed calls, where a
-  # pipe is the call it spells.
-  let contract_vd = if typed_prog0.errs != 0 {
-    vd_count(0)
-  } else {
-    vd_render(call_site_diags(path, in_units(typed_prog0), typed_tab))
+  let proto_reg = match dm {
+    Some(x) -> demand_registry(proto_reg, x, typed_prog0.decls)
+    None -> proto_reg
   }
   # Post-inference protocol-call rewrite. `Expr.ty` is
   # populated for every node now, so each `op(x, ...)`
@@ -376,76 +378,97 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun) : Flow[Checked] / Console + File
   # `__pimpl_<P>_<T>_<op>` direct call. Sites with
   # unknown types fall through and execute the
   # dispatcher fn's panic at runtime.
-  let proto_reg = match dm {
-    Some(x) -> demand_registry(proto_reg, x, typed_prog0.decls)
-    None -> proto_reg
+  let typed_prog = TypedProgram {
+    ...typed_prog0,
+    decls: __par_map(typed_prog0.decls, d => resolve_protocol_calls_decl(d, proto_reg))
   }
-  let typed_prog = resolve_protocol_calls(typed_prog0, proto_reg)
   let units = in_units(typed_prog)
   let known = fu_ifaces(units, typed_tab)
-  # Walk the post-rewrite AST and report any
-  # `__proto_<op>` call whose receiver type is concrete
-  # but has no matching impl. Polymorphic helpers whose
-  # receiver is a TyVar at this point keep the runtime
-  # fallthrough behaviour.
-  let dispatch_diags =
-    validate_resolved_protocols(units, typed_tab, proto_reg, diag_ctx)
-  # The pinned-region gate. A `region { }` bump-arena is
-  # a per-thread pointer; a fiber that parks inside one
-  # would resume on another OS thread with a stale arena
-  # pointer. Fail the compile if any region body can reach
-  # a suspending effect — the typed row already carries
-  # the transitive reach a syntactic scan would miss.
-  let needs = if typed_prog.errs == 0 and dispatch_diags == [] {
-    Some(
-      program_needs(
-        units,
-        known,
-        ifaces_join([
-          ifaces_of(cx.lowered.held_impls, sym_tab),
-          cx.stamprun.rd.known
-        ]),
-        typed_prog.insts,
-        proto_reg,
-        PScope(typed_tab, cx.tablesrun.sym_views, target_mod_name)
+  # None of these checks prints or reads another's answer, so they run at once.
+  let parts = __par_map(
+    [
+      # Contracts are discharged against the typed calls, where a
+      # pipe is the call it spells.
+      () => CkFound(
+        if typed_prog0.errs != 0 {
+          []
+        } else {
+          call_site_diags(path, in_units(typed_prog0), typed_tab)
+        }
+      ),
+      () => {
+        # Walk the post-rewrite AST and report any
+        # `__proto_<op>` call whose receiver type is concrete
+        # but has no matching impl. Polymorphic helpers whose
+        # receiver is a TyVar at this point keep the runtime
+        # fallthrough behaviour.
+        let dispatch = validate_resolved_protocols(units, typed_tab, proto_reg, diag_ctx)
+        # The pinned-region gate. A `region { }` bump-arena is
+        # a per-thread pointer; a fiber that parks inside one
+        # would resume on another OS thread with a stale arena
+        # pointer. Fail the compile if any region body can reach
+        # a suspending effect — the typed row already carries
+        # the transitive reach a syntactic scan would miss.
+        let needs = if typed_prog.errs == 0 and dispatch == [] {
+          Some(
+            program_needs(
+              units,
+              known,
+              ifaces_join([
+                ifaces_of(cx.lowered.held_impls, sym_tab),
+                cx.stamprun.rd.known
+              ]),
+              typed_prog.insts,
+              proto_reg,
+              PScope(typed_tab, cx.tablesrun.sym_views, target_mod_name)
+            )
+          )
+        } else {
+          None
+        }
+        let bounds = match needs {
+          Some(pn) -> need_diags(pn, units, known, typed_prog.insts, diag_ctx)
+          None -> []
+        }
+        CkNeeds(dispatch, needs, bounds)
+      },
+      () => CkFound(fu_each(units, ds => region_yield_findings(ds, path))),
+      # Op-name collision diagnostic: a perform the by-name handler
+      # walk would settle on another effect with an op of the same name.
+      () => CkFound(check_op_collisions(typed_prog.op_res, units, known, typed_tab, diag_ctx)),
+      # One table, one message, every class: a contested
+      # type reads like a contested function, and a bare
+      # name two modules both export is an error rather
+      # than a pick by registration order.
+      () => CkNames(
+        nr_report_program_tab(
+          diag_ctx,
+          units,
+          known,
+          target_mod_name,
+          lowered.reg,
+          early_const_uses,
+          core_mod_names(core_mods, []),
+          fu_ifaces(cx.regioned.units, sym_tab),
+          root_picks,
+          sym_tab,
+          mtabs_of(mod_tabs, "").entries,
+          typed_prog.diags
+        )
+      ),
+      # Unused local bindings in the root file's fns and in every
+      # runner block; warnings only.
+      () => CkFound(
+        fu_each(units, ds => report_unused_in_decls(path, target_mod_name, module_table, ds))
       )
-    )
-  } else {
-    None
-  }
-  let bound_diags = match needs {
-    Some(pn) -> need_diags(pn, units, known, typed_prog.insts, diag_ctx)
-    None -> []
-  }
-  let region_yield_diags = fu_each(units, ds => region_yield_findings(ds, path))
-  # Op-name collision diagnostic: a perform the by-name handler
-  # walk would settle on another effect with an op of the same name.
-  let collision_errs =
-    check_op_collisions(typed_prog.op_res, units, known, typed_tab, diag_ctx)
-  # One table, one message, every class: a contested
-  # type reads like a contested function, and a bare
-  # name two modules both export is an error rather
-  # than a pick by registration order.
-  let name_report =
-    nr_report_program_tab(
-      diag_ctx,
-      units,
-      known,
-      target_mod_name,
-      lowered.reg,
-      early_const_uses,
-      core_mod_names(core_mods, []),
-      fu_ifaces(cx.regioned.units, sym_tab),
-      root_picks,
-      sym_tab,
-      mtabs_of(mod_tabs, "").entries,
-      typed_prog.diags
-    )
+    ],
+    part => part()
+  )
+
+  let [CkFound(contract_diags), CkNeeds(dispatch_diags, needs, bound_diags), CkFound(region_yield_diags), CkFound(collision_errs), CkNames(name_report), CkFound(unused_diags)] =
+    parts
+  let contract_vd = if typed_prog0.errs != 0 { vd_count(0) } else { vd_render(contract_diags) }
   let name_errs = name_report.errs
-  # Unused local bindings in the root file's fns and in every
-  # runner block; warnings only.
-  let unused_diags =
-    fu_each(units, ds => report_unused_in_decls(path, target_mod_name, module_table, ds))
   each(unused_diags, render_diag)
   let typed_vds = [
     Verdict(0, rd.diags),

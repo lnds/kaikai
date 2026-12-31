@@ -39,12 +39,16 @@ import compiler.protos
 import compiler.proto_ids
 import compiler.doc_attr
 
+#[doc("What each file binds while the imports are resolved, found by the file.")]
+pub type ScopeSet = { rev_owners: [String], held: NameIndex[HeldScope] }
+
+#[doc("One file's bindings, newest first.")]
+pub type HeldScope = { owner: String, rev_mt: [ModuleEntry], opens: [String], fresh: Bool }
+
 #[doc("""
 The `rev_` fields accumulate newest-first so a resolve step prepends
 instead of copying the whole accumulation; every read outside this
-record reverses once. `scopes` is deliberately not one of them: its
-owner list is short, and the two-level reversal a read would owe costs
-more than the per-owner append it would save.
+record reverses once.
 """)]
 pub type ResolveState = {
   visited: NameIndex[String],
@@ -54,7 +58,7 @@ pub type ResolveState = {
   rev_modules: [ModuleEntry],
   # `rev_modules` by the file each was loaded from, newest first.
   by_origin: NameIndex[ModuleEntry],
-  scopes: [ModScope],
+  scopes: ScopeSet,
   rev_ats: [ImportAt],
   errs: Int,
   diags: [Diagnostic],
@@ -339,25 +343,36 @@ pub fn rs_bind_in(rs: ResolveState, owner: String, entry: ModuleEntry) : Resolve
     resolved: rs.resolved
   }
 
-fn scopes_bind(scopes: [ModScope], owner: String, entry: ModuleEntry) : [ModScope] = match scopes {
-  [] -> [MScope(owner, [entry], [])]
-  [MScope(m, mt, opens), ...rest] ->
-    if m == owner {
-      [MScope(m, list_append(mt, [entry]), opens), ...rest]
-    } else {
-      [MScope(m, mt, opens), ...scopes_bind(rest, owner, entry)]
-    }
+fn scopes_bind(scopes: ScopeSet, owner: String, entry: ModuleEntry) : ScopeSet {
+  let held = scope_held(scopes, owner)
+  scope_put(scopes, owner, HeldScope { ...held, rev_mt: [entry, ...held.rev_mt] })
 }
 
-fn scopes_open(scopes: [ModScope], owner: String, origin: String) : [ModScope] = match scopes {
-  [] -> [MScope(owner, [], [origin])]
-  [MScope(m, mt, opens), ...rest] ->
-    if m == owner {
-      [MScope(m, mt, [origin, ...opens]), ...rest]
-    } else {
-      [MScope(m, mt, opens), ...scopes_open(rest, owner, origin)]
-    }
+fn scopes_open(scopes: ScopeSet, owner: String, origin: String) : ScopeSet {
+  let held = scope_held(scopes, owner)
+  scope_put(scopes, owner, HeldScope { ...held, opens: [origin, ...held.opens] })
 }
+
+# The newest row of an owner stands; one never seen holds nothing.
+fn scope_held(s: ScopeSet, owner: String) : HeldScope =
+  match find(idx_chain(s.held, owner), h => h.owner == owner) {
+    Some(h) -> h
+    None -> HeldScope { owner: owner, rev_mt: [], opens: [], fresh: true }
+  }
+
+fn scope_put(s: ScopeSet, owner: String, h: HeldScope) : ScopeSet = ScopeSet {
+  rev_owners: if h.fresh { [owner, ...s.rev_owners] } else { s.rev_owners },
+  held: idx_prepend(s.held, owner, HeldScope { ...h, fresh: false })
+}
+
+fn scope_of(h: HeldScope) : ModScope = MScope(h.owner, list_reverse(h.rev_mt), h.opens)
+
+#[doc("No file has bound a name yet.")]
+pub fn no_scopes() : ScopeSet = ScopeSet { rev_owners: [], held: idx_empty() }
+
+#[doc("The scope of each file that bound a name, in the order each first did.")]
+pub fn scope_list(s: ScopeSet) : [ModScope] =
+  map(list_reverse(s.rev_owners), o => scope_of(scope_held(s, o)))
 
 #[doc("What an `import` line gives its file beyond the qualifier it binds: nothing, every name of the module bare, or the names it picks.")]
 pub type ImportIntro = IntroName | IntroOpen | IntroPicks([String])
@@ -564,7 +579,7 @@ pub fn rs_scan_imports(
       src,
       tokens,
       decls,
-      ms_scope_table(rs.scopes, owner, []),
+      ms_scope_table([scope_of(scope_held(rs.scopes, owner))], owner, []),
       rs_targets(rs.rev_ats, owner, [])
     )
   }
