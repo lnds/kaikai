@@ -36,6 +36,7 @@ import compiler.kir_c_modular
 import compiler.kir_inline_beta
 import compiler.kir_lin
 import compiler.kir_syms
+import compiler.kir_tail_plan
 import compiler.kir_tail_report
 import compiler.modules_paths
 import compiler.perceus_decl
@@ -132,7 +133,10 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
   # Reading a record checks its object against its digest, so the units are
   # read on every thread.
   let read = __par_map(placed, u => looked_up(b, u))
-  let p = compile_waiting(b, foldl(read, start, (acc, r) => take_unit(b, acc, r)))
+  let p = compile_waiting(
+    b,
+    foldl(read, seeded(start, read), (acc, r) => take_unit(b, acc, r))
+  )
   if p.stale != [] {
     # What was compiled before a unit was found stale is kept for the next build.
     let _kept = __par_map(list_reverse(p.unemitted), one => kept_unit(b, one))
@@ -309,6 +313,7 @@ fn caps_text(b: Build, ds: [Decl]) : String = string_join(
 # --- one unit ------------------------------------------------------------
 
 fn take_unit(b: Build, p: Progress, found: LookedUp) : Progress / Console + File + Mutable {
+  let held = is_some(sole_record(found))
   let u = found.unit
   match found.kept {
     [] if is_clean(u) -> stale(p, u)
@@ -319,9 +324,9 @@ fn take_unit(b: Build, p: Progress, found: LookedUp) : Progress / Console + File
       match find([first, ...rest], answered(b, ready, u)) {
         Some(k) if stands(b, u) -> {
           note_front(b, u, k.record.tells)
-          reuse(ready, u, k)
+          reuse(ready, u, k, held)
         }
-        _ if is_clean(u) -> reuse(stale(ready, u), u, first)
+        _ if is_clean(u) -> reuse(stale(ready, u), u, first, held)
         _ -> wait(ready, u)
       }
     }
@@ -345,15 +350,67 @@ fn records(b: Build, u: Placed) : [Kept] / Console + File = flat_map(
   }
 )
 
-fn reuse(p: Progress, u: Placed, k: Kept) : Progress = add_done(
-  Progress { ...p, known: known_with(p.known, k.record.tells) },
-  Done {
+# The record of a clean unit that has only one: it is reused whatever it
+# answers, so what it tells is known before the units are taken in order.
+fn sole_record(found: LookedUp) : Option[Kept] = match found.kept {
+  [k] if is_clean(found.unit) -> Some(k)
+  _ -> None
+}
+
+type Told1 = { at: Int, tells: UnitTells }
+
+type Seed
+  = FactSeed(FactIndex)
+  | CallSeed(CallFacts)
+  | LeafSeed(KinTmpls)
+  | TailSeed(TailFacts)
+  | HeadSeed(Heads)
+
+# `start` with what the sole records of `read` tell. The indices read nothing
+# of each other, so each is built on its own thread.
+fn seeded(start: Progress, read: [LookedUp]) : Progress {
+  let held = flat_map(
+    read,
+    f => match sole_record(f) {
+      Some(k) -> [Told1 { at: f.unit.at, tells: k.record.tells }]
+      None -> []
+    }
+  )
+  let none = start.known
+  let parts = __par_map([0, 1, 2, 3, 4], j => seed_of(j, none, held))
+  let [FactSeed(facts), CallSeed(calls), LeafSeed(leaves), TailSeed(tails), HeadSeed(heads)] = parts
+  Progress {
+    ...start,
+    facts: facts,
+    heads: heads,
+    known: Known { calls: calls, leaves: leaves, tails: tails }
+  }
+}
+
+fn seed_of(j: Int, none: Known, held: [Told1]) : Seed = match j {
+  0 -> FactSeed(
+    foldl(held, fact_index_none(), (ix, h) => fact_index_with(ix, h.at, h.tells))
+  )
+  1 -> CallSeed(foldl(held, none.calls, (c, h) => facts_with_private(c, h.tells.calls)))
+  2 -> LeafSeed(foldl(held, none.leaves, (l, h) => kin_tmpls_over(h.tells.leaves, l)))
+  3 -> TailSeed(foldl(held, none.tails, (t, h) => known_tails(t, h.tells)))
+  _ -> HeadSeed(foldl(held, heads_none(), (hs, h) => heads_with(hs, h.tells.heads)))
+}
+
+# `held` records are in `p`'s indices already.
+fn reuse(p: Progress, u: Placed, k: Kept, held: Bool) : Progress {
+  let done = Done {
     at: u.at,
     name: u.unit.name,
     object: "#{k.dir}/#{k.record.object}",
     tells: k.record.tells
   }
-)
+  if held {
+    Progress { ...p, done: [done, ...p.done] }
+  } else {
+    add_done(Progress { ...p, known: known_with(p.known, k.record.tells) }, done)
+  }
+}
 
 # Whether a record of `u` was made under what the program answers now. How the
 # functions a clean unit names are declared is what told it clean, and some may
@@ -457,24 +514,51 @@ type AtLevel = { id: SymId, level: Int }
 
 type Levels = { held: NameIndex[AtLevel], rows: [(Int, Placed)], top: Int }
 
-# The ownership pass goes level by level, since a unit needs the calls of the
-# ones it names. What comes before it and the lowering after it need no other
-# unit, so every unit takes them at once. What is left goes by level again.
+# Lowering and compiling need no other unit, so every unit takes them at once.
+# The ownership pass needs the private calls of the units below, and compiling
+# needs what every function named below turned out to do: each goes by levels
+# of its own.
 fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable = match p.waiting {
   [] -> p
   _ -> {
-    let by_level = levels_of(list_reverse(p.waiting))
-    let ready = __par_map(concat(by_level), u => unbox_step(b, u))
+    let units = list_reverse(p.waiting)
+    let owning = levels_of(units, asks_after)
+    let ready = __par_map(concat(owning), u => unbox_step(b, u))
     let owned = foldl(
-      split_levels(ready, by_level, []),
+      split_levels(ready, owning, []),
       Owning { calls: p.known.calls, levels: [] },
-      (acc, units) => own_level(b, acc, units)
+      (acc, ready_level) => own_level(b, acc, ready_level)
     )
-    let levels = list_reverse(owned.levels)
-    let lowered = __par_map(concat(levels), s => lower_step(b, s))
-    compile_levels(b, Progress { ...p, waiting: [], awaited: idx_empty() }, lowered, levels)
+    let lowered = __par_map(concat(list_reverse(owned.levels)), s => lower_step(b, s))
+    let by_level = levels_of(units, declares_body)
+    compile_levels(
+      b,
+      Progress { ...p, waiting: [], awaited: idx_empty() },
+      in_order(lowered, concat(by_level)),
+      by_level
+    )
   }
 }
+
+# Whether a unit that names `d` needs the unit that declares it to go first.
+type Holds = (Decl) -> Bool
+
+fn declares_body(d: Decl) : Bool = match d {
+  DFn(_, _, _, _, _, _, _, _, _, _, _, _) -> not bu_is_copy(d)
+  _ -> false
+}
+
+# How an exported function is called is written in its signature.
+fn asks_after(d: Decl) : Bool = declares_body(d) and (not cf_exported(d))
+
+fn in_order(lowered: [Halfway], units: [Placed]) : [Halfway] {
+  let by_name =
+    foldl(lowered, idx_empty(), (ix, h) => idx_prepend(ix, h.stepped.unit.unit.name, h))
+  flat_map(units, u => by_name_of(by_name, u.unit.name))
+}
+
+fn by_name_of(ix: NameIndex[Halfway], name: String) : [Halfway] =
+  take(filter(idx_chain(ix, name), h => h.stepped.unit.unit.name == name), 1)
 
 # A unit before its ownership pass, after it, and after its lowering.
 type Readied = { unit: Placed, unboxed: Unboxed }
@@ -530,7 +614,7 @@ fn compile_levels(
   b: Build,
   p: Progress,
   lowered: [Halfway],
-  levels: [[Stepped]]
+  levels: [[Placed]]
 ) : Progress / Console + File + Mutable = match levels {
   [] -> p
   [level, ...more] -> {
@@ -541,15 +625,19 @@ fn compile_levels(
 
 # `units`, which are in the order of the units, by level and in that order
 # within each.
-fn levels_of(units: [Placed]) : [[Placed]] {
-  let done = foldl(units, Levels { held: idx_empty(), rows: [], top: 0 }, level_one)
+fn levels_of(units: [Placed], holds: Holds) : [[Placed]] {
+  let done = foldl(
+    units,
+    Levels { held: idx_empty(), rows: [], top: 0 },
+    (acc, u) => level_one(acc, u, holds)
+  )
   let rows = list_reverse(done.rows)
   map([0..done.top], k => map(filter(rows, r => r.fst == k), .snd))
 }
 
 # A unit that holds a copy of a function may still name the function itself,
 # which `named` leaves out as one the unit declares.
-fn level_one(acc: Levels, u: Placed) : Levels {
+fn level_one(acc: Levels, u: Placed, holds: Holds) : Levels {
   let copied = flat_map(filter(u.unit.decls, bu_is_copy), declared_fn)
   let level = foldl(
     list_append(u.named, copied),
@@ -564,7 +652,7 @@ fn level_one(acc: Levels, u: Placed) : Levels {
       u.unit.decls,
       acc.held,
       (ix, d) => match d {
-        DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if not bu_is_copy(d) ->
+        DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if holds(d) ->
           idx_prepend_sym(ix, fnid_sym(fid), AtLevel { id: fnid_sym(fid), level: level })
         _ -> ix
       }
@@ -632,10 +720,16 @@ type Ran
   | ProgramRan(Option[String])
   | UnitRan(String, Option[String])
 
-fn run_job(b: Build, cx: Monoed, p: Progress, done: [Done], job: Job) : Ran / Console + File =
+fn run_job(
+  b: Build,
+  rest: [Decl],
+  heads: Heads,
+  done: [Done],
+  job: Job
+) : Ran / Console + File =
   match job {
     TailJob -> TailRan(tail_lines(b, b.door.lowering.frame.tab, map(done, .tells)))
-    ProgramJob -> ProgramRan(program_object(b, cx, p.heads, done))
+    ProgramJob -> ProgramRan(program_object(b, rest, heads, done))
     UnitJob(one) -> {
       let (name, path) = kept_unit(b, one)
       UnitRan(name, path)
@@ -644,13 +738,13 @@ fn run_job(b: Build, cx: Monoed, p: Progress, done: [Done], job: Job) : Ran / Co
 
 fn program_object(
   b: Build,
-  cx: Monoed,
+  rest: [Decl],
   heads: Heads,
   done: [Done]
 ) : Option[String] / Console + File {
   let runners = flat_map(map(done, .tells), .runners)
   let kp = KProgram { ...b.door.lowering.frame, runners: runners }
-  emit_program_object(b.emit, kp, program_of(cx, b, done), heads, b.frames)
+  emit_program_object(b.emit, kp, program_of(rest, b, done), heads, b.frames)
 }
 
 # Emit the object of a unit just compiled and leave its record for the builds
@@ -703,7 +797,11 @@ fn finish(
   # A unit's place and what it tells are known before its object is.
   let done = sort_by(p.done, (x, y) => x.at - y.at)
   let units = map(list_reverse(p.unemitted), one => UnitJob(one))
-  let ran = __par_map([TailJob, ProgramJob, ...units], j => run_job(b, cx, p, done, j))
+  # A thread's share is frozen whole, so the jobs hold what they read of the
+  # typed program and not the program.
+  let rest = program_decls(cx)
+  let heads = p.heads
+  let ran = __par_map([TailJob, ProgramJob, ...units], j => run_job(b, rest, heads, done, j))
   let [TailRan(lines), ProgramRan(program), ...emitted] = ran
   let paths = foldl(
     emitted,
@@ -772,15 +870,17 @@ fn tail_lines(b: Build, tab: SymTab, tells: [UnitTells]) : [String] / Console + 
 
 fn ends_dir(b: Build) : String = if is_some(b.plan) { b.emit.dir } else { "" }
 
+# The declarations of the program unit that no unit tells: a build that left
+# the types of a clean unit unread takes them from its record.
+fn program_decls(cx: Monoed) : [Decl] =
+  filter(cx.monoed.mono_decls, d => declared_fn(d) == [] and is_none(wrapped_type_sym(d)))
+
 # A constructor some code of the program rebuilds in place is not interned, and
 # an impl nothing looks up is not registered: only the functions the program can
 # run are asked, whatever their units hold.
-fn program_of(cx: Monoed, b: Build, done: [Done]) : ProgramUnit / Console + File {
+fn program_of(rest: [Decl], b: Build, done: [Done]) : ProgramUnit / Console + File {
   let tells = map(done, .tells)
   let tab = b.door.tab
-  # A build that left the types of a clean unit unread takes them from its record.
-  let rest =
-    filter(cx.monoed.mono_decls, d => declared_fn(d) == [] and is_none(wrapped_type_sym(d)))
   let decls = concat([rest, flat_map(tells, .types), flat_map(tells, .impls)])
   let ids = b.door.lowering.frame.ids
   let fns = register_fn_decls(decls, tab, b.specs, b.door.entry)

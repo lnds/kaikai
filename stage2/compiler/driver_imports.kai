@@ -4,6 +4,7 @@ import compiler.ast_ids
 import compiler.ast_decl
 import compiler.driver_core_load
 import compiler.util
+import compiler.diag
 import compiler.lex
 import compiler.ast
 import compiler.symtab
@@ -88,7 +89,12 @@ fn search_module(
   cache_dir: String,
   rs: ResolveState
 ) : ResolveState / Console + File {
-  let cf = find_module_file(base_dir, mod_path, search_paths)
+  let key = "#{base_dir}\n#{mod_path}"
+  let read = find(idx_chain(rs.ahead, key), a => a.key == key)
+  let cf = match read {
+    Some(a) -> CF(a.raw, Some(a.src))
+    None -> find_module_file(base_dir, mod_path, search_paths)
+  }
   match cf {
     CF(raw_path, opt_src) -> {
       # Canonicalise the resolver's candidate path so the `visited`
@@ -101,14 +107,14 @@ fn search_module(
       # impls. `abspath` returns the input unchanged when realpath
       # fails (e.g. file does not exist), so the missing-file branch
       # below still fires with a useful candidate path.
-      let abs_path = match opt_src {
-        Some(src) -> baked_twin(abspath(raw_path), src)
-        None -> abspath(raw_path)
+      let abs_path = match read {
+        Some(a) -> a.path
+        None -> canonical_path(raw_path, opt_src)
       }
       let rs = if opt_src |> is_some() {
         rs_note_resolved(
           rs_tried(rs, MTry(base_dir, mod_path, raw_path, abs_path)),
-          "#{base_dir}\n#{mod_path}",
+          key,
           abs_path
         )
       } else {
@@ -145,6 +151,11 @@ fn search_module(
       }
     }
   }
+}
+
+fn canonical_path(raw_path: String, opt_src: Option[String]) : String / File = match opt_src {
+  Some(src) -> baked_twin(abspath(raw_path), src)
+  None -> abspath(raw_path)
 }
 
 # A module still loading is imported again: a cycle. Inside one package
@@ -338,15 +349,38 @@ fn load_source(
           src,
           tokens,
           decls,
-          rows
+          rows,
+          match held {
+            Some(a) -> a.facts
+            None -> module_facts(decls, rows, home, abs_path)
+          }
         )
     }
   }
 }
 
+fn module_facts(
+  decls: [Decl],
+  rows: [NEnt],
+  home: String,
+  abs_path: String
+) : ModuleFacts / Console + File {
+  let ftab = st_of_entries(rows)
+  let kept = non_import_decls(decls)
+  ModuleFacts {
+    kept: kept,
+    # The codegen mints `kai_<home>__<name>` from this tag.
+    tagged: tag_decls_module_origin(kept, home),
+    exports: collect_pub_exports(kept, ftab, []),
+    unstable: collect_unstable_exports(kept, ftab, []),
+    # Two declarations of one name would reach the C as one symbol twice.
+    clashes: validate_module_same_module_collisions(kept, ftab, abs_path)
+  }
+}
+
 # A module no declared root holds belongs to the package of the file that imported it.
 fn local_pkg(rs: ResolveState, abs_path: String) : PkgId {
-  let own = rs_pkg_of(rs, abs_path)
+  let own = pkg_of_canonical(rs.plan, abs_path)
   if pkg_known(own) { own } else { rs_pkg_of(rs, importer_file(rs)) }
 }
 
@@ -365,26 +399,15 @@ fn adopt_module(
   src: String,
   tokens: [Token],
   decls: [Decl],
-  rows: [NEnt]
+  rows: [NEnt],
+  facts: ModuleFacts
 ) : ResolveState / Console + File {
-  let ftab = st_of_entries(rows)
   # The loaded file owns the imports it declares.
   let rs2 = process_imports(base_dir, decls, search_paths, cores, home, cache_dir, rs_doc)
-  let kept = non_import_decls(decls)
-  # Validate same-module name collisions before the
-  # imported module's decls join the global stream.
-  # Mirrors the check in `load_core_file` for core
-  # auto-load — without it, an `import` of a module
-  # with a duplicate `fn foo` silently keeps the
-  # second definition and the codegen emits two C
-  # symbols for the same kaikai name.
-  let rs2b = rs_report(rs2, validate_module_same_module_collisions(kept, ftab, abs_path))
-  # Tag every DFn coming from this module with its home so
-  # the codegen mints `kai_<home>__<name>`.
-  let tagged = tag_decls_module_origin(kept, home)
-  let exports = collect_pub_exports(kept, ftab, [])
+  let rs2b = rs_report(rs2, facts.clashes)
+  let exports = facts.exports
   let rs3 = rs_scan_imports(
-    rs_note_names(rs_append_decls(rs2b, home, tagged, rows), abs_path, exports, kept),
+    rs_note_names(rs_append_decls(rs2b, home, facts.tagged, rows), abs_path, exports, facts.kept),
     cache_dir,
     abs_path,
     abs_path,
@@ -394,8 +417,7 @@ fn adopt_module(
     home
   )
   let pkg = local_pkg(rs, abs_path)
-  let unstable_exports =
-    list_append(collect_unstable_exports(kept, ftab, []), package_markers(rows, pkg))
+  let unstable_exports = list_append(facts.unstable, package_markers(rows, pkg))
   let entry = ME(home, exports, abs_path, unstable_exports, pkg)
   let bound = ME(
     import_name,
@@ -509,7 +531,7 @@ fn process_imports(
 # Fewer modules than this are read on the thread that loads them.
 const AHEAD_PAR : Int = 4
 
-type Reached = { path: String, found: Option[Ahead] }
+type Reached = { found: Option[Ahead] }
 
 # The modules `mods` reach, read and parsed on every thread, a level of the
 # import graph at a time. A module that fails to read is left to its load,
@@ -542,7 +564,7 @@ fn read_ahead(
       read,
       acc,
       (ix, r) => match r.found {
-        Some(a) -> idx_prepend(ix, r.path, a)
+        Some(a) -> idx_prepend(idx_prepend(ix, a.path, a), a.key, a)
         None -> ix
       }
     )
@@ -586,27 +608,48 @@ fn read_one(
   cache_dir: String
 ) : Reached / Console + File = match find_module_file(base_dir, mod_path, search_paths) {
   CF(raw_path, Some(src)) -> {
-    let path = baked_twin(abspath(raw_path), src)
-    let found = if list_is_empty(idx_chain(loaded, path)) {
-      read_module(path, module_home(mod_path, cores), src, cache_dir)
+    let path = canonical_path(raw_path, Some(src))
+    let home = module_home(mod_path, cores)
+    let parsed = if list_is_empty(idx_chain(loaded, path)) {
+      read_module(path, home, src, cache_dir)
     } else {
       None
     }
-    Reached { path: path, found: found }
+    Reached {
+      found: map(
+        parsed,
+        p => match p {
+          Parsed(tokens, decls, rows, diags) -> Ahead {
+            key: "#{base_dir}\n#{mod_path}",
+            raw: raw_path,
+            path: path,
+            src: src,
+            home: home,
+            tokens: tokens,
+            decls: decls,
+            rows: rows,
+            diags: diags,
+            facts: module_facts(decls, rows, home, path)
+          }
+        }
+      )
+    }
   }
-  CF(raw_path, None) -> Reached { path: raw_path, found: None }
+  CF(_, None) -> Reached { found: None }
 }
+
+# A module's tokens, declarations, rows and doc diagnostics.
+type Parsed = Parsed([Token], [Decl], [NEnt], [Diagnostic])
 
 fn read_module(
   path: String,
   home: String,
   src: String,
   cache_dir: String
-) : Option[Ahead] / Console + File {
+) : Option[Parsed] / Console + File {
   let probe = if cache_dir != "" { uc_lookup(cache_dir, home, src) } else { UcMiss("") }
   match probe {
-    UcHit(decls, rows) ->
-      Some(Ahead { home: home, tokens: [], decls: decls, rows: rows, diags: [] })
+    UcHit(decls, rows) -> Some(Parsed([], decls, rows, []))
     UcMiss(content_hex) -> {
       let tokens = tokenize(src)
       if any(
@@ -622,8 +665,7 @@ fn read_module(
         match parsed.decls {
           None -> None
           Some(_) -> match uc_adopt_parse(parsed, path, src, content_hex, cache_dir, false) {
-            UCDcls(decls, rows, diags) ->
-              Some(Ahead { home: home, tokens: tokens, decls: decls, rows: rows, diags: diags })
+            UCDcls(decls, rows, diags) -> Some(Parsed(tokens, decls, rows, diags))
             UCFailed(_) -> None
           }
         }

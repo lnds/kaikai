@@ -89,10 +89,17 @@ PARTS = {
               "pub type Cell@i = { v@i: Int }\n\npub fn peek@i(n: Int) : Int = {\n  let c = Cell@i { v@i: n }\n  c.v@i\n}\n"],
     "union": ["", "pub type Lw@i = Lo@i | Hi@i\npub type Rw@i = Ri@i | Le@i\npub type Sum@i = Lw@i | Rw@i\n",
               "pub type Lw@i = Lo@i | Hi@i(Int)\npub type Rw@i = Ri@i | Ku@i\npub type Sum@i = Lw@i | Rw@i\n\npub fn made@i(n: Int) : Sum@i = Hi@i(n)\n"],
+    # Names whose reach depends on what a file sees: a homonym of every module
+    # that may not be imported, a module spelled as a qualifier, and a pipe.
+    "homonym": ["", "pub type Same = Same(Int) | Alone\n\npub fn shared(n: Int) : Int = n + @i\n",
+                "pub fn shared(n: Int) : Int = n * 2\n\npub fn near@i(n: Int) : Int = shared(n)\n"],
+    "qualified": ["", "pub fn qual@i(n: Int) : Int = m0.leaf0(n)\n", "pub fn qual@i(n: Int) : Int = m0.STEP0 + n\n"],
+    "piped": ["", "pub fn piped@i() : [Int] = ones@i() | (k) => k + STEP@i\n"],
     "total": ["pub fn total@i(n: Int) : Int = @p + leaf@i(n) + twice@i((k) => k + hidden@i(n), n) + pick@i([n, 2], 0)\n",
               "pub fn total@i(n: Int) : Int = {\n  let up = @p\n  if same@i(Pt@i { x: n, y: 1 }, Pt@i { x: n, y: 2 }) { up + 1 } else { up + twice@i(leaf@i, n) }\n}\n",
               "pub fn total@i(n: Int) : Int = @p + pick@i(map([n, 3], leaf@i), hidden@i(n))\n"],
-    "fault": ["", "pub fn wrong@i() : Int = \"text\"\n", "pub fn lost@i() : Int = nowher@i(1)\n"],
+    "fault": ["", "pub fn wrong@i() : Int = \"text\"\n", "pub fn lost@i() : Int = nowher@i(1)\n",
+              "pub fn far@i() : Int = STEP0\n", "pub fn far@i(n: Int) : Int = shared(n)\n"],
 }
 
 

@@ -78,14 +78,7 @@ fn plan_in(req: Req, cx: Loaded) : PlanIn / File = match cx.loaded.expanded {
     let cores = core_mod_names(req.core_mods, [])
     let groups = unit_groups(cores, cycles)
     let texts = foldl(ledger.rev_files, idx_empty(), (ix, f) => idx_prepend(ix, f.origin, f))
-    let homes = foldl(
-      list_append(req.core_mods, mods),
-      idx_empty(),
-      (ix, m) => match m {
-        ME(home, _, origin, _, _) ->
-          idx_prepend(idx_prepend(ix, abspath(origin), (origin, home)), origin, (origin, home))
-      }
-    )
+    let homes = homes_of(req.core_mods, mods)
     let loaded = flat_map(
       mods,
       m => match m {
@@ -121,6 +114,59 @@ fn plan_in(req: Req, cx: Loaded) : PlanIn / File = match cx.loaded.expanded {
       stale: req.stale
     }
   }
+}
+
+# The home of each module by its file. The loader writes the files of `mods`
+# canonical; those of the core are also known by their canonical name.
+fn homes_of(
+  core: [ModuleEntry],
+  mods: [ModuleEntry]
+) : NameIndex[(String, String)] / File {
+  let named = foldl(
+    list_append(core, mods),
+    idx_empty(),
+    (ix, m) => match m {
+      ME(home, _, origin, _, _) -> idx_prepend(ix, origin, (origin, home))
+    }
+  )
+  foldl(
+    core,
+    named,
+    (ix, m) => match m {
+      ME(home, _, origin, _, _) -> {
+        let path = abspath(origin)
+        if path == origin { ix } else { idx_prepend(ix, path, (origin, home)) }
+      }
+    }
+  )
+}
+
+# The modules each file imports, by the home of the file.
+fn imports_of(mods: [ModuleEntry], scopes: [ModScope], root: String) : [(String, [String])] {
+  let homes = foldl(
+    mods,
+    idx_empty(),
+    (ix, m) => match m {
+      ME(home, _, origin, _, _) -> idx_prepend(ix, origin, (origin, home))
+    }
+  )
+  map(
+    scopes,
+    s => match s {
+      MScope(owner, entries, opened) -> (
+        if owner == "" { root } else { owner },
+        list_append(
+          map(
+            entries,
+            e => match e {
+              ME(_, _, origin, _, _) -> home_of(homes, origin)
+            }
+          ),
+          map(opened, o => home_of(homes, o))
+        )
+      )
+    }
+  )
 }
 
 fn first_of(xs: [String]) : String = match xs {
@@ -289,64 +335,69 @@ pub(pkg) fn stage_plan(req: Req, cx: Loaded) : PlanCut / Console + File + Mutabl
     Some(p) -> plan_cut(p, req, cx)
   }
 
-fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut = match cx.loaded.expanded {
-  EP_Mod(ds, mods, n, vd, marks, scopes, sels, rows, ledger, cycles) -> {
-    let groups = unit_groups(core_mod_names(req.core_mods, []), cycles)
-    let tab = cx.loaded.tab0
-    let core_all = map(
-      req.core_segs,
-      s => match s {
-        PSeg(m, own) -> planned_mod(p, groups, m, own, tab)
-      }
-    )
-    let (segs, root) = by_mark(marks, ds)
-    let segs_all = map(segs, s => planned_mod(p, groups, s.fst, s.snd, tab))
-    # With nothing compiled already there is nothing to load on demand.
-    let cold = req.core_cache.full_load
-      or (not (any(core_all, .clean) or any(segs_all, .clean)))
-    let (core_mods, seg_mods) = if cold {
-      (core_all, segs_all)
-    } else {
-      let loads = plan_loads(p, list_append(core_all, segs_all), root, tab)
-      let segs_fns = map(segs_all, m => loaded_mod(loads, m, tab))
-      # The constructor limit counts every type of the program.
-      (
-        map(core_all, m => loaded_mod(loads, m, tab)),
-        if variant_ctor_excess(list_append(req.core_decls, ds), tab) > 0 {
-          segs_fns
-        } else {
-          map(segs_fns, m => named_mod(loads, m, tab))
+fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut / Console + File =
+  match cx.loaded.expanded {
+    EP_Mod(ds, mods, n, vd, marks, scopes, sels, rows, ledger, cycles) -> {
+      let groups = unit_groups(core_mod_names(req.core_mods, []), cycles)
+      let tab = cx.loaded.tab0
+      let core_all = map(
+        req.core_segs,
+        s => match s {
+          PSeg(m, own) -> planned_mod(p, groups, m, own, tab)
         }
       )
-    }
-
-    let core = flat_map(core_mods, .decls)
-    let kept = list_append(flat_map(seg_mods, .decls), root)
-    PlanCut {
-      plan: Some(p),
-      core: core,
-      core_segs: map(core_mods, m => PSeg(m.mod, m.decls)),
-      imported: kept,
-      expanded: EP_Mod(
-        kept,
-        mods,
-        n - (list_length(ds) - list_length(kept)),
-        vd,
-        map(seg_mods, m => ISeg(m.mod, list_length(m.decls))),
-        scopes,
-        sels,
-        rows,
-        ledger,
-        cycles
-      ),
-      unread: if cold {
-        []
+      let (segs, root) = by_mark(marks, ds)
+      let segs_all = map(segs, s => planned_mod(p, groups, s.fst, s.snd, tab))
+      # With nothing compiled already there is nothing to load on demand.
+      let cold = req.core_cache.full_load
+        or (not (any(core_all, .clean) or any(segs_all, .clean)))
+      let (core_mods, seg_mods) = if cold {
+        (core_all, segs_all)
       } else {
-        unread(tab, list_append(req.core_decls, ds), list_append(core, kept))
+        let imports =
+          imports_of(list_append(req.core_mods, mods), scopes, root_module_name(req.path))
+        let (loads, read) =
+          plan_loads(p, list_append(core_all, segs_all), root, imports, tab)
+        let n_core = list_length(core_all)
+        let segs_fns = drop(read, n_core)
+        # The constructor limit counts every type of the program.
+        (
+          take(read, n_core),
+          if variant_ctor_excess(list_append(req.core_decls, ds), tab) > 0 {
+            segs_fns
+          } else {
+            map(segs_fns, m => named_mod(loads, m, tab))
+          }
+        )
+      }
+
+      let core = flat_map(core_mods, .decls)
+      let kept = list_append(flat_map(seg_mods, .decls), root)
+      PlanCut {
+        plan: Some(p),
+        core: core,
+        core_segs: map(core_mods, m => PSeg(m.mod, m.decls)),
+        imported: kept,
+        expanded: EP_Mod(
+          kept,
+          mods,
+          n - (list_length(ds) - list_length(kept)),
+          vd,
+          map(seg_mods, m => ISeg(m.mod, list_length(m.decls))),
+          scopes,
+          sels,
+          rows,
+          ledger,
+          cycles
+        ),
+        unread: if cold {
+          []
+        } else {
+          unread(tab, list_append(req.core_decls, ds), list_append(core, kept))
+        }
       }
     }
   }
-}
 
 # The declarations of each marked module, and those of the root, which come
 # after them.
