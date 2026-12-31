@@ -128,12 +128,15 @@ printf '\nint kai_other_version(void) { return 7; }\n' >> "$Q/share/kaikai/inclu
 CC_LOG=/dev/null "$Q/bin/kai" __prepare > "$W/other.log" 2>&1 &
 other=$!
 
-all used with-default one.kai \; used with-debug one.kai --debug \; used with-release one.kai --release \; \
-  used with-c one.kai --backend=c \; used with-package pkg/main.kai \;
+# A debug build keys its core objects by where the standard library is, so it
+# takes only the runtime from a set that was moved.
+all used with-default one.kai --optimized \; used with-debug one.kai \; used with-release one.kai --release \; \
+  used with-c one.kai --backend=c --optimized \; used with-package pkg/main.kai --optimized \; \
+  used with-c-debug one.kai --backend=c \;
 # The core object is the largest: a unit of the set stands for it below.
 OURS="$(cd "$PREP" && ls -S ./*.o | grep -v runtime- | while read -r o; do
   if linked with-default "$(basename "$o")"; then basename "$o"; break; fi; done)"
-[ -n "$OURS" ] || fail "a default build did not link the prepared core object"
+[ -n "$OURS" ] || fail "an optimized build did not link the prepared core object"
 # Its own module and what joins the program; the package has one module more.
 units_made with-default 2
 units_made with-c 2
@@ -144,13 +147,15 @@ for n in with-default with-debug with-release with-c with-package; do
   [ "$(grep -c '^pass-clock mono ' "$W/$n/err")" -eq 1 ] || fail "$n ran the front end more than once"
 done
 for verb in run test; do
-  XDG_CACHE_HOME="$W/$verb" CC_LOG=/dev/null "$P/bin/kai" "$verb" "$W/src/one.kai" > "$W/$verb.out" 2>&1 || {
+  profile=(); [ "$verb" != run ] || profile=(--optimized)
+  XDG_CACHE_HOME="$W/$verb" CC_LOG=/dev/null "$P/bin/kai" "$verb" ${profile[@]+"${profile[@]}"} "$W/src/one.kai" > "$W/$verb.out" 2>&1 || {
     cat "$W/$verb.out"; fail "kai $verb failed"; }
   if made "$W/$verb"; then fail "kai $verb made an object the set holds"; fi
   units_made "$verb" 2
 done
 mv "$PREP" "$W/set"
-all build without-default one.kai \; build without-debug one.kai --debug \; build without-package pkg/main.kai \;
+all build without-default one.kai --optimized \; build without-debug one.kai \; \
+  build without-package pkg/main.kai --optimized \;
 # Debug info names the scratch directory of its build, and the Mach-O linker
 # folds it into the UUID and the signature: compare a debug program without them.
 for n in with-debug without-debug; do
@@ -161,7 +166,7 @@ for n in with-debug without-debug; do
     mv "$W/$n/code" "$W/$n/out"
   fi
 done
-all build without-release one.kai --release \; build without-c one.kai --backend=c \;
+all build without-release one.kai --release \; build without-c one.kai --backend=c --optimized \;
 made "$W/without-default/xdg" > /dev/null || fail "a build without the set made no object of its own"
 for n in default debug release c package; do same "with-$n" "without-$n"; done
 for n in default release c; do prints "with-$n" "sum 6 Some(1.5)"; done
@@ -189,7 +194,7 @@ refused() {
   cp -R "$W/set" "$P/share/kaikai/prepared"
   (cd "$P/share/kaikai/prepared" && "$@") || fail "$what: cannot break the set"
   if diff -r "$W/set" "$P/share/kaikai/prepared" > /dev/null; then fail "$what: the set is whole"; fi
-  CACHE="$W/without-default/xdg" build "$run" one.kai
+  CACHE="$W/without-default/xdg" build "$run" one.kai --optimized
   if linked "$run" ""; then fail "$what: the build linked a file of the set"; fi
   same "$run" without-default
 }
@@ -250,6 +255,6 @@ cp -R "$P" "$W/moved"
 P="$W/moved"
 find "$P" -exec touch -t 202001010000 {} +
 chmod -R a-w "$P"
-used read-only one.kai
+used read-only one.kai --optimized
 same read-only without-default
 echo "prepared-files OK"

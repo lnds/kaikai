@@ -57,13 +57,43 @@ fn common_flag(
       [] -> Some(cli_err.die("--backend needs an argument (c|native)"))
       [v, ...more] -> Some(cli_compile.backend_name(v) | (b => (Opts { ...o, backend: b }, more)))
     }
-  } else if a == "--debug" {
-    Some(Ok((Opts { ...o, opt: "0", mode: "debug" }, rest)))
-  } else if a == "--release" {
-    Some(Ok((Opts { ...o, opt: "2", mode: "release" }, rest)))
   } else {
-    None
+    let profile = string.drop_prefix(a, "--") |> and_then(name => with_profile(name, o))
+    profile | (p => Ok((p, rest)))
   }
+
+# `o` at the profile `name` names; `None` for any other word.
+fn with_profile(name: String, o: Opts) : Option[Opts] =
+  match name {
+    "debug" -> Some(Opts { ...o, opt: "0", mode: "debug" })
+    "optimized" -> Some(Opts { ...o, opt: "2", mode: "default" })
+    "release" -> Some(Opts { ...o, opt: "2", mode: "release" })
+    _ -> None
+  }
+
+fn level_named() : Bool / Env =
+  ["KAI_NATIVE_OPT", "KAI_C_OPT"]
+    |> list.any(v => not (["", "0"] |> contains(cli_caches.env_or(v, ""))))
+
+# The profile of a build no flag named: `KAI_PROFILE`, else debug. An
+# optimisation level in the environment, or a wasm target, keeps the
+# optimised one. An optimised profile named by the environment leaves the
+# level to the environment, which a flag does not.
+fn profiled(o: Opts) : Result[Opts, Int] / Stderr + Env {
+  let named = cli_caches.env_or("KAI_PROFILE", "")
+  if o.mode != "" {
+    Ok(o)
+  } else if named != "" {
+    match with_profile(named, o) {
+      Some(p) -> Ok(if p.mode == "debug" { p } else { Opts { ...p, opt: "" } })
+      None -> cli_err.die("KAI_PROFILE must be debug, optimized or release (got: #{named})")
+    }
+  } else if o.target != "" or level_named() {
+    Ok(o)
+  } else {
+    Ok(Opts { ...o, opt: "0", mode: "debug" })
+  }
+}
 
 # What `build` reports instead of a binary, and how holes count; `None` when `a` is neither.
 fn report_flag(
@@ -212,8 +242,9 @@ fn ensure_out_dir(out: String) : Result[Unit, Int] / Stderr + File + Ffi {
 fn build_binary(
   t0: Toolchain,
   src: String,
-  o: Opts
+  asked: Opts
 ) : Result[Int, Int] / Stderr + Env + File + Ffi {
+  let o = profiled(asked)!
   let b = cli_compile.resolve_backend(o.backend)!
   let t = export_profile(t0, o, BUILD_LEVEL)
   check_manifest_name(src)!
@@ -344,7 +375,7 @@ pub fn build(t: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr 
     let src = entry(o.spec, "build")!
     if o.report != "" {
       let _ = cli_compile.resolve_backend(o.backend)!
-      report(export_profile(t, o, BUILD_LEVEL), src, o)
+      report(export_profile(t, profiled(o)!, BUILD_LEVEL), src, o)
     } else {
       build_binary(t, src, o)
     }
@@ -390,12 +421,12 @@ fn run_wasi(
 #[doc("`kai run [flags] [<spec>] [args...]`: build to a scratch binary, run it with the args, and return its status.")]
 pub fn run(t0: Toolchain, args: [String]) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
   let parsed = parse_run(args, no_opts())!
-  let o = parsed.fst
-  if o.help {
+  if parsed.fst.help {
     Stdout.print(cli_build_help.run())
     Ok(0)
   } else {
     let spec = run_spec(parsed.snd)!
+    let o = profiled(parsed.fst)!
     let b = cli_compile.resolve_backend(o.backend)!
     let t = export_profile(t0, o, RUN_LEVEL)
     if o.target == cli_wasm.WASI {

@@ -7,6 +7,8 @@
 # (`make KAI_LLVM=1 kaic2`). Runs single-threaded so the number measures the
 # per-cell path, not the scheduler.
 set -euo pipefail
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$REPO_ROOT/benchmarks/alloc-trmc"

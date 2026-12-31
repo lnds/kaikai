@@ -23,6 +23,8 @@
 # host-independent instruction count use callgrind in Docker (see README
 # "Instruction count" section).
 set -euo pipefail
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$REPO_ROOT/benchmarks/rb-tree"
