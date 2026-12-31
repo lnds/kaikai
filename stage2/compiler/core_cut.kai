@@ -74,6 +74,7 @@ pub(pkg) type Demand = {
   pool: NameIndex[Decl],
   sigs: NameIndex[Decl],
   emptied: NameIndex[SymId],
+  stubs: [SymId],
   completes: Bool,
   impls: [ProtoImplReg],
   ops: [ProtoOpReg],
@@ -105,6 +106,7 @@ pub(pkg) fn demand_new(fused: [Decl], pc: PoolCut, reg: ProtocolReg, completes: 
     pool: ix,
     sigs: foldl(pc.gone, ix, (acc, d) => idx_prepend_sym(acc, dm_sym_of(d), d)),
     emptied: pc.held,
+    stubs: pc.stubs,
     completes: completes,
     impls: reg.impls,
     ops: reg.ops,
@@ -135,6 +137,31 @@ fn dm_has(ix: NameIndex[a], s: SymId) : Bool = match idx_chain_sym(ix, s) {
 #[doc("`st` after asking for what the typed declarations `typed` need.")]
 pub(pkg) fn demand_scan(dm: Demand, st: DmSt, typed: [Decl]) : DmSt =
   foldl(typed, st, (acc, d) => dm_exprs(dm, cut_decl_exprs(d), acc))
+
+#[doc("The candidates `st` never asked for that are typed all the same, without their bodies, and `st` with them asked.")]
+pub(pkg) fn demand_unasked(dm: Demand, st: DmSt) : DmTake {
+  let rest = filter(dm.stubs, s => not dm_has(st.live, s))
+  let live = foldl(rest, st.live, (ix, s) => idx_prepend_sym(ix, s, s))
+  DmTake(rest, [], DmSt { ...st, live: live })
+}
+
+#[doc("`d` with a mark in the place of its body: its signature is all that is typed.")]
+pub(pkg) fn demand_stubbed(d: Decl) : Decl = match d {
+  DFn(p, id, tbs, ps, ret, row, body, l, c, nl, nc, m) ->
+    DFn(p, id, tbs, ps, ret, row, mk_expr(EMark(MkElsewhere), body.line, body.col), l, c, nl, nc, m)
+  _ -> d
+}
+
+# True when `d` has a body the typer would walk.
+fn cut_has_body(d: Decl) : Bool = match d {
+  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> match body.kind {
+    EMark(MkElsewhere) -> false
+    EExternBody(_, _) -> false
+    EProtoDispatch(_, _) -> false
+    _ -> true
+  }
+  _ -> false
+}
 
 #[doc("The functions `st` asks for next, and `st` with none pending.")]
 pub(pkg) fn demand_take(st: DmSt) : DmTake =
@@ -336,7 +363,9 @@ fn dm_operands(dm: Demand, st: DmSt, bp: BinopProto, cp: CoreProto, l: Expr) : D
   } else if dm_generic(l.ty) or (not dm_is_eq(bp)) {
     dm_operator(dm, st, core_proto_id(cp), l)
   } else {
-    dm_group(dm, st, core_proto_id(cp), i => not dm_core_impl(dm.cores, i))
+    # A core impl is asked for where it stays in the registry: a later pass may call it.
+    let kept = not list_is_empty(dm.stubs)
+    dm_group(dm, st, core_proto_id(cp), i => kept or (not dm_core_impl(dm.cores, i)))
   }
 
 # On an operand whose type is not known the instantiation may be a primitive, whose impl a specialised call selects.
@@ -411,7 +440,8 @@ pub(pkg) type PoolCut = {
   cut: CoreCut,
   live: NameIndex[SymId],
   held: NameIndex[SymId],
-  gone: [Decl]
+  gone: [Decl],
+  stubs: [SymId]
 }
 
 #[doc("A program nothing is left to ask for.")]
@@ -419,7 +449,8 @@ pub(pkg) fn pool_none(units: [FrontUnit]) : PoolCut = PoolCut {
   cut: CoreCut(units, [], []),
   live: idx_empty(),
   held: idx_empty(),
-  gone: []
+  gone: [],
+  stubs: []
 }
 
 #[doc("""
@@ -429,8 +460,9 @@ the symbols of the functions left to ask for. An impl an imported
 module defines may be selected by any value of its type, so a structural
 comparison asks for it. A function the early cut emptied that is not a
 candidate is returned too; the compile refuses it. Under `keep_impls`,
-no impl is a candidate: the bodies of compiled units are not there to
-tell which ones they select.
+every impl stays, since the bodies of compiled units are not there to
+tell which ones they select; an impl with a body to copy is a candidate
+whose body is typed only when the scan asks for it.
 """)]
 pub(pkg) fn core_pool(
   tab: SymTab,
@@ -450,7 +482,7 @@ pub(pkg) fn core_pool(
   )
   let is_pool = d => (not cut_exported(tab, d))
     and cut_is_core_fn(d, core_mods)
-    and (not dm_has(impl_fns, dm_sym_of(d)))
+    and ((not dm_has(impl_fns, dm_sym_of(d))) or cut_has_body(d))
   let roots = fu_map(units, ds => filter(ds, d => not is_pool(d)))
   let pool = fu_each(units, ds => filter(ds, is_pool))
   PoolCut {
@@ -465,7 +497,8 @@ pub(pkg) fn core_pool(
       (acc, d) => idx_prepend_sym(acc, dm_sym_of(d), dm_sym_of(d))
     ),
     held: held,
-    gone: filter(pool, d => dm_has(held, dm_sym_of(d)))
+    gone: filter(pool, d => dm_has(held, dm_sym_of(d))),
+    stubs: map(filter(pool, d => dm_has(impl_fns, dm_sym_of(d))), dm_sym_of)
   }
 }
 
