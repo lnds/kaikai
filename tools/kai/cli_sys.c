@@ -831,6 +831,7 @@ static void *digest_queued(void *arg) {
 
 void kaicli_digest_run(void) {
     pthread_t threads[HASHERS - 1];
+    digest_next = 0;
     int64_t started = 0, others = kaicli_ncpu() < HASHERS ? kaicli_ncpu() - 1 : HASHERS - 1;
     while (started < others && started + 1 < (int64_t) digest_n &&
            pthread_create(&threads[started], NULL, digest_queued, NULL) == 0)
@@ -845,7 +846,7 @@ const char *kaicli_digest_take(int64_t i) {
     memcpy(hex, digests[i].hex, sizeof hex);
     free(digests[i].path);
     free(digests[i].head);
-    if ((size_t) i + 1 == digest_n) digest_n = digest_next = 0;
+    if ((size_t) i + 1 == digest_n) digest_n = 0;
     return hex;
 }
 
