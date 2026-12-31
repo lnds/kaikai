@@ -62,6 +62,7 @@ def build(side, work):
         os.environ,
         KAI_BIN_MEMO="0",
         KAI_BACKEND="native",
+        KAI_PROFILE="optimized",
         XDG_CACHE_HOME=f"{work}/cache-{side['name']}",
     )
     t = time.perf_counter()

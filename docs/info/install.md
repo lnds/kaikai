@@ -89,27 +89,36 @@ command.
 
 ## Build profiles
 
-`kai build` takes a profile flag that trades compile speed, binary size,
-and debuggability. All three use the native backend; the C backend ignores
-them (it gets its opt level from `cc`).
+`kai build` and `kai run` have three profiles. The default is `--debug`: it
+compiles fast, as the edit loop needs. Ship with `--release`.
 
 ```sh
-kai build app.kai              # default: -O2, symbols kept, no DWARF
-kai build --release app.kai    # -O2, stripped + smaller, no DWARF
-kai build --debug   app.kai    # -O0, full DWARF line tables, source debug
+kai build app.kai              # debug (same as --debug)
+kai build --optimized app.kai  # -O2, symbols kept, no DWARF
+kai build --release app.kai    # -O2, stripped + smaller: ship this
 ```
 
-- **default** (no flag) — `-O2` for fast runtime, symbols kept for cheap
-  iteration. The baseline.
-- **`--release`** — `-O2` and the binary is stripped, so it is smaller than
-  the default. Ship this.
-- **`--debug`** — `-O0` (fast compile, no inlining) and full DWARF keyed to
-  the `.kai` source. `lldb`/`gdb` break on kaikai lines, and a panic prints
-  a `<file>.kai:<line>` stack trace. On Linux the DWARF stays in the
+- **`--debug`** (no flag) — `-O0`, full DWARF keyed to the `.kai` source.
+  `lldb`/`gdb` break on kaikai lines, and a panic prints a
+  `<file>.kai:<line>` stack trace. On Linux the DWARF stays in the
   executable. On macOS it stays in the objects kai keeps in its cache, which
   the executable names, so traces and `lldb` need that cache: `kai clean --cache`
   or copying the binary to another machine loses the line numbers. Run
-  `dsymutil <binary>` to get a self-contained `.dSYM`.
+  `dsymutil <binary>` to get a self-contained `.dSYM`. The
+  program runs slower: code dominated by calls and allocation can take
+  several times the instructions of an optimised build.
+- **`--optimized`** — `-O2`, symbols kept, no DWARF. For measuring or using a
+  program while you still work on it.
+- **`--release`** — `-O2`, and the binary is stripped, so it is smaller. The C
+  backend also gets LTO where the toolchain has a cache for it.
+
+`KAI_PROFILE=debug|optimized|release` names the profile of a build that
+passes no flag, for a script or a CI job. A `KAI_NATIVE_OPT` or `KAI_C_OPT`
+level above 0 also asks for an optimised build. A `--target=wasm32-*` build
+that names no profile is an optimised one.
+
+`kai test` and `kai check` choose their own levels, `kai bench` measures
+optimised code, and `kai install` builds what it installs with `--optimized`.
 
 ## Platforms
 

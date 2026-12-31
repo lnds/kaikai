@@ -87,7 +87,8 @@ class Side:
         self.dir = tempfile.mkdtemp(prefix="side.", dir=work)
         self.pkg = f"{self.dir}/pkg"
         self.env = {k: v for k, v in os.environ.items() if k not in ("KAI_CACHE", "KAI_CACHE_MAX")}
-        self.env.update(XDG_CACHE_HOME=f"{self.dir}/cache", KAI_BACKEND=backend)
+        self.env.update(XDG_CACHE_HOME=f"{self.dir}/cache", KAI_BACKEND=backend,
+                        KAI_PROFILE="optimized")
         if not cached:
             self.env["KAI_CACHE"] = "0"
         self.times = {"cold": [], "edit": [], "unchanged": []}

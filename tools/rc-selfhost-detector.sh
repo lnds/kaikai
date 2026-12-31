@@ -36,6 +36,8 @@
 # C half always runs. Exits non-zero on any detected UAF/double-free.
 
 set -u
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"

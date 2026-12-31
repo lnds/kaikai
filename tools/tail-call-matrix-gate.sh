@@ -14,6 +14,8 @@
 # overflows.
 
 set -u
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 KAI="$ROOT/bin/kai"

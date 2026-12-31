@@ -196,6 +196,10 @@ kai build examples/phase4/euler1.kai -o euler1
 #  sum = 233168
 ```
 
+`kai build` and `kai run` make a debug build, which compiles fast and keeps
+source-level stack traces. Ship with `--release`; `--optimized` gives an
+optimised build that keeps its symbols (`kai info install`).
+
 There are two backends:
 
 - `native` (default) — the in-process libLLVM backend (builds the module

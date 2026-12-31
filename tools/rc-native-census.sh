@@ -37,6 +37,8 @@
 # Requires a KAI_LLVM=1 kaic2; exits 2 when the native backend is absent.
 
 set -u
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 cd "$(dirname "$0")/.."
 export ROOT="$(pwd)"

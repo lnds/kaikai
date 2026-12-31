@@ -33,7 +33,9 @@ A C-only `kaic2` prints `note: native backend unavailable … using the C backen
 
 `./bin/kai typecheck <file.kai>` is the fast edit-loop answer to "does this compile?": it runs the full front-end (resolve + infer + protocol/kind/effect checks) and the checks of every instantiation, then stops — no codegen, no `cc`, no link, so it behaves identically on a C-only and a native `kaic2`. Diagnostics and exit code are identical to a build's, a bound violated at a concrete instantiation included (gate: `make test-check-parity`); errors that only surface in a backend subset gap are out of its scope by design, and the other report flags stop before monomorphisation. The JSON report flags ride it; `kai typecheck f.kai --diags-json` reports the same run as JSON, gated against the negative corpus by `make test-check-parity` (`tools/diags-json-parity.py`).
 
-The profile also says how many copies of generic functions a build makes (`docs/decisions/separate-compilation-2026-12-27.md` §The budget): `kai` passes `--copies release` or `--copies debug` to `kaic2`, and nothing for the default. `KAI_COPIES` names another policy: those three, `none` (only what a program cannot run without), `all` (no limit), or `<times>:<free>` to measure a pair of values.
+`kai build` and `kai run` build the debug profile unless a flag says `--optimized` or `--release`, or `KAI_PROFILE` names one (`docs/decisions/default-profile-debug-2026-12-31.md`). The Makefiles and the CI workflows export `KAI_PROFILE=optimized`, so their gates measure and check optimised programs; a gate that means another profile passes its flag.
+
+The profile also says how many copies of generic functions a build makes (`docs/decisions/separate-compilation-2026-12-27.md` §The budget): `kai` passes `--copies release` or `--copies debug` to `kaic2`, and nothing for `--optimized`. `KAI_COPIES` names another policy: those three, `none` (only what a program cannot run without), `all` (no limit), or `<times>:<free>` to measure a pair of values.
 
 ### The kai binary (`tools/kai`)
 
@@ -141,9 +143,9 @@ one that defines a function. Tests: `examples/cache/units_*.sh` and
 
 A release tarball carries, in `share/kaikai/prepared/`, what every user's
 first build would otherwise make: the runtime owner object, the parsed core
-blobs, the units of the whole standard library for `build` and `build
---release`, and the core unit for the profiles that build it another way (`run`,
-`test`, `bench`, `check`). `--debug` and the C backend find only the first two,
+blobs, the units of the whole standard library for `build --optimized` and `build
+--release`, and the core unit for the verbs that build it another way (`test`,
+`bench`, `check`). A debug build and the C backend find only the first two,
 because debug information names the directory of the sources.
 `scripts/build-release.sh` makes them with `kai __prepare`, which runs those
 commands on a sample, and on a program that imports every module, with an empty
@@ -425,7 +427,7 @@ Gate: `make -C stage2 test-job-budget` (`tools/test-job-budget.sh`) starts sever
 
 One TU per module keeps cc from inlining across modules, so a call through a forwarder in another module costs what whole-program C does not. A ship build (`kai build --release`) therefore compiles each TU with `-flto=thin` and links with the linker's incremental LTO cache, under `<cache root>/lto` (trimmed with the other shared caches), so a warm relink re-optimises only what changed. `cli_lto.plan` turns it on only when a probe of the toolchain shows both: the compiler is clang (`__clang__`) and a trivial program links with the cache option — `-Wl,-cache_path_lto` on a Mach-O target (ld64), `-fuse-ld=lld -Wl,--thinlto-cache-dir` elsewhere. gcc, or a linker without a cache option, gets the plain build: gcc's LTO has no incremental cache, so every relink would re-optimise the whole program. The probe's answer is kept per compiler identity (`probe-<key>` in the same directory); the flags enter the object-cache key through `cflags_compile`, so a toolchain change never reuses stale objects.
 
-A dev build (`kai build`, `kai run`, `kai test`) links without LTO and never runs the probe: the thin link costs about 80 ms on a 41-module edit loop. `KAI_LTO=1` asks for it in any mode (`make kaic2-fast` does, so the compiler it builds keeps its cross-module inlining), `KAI_LTO=0` refuses it; a `CFLAGS` that carries its own `-flto*` or `-O0`, and a debug build, leave it off. Gate: `examples/cache/wrapper_modular_lto.sh` (in `make test-core-cache`) builds as dev (no bitcode, no probe), as `--release` and as `--release` with `KAI_LTO=0` under the default `cc` and `clang`, and asserts equal output, bitcode objects exactly when the probe found a cache, and a warm relink that recompiles nothing and links the same code.
+A dev build (`kai build`, `kai run`, `kai test`, `--optimized`) links without LTO and never runs the probe: the thin link costs about 80 ms on a 41-module edit loop. `KAI_LTO=1` asks for it in any mode (`make kaic2-fast` does, so the compiler it builds keeps its cross-module inlining), `KAI_LTO=0` refuses it; a `CFLAGS` that carries its own `-flto*` or `-O0`, and a debug build, leave it off. Gate: `examples/cache/wrapper_modular_lto.sh` (in `make test-core-cache`) builds as dev (no bitcode, no probe), as `--release` and as `--release` with `KAI_LTO=0` under the default `cc` and `clang`, and asserts equal output, bitcode objects exactly when the probe found a cache, and a warm relink that recompiles nothing and links the same code.
 
 ## The pruning differential — `KAI_CORE_PRUNE=off`
 

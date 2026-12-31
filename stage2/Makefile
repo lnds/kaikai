@@ -18,6 +18,9 @@ UNAME_S := $(shell uname -s)
 # build and would write there while the directory is removed.
 export KAI_CACHE_TRIM := 0
 
+# The gates measure and check optimised programs, not the debug default.
+export KAI_PROFILE ?= optimized
+
 # User programs get a 32 MiB main stack from the runtime itself (host.h); a
 # test that needs a tighter one sets KAI_MAIN_STACK_SIZE at run time.
 

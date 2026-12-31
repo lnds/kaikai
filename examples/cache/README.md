@@ -45,6 +45,8 @@ cover the cache, so this differential is what proves a hit reconstructs
 exactly the decls a fresh parse would:
 
 - `userb_cold_warm_identical.sh`
+- `userb_every_decl_class.sh` — the same for a module holding each class of
+  declaration.
 - `userb_kind_decl_module.sh` — the same for a module declaring a `kind`.
 
 Both:

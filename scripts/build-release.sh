@@ -171,12 +171,12 @@ make -C tools/kai kai >&2
 # libexec/kaikai/kai-pkg — without it, any project with a kai.toml fails
 # with "installation is corrupt". Built with the C backend.
 echo "==> building kai-pkg"
-KAI_BACKEND=c ./bin/kai build tools/kai-pkg/main.kai -o tools/kai-pkg/kai-pkg >&2
+KAI_BACKEND=c ./bin/kai build --optimized tools/kai-pkg/main.kai -o tools/kai-pkg/kai-pkg >&2
 
 # Build kai-lsp (the Language Server): installed mode looks for
 # libexec/kaikai/kai-lsp, dev mode auto-builds. Built with the C backend.
 echo "==> building kai-lsp"
-KAI_BACKEND=c ./bin/kai build tools/kai-lsp/main.kai -o tools/kai-lsp/kai-lsp >&2
+KAI_BACKEND=c ./bin/kai build --optimized tools/kai-lsp/main.kai -o tools/kai-lsp/kai-lsp >&2
 
 # Copy artifacts.
 echo "==> assembling installed layout at $STAGE"
