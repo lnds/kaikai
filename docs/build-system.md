@@ -71,8 +71,7 @@ The directory embeds the toolchain id (kaic2 mtime+size), so a rebuilt
 compiler never reads another build's entries; entries are additionally
 keyed on core source content + edition, so a stale hit is impossible —
 any mismatch is a miss that falls back to the full compile. The first
-build populates the cache (lazy warm); `make warm-core` pre-warms it
-explicitly (useful as an install or CI-init step). Knobs:
+build populates the cache. Knobs:
 `KAI_CORE_CACHE=0` disables, `KAI_CORE_CACHE_DIR` moves the root,
 `KAI_CORE_CACHE_STATS=1` prints per-layer hit/miss lines. Raw `kaic2`
 invocations (Makefile gates, selfhost, parity) pass no cache flags and
@@ -105,6 +104,11 @@ joins them. They live in `<cache root>/units`, shared by every project
 | `<key>.unit` | the record of the object: what the unit asked of the others with the answers, and what it tells them | the unit's typed code and the kind of build |
 | `<key>.o`, `.o.sum` | the object and its digest | the unit's typed code, the kind of build and the answers it got |
 | `runtime/<key>.o` | the runtime owner object | its sources, flags, C compiler and target |
+
+The units to compile go through the back half a batch at a time, in import
+order, and `KAI_NATIVE_JOBS` threads verify, optimise and emit the objects of
+a batch while the next is prepared. `kai` sets it to the compile slots it
+holds. The objects do not depend on it.
 
 The *kind of build* is the compiler, the edition, the target, the copy policy
 and every `KAI_*` variable the emitter could read (`object_env.kai`).

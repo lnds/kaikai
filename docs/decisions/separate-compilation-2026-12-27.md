@@ -688,6 +688,12 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 > 5. **Units scheduled by import on all cores.** Deletes `warm-core` and the
 >    start-up preparation of the runtime.
 >
+> Part 5 is done as far as it pays. Objects are verified, optimised and emitted
+> on all cores, and the units reach the emitter a batch at a time, in import
+> order. The back half and the front end stay on one thread, since their values
+> are not shared between threads. `warm-core` is gone. The runtime's bitcode is
+> still parsed at process start: that runs beside the front end.
+>
 > The order of 2 and 3 is forced by `cost-ab`: a compile to C keeps no units, so
 > without the cuts the empty program costs 3.91 G instructions and not 1.13 G.
 >
