@@ -124,6 +124,8 @@ LLVM_LDFLAGS  := $(shell $(LLVM_CONFIG) --ldflags) $(shell $(LLVM_CONFIG) --link
 # by default. Gated on -lzstd actually appearing, so a vendored static
 # libLLVM (built without zstd) never picks up Homebrew lib dirs.
 ifeq ($(UNAME_S),Darwin)
+# A dynamic library no symbol needs still costs its load on every launch.
+LLVM_LDFLAGS += -Wl,-dead_strip_dylibs
 ifneq ($(filter -lzstd,$(LLVM_SYSLIBS)),)
 BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
 ifneq ($(BREW_PREFIX),)
