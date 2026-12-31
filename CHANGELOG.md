@@ -84,6 +84,22 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.215.0 (2026-12-31)
+
+### Changed
+
+- compile speed train 9 (#3829)
+- compile speed train 8 (#3828)
+- compile speed train 7 (#3827)
+- compile speed train 6 (#3826)
+- compile speed train 5 (#3825)
+- compile speed train 4 (#3824)
+- compile speed train 3 (#3823)
+- compile speed train 2 (#3822)
+- compile speed train 1 (#3819)
+- **cli**: link and strip without the xcrun shims, and skip nm when nothing names kai_worker (#3809)
+- **cli**: read prepared digests in order and headers by their directives (#3804)
+
 ## v0.214.0 (2026-12-30)
 
 ### Added
