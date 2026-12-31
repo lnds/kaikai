@@ -15,6 +15,7 @@ import compiler.ast_ids
 import compiler.back_door
 import compiler.back_half
 import compiler.back_units
+import compiler.call_facts
 import compiler.call_graph
 import compiler.cache_key
 import compiler.driver_back
@@ -441,13 +442,86 @@ type AtLevel = { id: SymId, level: Int }
 
 type Levels = { held: NameIndex[AtLevel], rows: [(Int, Placed)], top: Int }
 
+# The ownership pass goes level by level, since a unit needs the calls of the
+# ones it names. What comes before it and the lowering after it need no other
+# unit, so every unit takes them at once. What is left goes by level again.
 fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable = match p.waiting {
   [] -> p
-  _ -> foldl(
-    levels_of(list_reverse(p.waiting)),
-    Progress { ...p, waiting: [], awaited: idx_empty() },
-    (acc, units) => compile_level(b, acc, units)
+  _ -> {
+    let by_level = levels_of(list_reverse(p.waiting))
+    let ready = __par_map(concat(by_level), u => unbox_step(b, u))
+    let owned = foldl(
+      split_levels(ready, by_level, []),
+      Owning { calls: p.known.calls, levels: [] },
+      (acc, units) => own_level(b, acc, units)
+    )
+    let levels = list_reverse(owned.levels)
+    let lowered = __par_map(concat(levels), s => lower_step(b, s))
+    compile_levels(b, Progress { ...p, waiting: [], awaited: idx_empty() }, lowered, levels)
+  }
+}
+
+# A unit before its ownership pass, after it, and after its lowering.
+type Readied = { unit: Placed, unboxed: Unboxed }
+
+type Stepped = { unit: Placed, step: UnitStep }
+
+type Halfway = { stepped: Stepped, kp: KProgram }
+
+# The calls known so far and the units of each level, the last level first.
+type Owning = { calls: CallFacts, levels: [[Stepped]] }
+
+fn unbox_step(b: Build, u: Placed) : Readied / Console + Mutable =
+  Readied { unit: u, unboxed: bh_unboxed(u.unit, b.door) }
+
+# `ready`, one row for each unit of `levels` in order, by level.
+fn split_levels(ready: [Readied], levels: [[Placed]], acc: [[Readied]]) : [[Readied]] =
+  match levels {
+    [] -> list_reverse(acc)
+    [level, ...more] -> {
+      let n = list_length(level)
+      split_levels(drop(ready, n), more, [take(ready, n), ...acc])
+    }
+  }
+
+fn own_level(
+  b: Build,
+  acc: Owning,
+  units: [Readied]
+) : Owning / Console + File + Mutable {
+  let one = (r: Readied) => Stepped {
+    unit: r.unit,
+    step: bh_owned(r.unit.unit, r.unboxed, acc.calls, b.door)
+  }
+  let done = match units {
+    [u] -> [one(u)]
+    _ -> __par_map(units, one)
+  }
+  let calls = foldl(
+    done,
+    acc.calls,
+    (known, s) => facts_with_private(
+      known,
+      private_calls(s.step.owned.calls, s.step.unboxed.unboxed)
+    )
   )
+  Owning { calls: calls, levels: [done, ...acc.levels] }
+}
+
+fn lower_step(b: Build, s: Stepped) : Halfway / Console =
+  Halfway { stepped: s, kp: bh_lowered(s.step, b.door) }
+
+fn compile_levels(
+  b: Build,
+  p: Progress,
+  lowered: [Halfway],
+  levels: [[Stepped]]
+) : Progress / Console + File + Mutable = match levels {
+  [] -> p
+  [level, ...more] -> {
+    let n = list_length(level)
+    compile_levels(b, compile_level(b, p, take(lowered, n)), drop(lowered, n), more)
+  }
 }
 
 # `units`, which are in the order of the units, by level and in that order
@@ -488,13 +562,13 @@ fn level_one(acc: Levels, u: Placed) : Levels {
 fn compile_level(
   b: Build,
   p: Progress,
-  units: [Placed]
+  units: [Halfway]
 ) : Progress / Console + File + Mutable {
   let known = p.known
   # A stale pass lacks the heads of its stale units: what it emits would be
   # kept under the name of the whole program's.
   let emits = p.stale == []
-  let one = (u: Placed) => compile_unit(b, known, u)
+  let one = (h: Halfway) => compile_unit(b, known, h)
   let made = match units {
     [u] -> [one(u)]
     _ -> __par_map(units, one)
@@ -508,7 +582,7 @@ fn compile_level(
       b,
       acc,
       Unemitted {
-        unit: um.fst,
+        unit: um.fst.stepped.unit,
         made: um.snd,
         facts: p.facts,
         heads: p.heads,
@@ -521,10 +595,10 @@ fn compile_level(
 fn compile_unit(
   b: Build,
   known: Known,
-  u: Placed
+  h: Halfway
 ) : Compiled / Console + File + Mutable {
-  let (made, _) = back_half([u.unit], known, b.door, b.opts)
-  match made {
+  let u = h.stepped.unit
+  match bh_made(h.stepped.step, h.kp, known, b.opts) {
     [m, ..._] -> Compiled {
       tells: tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root),
       lowered: m

@@ -181,12 +181,15 @@ int kaicli_link_file(const char *from, const char *to) {
     return 1;
 }
 
-/* Links queued by `kaicli_link_add`, made together by `kaicli_link_run`: a
-   directory entry costs enough that a few hundred are worth several threads. */
+/* Work queued on files and done on several threads: a directory entry costs
+   enough that a few hundred are worth it. */
 #define LINKERS 8
+#define SWEEPERS 4
 static struct { char *from, *to; } *links;
 static size_t link_n, link_cap, link_next;
 static pthread_mutex_t link_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int kaicli_remove_tree(const char *path);
 
 void kaicli_link_add(const char *from, const char *to) {
     if (link_n == link_cap) {
@@ -200,26 +203,82 @@ void kaicli_link_add(const char *from, const char *to) {
     link_n++;
 }
 
-static void *link_queued(void *arg) {
-    for (;;) {
-        pthread_mutex_lock(&link_lock);
-        size_t i = link_next++;
-        pthread_mutex_unlock(&link_lock);
-        if (i >= link_n) return arg;
-        if (kaicli_link_file(links[i].from, links[i].to)) used_now(links[i].from);
-    }
+/* The next queued entry, or `link_n` when none is left. */
+static size_t queue_take(void) {
+    pthread_mutex_lock(&link_lock);
+    size_t i = link_next < link_n ? link_next++ : link_n;
+    pthread_mutex_unlock(&link_lock);
+    return i;
 }
 
-void kaicli_link_run(void) {
+/* Run `work` over the queue on up to `width` threads, then empty it. */
+static void queue_run(void *(*work)(void *), void *arg, int width) {
     pthread_t threads[LINKERS - 1];
     int started = 0;
-    while (started < LINKERS - 1 && (size_t) started + 1 < link_n &&
-           pthread_create(&threads[started], NULL, link_queued, NULL) == 0)
+    while (started < width - 1 && (size_t) started + 1 < link_n &&
+           pthread_create(&threads[started], NULL, work, arg) == 0)
         started++;
-    link_queued(NULL);
+    work(arg);
     for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
     for (size_t i = 0; i < link_n; i++) { free(links[i].from); free(links[i].to); }
     link_n = link_next = 0;
+}
+
+static void *link_queued(void *arg) {
+    size_t i;
+    while ((i = queue_take()) < link_n)
+        if (kaicli_link_file(links[i].from, links[i].to)) used_now(links[i].from);
+    return arg;
+}
+
+void kaicli_link_run(void) { queue_run(link_queued, NULL, LINKERS); }
+
+struct scan { const char *text; int found; };
+
+static void *scan_queued(void *arg) {
+    struct scan *sc = arg;
+    size_t i;
+    while ((i = queue_take()) < link_n) {
+        if (kaicli_has_cstring(links[i].from, sc->text)) {
+            pthread_mutex_lock(&link_lock);
+            sc->found = 1;
+            link_next = link_n;
+            pthread_mutex_unlock(&link_lock);
+        }
+    }
+    return arg;
+}
+
+/* True when a file queued by `kaicli_link_add` holds `text` as `kaicli_has_cstring` reads it. */
+int kaicli_any_has_cstring(const char *text) {
+    struct scan sc = { text, 0 };
+    queue_run(scan_queued, &sc, SWEEPERS);
+    return sc.found;
+}
+
+static void *unlink_queued(void *arg) {
+    size_t i;
+    while ((i = queue_take()) < link_n) unlink(links[i].from);
+    return arg;
+}
+
+/* `kaicli_remove_tree` for a directory of many files: they go on several
+   threads, and whatever else is there goes with the walk. */
+int kaicli_remove_files_and_tree(const char *path) {
+    struct stat st;
+    DIR *d = lstat(path, &st) == 0 && S_ISDIR(st.st_mode) ? opendir(path) : NULL;
+    if (d) {
+        struct dirent *e;
+        char file[4096];
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 || e->d_type == DT_DIR) continue;
+            if (snprintf(file, sizeof file, "%s/%s", path, e->d_name) < (int) sizeof file)
+                kaicli_link_add(file, "");
+        }
+        closedir(d);
+        queue_run(unlink_queued, NULL, SWEEPERS);
+    }
+    return kaicli_remove_tree(path);
 }
 
 /* Set the file's times to now, as `touch` on a file that exists. */
