@@ -22,12 +22,12 @@ import compiler.resolve_names
 import compiler.resolve_program
 import compiler.import_unit
 import compiler.user_cache
-import compiler.load_ahead
 import compiler.block_scope
 import compiler.parse_state
 import compiler.parse_lexical
 import compiler.driver_front
-import compiler.infer_index.{idx_empty}
+import compiler.parse_decls
+import compiler.infer_index
 
 fn resolve_module(
   base_dir: String,
@@ -294,8 +294,9 @@ fn load_source(
   home: String,
   src: String
 ) : ResolveState / Console + File {
-  let hit_probe = if cache_dir != "" and (not rs_in.legacy) {
-    ahead_lookup(rs_in.ahead, cache_dir, abs_path, home, src)
+  let held = find(idx_chain(rs_in.ahead, abs_path), a => a.home == home)
+  let hit_probe = if cache_dir != "" and (not rs_in.legacy) and is_none(held) {
+    uc_lookup(cache_dir, home, src)
   } else {
     UcMiss("")
   }
@@ -304,15 +305,22 @@ fn load_source(
     _ -> false
   }
   # A cached parse blob is only written for text that lexed clean.
-  let tokens = if cached { [] } else { tokenize(src) }
-  let lex_errs = if cached { [] } else { lex_diags(abs_path, src, tokens) }
+  let tokens = match held {
+    Some(a) -> a.tokens
+    None -> if cached { [] } else { tokenize(src) }
+  }
+  let lex_errs = if cached or is_some(held) { [] } else { lex_diags(abs_path, src, tokens) }
   if not list_is_empty(lex_errs) {
     rs_report(rs_in, lex_errs)
   } else {
     # A hit hands back the post-doc-strip decls the parse would
     # produce; process_imports still runs over them (their DImport
     # nodes are preserved), so transitive loads happen as on a miss.
-    match uc_resolve_decls(hit_probe, abs_path, home, src, tokens, cache_dir, rs_in.legacy) {
+    let read = match held {
+      Some(a) -> UCDcls(a.decls, a.rows, a.diags)
+      None -> uc_resolve_decls(hit_probe, abs_path, home, src, tokens, cache_dir, rs_in.legacy)
+    }
+    match read {
       UCFailed(ds) -> rs_report(rs_in, ds)
       UCDcls(decls, rows, doc_diags) ->
         adopt_module(
@@ -496,6 +504,130 @@ fn process_imports(
   }
 }
 
+# --- reading ahead --------------------------------------------------------
+
+# Fewer modules than this are read on the thread that loads them.
+const AHEAD_PAR : Int = 4
+
+type Reached = { path: String, found: Option[Ahead] }
+
+# The modules `mods` reach, read and parsed on every thread, a level of the
+# import graph at a time. A module that fails to read is left to its load,
+# which reports it.
+fn read_ahead(
+  base_dir: String,
+  mods: [String],
+  seen: NameIndex[String],
+  search_paths: [String],
+  cores: [ModuleEntry],
+  loaded: NameIndex[String],
+  cache_dir: String,
+  acc: NameIndex[Ahead]
+) : NameIndex[Ahead] / Console + File + Mutable {
+  let (wanted, seen1) = unseen(mods, seen, [])
+  if list_is_empty(wanted) {
+    acc
+  } else {
+    let one = (m: String) => read_one(base_dir, m, search_paths, cores, loaded, cache_dir)
+    let read = if list_length(wanted) < AHEAD_PAR { map(wanted, one) } else { __par_map(wanted, one) }
+    let next = flat_map(
+      read,
+      r => match r.found {
+        Some(a) -> imported_paths(a.decls)
+        None -> []
+      }
+    )
+    let acc1 = foldl(
+      read,
+      acc,
+      (ix, r) => match r.found {
+        Some(a) -> idx_prepend(ix, r.path, a)
+        None -> ix
+      }
+    )
+    read_ahead(base_dir, next, seen1, search_paths, cores, loaded, cache_dir, acc1)
+  }
+}
+
+fn unseen(
+  mods: [String],
+  seen: NameIndex[String],
+  acc: [String]
+) : ([String], NameIndex[String]) = match mods {
+  [] -> (list_reverse(acc), seen)
+  [m, ...rest] -> if list_is_empty(idx_chain(seen, m)) {
+    unseen(rest, idx_prepend(seen, m, m), [m, ...acc])
+  } else {
+    unseen(rest, seen, acc)
+  }
+}
+
+# The paths `ds` imports from the root's directory.
+fn imported_paths(ds: [Decl]) : [String] = flat_map(
+  ds,
+  d => match d {
+    DImport(ik, _, _) if not is_fmt_lib_import(ik) -> match ik {
+      IkPath(p) -> [p]
+      IkAlias(p, _) -> [p]
+      IkSelective(p, _) -> [p]
+      IkHole(_) -> []
+    }
+    _ -> []
+  }
+)
+
+fn read_one(
+  base_dir: String,
+  mod_path: String,
+  search_paths: [String],
+  cores: [ModuleEntry],
+  loaded: NameIndex[String],
+  cache_dir: String
+) : Reached / Console + File = match find_module_file(base_dir, mod_path, search_paths) {
+  CF(raw_path, Some(src)) -> {
+    let path = baked_twin(abspath(raw_path), src)
+    let found = if list_is_empty(idx_chain(loaded, path)) {
+      read_module(path, module_home(mod_path, cores), src, cache_dir)
+    } else {
+      None
+    }
+    Reached { path: path, found: found }
+  }
+  CF(raw_path, None) -> Reached { path: raw_path, found: None }
+}
+
+fn read_module(
+  path: String,
+  home: String,
+  src: String,
+  cache_dir: String
+) : Option[Ahead] / Console + File {
+  let probe = if cache_dir != "" { uc_lookup(cache_dir, home, src) } else { UcMiss("") }
+  match probe {
+    UcHit(decls, rows) ->
+      Some(Ahead { home: home, tokens: [], decls: decls, rows: rows, diags: [] })
+    UcMiss(content_hex) -> {
+      let tokens = tokenize(src)
+      if any(tokens, t => match t.kind {
+        TkError(_) -> true
+        _ -> false
+      }) {
+        None
+      } else {
+        let parsed = parse_program_quiet(path, src, tokens, home)
+        match parsed.decls {
+          None -> None
+          Some(_) -> match uc_adopt_parse(parsed, path, src, content_hex, cache_dir, false) {
+            UCDcls(decls, rows, diags) ->
+              Some(Ahead { home: home, tokens: tokens, decls: decls, rows: rows, diags: diags })
+            UCFailed(_) -> None
+          }
+        }
+      }
+    }
+  }
+}
+
 # Given a root file's path and its parsed decls, return the flat
 # decl list with every (transitively-)imported module's decls
 # prepended in topological order and with every DImport stripped,
@@ -523,7 +655,7 @@ pub(pkg) fn expand_imports(
   plan: PkgPlan,
   legacy: Bool,
   stats: Bool
-) : ExpandedProgram / Console + File {
+) : ExpandedProgram / Console + File + Mutable {
   let base_dir = dir_of(root_path)
   # Canonicalise root + core paths so the resolver's `visited`
   # dedup compares against the same shape `resolve_module` will
@@ -559,7 +691,20 @@ pub(pkg) fn expand_imports(
     looped: false,
     plan: plan,
     legacy: legacy,
-    ahead: if cache_dir == "" or legacy { idx_empty() } else { ahead_read(cache_dir, canon_root) }
+    ahead: if legacy {
+      idx_empty()
+    } else {
+      read_ahead(
+        base_dir,
+        imported_paths(root_decls),
+        idx_empty(),
+        search_paths,
+        cores,
+        visited_of([canon_root, ...canon_cores]),
+        cache_dir,
+        idx_empty()
+      )
+    }
   }
   let rs_roots = load_test_roots(
     base_dir,
@@ -593,18 +738,6 @@ pub(pkg) fn expand_imports(
   let ledger =
     if list_is_empty(test_roots) { rs1.imports } else { ledger_without_scans(rs1.imports) }
   let mods = rs_modules(rs1)
-  if cache_dir != "" and (not legacy) and rs1.errs == 0 {
-    ahead_write(
-      cache_dir,
-      canon_root,
-      map(
-        mods,
-        m => match m {
-          ME(home, _, origin, _, _) -> Listed { path: origin, home: home }
-        }
-      )
-    )
-  }
   let cycles = if rs1.looped { import_cycles(rs1, mods) } else { [] }
   let ordered = if rs1.looped {
     cycles_reorder(rs1, mods, cycles, rs_segs(rs1), rs_decls(rs1))
