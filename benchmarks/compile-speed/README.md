@@ -43,7 +43,8 @@ line counts of all three are in the table.
 - **base edit**: the same in `base`, which every module imports.
 
 The number in parentheses is billions of instructions retired by `kai` and
-`kaic2` (macOS only); the C compiler that links is not in it.
+`kaic2` (macOS only); the C compiler that links is not in it. It comes from one
+extra pass that is not timed, so no wrapper adds to kaikai's wall times.
 
 ## What the profiles mean
 
