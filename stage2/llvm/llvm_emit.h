@@ -261,6 +261,12 @@ static LLVMTargetMachineRef kai_llvm_create_target_machine(LLVMTargetRef target,
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         target, triple, cpu ? cpu : "", features ? features : "",
         kai_llvm_cgen_level(), LLVMRelocPIC, LLVMCodeModelDefault);
+    /* Unoptimised codegen selects with FastISel, which costs less than the
+     * GlobalISel some targets default to at that level. */
+    if (tm && kai_llvm_cgen_level() == LLVMCodeGenLevelNone) {
+        LLVMSetTargetMachineGlobalISel(tm, 0);
+        LLVMSetTargetMachineFastISel(tm, 1);
+    }
     if (cpu) LLVMDisposeMessage(cpu);
     if (features) LLVMDisposeMessage(features);
     return tm;
