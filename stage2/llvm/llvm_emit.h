@@ -405,6 +405,198 @@ static void kai_llvm_dump_ir(LLVMModuleRef m, const char *path) {
     LLVMDisposeMessage(text);
 }
 
+/* --- codegen on several threads --- */
+/* A large optimised module is lowered in contiguous runs of its functions, each
+ * in its own context, and `ld -r` joins the objects: the passes have already
+ * run on the whole module, so the machine code is the same. */
+#if defined(__APPLE__)
+#define KAI_SPLIT_MAX 8
+#define KAI_SPLIT_MIN 16000
+#define KAI_SPLIT_GRAIN 6000
+
+static size_t kai_split_size(LLVMValueRef f) {
+    size_t n = 0;
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(f); b; b = LLVMGetNextBasicBlock(b))
+        for (LLVMValueRef i = LLVMGetFirstInstruction(b); i; i = LLVMGetNextInstruction(i)) n++;
+    return n;
+}
+
+/* How many runs `m` is worth, 1 for none: KAI_NATIVE_SPLIT caps them. */
+static int kai_split_parts(LLVMModuleRef m) {
+    /* `ld -r` would leave debug info behind in the parts. */
+    if (kai_llvm_wasm_target() || LLVMGetFirstGlobalAlias(m) || LLVMGetNamedMetadata(m, "llvm.dbg.cu", 11)) return 1;
+    const char *e = getenv("KAI_NATIVE_SPLIT");
+    long cap = (e && e[0]) ? strtol(e, NULL, 10) : sysconf(_SC_NPROCESSORS_ONLN);
+    if (cap > KAI_SPLIT_MAX) cap = KAI_SPLIT_MAX;
+    size_t total = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) total += kai_split_size(f);
+    long k = total < KAI_SPLIT_MIN ? 1 : (long) (total / KAI_SPLIT_GRAIN);
+    if (k > cap) k = cap;
+    return k < 2 ? 1 : (int) k;
+}
+
+/* A symbol one run may take from another: `tag` keeps it apart from the same
+ * name in another object, and hidden keeps it inside the linked image. A
+ * private constant of no significant address stays, copied into each run. */
+static void kai_split_promote(LLVMValueRef v, const char *tag, unsigned *anon, int is_global) {
+    LLVMLinkage l = LLVMGetLinkage(v);
+    if (l != LLVMInternalLinkage && l != LLVMPrivateLinkage) return;
+    if (is_global && l == LLVMPrivateLinkage && LLVMIsGlobalConstant(v)
+        && LLVMGetUnnamedAddress(v) == LLVMGlobalUnnamedAddr) return;
+    size_t n = 0;
+    const char *nm = LLVMGetValueName2(v, &n);
+    char *out = (char *) malloc(n + strlen(tag) + 16);
+    if (n == 0) sprintf(out, "_kai_part_%u%s", ++*anon, tag);
+    else sprintf(out, "%s%s", nm, tag);
+    LLVMSetValueName2(v, out, strlen(out));
+    free(out);
+    LLVMSetLinkage(v, LLVMExternalLinkage);
+    LLVMSetVisibility(v, LLVMHiddenVisibility);
+}
+
+typedef struct {
+    LLVMMemoryBufferRef bc;
+    size_t lo, hi;
+    int first, rc;
+    char path[4096];
+    pthread_t th;
+} KaiSplitPart;
+
+/* Turn a definition into a declaration, so no codegen pass visits its body. */
+static void kai_split_drop_body(LLVMValueRef f) {
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(f); b; b = LLVMGetNextBasicBlock(b)) {
+        LLVMValueRef i, next;
+        for (i = LLVMGetFirstInstruction(b); i; i = next) {
+            next = LLVMGetNextInstruction(i);
+            if (LLVMGetFirstUse(i)) LLVMReplaceAllUsesWith(i, LLVMGetUndef(LLVMTypeOf(i)));
+            LLVMInstructionEraseFromParent(i);
+        }
+    }
+    while (LLVMGetFirstBasicBlock(f)) LLVMDeleteBasicBlock(LLVMGetFirstBasicBlock(f));
+    LLVMSetPersonalityFn(f, NULL);
+    LLVMSetSubprogram(f, NULL);
+    LLVMGlobalClearMetadata(f);
+    LLVMSetLinkage(f, LLVMExternalLinkage);
+    LLVMSetVisibility(f, LLVMHiddenVisibility);
+}
+
+/* Keep of the module in `bc` the functions [lo, hi) of its definition order;
+ * the first run alone defines the variables and the appending arrays. */
+static void *kai_split_worker(void *arg) {
+    KaiSplitPart *p = (KaiSplitPart *) arg;
+    p->rc = 1;
+    LLVMContextRef cx = LLVMContextCreate();
+    LLVMModuleRef m = NULL;
+    LLVMMemoryBufferRef copy = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+        LLVMGetBufferStart(p->bc), LLVMGetBufferSize(p->bc), "part");
+    if (LLVMParseBitcodeInContext2(cx, copy, &m)) { LLVMDisposeMemoryBuffer(copy); LLVMContextDispose(cx); return NULL; }
+    LLVMDisposeMemoryBuffer(copy);
+    size_t at = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMIsDeclaration(f)) continue;
+        if (LLVMGetLinkage(f) == LLVMAvailableExternallyLinkage) { kai_split_drop_body(f); continue; }
+        if (at < p->lo || at >= p->hi) kai_split_drop_body(f);
+        at++;
+    }
+    if (!p->first) {
+        LLVMValueRef next;
+        for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = next) {
+            next = LLVMGetNextGlobal(g);
+            if (LLVMIsDeclaration(g) || LLVMGetLinkage(g) == LLVMPrivateLinkage) continue;
+            if (LLVMGetLinkage(g) == LLVMAppendingLinkage) { LLVMDeleteGlobal(g); continue; }
+            LLVMSetInitializer(g, NULL);
+            LLVMSetLinkage(g, LLVMExternalLinkage);
+            /* Hidden, so a read addresses it as the run that defines it does. */
+            LLVMSetVisibility(g, LLVMHiddenVisibility);
+        }
+    }
+    char *triple = LLVMGetDefaultTargetTriple();
+    LLVMTargetRef target = NULL;
+    char *err = NULL;
+    if (!LLVMGetTargetFromTriple(LLVMGetTarget(m), &target, &err)) {
+        LLVMTargetMachineRef tm = kai_llvm_create_target_machine(target, LLVMGetTarget(m));
+        if (!LLVMTargetMachineEmitToFile(tm, m, p->path, LLVMObjectFile, &err)) p->rc = 0;
+        LLVMDisposeTargetMachine(tm);
+    }
+    if (err) LLVMDisposeMessage(err);
+    LLVMDisposeMessage(triple);
+    LLVMDisposeModule(m);
+    LLVMContextDispose(cx);
+    return NULL;
+}
+
+static int kai_split_join_objects(KaiSplitPart *parts, int k, const char *out) {
+    char *argv[KAI_SPLIT_MAX + 8];
+    int n = 0;
+    argv[n++] = (char *) "/usr/bin/ld";
+    argv[n++] = (char *) "-r";
+    argv[n++] = (char *) "-keep_private_externs";
+    argv[n++] = (char *) "-o";
+    argv[n++] = (char *) out;
+    for (int i = 0; i < k; i++) argv[n++] = parts[i].path;
+    argv[n] = NULL;
+    pid_t pid;
+    extern char **environ;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) return 1;
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return 1;
+    return !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/* Lower the optimised module `m` into the object `out` in `k` runs. Returns
+ * non-zero with `m` still whole, so the caller can lower it at once. */
+static int kai_split_emit(LLVMModuleRef m, const char *out, const char *dest, int k) {
+    const char *base = strrchr(dest, '/');
+    char tag[24];
+    snprintf(tag, sizeof tag, "$%016llx",
+             (unsigned long long) kai_fnv1a64(base ? base + 1 : dest, strlen(base ? base + 1 : dest)));
+    unsigned anon = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f))
+        if (!LLVMIsDeclaration(f)) kai_split_promote(f, tag, &anon, 0);
+    for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g))
+        if (!LLVMIsDeclaration(g)) kai_split_promote(g, tag, &anon, 1);
+
+    size_t total = 0, nf = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMIsDeclaration(f) || LLVMGetLinkage(f) == LLVMAvailableExternallyLinkage) continue;
+        total += kai_split_size(f);
+        nf++;
+    }
+    KaiSplitPart parts[KAI_SPLIT_MAX];
+    LLVMMemoryBufferRef bc = LLVMWriteBitcodeToMemoryBuffer(m);
+    size_t at = 0, seen = 0;
+    LLVMValueRef f = LLVMGetFirstFunction(m);
+    for (int i = 0; i < k; i++) {
+        parts[i].bc = bc;
+        parts[i].lo = at;
+        parts[i].first = i == 0;
+        size_t upto = total * (size_t) (i + 1) / (size_t) k;
+        for (; f && at < nf && (i == k - 1 || seen < upto); f = LLVMGetNextFunction(f)) {
+            if (LLVMIsDeclaration(f) || LLVMGetLinkage(f) == LLVMAvailableExternallyLinkage) continue;
+            seen += kai_split_size(f);
+            at++;
+        }
+        parts[i].hi = at;
+        snprintf(parts[i].path, sizeof parts[i].path, "%s.p%d", out, i);
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t) 64 << 20);
+    int started = 1;
+    for (; started < k; started++)
+        if (pthread_create(&parts[started].th, &attr, kai_split_worker, &parts[started]) != 0) break;
+    pthread_attr_destroy(&attr);
+    kai_split_worker(&parts[0]);
+    int bad = started < k;
+    for (int i = 1; i < started; i++) pthread_join(parts[i].th, NULL);
+    for (int i = 0; i < started; i++) bad |= parts[i].rc;
+    if (!bad) bad = kai_split_join_objects(parts, k, out);
+    for (int i = 0; i < started; i++) unlink(parts[i].path);
+    LLVMDisposeMemoryBuffer(bc);
+    return bad;
+}
+#endif
+
 /* Verify the module, link the runtime bitcode, optimise, and emit a native
  * object at `out`, in process. Returns 0 on success, non-zero on a verify, link, pass or codegen
  * failure. */
@@ -500,7 +692,12 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
     {
         char tmp_out[4096];
         snprintf(tmp_out, sizeof tmp_out, "%s.tmp%ld.%lu", out, (long) getpid(), kai_tmp_serial());
-        if (LLVMTargetMachineEmitToFile(tm, (LLVMModuleRef) m, tmp_out, LLVMObjectFile, &err)) {
+        int joined = 0;
+#if defined(__APPLE__)
+        int parts = kai_split_parts((LLVMModuleRef) m);
+        if (parts > 1) joined = !kai_split_emit((LLVMModuleRef) m, tmp_out, out, parts);
+#endif
+        if (!joined && LLVMTargetMachineEmitToFile(tm, (LLVMModuleRef) m, tmp_out, LLVMObjectFile, &err)) {
             kai_eprintf("kai: native object emit failed: %s: %s\n", tmp_out, err ? err : "?");
             if (err) LLVMDisposeMessage(err);
             unlink(tmp_out);
