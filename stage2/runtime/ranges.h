@@ -281,7 +281,10 @@ static int kai_immortal_slot_match(KaiImmortalVarBucket *b, int32_t ctor, int n,
     return 1;
 }
 
-static KaiValue *kai_immortal_slot_lookup(int32_t ctor, int n, KaiVarSlot *slots) {
+/* `*full` tells a miss whose probe window has no empty bucket: buckets never
+ * empty again, so that key can never be installed. */
+static KaiValue *kai_immortal_slot_lookup(int32_t ctor, int n, KaiVarSlot *slots, int *full) {
+    *full = 0;
     size_t i = kai_immortal_slot_hash(ctor, n, slots);
     for (size_t probe = 0; probe < KAI_IMMORTAL_VAR_PROBE; probe++) {
         KaiImmortalVarBucket *b = &kai_immortal_vars[i];
@@ -289,6 +292,7 @@ static KaiValue *kai_immortal_slot_lookup(int32_t ctor, int n, KaiVarSlot *slots
         if (kai_immortal_slot_match(b, ctor, n, slots)) return b->value;
         i = (i + 1) & (KAI_IMMORTAL_VAR_BUCKETS - 1);
     }
+    *full = 1;
     return NULL;
 }
 
@@ -313,10 +317,12 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_variant_u(int32_t ctor, int n, KaiVa
     if (n == 0) return kai_nullary(ctor);
     uint64_t shape = kai_ctor_shape(kai_ctor_number(ctor));
     if ((uint32_t) shape == 0 && !(shape >> 40 & 1) && kai_slots_all_immortal_ptr(n, slots)) {
-        KaiValue *cached = kai_immortal_slot_lookup(ctor, n, slots);
+        int full;
+        KaiValue *cached = kai_immortal_slot_lookup(ctor, n, slots, &full);
         if (cached) return cached;
+        if (full) return kai_variant_u_fast(ctor, n, slots);
         kai_variant_intern_lock();
-        cached = kai_immortal_slot_lookup(ctor, n, slots);
+        cached = kai_immortal_slot_lookup(ctor, n, slots, &full);
         if (cached) { kai_variant_intern_unlock(); return cached; }
         KaiValue *v = kai_variant_u_fast(ctor, n, slots);
         /* Immortal only once the table holds it: an uninstalled cell with a
