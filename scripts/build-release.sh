@@ -113,7 +113,6 @@ export KAIC_BOOT KAIC_BOOT_MODULAR
 # A hop runs at most once, to emit C, and is thrown away. On Linux the clang
 # that writes the runtime bitcode compiles it: GCC takes minutes on a hop's
 # single unit.
-# The kaic2 that ships is still compiled by cc.
 if [ "$OS" = linux ]; then
   HOP_CC="$(tools/gen-runtime-bc.sh --clang)" || {
     echo "build-release.sh: no clang of the vendored libLLVM's major to compile the boot hops" >&2
@@ -165,6 +164,13 @@ rm -f "$SEED/kaic2"
 # directly. Every step below that runs ./bin/kai needs it.
 echo "==> building kai"
 make -C tools/kai kai >&2
+
+# On Linux cc is GCC, whose kaic2 compiles markedly slower: the one that ships
+# is built by clang from a profile. The boot and its fixed point stay on cc.
+if [ "$OS" = linux ]; then
+  echo "==> relinking kaic2 with clang and a profile"
+  tools/kaic2-pgo.sh "$LLVM_CONFIG" >&2
+fi
 
 # Build kai-pkg (the package-manifest helper). A checkout builds it on first
 # use, but an installed prefix expects it pre-shipped at
