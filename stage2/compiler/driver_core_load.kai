@@ -192,12 +192,14 @@ pub(pkg) fn kai_builtin_module_paths() : [String] =
   ])
 
 #[doc("""
-True when the file at `path` may declare a builtin. Decided by the
-resolved file, never by module name: any file can be named like one of
+The test of whether the file at a path may declare a builtin, decided by
+the resolved file, never by module name: any file can be named like one of
 those modules.
 """)]
-pub(pkg) fn declares_kai_builtins(path: String) : Bool =
-  list_has(map(kai_builtin_module_paths(), abspath), abspath(path))
+pub(pkg) fn declares_kai_builtins() : (String) -> Bool {
+  let builtins = map(kai_builtin_module_paths(), abspath)
+  path => list_has(builtins, abspath(path))
+}
 
 #[doc("""
 The compiler's own copy of the file at `path` when `path` is a byte-identical
@@ -248,35 +250,50 @@ pub(pkg) fn load_core_module(
   path: String,
   cc: CoreCacheOpt
 ) : Option[CoreCacheLoaded] / Console + File =
+  core_loaded(path, cc, core_peek(path, cc))
+
+# The read half of a core module: its source digested and its blob decoded.
+# It reports nothing, so the modules of the set can be looked up on any thread.
+type CorePeek = CorePeeked(CcLookup) | CoreUnread(String)
+
+fn core_peek(path: String, cc: CoreCacheOpt) : CorePeek / Console + File =
   match __file_read(path) {
-    Err(msg) -> {
+    Err(msg) -> CoreUnread(msg)
+    Ok(src) -> CorePeeked(core_blob(cc, src))
+  }
+
+fn core_loaded(
+  path: String,
+  cc: CoreCacheOpt,
+  peek: CorePeek
+) : Option[CoreCacheLoaded] / Console + File =
+  match peek {
+    CoreUnread(msg) -> {
       eprint("kaic2: #{path}: #{msg}")
       None
     }
-    Ok(src) -> match core_blob(cc, src) {
-      CcHit(decls, rows) -> {
-        # Reconstruct the ModuleEntry from the cached decls. The blob
-        # already holds the doc- and test-stripped, origin-tagged decls
-        # load_core_file produces, so only the export tables are rebuilt.
-        let mod_name = module_name_of_path(path)
-        let ftab = st_of_entries(rows)
-        let exports = collect_pub_exports(decls, ftab, [])
-        let unstable_exports = collect_unstable_exports(decls, ftab, [])
-        Some(
-          CclLoaded(
-            CoreL(decls, ME(mod_name, exports, path, unstable_exports, pkg_stdlib()), rows),
-            true
-          )
+    CorePeeked(CcHit(decls, rows)) -> {
+      # Reconstruct the ModuleEntry from the cached decls. The blob
+      # already holds the doc- and test-stripped, origin-tagged decls
+      # load_core_file produces, so only the export tables are rebuilt.
+      let mod_name = module_name_of_path(path)
+      let ftab = st_of_entries(rows)
+      let exports = collect_pub_exports(decls, ftab, [])
+      let unstable_exports = collect_unstable_exports(decls, ftab, [])
+      Some(
+        CclLoaded(
+          CoreL(decls, ME(mod_name, exports, path, unstable_exports, pkg_stdlib()), rows),
+          true
         )
-      }
-      CcMiss(content_hex) -> load_core_file(path)
-        | (pl => match pl {
-          CoreL(ds, _, rows) -> {
-            if cc.dir != "" { cc_write(cc.dir, content_hex, ds, rows) }
-            CclLoaded(pl, false)
-          }
-        })
+      )
     }
+    CorePeeked(CcMiss(content_hex)) -> load_core_file(path)
+      | (pl => match pl {
+        CoreL(ds, _, rows) -> {
+          if cc.dir != "" { cc_write(cc.dir, content_hex, ds, rows) }
+          CclLoaded(pl, false)
+        }
+      })
   }
 
 fn core_blob(cc: CoreCacheOpt, src: String) : CcLookup / Console + File =
@@ -323,9 +340,10 @@ pub(pkg) fn load_core(
   cc: CoreCacheOpt,
   root: String
 ) : Option[CoresLoaded] / Console + File {
-  let paths = filter(core_module_paths(), p => abspath(p) != abspath(root))
+  let own = abspath(root)
+  let paths = filter(core_module_paths(), p => abspath(p) != own)
   let loaded = if cc.dir != "" or cc.prepared != "" {
-    load_core_cached(paths, cc, 0, 0, [], [], [], [])
+    load_core_cached(__par_map(paths, p => (p, core_peek(p, cc))), cc, 0, 0, [], [], [], [])
   } else {
     if cc.stats { eprint("kaic2: core-parse-cache: off") }
     load_core_files(paths, [], [], [], [])
@@ -343,7 +361,7 @@ pub(pkg) fn load_core(
 # `load_core_files` through the post-parse cache: a miss parses the module
 # and writes its blob, and the return shape matches the uncached loader.
 fn load_core_cached(
-  paths: [String],
+  peeks: [(String, CorePeek)],
   cc: CoreCacheOpt,
   n_hit: Int,
   n_miss: Int,
@@ -351,12 +369,12 @@ fn load_core_cached(
   acc_mods: [ModuleEntry],
   acc_segs: [CoreSegment],
   acc_rows: [NEnt]
-) : Option[CoresLoaded] / Console + File = match paths {
+) : Option[CoresLoaded] / Console + File = match peeks {
   [] -> {
     report_core_parse_cache(cc.stats, n_hit, n_miss)
     Some(PLS(acc_decls, acc_mods, acc_segs, acc_rows))
   }
-  [p, ...rest] -> match load_core_module(p, cc) {
+  [(p, peek), ...rest] -> match core_loaded(p, cc, peek) {
     None -> None
     Some(CclLoaded(CoreL(ds, me, rows), was_hit)) -> {
       let mod_name = match me {
