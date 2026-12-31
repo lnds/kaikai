@@ -302,8 +302,64 @@ pub(pkg) fn st_extend(t: SymTab, es: [NEnt]) : SymTab =
   if st_holds_all(t, es) {
     t
   } else {
-    st_fill(es, st_refill(st_rows_of(t), st_fresh(t.cap, t.root, t.cores, t.clashes)))
+    st_fill(
+      es,
+      st_placed(
+        st_taken(t, t.cap - 1, []),
+        st_chained(t, t.cap - 1, []),
+        st_counted(t.count, t.cap, t.root, t.cores, t.clashes)
+      )
+    )
   }
+
+fn st_counted(count: Int, cap: Int, root: SymId, cores: [SymId], clashes: [String]) : SymTab =
+  SymTab { ...st_fresh(cap, root, cores, clashes), count: count }
+
+# A row and the slot it sits in, and a name bucket with the ids in it.
+type Taken = Taken(Int, StRow)
+
+type Chained = Chained(Int, [Int])
+
+# The rows in the slots up to `i`.
+fn st_taken(t: SymTab, i: Int, acc: [Taken]) : [Taken] =
+  if i < 0 {
+    acc
+  } else {
+    let id = array_get(t.ids, i)
+    st_taken(t, i - 1, if id >= 0 { [Taken(i, st_row_of(t, id, i)), ...acc] } else { acc })
+  }
+
+# The name buckets up to `b` that hold an id.
+fn st_chained(t: SymTab, b: Int, acc: [Chained]) : [Chained] =
+  if b < 0 {
+    acc
+  } else {
+    st_chained(t, b - 1, match array_get(t.buckets, b) {
+      [] -> acc
+      ids -> [Chained(b, ids), ...acc]
+    })
+  }
+
+# `u`, empty, with each row and bucket where a table as wide had them: none is
+# hashed or probed again.
+fn st_placed(rows: [Taken], chains: [Chained], u: SymTab) : SymTab / Mutable = match rows {
+  [Taken(i, StRow(id, cls, name, owner, exp, mint)), ...rest] -> {
+    let _ = array_set(u.ids, i, id)
+    let _ = array_set(u.names, i, name)
+    let _ = array_set(u.owners, i, owner)
+    let _ = array_set(u.classes, i, cls)
+    let _ = array_set(u.exported, i, exp)
+    let _ = array_set(u.mints, i, mint)
+    st_placed(rest, chains, u)
+  }
+  [] -> match chains {
+    [] -> u
+    [Chained(b, ids), ...rest] -> {
+      let _ = array_set(u.buckets, b, ids)
+      st_placed([], rest, u)
+    }
+  }
+}
 
 # Declaring a held key is a no-op, so a table that holds them all needs no copy.
 fn st_holds_all(t: SymTab, es: [NEnt]) : Bool = match es {
@@ -333,27 +389,27 @@ fn st_holds_key(t: SymTab, cls: NCls, name: String, home: String, owner: Int) : 
 # Each entry can bring a new module along, so `2n` rows at half load.
 fn stb_pow2(n: Int, c: Int) : Int = if c >= n { c } else { stb_pow2(n, c * 2) }
 
-fn st_fill(es: [NEnt], t: SymTab) : SymTab / Mutable = match es {
-  [] -> t
-  [NEnt(cls, name, home, exp, mint), ...rest] ->
-    st_fill(rest, st_declare(t, cls, name, home, exp, mint))
-}
+fn st_fill(es: [NEnt], t: SymTab) : SymTab / Mutable = st_fill_from(es, t, "", 0 - 1)
 
-# A key `t` already holds is the same symbol and changes nothing. A
-# method is keyed by its impl block's scope and owned by that block's module.
-fn st_declare(
-  t: SymTab,
-  cls: NCls,
-  name: String,
-  home: String,
-  exp: Bool,
-  mint: NMint
-) : SymTab / Mutable {
-  let owner = match cls {
-    NCMethod -> impl_scope_module(home)
-    _ -> home
+# A method is keyed by its impl block's scope and owned by that block's module.
+# Entries of one module arrive together, so its id is derived and its row put
+# once per run: `held` is the owner of the entry before and `hid` its id, -1
+# before the first.
+fn st_fill_from(es: [NEnt], t: SymTab, held: String, hid: Int) : SymTab / Mutable = match es {
+  [] -> t
+  [NEnt(cls, name, home, exp, mint), ...rest] -> {
+    let owner = match cls {
+      NCMethod -> impl_scope_module(home)
+      _ -> home
+    }
+    if hid >= 0 and owner == held {
+      st_fill_from(rest, st_put(t, cls, name, home, hid, exp, mint), held, hid)
+    } else {
+      let oid = sym_raw(st_module_id(owner))
+      let put = st_put(st_put_module(t, owner), cls, name, home, oid, exp, mint)
+      st_fill_from(rest, put, owner, oid)
+    }
   }
-  st_put(st_put_module(t, owner), cls, name, home, sym_raw(st_module_id(owner)), exp, mint)
 }
 
 fn st_put_module(t: SymTab, home: String) : SymTab / Mutable =
