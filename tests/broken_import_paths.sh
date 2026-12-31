@@ -2,14 +2,14 @@
 # A broken module the program imports fails the build on every build path.
 #
 # The negative runner drives kaic2 directly. `kai` adds what it does not:
-# the per-package user cache and the partitioned builds (native-modular,
-# C modular), each of which loads modules on its own path. Every
+# the per-package user cache and the builds by units (native, C modular),
+# each of which loads modules on its own path. Every
 # `examples/negative/modules/broken_import_*` fixture is built through
 # `kai` on each path, cold and then warm, and must reject with an
 # ordinary exit code, its expected diagnostic and none of its forbidden
 # lines. Each fixture is copied into a package so the user cache is on.
 #
-# Without a native backend in kaic2 the native paths report SKIP.
+# Without a native backend in kaic2 the native path reports SKIP.
 
 set -eu
 
@@ -67,13 +67,12 @@ check() {
 }
 
 for fx in "$ROOT"/examples/negative/modules/broken_import_*; do
-  check c-modular "$fx" KAI_BACKEND=c KAI_MODULAR=1
+  check c "$fx" KAI_BACKEND=c
   if [ "$native" = 1 ]; then
-    check native-modular "$fx" KAI_BACKEND=native KAI_NATIVE_MODULAR=1
-    check native-whole "$fx" KAI_BACKEND=native KAI_NATIVE_MODULAR=0
+    check native "$fx" KAI_BACKEND=native
   fi
 done
-[ "$native" = 1 ] || echo "  SKIP native paths (native backend not built into this kaic2)"
+[ "$native" = 1 ] || echo "  SKIP native path (native backend not built into this kaic2)"
 
 if [ "$fail" -ne 0 ]; then
   echo "broken-import-paths FAIL ($fail)"

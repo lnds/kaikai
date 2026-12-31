@@ -19,6 +19,7 @@
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.call_graph
 import compiler.effect_instance
 import compiler.emit_native_fn
 import compiler.emit_native_unit
@@ -30,26 +31,15 @@ import compiler.program_unit
 import compiler.symtab
 import compiler.util
 
-#[doc("Which raw impls a TU defines boxed adapters for: every row (whole-program, modular root), or only the rows whose impl symbol is in the given set (a split partition — its sibling defines the rest, referenced extern at registration).")]
-pub type NAdapters = NAdaptAll | NAdaptOnly([FnId])
-
-fn nadapt_allows(a: NAdapters, impl_fn: FnId) : Bool = match a {
-  NAdaptAll -> true
-  NAdaptOnly(fns) -> any(fns, f => fnid_eq(f, impl_fn))
-}
-
 # Build `void _kai_proto_init_llvm()`: the constructor table and the
-# impl-table register calls, then `ret void`. Registration always covers EVERY
-# row; `adapters` only restricts which adapter DEFINITIONS this TU emits
-# (`nproto_impl_fnptr` get-or-declares, so a row whose adapter lives in the
-# sibling partition resolves at link).
-pub fn nproto_build_init(ctx: Handle, pu: ProgramUnit, adapters: NAdapters) : Unit / Console {
+# impl-table register calls, then `ret void`.
+pub fn nproto_build_init(ctx: Handle, pu: ProgramUnit) : Unit / Console {
   # P3: emit every raw impl's `_kaiu_<csym>__boxed` adapter FIRST, each as a
   # complete standalone fn (its own entry block, no shared builder state), so
   # `_kai_proto_init_llvm` below can take each adapter's address by symbol.
   # Emitting them inside the init hook would need a save/restore of the
   # builder's insert point; a separate up-front pass is cleaner.
-  nproto_emit_adapters(ctx, pu, adapters)
+  nproto_emit_adapters(ctx, pu)
   nproto_open_init(ctx)
   nunit_link_ctors(ctx, pu.ctors)
   foreach(pu.impls, im => nproto_register_impl(ctx, pu.fx, im))
@@ -68,9 +58,19 @@ pub fn nproto_init_text(pu: ProgramUnit) : String =
   ])
 
 #[doc("The symbols of the impls of the program `decls` and `fns` describe.")]
-pub fn nproto_impl_syms(decls: [Decl], ids: ProtoIds, fns: [EFn]) : [String] {
+pub fn nproto_impl_syms(decls: [Decl], ids: ProtoIds, fns: [EFn]) : [String] =
+  map(nproto_impls(decls, ids, fns), .sym)
+
+#[doc("The impls of the program `decls` and `fns` describe, as the startup table would hold them.")]
+pub(pkg) fn nproto_impls(decls: [Decl], ids: ProtoIds, fns: [EFn]) : [TableImpl] {
   let fx = fnx_build(fns)
-  map(collect_pimpl_rows(decls, fx, ids, []), pr => pimpl_csym(fx, pr))
+  map(
+    collect_pimpl_rows(decls, fx, ids, []),
+    pr => match pr {
+      PR(_, p, _, _, _, op, _) ->
+        TableImpl { proto: stdlib_proto_id_int(p), op: op, sym: pimpl_csym(fx, pr) }
+    }
+  )
 }
 
 fn nproto_ints_text(xs: [Int]) : String = string_join(map(xs, x => int_to_string(x)), " ")
@@ -108,19 +108,14 @@ fn nproto_sig_text(sig: Option[UFnSig]) : String = match sig {
 fn nproto_ctor_text(c: PuCtor) : String =
   "#{c.stem ?? c.name} #{c.name} #{c.word} #{pu_shape(c)} #{c.head}\n"
 
-#[doc("Emit ONLY the boxed adapters whose impl symbol is in `only` — the split-core partition's share of the P3 shims. No init hook, no registration: the split root registers every row and resolves these definitions extern at link.")]
-pub fn nproto_emit_adapters_of(ctx: Handle, pu: ProgramUnit, only: [FnId]) : Unit / Console =
-  nproto_emit_adapters(ctx, pu, NAdaptOnly(only))
-
-# Emit an adapter for each impl that needs one, in this TU's share. Done
-# before the init hook opens, so each adapter owns the builder while it is
-# filled.
-fn nproto_emit_adapters(ctx: Handle, pu: ProgramUnit, adapters: NAdapters) : Unit / Console =
+# Emit an adapter for each impl that needs one, before the init hook opens, so
+# that each adapter owns the builder while it is filled.
+fn nproto_emit_adapters(ctx: Handle, pu: ProgramUnit) : Unit / Console =
   foreach(
     pu.impls,
     im => match im.row {
       PR(_, _, _, arity, sig, _, lent) ->
-        if pimpl_row_needs_adapter(im.row) and nadapt_allows(adapters, pimpl_row_fn(im.row)) {
+        if pimpl_row_needs_adapter(im.row) {
           nproto_emit_boxed_adapter(ctx, pimpl_csym(pu.fx, im.row), sig, arity, lent)
         } else {
           ()

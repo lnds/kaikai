@@ -1,4 +1,4 @@
-.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean warm-core tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-asan-c tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming test-ci-toolchain
+.PHONY: test-asan-switch-gate fast-gates kaic2-gates kaic2-gates-symid kaic2-gates-demos kaic2-gates-rest kaic2-gates-subject test-compiler-lint-ratchet test-symid-names-static test-symid-names-compiled bench-mn-throughput all kaic0 kaic1 kaic2 kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross test test-stage0 test-stage1 test-stage2 test-demos test-multi-module test-import-stdlib test-import-prelude-dedup test-import-qualified-record test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-ledger test-fmt-selfhost test-fmt-help-scope test-fmt-property test-fmt-tree test-namespace-matrix test-namespace-matrix-status test-km-ledger test-namespace-classes test-corrective-ratchet test-km-new-files test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stage1-rejections test-stage1-imports test-stage1-homonyms test-stage1-shadow-capture test-stage2-graph test-symtab test-resolve-sym test-symid-survives test-symid-pipeline test-decl-symid-survives test-field-types test-respelling-confined test-rboxed-prim-scope test-kai-namespace test-native-namespace test-module-name-ident test-private-type-shadow-audit test-runtime-global-audit test-wiring-audit test-perceus-position-audit test-perceus-read-audit test-tls-hoist-gate test-stdlib-modules test-independence-oracle test-packages test-editions test-binserialize-budget demos-verify demos-no-regression selfhost test-arena test-heap-limit test-modular-selfhost test-perceus-1131-modular-escape test-mn-tsan test-mn-determinism test-mn-corpus test-mn-reactor-bench test-mn-idle-cpu test-upgrade-resolver test-release-platforms test-kaic-boot test-native-probe test-cli-flags test-kai-cli test-kai-cli-rebuilds test-eval-order-gcc test-musttail-gcc clean tier0 test-header-deps test-bin-kai-prereq test-llvm-force-guard test-parity-preserve-native tier1 tier1-shard-1 tier1-shard-2 tier1-shard-3 tier1-shard-4 tier1-shard-5 tier1-shard-6 tier1-shard-7 tier1-shard-8 tier1-shard-9 tier1-shard-10 tier1-shard-11 test-light-partition test-core-cache-tid test-doc tier1-asan tier1-asan-a tier1-asan-b tier1-asan-c tier1-backend-parity daily daily-tail tier1-unsharded coverage-probe stress-fixtures test-posix-shell rc-leak-gate test-partition-linearity test-binserialize-linearity test-rc-budget bin/kai test-walker-catchall-audit test-diag-channel-audit test-errno-audit test-record-layout test-core-full test-stdlib-naming test-ci-toolchain
 
 # A bare kaic2 with no `--edition` runs the OLDEST edition (tongariki),
 # so a recipe driving the binary directly would test the previous
@@ -227,18 +227,6 @@ clean:
 	$(MAKE) -C tools/kai clean
 
 # ---- testing tiers (see docs/testing-tiers.md) ----------------------
-#
-# Pre-warm the shared core cache (post-parse blobs + emitted-C core
-# TUs) by building a throwaway program once per available backend, so
-# the first real build pays no core compile. Lazy warm on first build
-# is the fallback; this target is for install / CI-init steps.
-warm-core: kaic2
-	@tmp=$$(mktemp -d); \
-	printf 'fn main() {\n  print("warm")\n}\n' > $$tmp/warm.kai; \
-	KAI_MODULAR=1 ./bin/kai build --backend=c $$tmp/warm.kai -o $$tmp/warm-c >/dev/null 2>&1 || true; \
-	./bin/kai build $$tmp/warm.kai -o $$tmp/warm-n >/dev/null 2>&1 || true; \
-	rm -rf $$tmp; \
-	echo "core cache warmed (post-parse blobs + c-modular emit entries + native core object)"
 
 # Tier 0: pre-commit gate. ~30-60s. Every agent / human runs this
 # before every commit. If it fails, no commit happens.
@@ -1364,7 +1352,7 @@ test-lsp: kaic2
 
 # The native paths compile a copy of the entry file, so a diagnostic
 # attributed to the entry must still name the user's source and not the
-# copy — and a failed native-modular compile must report it once, not
+# copy — and a failed native compile must report it once, not
 # once per fallback.
 test-native-diag-path: kaic2
 	@./tests/native_diag_path.sh
@@ -1645,7 +1633,11 @@ daily: tier1 daily-tail test-edit-cost
 copy-policies-full: kaic2
 	@$(MAKE) -C stage2 copy-policies-full
 
-daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost copy-policies-full
+.PHONY: unit-edits-full
+unit-edits-full: kaic2
+	@$(MAKE) -C stage2 unit-edits-full
+
+daily-tail: selfhost stress-fixtures coverage-probe test-binserialize-budget test-pkg-cost copy-policies-full unit-edits-full
 	@echo "daily-tail OK — C selfhost + stress fixtures + coverage probe + BinSerialize budget + large-package test cost + copy policies"
 
 # The `tier1` prerequisites that no tier1-shard-N runs.
@@ -1669,10 +1661,10 @@ stress-fixtures: kaic2
 	    || { echo "stress FAIL $$name (binary exit non-zero)"; cat /tmp/stress-$$name.out; exit 1; }; \
 	done
 
-# Cold native-modular builds under CPU load with the default pool: a defect in the
-# per-partition emit shows as an occasional failure, never in a quiet single build.
-stress-nmodular-pool: bin/kai
-	@sh examples/cache/stress_nmodular_cold_pool.sh
+# Cold native builds under CPU load with the default pool: a defect in the
+# per-unit emit shows as an occasional failure, never in a quiet single build.
+stress-units-pool: bin/kai
+	@sh examples/cache/stress_units_cold_pool.sh
 
 # Coverage probe: every section of the runtime / language docs has a
 # fixture; if not, alarm. Implemented as a shell script so it can run

@@ -7,6 +7,7 @@ import compiler.ast_decl
 import compiler.decl_bodies
 import compiler.driver_imports
 import compiler.type_scope
+import compiler.emit_native_term
 import compiler.util
 import compiler.package_id
 import compiler.verdicts
@@ -34,7 +35,6 @@ import compiler.user_cache
 import compiler.driver_cli
 import compiler.cover
 import compiler.block_scope
-import compiler.edition
 import compiler.protos_check
 import compiler.core_cut
 import compiler.doc_attr
@@ -46,6 +46,7 @@ import compiler.driver_front
 import compiler.default_wrappers
 import compiler.front_chain
 import compiler.pass_clock
+import compiler.unit_plan
 
 pub(pkg) type OpenedOut = {
   tokens: [Token],
@@ -71,9 +72,6 @@ pub(pkg) type LoadedOut = {
 pub(pkg) type Loaded = { opened: OpenedOut, loaded: LoadedOut }
 
 pub(pkg) type CutRunOut = {
-  nsrcs: String,
-  npre: String,
-  core_hit: Option[String],
   prunes: Bool,
   core_decls_whole: [Decl],
   surface_decls_whole: [Decl],
@@ -81,9 +79,12 @@ pub(pkg) type CutRunOut = {
   pcut: Option[PreCut],
   emptied: [SymId],
   gone: [SymId],
+  unread: [String],
   core_decls: [Decl],
   surface_decls: [Decl],
-  core_segs: [CoreSegment]
+  core_segs: [CoreSegment],
+  plan: Option[UnitPlan],
+  files: DebugFiles
 }
 
 pub(pkg) type CutRun = { opened: OpenedOut, loaded: LoadedOut, cutrun: CutRunOut }
@@ -385,22 +386,48 @@ pub(pkg) fn stage_load(req: Req, cx: Opened) : Loaded / Console + File + Mutable
   }
 }
 
-pub(pkg) fn stage_precut(req: Req, cx: Loaded) : CutRun / Console + File + Mutable {
-  let backend = req.backend
+#[doc("The declarations of a program as its passes read them, and the plan that left some without their code. `expanded` is the program they come from, and `unread` names the functions left out.")]
+pub(pkg) type PlanCut = {
+  plan: Option[UnitPlan],
+  core: [Decl],
+  core_segs: [CoreSegment],
+  imported: [Decl],
+  expanded: ExpandedProgram,
+  unread: [String]
+}
+
+# The files the debug info of `req` names.
+fn debug_files(req: Req, cx: LoadedOut) : DebugFiles = match cx.expanded {
+  EP_Mod(_, mods, _, _, _, _, _, _, _, _) -> if req.core_cache.debug_src == "" {
+    debug_files_none()
+  } else {
+    DebugFiles {
+      root: req.core_cache.debug_src,
+      ix: foldl(
+        list_append(req.core_mods, mods),
+        idx_empty(),
+        (ix, m) => match m {
+          ME(home, _, origin, _, _) -> idx_prepend(ix, home, (home, abspath(origin)))
+        }
+      )
+    }
+  }
+}
+
+pub(pkg) fn stage_precut(
+  req: Req,
+  cx: Loaded,
+  read: PlanCut
+) : CutRun / Console + File + Mutable {
   let core_cache = req.core_cache
-  let core_decls = req.core_decls
-  let core_mods = req.core_mods
-  let core_segs = req.core_segs
-  let edition = req.edition
-  let expanded = cx.loaded.expanded
+  let core_decls = read.core
+  let core_segs = read.core_segs
+  let expanded = read.expanded
   let mode = req.mode
   let path = req.path
-  let surface_decls = cx.loaded.surface_decls
+  let surface_decls = read.imported
   let tab0 = cx.loaded.tab0
-  let nsrcs = native_core_srcs(backend, core_cache, core_mod_names(core_mods, []))
-  let npre = native_core_pre(core_cache, edition, nsrcs)
-  let core_hit = native_core_hit(core_cache, edition, nsrcs)
-  let prunes = core_prunes(mode, backend, core_cache, core_hit) and (not is_core_file(path))
+  let prunes = core_prunes(mode, core_cache) and (not is_core_file(path)) and is_none(read.plan)
   let core_decls_whole = core_decls
   let surface_decls_whole = surface_decls
   let lib_mods = if prunes {
@@ -448,12 +475,8 @@ pub(pkg) fn stage_precut(req: Req, cx: Loaded) : CutRun / Console + File + Mutab
   }
   CutRun {
     opened: cx.opened,
-    loaded: cx.loaded,
+    loaded: LoadedOut { ...cx.loaded, expanded: expanded },
     cutrun: CutRunOut {
-      # Only a run that stores the core object keys one.
-      nsrcs: if native_core_cached(core_cache) { nsrcs } else { "" },
-      npre: npre,
-      core_hit: core_hit,
       prunes: prunes,
       core_decls_whole: core_decls_whole,
       surface_decls_whole: surface_decls_whole,
@@ -461,9 +484,12 @@ pub(pkg) fn stage_precut(req: Req, cx: Loaded) : CutRun / Console + File + Mutab
       pcut: pcut,
       emptied: emptied,
       gone: gone.syms,
+      unread: read.unread,
       core_decls: core_decls,
       surface_decls: surface_decls,
-      core_segs: core_segs
+      core_segs: core_segs,
+      plan: read.plan,
+      files: debug_files(req, cx.loaded)
     }
   }
 }
@@ -546,7 +572,10 @@ pub(pkg) fn stage_tables(req: Req, cx: CutRun) : TablesRun / Console + File + Mu
   # from the decl it is walking, not from the root path.
   let diag_files0 = df_with_ghosts(
     diag_files(module_files(module_table, []), path),
-    map(list_reverse(cx.cutrun.gone), g => written_text(sym_name(tab0, g)))
+    list_append(
+      cx.cutrun.unread,
+      map(list_reverse(cx.cutrun.gone), g => written_text(sym_name(tab0, g)))
+    )
   )
   let diag_ctx = if quiet { df_quieted(diag_files0) } else { diag_files0 }
   # Core decls arrive parsed (possibly cache-restored), so

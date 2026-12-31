@@ -50,7 +50,7 @@ RUNTIME_C="$ROOT/stage0/runtime_llvm.c"
 RUNTIME_H="$ROOT/stage2/runtime.h"      # runtime_llvm.c resolves <runtime.h> here (stage2 -I leads)
 BC_OUT="$ROOT/stage0/runtime_llvm.bc"
 STAMP="$ROOT/stage0/runtime_llvm.bc.stamp"   # input hash the current .bc was built from
-# Per-partition twin for the native-modular backend, with its own staleness:
+# The twin the native backend merges into each unit, with its own staleness:
 # O2 inlines the `kaix_*` hot ops into each partition, and the runtime state
 # stays `external` (owned by the runtime TU at link), never duplicated. It is
 # trimmed in place by tools/runtime-bc-trim.c, once here, not in each partition.
@@ -233,7 +233,7 @@ gen_wasm_bc() {
 }
 
 # "active" requires BOTH bitcodes: the whole-program bc AND the
-# separate-compilation twin the native-modular path merges per partition.
+# separate-compilation twin the native backend merges into each unit.
 # A tree with only the former would report active yet build user code
 # with every kaix_* op out-of-line on the modular (default) path.
 p2_state() {
@@ -315,7 +315,7 @@ fi
   -I "$ROOT/stage2" -I "$ROOT/stage0" \
   "$RUNTIME_C" -o "$BC_OUT"
 
-# The native-modular twin. Identical flags today (the split made the two
+# The twin of the units. Identical flags today (the split made the two
 # bitcodes content-identical), kept as a distinct artifact so the two native
 # link paths can evolve independently and their staleness keys stay separate.
 "$CLANG" -std=c99 -Wno-unused-function -Wno-unused-variable -O2 -fexceptions -emit-llvm -c \

@@ -293,6 +293,8 @@ def write(src, p):
 WIDE = False
 # The threads of an incremental build; a clean one has a single thread.
 THREADS = 8
+# Builds by units, whose objects are compared instead of the C.
+OBJECTS = False
 
 
 def blobs(work):
@@ -330,6 +332,36 @@ def compare(src, before, work, flags):
     return None, clean
 
 
+def linked(out):
+    """The objects a build by units printed, by name."""
+    objs = {}
+    for path in out.split():
+        with open(path, "rb") as f:
+            objs[os.path.basename(path)] = f.read()
+    return objs
+
+
+def compare_objects(src, before, work, flags):
+    """Build `src` by units over the store in `work` and over an empty one; say what differs."""
+    store, empty = os.path.join(work, "units"), os.path.join(work, "empty")
+    shutil.rmtree(empty, ignore_errors=True)
+    os.makedirs(empty)
+    os.makedirs(store, exist_ok=True)
+    base = [*flags, "--emit=native", "--toolchain-id", "random-edits", "--native-obj-dir"]
+    clean = build(src, base + [empty], 1)
+    inc = build(src, base + [store], 1)
+    for i, what in enumerate(("exit code", "diagnostics")):
+        if clean[i] != inc[i]:
+            return f"{what} differ: {clean[i]!r} clean, {inc[i]!r} from the store", clean
+    if clean[0]:
+        return None, clean
+    want, got = linked(clean[2]), linked(inc[2])
+    if want != got:
+        same = [n for n in want if want[n] == got.get(n)]
+        return f"{len(want) - len(same)} of {len(want)} objects differ", clean
+    return None, clean
+
+
 def workdir(tag):
     work = tempfile.mkdtemp(prefix=f"random-edits-{tag}.")
     for d in ("cache", "core"):
@@ -344,7 +376,7 @@ def run_case(name):
     for step, was in (("before", "none"), ("after", "before")):
         shutil.rmtree(src, ignore_errors=True)
         shutil.copytree(os.path.join(case, step), src)
-        why, clean = compare(src, os.path.join(case, was), work, [])
+        why, clean = (compare_objects if OBJECTS else compare)(src, os.path.join(case, was), work, [])
         why = why or (clean[0] and "does not build:\n" + clean[1])
         if why:
             return name, f"{step}: {why}", [], work, 0
@@ -374,7 +406,7 @@ def run_seed(seed, steps, verbose=False, deadline=None):
             shutil.rmtree(before, ignore_errors=True)
             shutil.copytree(src, before)
             write(src, p)
-            why, clean = compare(src, before, work, mode)
+            why, clean = (compare_objects if OBJECTS else compare)(src, before, work, mode)
             if verbose:
                 state = "ok" if clean[0] == 0 else "rejected: " + clean[1].splitlines()[0]
                 print(f"{step:3} {log[-1]:28} {state}")
@@ -397,10 +429,11 @@ def main():
     ap.add_argument("--seed", type=int)
     ap.add_argument("--cases", action="store_true")
     ap.add_argument("--wide", action="store_true", help="packages whose bodies are typed on several threads")
+    ap.add_argument("--objects", action="store_true", help="compare the objects of builds by units; needs a native kaic2")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
-    global WIDE
-    WIDE = a.wide
+    global WIDE, OBJECTS
+    WIDE, OBJECTS = a.wide, a.objects
     seeds = range(a.first, a.first + a.count) if a.seed is None else [a.seed]
     deadline = time.monotonic() + a.budget if a.budget else None
     todo = [(run_seed, s, a.steps, a.v, deadline) for s in seeds]
@@ -419,7 +452,7 @@ def main():
                     print(f"  {n:3} {line}")
                 print(f"  kept in {work}")
                 if log:
-                    print(f"  repeat: tools/random-edits.py{' --wide' if WIDE else ''} --seed {who} --steps {len(log) - 1} -v")
+                    print(f"  repeat: tools/random-edits.py{' --wide' if WIDE else ''}{' --objects' if OBJECTS else ''} --seed {who} --steps {len(log) - 1} -v")
     print(f"random-edits: {len(todo)} runs, {edits} edits compared, {failed} failed")
     return 1 if failed or not edits else 0
 

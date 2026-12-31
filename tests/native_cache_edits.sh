@@ -51,9 +51,9 @@ built() {
 
 # An object is named by its key, so one name in both caches is one object.
 same_objects() {
-  for o in "$WORK/cache-$1-fresh"/kai/nmodular/*/*.o; do
+  for o in "$WORK/cache-$1-fresh"/kai/units/*.o; do
     [ -f "$o" ] || continue
-    for twin in "$WORK/cache-$1"/kai/nmodular/*/"$(basename "$o")"; do
+    for twin in "$WORK/cache-$1"/kai/units/"$(basename "$o")"; do
       [ -f "$twin" ] || continue
       cmp -s "$o" "$twin" || { echo "native-cache-edits FAIL ($1): $(basename "$o") differs between the two caches"; fail=1; }
     done
@@ -61,7 +61,7 @@ same_objects() {
 }
 
 # The objects the cache named $1 holds.
-objects() { find "$WORK/cache-$1/kai/nmodular" -name '*.o' 2> /dev/null | wc -l | tr -d ' '; }
+objects() { find "$WORK/cache-$1/kai/units" -maxdepth 1 -name '*.o' 2> /dev/null | wc -l | tr -d ' '; }
 
 # sequence <name> <verb> <before> <after> <emitted>: `before` and `after` write
 # the package; the edit emits `emitted` objects.
@@ -185,11 +185,11 @@ twin_before() { block_package twin; printf 'import calc\n\ntest "a: uses calc" {
 twin_after()  { printf 'import calc\n\ntest "b: uses calc" {\n  assert calc.inc(1) == 2\n}\n' > tests/b_test.kai; }
 
 sequence value     run   value_before     value_after     1
-sequence borrowed  run   borrowed_before  borrowed_after  2
+sequence borrowed  run   borrowed_before  borrowed_after  1
 sequence added     run   added_before     added_after     1
 sequence impl      run   impl_before      impl_after      3
 sequence variant   run   variant_before   variant_after   2
-sequence bystander run   bystander_before bystander_after 2
+sequence bystander run   bystander_before bystander_after 3
 sequence effect    run   effect_before    effect_after    3
 sequence rename-test  test  renamed_test_before  renamed_test_after  1
 sequence rename-bench bench renamed_bench_before renamed_bench_after 1

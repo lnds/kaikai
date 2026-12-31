@@ -396,58 +396,6 @@ def cost_ab_refuses_trees_it_would_ignore(_tmp):
     fails(Tree(ROOT).run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent"), "--base with --base-tree", "do not apply")
 
 
-def bench_tree(tmp, allocated):
-    """A tree whose compilers build a program that reports `allocated` cells."""
-    t = Tree(tmp, "tools/bench-ab.py", "benchmarks/BASE")
-    t.write("benchmarks/group/work.kai", "fn main() : Int = 0\n")
-    t.stub("shim/valgrind", 'echo "I refs: 1,000,000" >&2\n')
-    version = read("benchmarks/BASE").split("\n")[0]
-    for side, cells in (("base", 100000), ("branch", allocated)):
-        t.stub(f"{side}/kai", f"""[ "$1" = --version ] && {{ echo "kaikai {version} - stub"; exit 0; }}
-for out; do :; done
-printf '#!/bin/sh\\necho alloc_total={cells} live_peak=1 >&2\\n' > "$out"
-chmod +x "$out"
-""")
-    return t
-
-
-@case
-def bench_ab_stops_a_five_percent_loss(tmp):
-    bench = ("python3", "tools/bench-ab.py", "base/kai", "branch/kai")
-    passes(bench_tree(f"{tmp}/same", 100000).run(*bench), "a program that costs the same")
-    worse = bench_tree(f"{tmp}/worse", 105000)
-    fails(worse.run(*bench), "a program 5% worse", "allocations up by more than 1%")
-    worse.write("benchmarks/group/work.bench", "limit: allocations 6\n")
-    fails(worse.run(*bench), "a limit raised without a reason", "cannot read")
-    worse.write("benchmarks/group/work.bench", "limit: allocations 6 each cell carries its owner\n")
-    passes(worse.run(*bench), "a limit raised with its reason")
-
-
-@case
-def bench_base_moves_alone(tmp):
-    t = Tree(tmp, "tools/bench-ab.py", "benchmarks/BASE")
-
-    def commit(name):
-        for cmd in (("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", name)):
-            passes(t.run("git", *cmd), "git")
-
-    def check():
-        return t.run("python3", "tools/bench-ab.py", "--check-base-move", "HEAD^", "HEAD")
-
-    passes(t.run("git", "init", "-q"), "git")
-    commit("start")
-    t.write("benchmarks/BASE", "99.0.0\nPrograms got faster and the gain is to be kept.\n")
-    commit("move")
-    passes(check(), "a base moved alone, with its reason")
-    t.write("benchmarks/BASE", "99.1.0\nPrograms got faster and the gain is to be kept.\n")
-    commit("same reason")
-    fails(check(), "a base moved with the old reason", "without saying why")
-    t.write("benchmarks/BASE", "99.2.0\nAnother reason.\n")
-    t.write("stdlib/core/list.kai", "\n")
-    commit("with the stdlib")
-    fails(check(), "a base moved along with the stdlib", "a change of its own")
-
-
 @case
 def edit_cost_sees_a_cache_that_costs(tmp):
     def built(name, with_cache):
@@ -471,14 +419,10 @@ def edit_cost_runs_on_a_native_compiler(_tmp):
 
 @case
 def cost_jobs_reach_their_aggregator(_tmp):
-    for workflow, aggregator, measured in (("tier1-native.yml", "tier1-native", "bench-ab"), ("daily.yml", "daily", "cost-ab-release"),
-                                             ("daily.yml", "daily", "edit-cost")):
+    for workflow, aggregator, measured in (("daily.yml", "daily", "cost-ab-release"), ("daily.yml", "daily", "edit-cost")):
         text = job(workflow, aggregator)
         assert measured in re.search(r"needs: \[(.*)\]", text).group(1).split(", "), f"{aggregator} does not wait for {measured}"
         assert f"needs.{measured}.result" in text, f"{aggregator} does not read the result of {measured}"
-    rx = step_regex("tier1-native.yml", "bench")
-    for f in ("stage2/compiler/emit_c.kai", "stage2/runtime.h", "stage2/runtime/alloc.h", "stage0/runtime_llvm.c", "stdlib/core/list.kai", "benchmarks/BASE"):
-        assert rx.search(f), f"bench-ab does not run for {f}"
 
 
 @case
@@ -520,12 +464,18 @@ def copy_policies_see_a_program_that_changes(tmp):
     t.write("stage2/keep", "")
     t.write("examples/copies/one.kai", "fn main() : Unit = ()\n")
     t.write("examples/copies/one.out.expected", "1\n")
-    program = 'echo "#include <stdio.h>"; echo "int main(void) { puts(\\"%s\\"); return 0; } /* $2 */"\n'
-    t.stub("steady", program % "1")
+    # The unit is named by its text, as the compiler names one by its content.
+    program = (
+        'copies=$2; while [ "$1" != --native-obj-dir ]; do shift; done\n'
+        'unit="$2/{0}.c"\n'
+        'printf \'#include <stdio.h>\\nint main(void) {{ puts("%s"); return 0; }}\\n\' "{0}" > "$unit"\n'
+        'echo "$unit"\n'
+    )
+    t.stub("steady", program.format("1"))
     passes(t.run("python3", "tools/copy-policies.py", "./steady"), "copy policies")
-    t.stub("changing", program % "$2")
+    t.stub("changing", program.format("$copies"))
     fails(t.run("python3", "tools/copy-policies.py", "./changing"), "a program its copies change", "one.kai: --copies")
-    t.stub("partial", '[ "$2" = none ] && exit 1\n' + program % "1")
+    t.stub("partial", '[ "$2" = none ] && exit 1\n' + program.format("1"))
     fails(t.run("python3", "tools/copy-policies.py", "./partial"), "a program that needs its copies", "not with --copies none")
 
 

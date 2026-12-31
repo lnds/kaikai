@@ -145,11 +145,11 @@ if [ "$status" -eq 7 ] && [ "$got" = "[a b]
 [--x]" ]; then ok "run (default backend): args, exit status"; else fail "run (default backend): exit $status, got '$got'"; fi
 # Parallel compiles into a cold cache: every status must reach kai even though
 # the runtime reaps children whenever a fiber parks on file I/O.
-stats="$(cd "$TMP/prog" && KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_MODULAR_JOBS=8 \
-  KAI_MODULAR_CACHE_DIR="$TMP/mc" "$KAI" build --backend=c hello.kai -o hello 2>&1 && ./hello)" || true
+stats="$(cd "$TMP/prog" && KAI_UNITS_STATS=1 \
+  KAI_UNITS_CACHE_DIR="$TMP/mc" "$KAI" build --backend=c hello.kai -o hello 2>&1 && ./hello)" || true
 case "$stats" in
-  *"cache hits=0 compiled="*"hi") ok "build: parallel c-modular compiles into a cold cache" ;;
-  *) fail "build: parallel c-modular compiles into a cold cache"; printf '%s\n' "$stats" | sed 's/^/        /' ;;
+  *"reused=0 compiled="*"hi") ok "build: units compile in parallel into a cold store" ;;
+  *) fail "build: units compile in parallel into a cold store"; printf '%s\n' "$stats" | sed 's/^/        /' ;;
 esac
 # watch passes the args after the spec to every run of the program.
 "$KAI" watch --backend=c "$TMP/prog/args.kai" "a b" --x > "$TMP/watch.out" 2>&1 &

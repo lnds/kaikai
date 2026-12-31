@@ -74,12 +74,12 @@ n="$(ls "$PROJ"/a.tu | wc -l | tr -d ' ')"
 for p in b c d e; do
   for f in "$PROJ"/a.tu/*; do
     u="$(basename "$f")"
-    case "$u" in *__root__*) continue ;; esac
+    case "$u" in a.c|__program__.c) continue ;; esac
     [ -f "$PROJ/$p.tu/$u" ] || fail "unit $u of A is missing from $p.kai"
     cmp -s "$f" "$PROJ/$p.tu/$u" || fail "unit $u changed between a.kai and $p.kai (a core unit must not depend on the program's edits)"
   done
 done
-cmp -s "$PROJ/a.tu/__root__.c" "$PROJ/b.tu/__root__.c" && fail "the HOF-with-lambda edit left the root unit unchanged"
+cmp -s "$PROJ/a.tu/a.c" "$PROJ/b.tu/b.c" && fail "the HOF-with-lambda edit left the root unit unchanged"
 
 echo "corec_cspec_span_free_key OK — a HOF-with-lambda edit, a new fn and a new row change only the root unit"
 exit 0

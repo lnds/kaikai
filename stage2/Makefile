@@ -190,7 +190,7 @@ RUNTIME_H := runtime.h
 
 .PHONY: test-kir-inline-trmc-1158 test-kir-while-slot-1158 test-kir-while-param-slot-1173 test-kir-while-vcell-moved-set test-kir-var-escape-state-1173 test-kir-while-raw-cond-1414 test-kir-while-boxed-cond-1414
 .PHONY: test-timer-heap test-timer-heap-native test-mn-sigaltstack-asan test-main-stack-sized test-main-stack-sized-native test-fiber-stack-sized test-fiber-stack-sized-native test-evf-passthrough test-free-deep test-deep-chains test-deep-chains-native test-deep-ctor-values test-supervision-ended
-.PHONY: test-cell-pool-trim all clean bin-kai core-cache-warm test-native-wrapper test test-fast test-costly-parallel test-tokens test-ast test-check test-run test-blocks test-holes test-explain test-lint test-purity test-native-purity-attrs test-driver-holes test-effects test-effects-goldens test-effects-goldens-native test-effect-runtime test-link-runtime test-segment-switch test-segment-switch-asan test-segment-runtime test-segment-runtime-asan test-segment-runtime-tsan test-segment-handles test-segment-handles-asan test-segment-handles-native test-modules test-modules-path test-modules-qualified test-modules-qualified-neg test-modules-collision test-modules-derive-export test-modules-const-export test-modules-const-export-native test-modules-transitive-privacy test-modules-uom-privacy test-modules-privacy-matrix test-issue-1723-import-diag-file test-issue-1875-success-diag-forwarded test-import-verdicts test-kir-reach-indirect-roots test-dir-sugars test-dir-pipes test-dir-pipes-collections test-match test-dir-literals test-dir-string test-loop test-dir-records test-diagnostics test-time test-intervals test-call-elision test-call-elision-neg test-stdlib test-units test-stdlib-survey test-dir-protocols test-demos-core test-aspirational test-match-backtrack-unify test-unbox-phase2 test-unbox-phase3 test-tco test-tco-regression test-tco-zero-arg test-tco-309 test-tco-perceus-wrap test-tco-param-shadow test-tco-fuse-order test-trace test-issue-501 test-issue-743 test-issue-842 test-issue-1542 test-foreign-prelude test-issue-672 test-issue-1194-reassigned-record-field-in-interp test-issue-1263-abandon-across-resumed-frame test-issue-1564-promoted-cell-across-handle test-prelude-qualified-call test-issue-219-modcall test-issue-318 test-issue-746 test-issue-668 test-trmc-list-build test-trmc-dead-drop-deep test-region-1123 test-region-1193-native test-region-1197-parity test-log-asan test-ffi-extern-c test-ffi-scalar-char test-ffi-cflags-shim test-ffi-cflags-include test-ffi-cflags-include-native test-issue-1556-main-thread-affinity test-ffi-pub-axiom-cross-module test-issue-260-261-extern-c-fn test-numeric-fixed-width test-numeric-bigint test-numeric-decimal-rational test-numeric-div-by-zero-traps test-numeric-literal-mint test-issue-315-no-double-slash test-issue-248-loop-sugars test-issue-1179-var-slot-loop test-issue-1214-nonliteral-init test-perceus-issue118 test-perceus-issue298 test-perceus-issue350 test-perceus-trmc-spread test-perceus-issue703 test-issue-779 test-perceus-enum-slot test-perceus-int-cache test-int-field-inline test-perceus-nested-reuse test-perceus-nested-reuse-asan-native test-perceus-812-tracer test-perceus-817-filter-leak test-perceus-1219-bootstrap-seed test-perceus-1117-map-pipe-record-leak test-perceus-1134-pipe-fusion test-perceus-1134-pipe-fusion-ordering test-perceus-1134-pipe-fusion-terminal test-perceus-1186-map-pipe-terminal-field test-perceus-1120-array-borrow test-perceus-1126-read-loop-drop test-perceus-1135-vec-value test-perceus-1135-vec-raw test-perceus-1135-vec-raw-native test-perceus-1151-vec-push-growth test-perceus-1153-modcall-linear test-perceus-1338-ledger-mn test-perceus-1150-vec-surface test-perceus-1127-borrow-closure test-perceus-1512-fn-name-hoist test-perceus-1127-borrow-hof test-perceus-1127-borrow-tco test-perceus-1131-borrow-descent test-perceus-1131-modular-escape test-perceus-1295-borrow-slot-nested-arg test-perceus-1303-single-use-branch-leak test-perceus-1302-tcrec-goto-drops test-perceus-1635-goto-move-collision test-perceus-1758-cond-exit-drop test-perceus-1765-binop-base-tail test-perceus-1768-move-gate-positions test-perceus-1324-char-binder-goto test-perceus-1395-char-param-raw test-perceus-1410-byte-raw-ops test-perceus-1457-fixed-raw-ops test-perceus-1637-int-wrap-ops test-issue-1637-div-overflow-trap test-issue-1454-fixed-vec test-issue-1454-fixed-vec-native test-issue-1480-fixed-vec-shapes test-issue-1480-fixed-vec-collect-neg test-issue-1480-fixed-vec-shapes-native test-issue-1481-fixed-vec-border test-issue-1481-fixed-vec-border-native test-issue-1491-fixed-vec-param test-issue-1491-fixed-vec-param-native test-issue-1518-fixed-vec-param-raw test-issue-1518-fixed-vec-param-raw test-issue-1517-linalg-matrix-ops-native test-issue-1517-linalg-matrix-ops test-issue-1517-linalg-matrix-ops-native test-perceus-1464-fixed-raw-ops test-issue-1394-byte-box test-perceus-1315-borrowed-match-release test-perceus-1355-closure-temp-release test-perceus-1328-selftail-borrowed-local test-perceus-1130-borrow-pipe test-perceus-1130-hof-tail-drop test-perceus-1127-borrow-closure test-perceus-1127-borrow-hof test-perceus-747-native-real-slot-uaf test-perceus-1053-nested-rotation-reuse test-perceus-1104-balance-token-donation test-perceus-1164-cross-call-donation test-perceus-1104-sibling-param-move test-perceus-1136-sized-variant test-perceus-1156-raw-widen test-perceus-1160-de-opaque test-perceus-1069-projection-reuse test-perceus-1083-variant-spine-free test-native-1083-inline-gate test-native-1083-field-read test-native-static-slot-read test-native-1110-reuse-int-slot test-native-1229-arm-int-binder test-native-1229-writeside test-issue-892-mono-arg-unbox test-heap-limit test-dir-unions test-aliases test-dir-sequence test-dir-methods test-rc-trace-callsite selfhost test-tco-rule3-basic test-tco-rule3-no-misfire test-tco-issue-680 test-issue-678-stdout-buffered test-issue-679-cancel-parked test-issue-1539-select-races test-issue-682-cancel-sibling-handler test-issue-1533-remote-cancel-runs-handler test-issue-1565-handler-alias-shadow test-issue-1537-finally-cancel-scope test-issue-978-spawn-parent-handled-effect test-issue-1051-spawn-parent-handled-builtin-default test-issue-1067-fiber-trap-isolation test-issue-1331-op-arg-release test-issue-1093-divzero-trap test-issue-997-spawn-cell-fiber-local test-violations test-attributes test-doc-attr test-dir-shadowing test-modular-build test-modular-identity test-modular-cache test-modular-hermetic test-unit-text test-modular-bridge test-native-core-objtest-native-core-obj-bc-state test-native-dead-strip test-modular-selfhost kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross boot-hop FORCE test-issue-963-cross-module-mono test-issue-1426-cross-module-derive-show test-issue-1426-cross-module-derive-show-native test-issue-1852-cross-module-derive-json test-issue-1852-cross-module-derive-json-native test-home-tu-partition test-native-modular test-issue-1706-runner-mode-key test-packages test-kir test-user-cache test-core-cache test-independence-oracle test-batch-isolation test-native-selfhost-gate rc-detector test-build-modes test-native-cgen-quality test-native-runtime-decl test-perceus-1180-range-lazy test-seq test-seq-native test-seq-asan test-perceus-1180-range-sum test-shape-fusion-1200 test-shape-laws-1200 test-mn-native-soundness test-mn-c-clang-soundness test-issue-1588-main-exit-status test-issue-1590-isatty test-issue-1590-isatty-native test-native-namespace test-issue-1682-user-symbol-namespace test-perceus-1771-borrow-raw-scrutinee test-perceus-1770-arm-birth-leak test-perceus-1783-interp-intern-leak test-perceus-1784-variant-rebuild test-perceus-1786-record-rebuild test-perceus-1791-arm-use-scope test-perceus-1902-block-let-move test-namespace-collisions test-namespace-collisions-neg test-namespace-collisions-native test-namespace-collisions-native-modular test-namespace-collisions-neg-native test-namespace-collisions-modular test-namespace-collisions-neg-modular test-namespace-collisions-asan test-namespace-collisions-testsym test-namespace-collisions-check test-namespace-collisions-diag test-namespace-collisions-nohomespell test-namespace-collisions-c-axes-1 test-namespace-collisions-c-axes-2 test-perceus-1801-capability-param test-perceus-1803-op-arg-free test-issue-1869-derive-json-lambda-slots-native test-issue-1870-derive-json-contested-field test-issue-1870-derive-json-contested-field-native test-tco-borrow-drop-1902 rc-leak-gate rc-leak-gate-native test-perceus-1961-call-raw-border test-perceus-1961-trmc-real-elision test-issue-1970-nursery-reraise-handler test-mutate-negate-shapes test-mutate-return-shapes test-mutate-site-data test-mutate-receiver-shapes test-issue-1969-typer-diag-file test-issue-2022-test-body-builtin-effects test-issue-2022-test-body-builtin-effects-native test-issue-2062-core-builtin-pipe test-issue-2062-core-builtin-pipe-native test-json-report test-json-report-native test-coverage-report test-coverage-report-native test-trap-pads-native test-trap-pads-asan-native test-perceus-2032-bang-operand-use test-perceus-owned-scope-unused-param test-perceus-block-let-unused-alias test-perceus-closure-capture-tail test-perceus-borrow-homonym test-perceus-closure-capture-selftail test-actor-orphan-send-suite test-actor-orphan-send-suite-native test-cancel-escape test-cancel-escape-native test-mailbox-scope-unwind test-mailbox-scope-unwind-native test-cancel-clause-ubsan test-monitor-ref-asan test-monitor-ref-asan-native test-perceus-asan test-perceus-asan-native test-perceus-switch-scrutinee-selftail test-perceus-arm-branch-read test-perceus-read-identity test-handle-boxed-slot test-perceus-trmc-step-ledger test-perceus-spread-consumes test-perceus-borrow-own test-modules-ctor-homonym test-modules-list-alias test-index-coll-diag-once test-perceus-reuse-untaken-slot test-perceus-reuse-nested-rebuild test-slice-bound-once test-slice-bound-once-native test-rc-runs-every-thread-count test-rc-runs-every-thread-count-native test-perceus-branch-param-selftail test-perceus-trmc-raw-operand-drop test-perceus-pipe-borrowed-slot-alignment test-trmc-slot-forms test-trmc-qualified-nullary test-pattern-shapes test-pattern-shapes-native test-variant-capacity test-string-escape-depth test-string-escape-depth-native test-exit-report-asan test-root-reaps-children test-root-reaps-children-native test-root-reaps-children-asan test-runtime-teardown
+.PHONY: test-cell-pool-trim all clean bin-kai core-cache-warm test-native-wrapper test test-fast test-costly-parallel test-tokens test-ast test-check test-run test-blocks test-holes test-explain test-lint test-purity test-native-purity-attrs test-driver-holes test-effects test-effects-goldens test-effects-goldens-native test-effect-runtime test-link-runtime test-segment-switch test-segment-switch-asan test-segment-runtime test-segment-runtime-asan test-segment-runtime-tsan test-segment-handles test-segment-handles-asan test-segment-handles-native test-modules test-modules-path test-modules-qualified test-modules-qualified-neg test-modules-collision test-modules-derive-export test-modules-const-export test-modules-const-export-native test-modules-transitive-privacy test-modules-uom-privacy test-modules-privacy-matrix test-issue-1723-import-diag-file test-issue-1875-success-diag-forwarded test-import-verdicts test-kir-reach-indirect-roots test-dir-sugars test-dir-pipes test-dir-pipes-collections test-match test-dir-literals test-dir-string test-loop test-dir-records test-diagnostics test-time test-intervals test-call-elision test-call-elision-neg test-stdlib test-units test-stdlib-survey test-dir-protocols test-demos-core test-aspirational test-match-backtrack-unify test-unbox-phase2 test-unbox-phase3 test-tco test-tco-regression test-tco-zero-arg test-tco-309 test-tco-perceus-wrap test-tco-param-shadow test-tco-fuse-order test-trace test-issue-501 test-issue-743 test-issue-842 test-issue-1542 test-foreign-prelude test-issue-672 test-issue-1194-reassigned-record-field-in-interp test-issue-1263-abandon-across-resumed-frame test-issue-1564-promoted-cell-across-handle test-prelude-qualified-call test-issue-219-modcall test-issue-318 test-issue-746 test-issue-668 test-trmc-list-build test-trmc-dead-drop-deep test-region-1123 test-region-1193-native test-region-1197-parity test-log-asan test-ffi-extern-c test-ffi-scalar-char test-ffi-cflags-shim test-ffi-cflags-include test-ffi-cflags-include-native test-issue-1556-main-thread-affinity test-ffi-pub-axiom-cross-module test-issue-260-261-extern-c-fn test-numeric-fixed-width test-numeric-bigint test-numeric-decimal-rational test-numeric-div-by-zero-traps test-numeric-literal-mint test-issue-315-no-double-slash test-issue-248-loop-sugars test-issue-1179-var-slot-loop test-issue-1214-nonliteral-init test-perceus-issue118 test-perceus-issue298 test-perceus-issue350 test-perceus-trmc-spread test-perceus-issue703 test-issue-779 test-perceus-enum-slot test-perceus-int-cache test-int-field-inline test-perceus-nested-reuse test-perceus-nested-reuse-asan-native test-perceus-812-tracer test-perceus-817-filter-leak test-perceus-1219-bootstrap-seed test-perceus-1117-map-pipe-record-leak test-perceus-1134-pipe-fusion test-perceus-1134-pipe-fusion-ordering test-perceus-1134-pipe-fusion-terminal test-perceus-1186-map-pipe-terminal-field test-perceus-1120-array-borrow test-perceus-1126-read-loop-drop test-perceus-1135-vec-value test-perceus-1135-vec-raw test-perceus-1135-vec-raw-native test-perceus-1151-vec-push-growth test-perceus-1153-modcall-linear test-perceus-1338-ledger-mn test-perceus-1150-vec-surface test-perceus-1127-borrow-closure test-perceus-1512-fn-name-hoist test-perceus-1127-borrow-hof test-perceus-1127-borrow-tco test-perceus-1131-borrow-descent test-perceus-1131-modular-escape test-perceus-1295-borrow-slot-nested-arg test-perceus-1303-single-use-branch-leak test-perceus-1302-tcrec-goto-drops test-perceus-1635-goto-move-collision test-perceus-1758-cond-exit-drop test-perceus-1765-binop-base-tail test-perceus-1768-move-gate-positions test-perceus-1324-char-binder-goto test-perceus-1395-char-param-raw test-perceus-1410-byte-raw-ops test-perceus-1457-fixed-raw-ops test-perceus-1637-int-wrap-ops test-issue-1637-div-overflow-trap test-issue-1454-fixed-vec test-issue-1454-fixed-vec-native test-issue-1480-fixed-vec-shapes test-issue-1480-fixed-vec-collect-neg test-issue-1480-fixed-vec-shapes-native test-issue-1481-fixed-vec-border test-issue-1481-fixed-vec-border-native test-issue-1491-fixed-vec-param test-issue-1491-fixed-vec-param-native test-issue-1518-fixed-vec-param-raw test-issue-1518-fixed-vec-param-raw test-issue-1517-linalg-matrix-ops-native test-issue-1517-linalg-matrix-ops test-issue-1517-linalg-matrix-ops-native test-perceus-1464-fixed-raw-ops test-issue-1394-byte-box test-perceus-1315-borrowed-match-release test-perceus-1355-closure-temp-release test-perceus-1328-selftail-borrowed-local test-perceus-1130-borrow-pipe test-perceus-1130-hof-tail-drop test-perceus-1127-borrow-closure test-perceus-1127-borrow-hof test-perceus-747-native-real-slot-uaf test-perceus-1053-nested-rotation-reuse test-perceus-1104-balance-token-donation test-perceus-1164-cross-call-donation test-perceus-1104-sibling-param-move test-perceus-1136-sized-variant test-perceus-1156-raw-widen test-perceus-1160-de-opaque test-perceus-1069-projection-reuse test-perceus-1083-variant-spine-free test-native-1083-inline-gate test-native-1083-field-read test-native-static-slot-read test-native-1110-reuse-int-slot test-native-1229-arm-int-binder test-native-1229-writeside test-issue-892-mono-arg-unbox test-heap-limit test-dir-unions test-aliases test-dir-sequence test-dir-methods test-rc-trace-callsite selfhost test-tco-rule3-basic test-tco-rule3-no-misfire test-tco-issue-680 test-issue-678-stdout-buffered test-issue-679-cancel-parked test-issue-1539-select-races test-issue-682-cancel-sibling-handler test-issue-1533-remote-cancel-runs-handler test-issue-1565-handler-alias-shadow test-issue-1537-finally-cancel-scope test-issue-978-spawn-parent-handled-effect test-issue-1051-spawn-parent-handled-builtin-default test-issue-1067-fiber-trap-isolation test-issue-1331-op-arg-release test-issue-1093-divzero-trap test-issue-997-spawn-cell-fiber-local test-violations test-attributes test-doc-attr test-dir-shadowing test-modular-build test-modular-identity test-modular-cache test-modular-hermetic test-unit-text test-modular-bridge test-native-core-objtest-units-bc-state test-native-dead-strip test-modular-selfhost kaic2-fast kaic2-fast-verify kaic-boot-verify kaic-boot-verify-one kaic-boot-verify-cross boot-hop FORCE test-issue-963-cross-module-mono test-issue-1426-cross-module-derive-show test-issue-1426-cross-module-derive-show-native test-issue-1852-cross-module-derive-json test-issue-1852-cross-module-derive-json-native test-home-tu-partition test-native-units test-issue-1706-runner-mode-key test-packages test-kir test-user-cache test-core-cache test-independence-oracle test-batch-isolation test-native-selfhost-gate rc-detector test-build-modes test-native-cgen-quality test-native-runtime-decl test-perceus-1180-range-lazy test-seq test-seq-native test-seq-asan test-perceus-1180-range-sum test-shape-fusion-1200 test-shape-laws-1200 test-mn-native-soundness test-mn-c-clang-soundness test-issue-1588-main-exit-status test-issue-1590-isatty test-issue-1590-isatty-native test-native-namespace test-issue-1682-user-symbol-namespace test-perceus-1771-borrow-raw-scrutinee test-perceus-1770-arm-birth-leak test-perceus-1783-interp-intern-leak test-perceus-1784-variant-rebuild test-perceus-1786-record-rebuild test-perceus-1791-arm-use-scope test-perceus-1902-block-let-move test-namespace-collisions test-namespace-collisions-neg test-namespace-collisions-native test-namespace-collisions-neg-native test-namespace-collisions-modular test-namespace-collisions-neg-modular test-namespace-collisions-asan test-namespace-collisions-testsym test-namespace-collisions-check test-namespace-collisions-diag test-namespace-collisions-nohomespell test-namespace-collisions-c-axes-1 test-namespace-collisions-c-axes-2 test-perceus-1801-capability-param test-perceus-1803-op-arg-free test-issue-1869-derive-json-lambda-slots-native test-issue-1870-derive-json-contested-field test-issue-1870-derive-json-contested-field-native test-tco-borrow-drop-1902 rc-leak-gate rc-leak-gate-native test-perceus-1961-call-raw-border test-perceus-1961-trmc-real-elision test-issue-1970-nursery-reraise-handler test-mutate-negate-shapes test-mutate-return-shapes test-mutate-site-data test-mutate-receiver-shapes test-issue-1969-typer-diag-file test-issue-2022-test-body-builtin-effects test-issue-2022-test-body-builtin-effects-native test-issue-2062-core-builtin-pipe test-issue-2062-core-builtin-pipe-native test-json-report test-json-report-native test-coverage-report test-coverage-report-native test-trap-pads-native test-trap-pads-asan-native test-perceus-2032-bang-operand-use test-perceus-owned-scope-unused-param test-perceus-block-let-unused-alias test-perceus-closure-capture-tail test-perceus-borrow-homonym test-perceus-closure-capture-selftail test-actor-orphan-send-suite test-actor-orphan-send-suite-native test-cancel-escape test-cancel-escape-native test-mailbox-scope-unwind test-mailbox-scope-unwind-native test-cancel-clause-ubsan test-monitor-ref-asan test-monitor-ref-asan-native test-perceus-asan test-perceus-asan-native test-perceus-switch-scrutinee-selftail test-perceus-arm-branch-read test-perceus-read-identity test-handle-boxed-slot test-perceus-trmc-step-ledger test-perceus-spread-consumes test-perceus-borrow-own test-modules-ctor-homonym test-modules-list-alias test-index-coll-diag-once test-perceus-reuse-untaken-slot test-perceus-reuse-nested-rebuild test-slice-bound-once test-slice-bound-once-native test-rc-runs-every-thread-count test-rc-runs-every-thread-count-native test-perceus-branch-param-selftail test-perceus-trmc-raw-operand-drop test-perceus-pipe-borrowed-slot-alignment test-trmc-slot-forms test-trmc-qualified-nullary test-pattern-shapes test-pattern-shapes-native test-variant-capacity test-string-escape-depth test-string-escape-depth-native test-exit-report-asan test-root-reaps-children test-root-reaps-children-native test-root-reaps-children-asan test-runtime-teardown
 all: $(TARGET)
 
 $(KAIC1):
@@ -293,7 +293,7 @@ $(KAIC2_FAST_STAGING): FORCE | build
 	out=$$(pwd)/$@; rm -f $$out; \
 	$(KAIC2) ../examples/quickstart/04_effect.kai > build/kaic2-fast-compat.c; \
 	compat=$$($(BOOT_SH) compat-flags build/kaic2-fast-compat.c); \
-	( cd .. && KAI_BACKEND=c KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_LTO=1 \
+	( cd .. && KAI_BACKEND=c KAI_UNITS_STATS=1 KAI_LTO=1 \
 	    CFLAGS="$(KAIC2_FAST_CFLAGS) $$compat" \
 	    bin/kai build stage2/$(SRC) -o $$out )
 
@@ -922,14 +922,14 @@ test-import-verdicts: $(TARGET) bin-kai build
 # A SUCCESSFUL compile's diagnostics reach the user on every backend.
 # The native paths capture kaic2's stderr to classify a failure, so a
 # build that succeeds must replay all of it. Driven through bin/kai (the
-# capture lives in the wrapper) across C, native and native-modular: each
+# capture lives in the wrapper) across C and native: each
 # must print the warning AND still produce a binary that runs. Skips the
 # native legs on a cc-only kaic2.
 test-issue-1875-success-diag-forwarded: $(TARGET) bin-kai build
 	@set -e; \
 	fx=../examples/modules/issue-1875-success-diag-forwarded; \
 	want="$$(cat $$fx/main.err.expected)"; \
-	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native" "native-modular:KAI_BACKEND=native KAI_NATIVE_MODULAR=1"; do \
+	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native"; do \
 	  name=$${spec%%:*}; env=$${spec#*:}; \
 	  rc=0; env $$env ../bin/kai build $$fx/main.kai -o build/s2-1875-$$name \
 	    > build/s2-1875-$$name.out 2> build/s2-1875-$$name.err || rc=$$?; \
@@ -954,14 +954,13 @@ test-issue-1875-success-diag-forwarded: $(TARGET) bin-kai build
 # impl, handler clause / return / finally thunks, a lambda, a fn passed as a
 # value, a test block — so an over-eager prune fails the link, the output diff
 # or `kai test`; a fn only a dead entry or a test block reaches must be absent
-# from a build's IR. Whole-program and partitioned native both prune; C is the
-# oracle.
+# from a build's IR. C is the oracle.
 test-kir-reach-indirect-roots: $(TARGET) bin-kai build
 	@set -e; \
 	fx=../examples/modules/kir-reach-indirect-roots; \
-	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native KAI_NATIVE_MODULAR=0" "native-modular:KAI_BACKEND=native KAI_NATIVE_MODULAR=1"; do \
+	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native"; do \
 	  name=$${spec%%:*}; env=$${spec#*:}; \
-	  rc=0; env $$env KAI_NATIVE_DUMP_IR=build/s2-kreach-$$name.ll ../bin/kai build $$fx/main.kai -o build/s2-kreach-$$name \
+	  rc=0; env $$env ../bin/kai build $$fx/main.kai -o build/s2-kreach-$$name \
 	    > /dev/null 2> build/s2-kreach-$$name.err || rc=$$?; \
 	  if grep -q "not built into this compiler" build/s2-kreach-$$name.err; then \
 	    echo "kir-reach SKIP ($$name: cc-only kaic2)"; continue; \
@@ -974,10 +973,10 @@ test-kir-reach-indirect-roots: $(TARGET) bin-kai build
 	    || { echo "kir-reach FAIL ($$name output diff)"; \
 	         diff $$fx/main.out.expected build/s2-kreach-$$name.run; exit 1; }; \
 	done; \
-	if [ -f build/s2-kreach-native.ll ] && grep -qE "define.*reachlib__(unused_entry|cube)\(" build/s2-kreach-native.ll; then \
-	  echo "kir-reach FAIL (native build emitted a fn only a dead entry or a test block reaches)"; exit 1; \
+	if [ -f build/s2-kreach-native ] && nm build/s2-kreach-native | grep -E "reachlib__(unused_entry|cube)$$"; then \
+	  echo "kir-reach FAIL (the native program holds a fn only a dead entry or a test block reaches)"; exit 1; \
 	fi; \
-	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native KAI_NATIVE_MODULAR=0" "native-modular:KAI_BACKEND=native KAI_NATIVE_MODULAR=1"; do \
+	for spec in "c:KAI_BACKEND=c" "native:KAI_BACKEND=native"; do \
 	  name=$${spec%%:*}; env=$${spec#*:}; \
 	  env $$env ../bin/kai test $$fx/main.kai > build/s2-kreach-test-$$name.out 2>&1 \
 	    || { grep -q "not built into this compiler" build/s2-kreach-test-$$name.out && continue; \
@@ -1451,10 +1450,10 @@ test-ffi-v2-native-struct: $(TARGET) build
 	for pair in "v2_struct_by_value v2_struct_native_shim.c" "v2_struct_adv v2_struct_adv_shim.c"; do \
 	  set -- $$pair; f=$$1; shim=$$2; \
 	  cp ../examples/ffi/$$f.kai build/$$f.kai; \
-	  $(KAIC2) $(TEST_CORE_CACHE) --emit=native --path ../stdlib --path ../examples/ffi build/$$f.kai > build/$$f-nat.err 2>&1 \
+	  $(KAIC2) $(TEST_CORE_CACHE) --emit=native --path ../stdlib --path ../examples/ffi build/$$f.kai > build/$$f-nat.objs 2> build/$$f-nat.err \
 	    || { echo "ffi-v2-native-struct $$f EMIT FAIL"; cat build/$$f-nat.err; exit 1; }; \
 	  $(CC) -c ../examples/ffi/$$shim -o build/$$f-shim.o; \
-	  $(CC) $(CFLAGS) build/$$f.o build/$$f-shim.o ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o build/$$f-nat $(LDLIBS_M) -ldl; \
+	  $(CC) $(CFLAGS) $$(cat build/$$f-nat.objs) build/$$f-shim.o ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o build/$$f-nat $(LDLIBS_M) -ldl; \
 	  ./build/$$f-nat > build/$$f-nat.out; \
 	  diff -q ../examples/ffi/$$f.out.expected build/$$f-nat.out > /dev/null \
 	    && echo "ffi-v2-native-struct $$f OK (native == clang ABI)" \
@@ -1563,12 +1562,12 @@ test-ffi-cflags-include: $(TARGET) bin-kai build
 	cc=$(CURDIR)/build/cflags-include-cc; log=$(CURDIR)/build/cflags-include-cc.log; \
 	printf '#!/bin/sh\necho "$$*" >> %s\nexec %s "$$@"\n' "$$log" "$(CC)" > $$cc; chmod +x $$cc; \
 	rm -f $$log; \
-	KAI_BIN_MEMO=0 KAI_MODULAR=0 CC=$$cc CFLAGS="$(CFLAGS_INCLUDE_PROBE)" ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-logged 2> build/cflags-include-c.err \
+	KAI_BIN_MEMO=0 CC=$$cc CFLAGS="$(CFLAGS_INCLUDE_PROBE)" ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-logged 2> build/cflags-include-c.err \
 	  || { echo "ffi-cflags-include BUILD FAIL (C backend, logged)"; cat build/cflags-include-c.err; exit 1; }; \
 	grep -q KAI_RUNTIME_FEATURES_ONLY $$log \
 	  || { echo "ffi-cflags-include FAIL: a forced header does not bring the feature-block pass"; exit 1; }; \
 	rm -f $$log; \
-	env -u CFLAGS KAI_BIN_MEMO=0 KAI_MODULAR=0 CC=$$cc ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-plain 2> build/cflags-include-c.err \
+	env -u CFLAGS KAI_BIN_MEMO=0 CC=$$cc ../bin/kai build --backend=c ../examples/ffi/cflags_include.kai -o build/cflags-include-plain 2> build/cflags-include-c.err \
 	  || { echo "ffi-cflags-include BUILD FAIL (C backend, no CFLAGS)"; cat build/cflags-include-c.err; exit 1; }; \
 	[ -s $$log ] || { echo "ffi-cflags-include FAIL: the plain build compiled nothing through CC"; exit 1; }; \
 	if grep -q KAI_RUNTIME_FEATURES_ONLY $$log; then echo "ffi-cflags-include FAIL: a build without a forced header carries the feature-block pass"; exit 1; fi; \
@@ -1654,62 +1653,45 @@ test-mn-native-soundness: $(TARGET) bin-kai
 
 # C-backend soundness under clang. The native gate above runs
 # --backend=native only; this one builds the same stress fixture on the C
-# backend with CC=clang — both `bin/kai` link shapes (single-TU + KAI_MODULAR)
+# backend with CC=clang — the `bin/kai` link shape
 # plus a raw single-TU -O2 build with no scheduler owner object, the shape
 # these recipes themselves use. Self-skips on a clang-less host. Loops
 # KAI_THREADS=4/8.
 test-mn-c-clang-soundness: $(TARGET) bin-kai
 	@../tools/run-mn-c-clang-soundness.sh $(MN_SOUNDNESS_ITERS)
 
-# Native separate compilation: the whole-program KIR is partitioned
-# into one object per module + the root, each content-addressed, then linked
-# with the runtime owner. Three assertions from one fixture (mono cross-module,
-# effects, cross-module fiber): (1) the modular binary is byte-identical to the
-# whole-program native build — the partition is a projection, not a re-compile;
-# (2) a body-only edit re-emits exactly ONE object, the rest are cache hits —
-# the content-addressed incremental; (3) a producer's signature change re-emits
-# its consumer — the anti-ABI-skew guarantee (a changed callee shape rewrites
-# the caller's key). Gated on KAI_LLVM (the native backend must be built).
-test-native-modular: $(TARGET) build
+# The native build by units: one content-addressed object per unit, linked
+# with the runtime owner. One fixture (cross-module mono, effects, a fiber
+# across modules) pins that the program prints its golden, that a body edit
+# makes exactly one other object, and that a signature edit makes another one
+# for the producer and for its consumer.
+test-native-units: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-989-native-modular; \
-	work=build/nmod; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	emit() { $(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai 2>build/nmod.err; }; \
-	link() { $(CC) $(CFLAGS) $$1 ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o $$2 $(LDLIBS_M) -ldl; }; \
-	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai >/dev/null 2>build/nmod-whole.err \
-	  || { echo "native-modular: whole-program EMIT FAIL"; cat build/nmod-whole.err; exit 1; }; \
-	link "$$work/main.o" build/nmod-whole; ./build/nmod-whole > build/nmod-whole.out; \
-	emit | sort > build/nmod-objs1.txt \
-	  || { echo "native-modular: EMIT FAIL"; cat build/nmod.err; exit 1; }; \
-	[ -s build/nmod-objs1.txt ] || { echo "native-modular: no objects"; cat build/nmod.err; exit 1; }; \
-	link "$$(tr '\n' ' ' < build/nmod-objs1.txt)" build/nmod-prog; ./build/nmod-prog > build/nmod.out; \
-	diff -q $$fx/main.out.expected build/nmod.out > /dev/null \
-	  || { echo "native-modular: modular OUT != expected"; diff $$fx/main.out.expected build/nmod.out; exit 1; }; \
-	diff -q build/nmod-whole.out build/nmod.out > /dev/null \
-	  && echo "native-modular OK: modular == whole-program (byte-identical)" \
-	  || { echo "native-modular: modular != whole-program"; diff build/nmod-whole.out build/nmod.out; exit 1; }; \
-	$(KAIC2) --emit=native-modular --core-cache-stats --path ../stdlib --path $$work $$work/main.kai 2>&1 >/dev/null | grep -q 'core-prune: dropped' \
-	  && echo "native-modular OK: the core is pruned to what the program reaches" \
-	  || { echo "native-modular: the core was not pruned"; exit 1; }; \
-	n1=$$(wc -l < build/nmod-objs1.txt); \
+	work=$$(mktemp -d build/units.XXXXXX); cp $$fx/*.kai $$work/; \
+	emit() { $(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai > $$work/raw 2> $$work/err \
+	  || { echo "native-units: EMIT FAIL ($$1)"; cat $$work/err; exit 1; }; sort $$work/raw > $$work/$$1; }; \
+	emit first; \
+	$(CC) $(CFLAGS) $$(cat $$work/first) ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o $$work/prog $(LDLIBS_M) -ldl; \
+	./$$work/prog > $$work/out; \
+	diff $$fx/main.out.expected $$work/out \
+	  || { echo "native-units: the program does not print its golden"; exit 1; }; \
 	printf 'pub fn total(xs: [Int]) : Int = fold_add(xs, 0)\nfn fold_add(xs: [Int], acc: Int) : Int = match xs {\n  [] -> acc\n  [x, ...rest] -> fold_add(rest, x + acc)\n}\npub fn pick[t](a: t, b: t) : t = a\n' > $$work/mathx.kai; \
-	cmp -s $$fx/mathx.kai $$work/mathx.kai && { echo "native-modular: the body edit did not change the source"; exit 1; }; \
-	emit | sort > build/nmod-objs2.txt \
-	  || { echo "native-modular: EMIT FAIL after the body edit"; cat build/nmod.err; exit 1; }; \
-	changed=$$(comm -13 build/nmod-objs1.txt build/nmod-objs2.txt | wc -l | tr -d ' '); \
-	hits=$$(comm -12 build/nmod-objs1.txt build/nmod-objs2.txt | wc -l | tr -d ' '); \
+	cmp -s $$fx/mathx.kai $$work/mathx.kai && { echo "native-units: the body edit did not change the source"; exit 1; }; \
+	emit body; \
+	changed=$$(comm -13 $$work/first $$work/body | wc -l | tr -d ' '); \
 	[ "$$changed" = "1" ] \
-	  && echo "native-modular OK: body edit re-emitted 1 object, $$hits cache hits (of $$n1)" \
-	  || { echo "native-modular: body edit re-emitted $$changed objects (want 1)"; exit 1; }; \
+	  || { echo "native-units: the body edit made $$changed objects (want 1)"; exit 1; }; \
 	printf 'pub fn total(xs: [Int]) : Int = fold_add(xs, 0)\nfn fold_add(xs: [Int], acc: Int) : Int = match xs {\n  [] -> acc\n  [x, ...rest] -> fold_add(rest, acc + x)\n}\npub fn pick[t](a: t, b: t, c: t) : t = a\n' > $$work/mathx.kai; \
 	sed 's/mathx.pick(9, 1)/mathx.pick(9, 1, 0)/; s/mathx.pick(2, 8)/mathx.pick(2, 8, 0)/' $$fx/main.kai > $$work/main.kai; \
-	emit | sort > build/nmod-objs3.txt; \
-	sigchg=$$(comm -13 build/nmod-objs2.txt build/nmod-objs3.txt | wc -l | tr -d ' '); \
+	emit signature; \
+	sigchg=$$(comm -13 $$work/body $$work/signature | wc -l | tr -d ' '); \
 	[ "$$sigchg" -ge "2" ] \
-	  && echo "native-modular OK: pick signature change re-emitted $$sigchg objects (consumer + producer, anti-ABI-skew)" \
-	  || { echo "native-modular: signature change re-emitted only $$sigchg objects (want >= 2: producer + consumer)"; exit 1; }
-# The runner mode belongs in the native-modular cache key. The root
-# partition also carries the synthetic `kai_main` driver, whose calls and
+	  || { echo "native-units: the signature edit made $$sigchg objects (want the producer's and the consumer's)"; exit 1; }; \
+	echo "native-units OK (golden output; a body edit makes 1 object, a signature edit $$sigchg)"
+
+# The runner mode belongs in the key of a compiled unit. The root unit
+# also carries the synthetic `kai_main` driver, whose calls and
 # summary forwarder come from the mode alone, so a key blind to it lets the
 # test-mode and bench-mode roots of one source collide: whichever built
 # first is the one that runs, in either direction. Asserted on a source
@@ -1718,7 +1700,7 @@ test-issue-1706-runner-mode-key: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-1706-runner-mode-key; \
 	work=build/nmod-1706; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	emit() { $(KAIC2) --emit=native-modular $$1 --path ../stdlib --path $$work \
+	emit() { $(KAIC2) --emit=native --native-obj-dir $$work --toolchain-id fixture $$1 --path ../stdlib --path $$work \
 	  $$work/main.kai 2>build/nmod_1706.err; }; \
 	link() { $(CC) $(CFLAGS) $$(tr '\n' ' ' < $$1) \
 	  ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o $$2 $(LDLIBS_M) -ldl; }; \
@@ -1730,8 +1712,8 @@ test-issue-1706-runner-mode-key: $(TARGET) build
 	[ "$$tonly" -ge 1 ] \
 	  || { echo "issue-1706: test and bench modes produced identical object sets (key ignores the mode)"; exit 1; }; \
 	nt=$$(wc -l < build/nmod_1706_ts.txt | tr -d ' '); nb=$$(wc -l < build/nmod_1706_bs.txt | tr -d ' '); \
-	[ "$$nt" -eq "$$nb" ] && [ "$$nt" -le 2 ] \
-	  || { echo "issue-1706: a mode emits more than the user partition ($$nt test, $$nb bench objects): the core is compiled per mode"; exit 1; }; \
+	[ "$$nt" -eq "$$nb" ] && [ "$$tonly" -le 2 ] && [ "$$tonly" -lt "$$nt" ] \
+	  || { echo "issue-1706: the modes share too few objects ($$nt test, $$nb bench, $$tonly apart): only the root's and the program's are of a mode"; exit 1; }; \
 	link build/nmod_1706_t.txt build/nmod_1706_t; \
 	link build/nmod_1706_b.txt build/nmod_1706_b; \
 	./build/nmod_1706_t > build/nmod_1706_t.out 2>&1 || true; \
@@ -1752,7 +1734,7 @@ test-issue-1426-cross-module-derive-show-native: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-1426-cross-module-derive-show; \
 	work=build/nmod-1426; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1426_objs.txt 2>build/nmod_1426.err \
 	  || { echo "issue-1426-cross-module-derive-show-native: EMIT FAIL"; cat build/nmod_1426.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1426_objs.txt) \
@@ -1767,7 +1749,7 @@ test-issue-1852-cross-module-derive-json-native: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-1852-cross-module-derive-json; \
 	work=build/nmod-1852; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1852_objs.txt 2>build/nmod_1852.err \
 	  || { echo "issue-1852-cross-module-derive-json-native: EMIT FAIL"; cat build/nmod_1852.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1852_objs.txt) \
@@ -1786,7 +1768,7 @@ test-issue-1869-derive-json-lambda-slots-native: $(TARGET) build
 	fx=../examples/stdlib; \
 	work=build/nmod-1869; rm -rf $$work; mkdir -p $$work; \
 	cp $$fx/json_derive_multi_combinator.kai $$work/main.kai; \
-	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1869_objs.txt 2>build/nmod_1869.err \
 	  || { echo "issue-1869-derive-json-lambda-slots-native: EMIT FAIL"; cat build/nmod_1869.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1869_objs.txt) \
@@ -1803,7 +1785,7 @@ test-issue-1870-derive-json-contested-field-native: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/issue-1870-derive-json-contested-field; \
 	work=build/nmod-1870; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_1870_objs.txt 2>build/nmod_1870.err \
 	  || { echo "issue-1870-derive-json-contested-field-native: EMIT FAIL"; cat build/nmod_1870.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_1870_objs.txt) \
@@ -1821,7 +1803,7 @@ test-modules-const-export-native: $(TARGET) build
 	@set -e; \
 	fx=../examples/modules/pub_const_export; \
 	work=build/nmod-const; rm -rf $$work; mkdir -p $$work; cp $$fx/*.kai $$work/; \
-	$(KAIC2) --emit=native-modular --path ../stdlib --path $$work $$work/main.kai \
+	$(KAIC2) --emit=native --path ../stdlib --path $$work $$work/main.kai \
 	  > build/nmod_const_objs.txt 2>build/nmod_const.err \
 	  || { echo "modules-const-export-native: EMIT FAIL"; cat build/nmod_const.err; exit 1; }; \
 	$(CC) $(CFLAGS) $$(tr '\n' ' ' < build/nmod_const_objs.txt) \
@@ -1841,9 +1823,9 @@ test-deep-chains-native: $(TARGET) build
 	for name in $(DEEP_CHAIN_FIXTURES); do \
 	  src=../examples/runtime; [ -f $$src/$$name.kai ] || src=$$gen; \
 	  cp $$src/$$name.kai $$work/; \
-	  $(KAIC2) --emit=native --path ../stdlib $$work/$$name.kai > /dev/null 2> $$work/$$name.err \
+	  $(KAIC2) --emit=native --path ../stdlib $$work/$$name.kai > $$work/$$name.objs 2> $$work/$$name.err \
 	    || { echo "deep-chains-native FAIL ($$name: emit)"; cat $$work/$$name.err; exit 1; }; \
-	  $(CC) $(CFLAGS) $$work/$$name.o ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 \
+	  $(CC) $(CFLAGS) $$(cat $$work/$$name.objs) ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 \
 	    -o $$work/$$name $(LDLIBS_M) -ldl \
 	    || { echo "deep-chains-native FAIL ($$name: link)"; exit 1; }; \
 	  ./$$work/$$name > $$work/$$name.out; \
@@ -1852,8 +1834,8 @@ test-deep-chains-native: $(TARGET) build
 	done; \
 	echo "deep-chains-native OK (chains and nested values at the parser's depth)"
 else
-test-native-modular:
-	@echo "native-modular SKIP (C-only build; native backend not compiled)"
+test-native-units:
+	@echo "native-units SKIP (C-only build; native backend not compiled)"
 test-issue-1706-runner-mode-key:
 	@echo "issue-1706-runner-mode-key SKIP (C-only build; native backend not compiled)"
 test-issue-1426-cross-module-derive-show-native:
@@ -1870,104 +1852,35 @@ test-deep-chains-native:
 	@echo "deep-chains-native SKIP (C-only build; native backend not compiled)"
 endif
 
-# Native core-object cache: a whole-program native build with the core
-# cache available splits into a user object + a content-addressed core object
-# under the cache dir. Assertions: (1) the cold build reports a miss, prints
-# two object paths, and populates exactly one ncore-*.o; (2) the split binary's
-# behaviour is identical to the whole-program one (KAI_NATIVE_CORE_OBJ=0);
-# (3) a warm build reports a hit, prints the SAME core object path, and mints
-# no second cache entry — the core was linked, not re-emitted; (4) a backend-tag
-# change (codegen level here, same mechanism as the runtime-bitcode ids) misses
-# and mints a SECOND core object — objects emitted under different backend
-# state must never collide on one key. (5) a compile that stores the
-# core object lowers the program twice, and reports what a compile that hits
-# the object reports.
+# The key of a compiled unit folds the runtime-bitcode state: an object that
+# merged the separate-compilation bitcode expects the runtime owner to define
+# its extern state, while a build without it compiles runtime_llvm.c into the
+# link. Were the state left out, a warm store would hand that link an object
+# with unresolved externs. The gate warms the store with the bitcodes present,
+# hides them, and requires the rebuild to link and print the same.
 ifeq ($(KAI_LLVM),1)
-test-native-core-obj: $(TARGET) build
-	@set -e; \
-	work=build/ncoreobj; rm -rf $$work; mkdir -p $$work; \
-	cache=build/ncoreobj-cache; rm -rf $$cache; mkdir -p $$cache; \
-	printf 'fn main() : Unit / Console = println("core-obj hello")\n' > $$work/hello.kai; \
-	link() { $(CC) $(CFLAGS) $$1 ../stage0/runtime_llvm.c -I ../stage2 -I ../stage0 -o $$2 $(LDLIBS_M) -ldl; }; \
-	KAI_NATIVE_CORE_OBJ=0 $(KAIC2) --emit=native --core-cache-dir $$cache --toolchain-id nco-test --path ../stdlib --path $$work $$work/hello.kai > build/ncoreobj-whole.txt 2> build/ncoreobj-whole.err \
-	  || { echo "native-core-obj: whole-program EMIT FAIL"; cat build/ncoreobj-whole.err; exit 1; }; \
-	link "$$work/hello.o" build/ncoreobj-whole; ./build/ncoreobj-whole > build/ncoreobj-whole.out; \
-	rm -f $$work/hello.o; \
-	$(KAIC2) --emit=native --core-cache-dir $$cache --toolchain-id nco-test --core-cache-stats --path ../stdlib --path $$work $$work/hello.kai > build/ncoreobj-objs1.txt 2> build/ncoreobj1.err \
-	  || { echo "native-core-obj: cold split EMIT FAIL"; cat build/ncoreobj1.err; exit 1; }; \
-	grep -q "native-core-obj: miss" build/ncoreobj1.err \
-	  || { echo "native-core-obj: cold build did not report a miss"; cat build/ncoreobj1.err; exit 1; }; \
-	[ "$$(wc -l < build/ncoreobj-objs1.txt | tr -d ' ')" = "2" ] \
-	  || { echo "native-core-obj: expected 2 object paths, got:"; cat build/ncoreobj-objs1.txt; exit 1; }; \
-	[ "$$(ls $$cache/ncore-*.o | wc -l | tr -d ' ')" = "1" ] \
-	  || { echo "native-core-obj: expected exactly one cached core object"; ls $$cache; exit 1; }; \
-	link "$$(tr '\n' ' ' < build/ncoreobj-objs1.txt)" build/ncoreobj-split; ./build/ncoreobj-split > build/ncoreobj-split.out; \
-	diff -q build/ncoreobj-whole.out build/ncoreobj-split.out > /dev/null \
-	  && echo "native-core-obj OK: split output == whole-program output" \
-	  || { echo "native-core-obj: split != whole-program"; diff build/ncoreobj-whole.out build/ncoreobj-split.out; exit 1; }; \
-	rm -f $$work/hello.o; \
-	$(KAIC2) --emit=native --core-cache-dir $$cache --toolchain-id nco-test --core-cache-stats --path ../stdlib --path $$work $$work/hello.kai > build/ncoreobj-objs2.txt 2> build/ncoreobj2.err \
-	  || { echo "native-core-obj: warm split EMIT FAIL"; cat build/ncoreobj2.err; exit 1; }; \
-	grep -q "native-core-obj: hit" build/ncoreobj2.err \
-	  || { echo "native-core-obj: warm build did not report a hit"; cat build/ncoreobj2.err; exit 1; }; \
-	diff -q build/ncoreobj-objs1.txt build/ncoreobj-objs2.txt > /dev/null \
-	  || { echo "native-core-obj: warm build changed the object list"; diff build/ncoreobj-objs1.txt build/ncoreobj-objs2.txt; exit 1; }; \
-	[ "$$(ls $$cache/ncore-*.o | wc -l | tr -d ' ')" = "1" ] \
-	  && echo "native-core-obj OK: warm build reused the one cached core object" \
-	  || { echo "native-core-obj: warm build minted a second core object"; ls $$cache; exit 1; }; \
-	rm -f $$work/hello.o; \
-	KAI_NATIVE_CGLEVEL=0 $(KAIC2) --emit=native --core-cache-dir $$cache --toolchain-id nco-test --core-cache-stats --path ../stdlib --path $$work $$work/hello.kai > build/ncoreobj-objs3.txt 2> build/ncoreobj3.err \
-	  || { echo "native-core-obj: tag-change EMIT FAIL"; cat build/ncoreobj3.err; exit 1; }; \
-	grep -q "native-core-obj: miss" build/ncoreobj3.err \
-	  || { echo "native-core-obj: backend-tag change did not change the core key (tag not folded into the key)"; cat build/ncoreobj3.err; exit 1; }; \
-	[ "$$(ls $$cache/ncore-*.o | wc -l | tr -d ' ')" = "2" ] \
-	  && echo "native-core-obj OK: backend-tag change missed and minted a second core object" \
-	  || { echo "native-core-obj: expected two cached core objects after a backend-tag change"; ls $$cache; exit 1; }; \
-	diag=$$(mktemp -d build/ncoreobj-diag.XXXXXX); cp ../examples/tco/tail_slot_mismatch.kai $$diag/; \
-	for run in cold warm; do \
-	  $(KAIC2) --emit=native --core-cache-dir $$diag/cache --toolchain-id nco-test --path ../stdlib --path $$diag $$diag/tail_slot_mismatch.kai > /dev/null 2> $$diag/$$run.err \
-	    || { echo "native-core-obj: $$run diagnostics EMIT FAIL"; cat $$diag/$$run.err; exit 1; }; \
-	done; \
-	[ "$$(grep -c 'guaranteed tail call' $$diag/cold.err)" = "2" ] && diff $$diag/cold.err $$diag/warm.err \
-	  && echo "native-core-obj OK: cold and warm builds report each warning once" \
-	  || { echo "native-core-obj: cold and warm diagnostics differ"; cat $$diag/cold.err; exit 1; }
-else
-test-native-core-obj:
-	@echo "native-core-obj SKIP (C-only build; native backend not compiled)"
-endif
-
-# The core-object key must fold the runtime-bitcode state: a core
-# object emitted WITH the separate-compilation bitcode merge expects the
-# runtime owner TU to define its extern state globals, while the bitcode-less
-# legacy link compiles runtime_llvm.c self-contained. If the key ignores that
-# state, a warm cache from a bitcode-present build hands the legacy link an
-# object with unresolvable externs (undefined kai_varname_table_cap). The
-# gate runs bin/kai end-to-end: warm the cache with the bitcodes present,
-# hide them, and require the rebuild to still link and produce identical
-# output. Isolated cache via KAI_CORE_CACHE_DIR.
-ifeq ($(KAI_LLVM),1)
-test-native-core-obj-bc-state: $(TARGET) bin-kai build
+test-units-bc-state: $(TARGET) bin-kai build
 	@set -e; \
 	if [ ! -f ../stage0/runtime_llvm.bc ] || [ ! -f ../stage0/runtime_inline.bc ]; then \
-	  echo "native-core-obj-bc-state SKIP (runtime bitcodes not generated)"; exit 0; fi; \
-	out=build/ncobcstate; rm -rf $$out; mkdir -p $$out; \
+	  echo "units-bc-state SKIP (runtime bitcodes not generated)"; exit 0; fi; \
+	out=build/unitsbcstate; rm -rf $$out; mkdir -p $$out; \
 	src=../examples/perceus/fixed_raw_ops_1457.kai; \
-	KAI_CORE_CACHE_DIR=$$out/cache KAI_BACKEND=native ../bin/kai build $$src -o $$out/warm 2> $$out/warm.err \
-	  || { echo "native-core-obj-bc-state: warm build FAIL"; cat $$out/warm.err; exit 1; }; \
+	KAI_UNITS_CACHE_DIR=$$out/units KAI_BACKEND=native ../bin/kai build $$src -o $$out/warm 2> $$out/warm.err \
+	  || { echo "units-bc-state: warm build FAIL"; cat $$out/warm.err; exit 1; }; \
 	mv ../stage0/runtime_llvm.bc $$out/hidden-llvm.bc; \
 	mv ../stage0/runtime_inline.bc $$out/hidden-inline.bc; \
-	bs=0; KAI_CORE_CACHE_DIR=$$out/cache KAI_BACKEND=native ../bin/kai build $$src -o $$out/absent 2> $$out/absent.err || bs=$$?; \
+	bs=0; KAI_UNITS_CACHE_DIR=$$out/units KAI_BACKEND=native ../bin/kai build $$src -o $$out/absent 2> $$out/absent.err || bs=$$?; \
 	mv $$out/hidden-llvm.bc ../stage0/runtime_llvm.bc; \
 	mv $$out/hidden-inline.bc ../stage0/runtime_inline.bc; \
 	[ "$$bs" -eq 0 ] \
-	  || { echo "native-core-obj-bc-state FAIL: bitcode-absent build did not link (stale core object reused across runtime models?)"; cat $$out/absent.err; exit 1; }; \
+	  || { echo "units-bc-state FAIL: bitcode-absent build did not link (stale object reused across runtime models?)"; cat $$out/absent.err; exit 1; }; \
 	./$$out/warm > $$out/warm.out; ./$$out/absent > $$out/absent.out; \
 	diff -q $$out/warm.out $$out/absent.out > /dev/null \
-	  && echo "native-core-obj-bc-state OK: bitcode-absent rebuild links against its own core object and matches" \
-	  || { echo "native-core-obj-bc-state FAIL: outputs diverge"; diff $$out/warm.out $$out/absent.out; exit 1; }
+	  && echo "units-bc-state OK: bitcode-absent rebuild links objects of its own and matches" \
+	  || { echo "units-bc-state FAIL: outputs diverge"; diff $$out/warm.out $$out/absent.out; exit 1; }
 else
-test-native-core-obj-bc-state:
-	@echo "native-core-obj-bc-state SKIP (C-only build; native backend not compiled)"
+test-units-bc-state:
+	@echo "units-bc-state SKIP (C-only build; native backend not compiled)"
 endif
 
 # Link-time dead-strip on the native link. The fixture reaches every target
@@ -2420,14 +2333,13 @@ test-region-1193-native: $(TARGET) bin-kai build
 	@set -e; \
 	for name in region_tree_1123 region_tree_escape_1123; do \
 	  f=../examples/perceus/$$name.kai; \
-	  $(KAIC2) --emit=native --path ../stdlib $$f > /dev/null 2> build/s2-1193-$$name.err \
+	  $(KAIC2) --emit=native --native-obj-dir build --path ../stdlib $$f > build/s2-1193-$$name.objs 2> build/s2-1193-$$name.err \
 	    || { echo "region-1193-native FAIL ($$name: native emit errored)"; cat build/s2-1193-$$name.err; exit 1; }; \
-	  obj=../examples/perceus/$$name.o; \
-	  nm $$obj 2>/dev/null | grep -q 'kaix_arena_variant' \
-	    || { echo "region-1193-native FAIL ($$name: Node did not route to the arena on native — heap-RC regressed?)"; rm -f $$obj; exit 1; }; \
-	  nm $$obj 2>/dev/null | grep -q 'kaix_arena_push' \
-	    || { echo "region-1193-native FAIL ($$name: region block did not bracket the arena on native)"; rm -f $$obj; exit 1; }; \
-	  rm -f $$obj; \
+	  objs="$$(cat build/s2-1193-$$name.objs)"; \
+	  nm $$objs 2>/dev/null | grep -q 'kaix_arena_variant' \
+	    || { echo "region-1193-native FAIL ($$name: Node did not route to the arena on native — heap-RC regressed?)"; exit 1; }; \
+	  nm $$objs 2>/dev/null | grep -q 'kaix_arena_push' \
+	    || { echo "region-1193-native FAIL ($$name: region block did not bracket the arena on native)"; exit 1; }; \
 	  KAI_BACKEND=native ../bin/kai build $$f -o build/s2-1193-$$name-nat 2> build/s2-1193-$$name-nat.err \
 	    || { echo "region-1193-native FAIL ($$name: native build errored)"; cat build/s2-1193-$$name-nat.err; exit 1; }; \
 	  ./build/s2-1193-$$name-nat > build/s2-1193-$$name-nat.out 2>&1 \
@@ -6230,14 +6142,13 @@ test-collect-ground-1208: $(TARGET) bin-kai build
 	diff -q $$exp build/s2-cg1208.out > /dev/null \
 	  || { echo "collect-ground-1208 FAIL (output diff)"; diff $$exp build/s2-cg1208.out; exit 1; }; \
 	$(KAIC2) --emit=kir --path ../stdlib $$src > build/s2-cg1208.kir 2>/dev/null; \
-	awk '/^fn kaiu_(protocols__)?rmcv_loop__mono__Point.*__copy__/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
+	awk '/^fn kaiu_(protocols__)?range_map_collect_vec__mono__Point.*__copy__/,/^}/' build/s2-cg1208.kir > build/s2-cg1208-loop.kir; \
 	test -s build/s2-cg1208-loop.kir \
-	  || { echo "collect-ground-1208 FAIL (no grounded collect loop emitted — return-only tparam not grounded)"; exit 1; }; \
-	grep -E -q '^fn kaiu_(protocols__)?rmcv_loop__mono__Point[^(]*__copy__[^(]*\(i_[0-9]+: i64' build/s2-cg1208-loop.kir \
+	  || { echo "collect-ground-1208 FAIL (no grounded collect emitted — return-only tparam not grounded)"; exit 1; }; \
+	grep -E -q '^    i_[0-9]+[^:]*\$$re: i64' build/s2-cg1208-loop.kir \
 	  || { echo "collect-ground-1208 FAIL (collect loop index not unboxed to i64)"; head -1 build/s2-cg1208-loop.kir; exit 1; }; \
-	if grep -F -q 'call_ind' build/s2-cg1208-loop.kir; then \
-	  echo "collect-ground-1208 FAIL (grounded collect loop still has a per-element indirect call)"; \
-	  grep -F 'call_ind' build/s2-cg1208-loop.kir; exit 1; \
+	if grep -E 'call_ind|rmcv_loop' build/s2-cg1208-loop.kir; then \
+	  echo "collect-ground-1208 FAIL (the grounded collect loop is not in place, or has a per-element indirect call)"; exit 1; \
 	fi; \
 	echo "collect-ground-1208 OK (sum matches; return-only element grounded from call site, collect loop unboxed with zero per-element call_ind)"
 
@@ -6370,10 +6281,11 @@ test-perceus-1135-vec-raw-native: $(TARGET) bin-kai build
 	grep -q 'vec_inplace=284 vec_cow=6' build/s2-vec_bare_words-n.rc \
 	  || { echo "perceus-1135-vec-raw-native FAIL (bare words: expected vec_inplace=284 vec_cow=6)"; \
 	       grep vec_ build/s2-vec_bare_words-n.rc || true; exit 1; }; \
-	KAI_NATIVE_DUMP_IR=build/s2-vec_bare_words-n.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/vec_bare_words.kai -o build/s2-vec_bare_words-ir 2> build/s2-vec_bare_words-ir.err \
+	KAI_NATIVE_DUMP_IR=build/s2-vec_bare_words-n.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/vec_bare_words.kai -o build/s2-vec_bare_words-ir 2> build/s2-vec_bare_words-ir.err \
 	  || { echo "perceus-1135-vec-raw-native FAIL (bare words: whole-program build errored)"; cat build/s2-vec_bare_words-ir.err; exit 1; }; \
+	../tools/ir-unit.sh build/s2-vec_bare_words-n.ll kai_main > build/s2-vec_bare_words-n-root.ll; \
 	for sym in kaix_vec_field_boxed kaix_vec_field_i64 kaix_vec_field_f64 kaix_vec_get_i64 kaix_vec_get_f64 kaix_vec_push_rec_bits kaix_vec_set_rec_bits kaix_vec_push_i64 kaix_vec_push_f64 kaix_vec_set_i64 kaix_vec_set_f64; do \
-	  grep -q "@$$sym(" build/s2-vec_bare_words-n.ll \
+	  grep -q "@$$sym(" build/s2-vec_bare_words-n-root.ll \
 	    || { echo "perceus-1135-vec-raw-native FAIL (bare words: no $$sym in the IR — the access fell back to a box)"; exit 1; }; \
 	done; \
 	../bin/kai build ../examples/stdlib/vec_bare_word_traps.kai -o build/s2-vec_bare_word_traps-n 2> build/s2-vec_bare_word_traps-n.err \
@@ -7705,18 +7617,19 @@ test-issue-1454-fixed-vec: $(TARGET) build
 # the emitted native IR carries `alloca [n x <elem>]` for the fixed locals
 # and NONE of the dynamic-vec machinery (`vec_reserve`/`vec_push`/`vec_get`),
 # plus C-vs-native stdout parity. Native-gated: a C-only kaic2 cannot dump
-# the native IR (`KAI_NATIVE_DUMP_IR`). Whole-program (`KAI_NATIVE_MODULAR=0`)
-# so the dump is the single module that defines `main`.
+# the native IR (`KAI_NATIVE_DUMP_IR`).
+# The dump holds the module of every unit.
 test-issue-1454-fixed-vec-native: $(TARGET) bin-kai build
 	@set -e; \
 	name=fixed_vec_inline_1454; \
-	KAI_NATIVE_DUMP_IR=build/s2-1454fvn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1454fvn 2> build/s2-1454fvn.err \
+	KAI_NATIVE_DUMP_IR=build/s2-1454fvn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1454fvn 2> build/s2-1454fvn.err \
 	  || { echo "issue-1454-fixed-vec-native FAIL (native build errored)"; cat build/s2-1454fvn.err; exit 1; }; \
-	grep -qE 'alloca \[3 x double\]' build/s2-1454fvn.ll \
+	../tools/ir-unit.sh build/s2-1454fvn.ll kai_main > build/s2-1454fvn-root.ll; \
+	grep -qE 'alloca \[3 x double\]' build/s2-1454fvn-root.ll \
 	  || { echo "issue-1454-fixed-vec-native FAIL (no inline [3 x double] alloca — fixed vec not inlined)"; exit 1; }; \
-	grep -qE 'alloca \[4 x i64\]' build/s2-1454fvn.ll \
+	grep -qE 'alloca \[4 x i64\]' build/s2-1454fvn-root.ll \
 	  || { echo "issue-1454-fixed-vec-native FAIL (no inline [4 x i64] alloca)"; exit 1; }; \
-	if grep -qE 'kaix_core_vec_reserve|kaix_core_vec_push|kaix_core_vec_get' build/s2-1454fvn.ll; then \
+	if grep -qE 'kaix_core_vec_reserve|kaix_core_vec_push|kaix_core_vec_get' build/s2-1454fvn-root.ll; then \
 	  echo "issue-1454-fixed-vec-native FAIL (dynamic-vec op in IR — fixed locals degraded, not inlined)"; exit 1; fi; \
 	./build/s2-1454fvn > build/s2-1454fvn.out 2>&1 \
 	  || { echo "issue-1454-fixed-vec-native FAIL (crash)"; exit 1; }; \
@@ -7746,13 +7659,14 @@ test-issue-1481-fixed-vec-border: $(TARGET) build
 test-issue-1481-fixed-vec-border-native: $(TARGET) bin-kai build
 	@set -e; \
 	name=fixed_vec_border_1481; \
-	KAI_NATIVE_DUMP_IR=build/s2-1481fvbn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1481fvbn 2> build/s2-1481fvbn.err \
+	KAI_NATIVE_DUMP_IR=build/s2-1481fvbn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1481fvbn 2> build/s2-1481fvbn.err \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (native build errored)"; cat build/s2-1481fvbn.err; exit 1; }; \
-	grep -qE 'alloca \[3 x double\]' build/s2-1481fvbn.ll \
+	../tools/ir-unit.sh build/s2-1481fvbn.ll kai_main > build/s2-1481fvbn-root.ll; \
+	grep -qE 'alloca \[3 x double\]' build/s2-1481fvbn-root.ll \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (no inline [3 x double] alloca — inline repr lost)"; exit 1; }; \
-	grep -q 'kaix_core_vec_reserve' build/s2-1481fvbn.ll \
+	grep -q 'kaix_core_vec_reserve' build/s2-1481fvbn-root.ll \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (no vec_reserve — border not materialised)"; exit 1; }; \
-	grep -q 'kaix_core_vec_push' build/s2-1481fvbn.ll \
+	grep -q 'kaix_core_vec_push' build/s2-1481fvbn-root.ll \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (no vec_push — border not materialised)"; exit 1; }; \
 	./build/s2-1481fvbn > build/s2-1481fvbn.out 2>&1 \
 	  || { echo "issue-1481-fixed-vec-border-native FAIL (crash)"; exit 1; }; \
@@ -7807,19 +7721,21 @@ test-issue-1480-fixed-vec-collect-neg: $(TARGET) build
 test-issue-1480-fixed-vec-shapes-native: $(TARGET) bin-kai build
 	@set -e; \
 	for name in $(FIXED_VEC_1480); do \
-	  KAI_NATIVE_DUMP_IR=build/s2-1480fvn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1480fvn 2> build/s2-1480fvn.err \
+	  KAI_NATIVE_DUMP_IR=build/s2-1480fvn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1480fvn 2> build/s2-1480fvn.err \
 	    || { echo "issue-1480-fixed-vec-shapes-native FAIL ($$name: native build errored)"; cat build/s2-1480fvn.err; exit 1; }; \
-	  grep -qE 'alloca \[[0-9]+ x (i64|double)\]' build/s2-1480fvn.ll \
+	../tools/ir-unit.sh build/s2-1480fvn.ll kai_main > build/s2-1480fvn-root.ll; \
+	  grep -qE 'alloca \[[0-9]+ x (i64|double)\]' build/s2-1480fvn-root.ll \
 	    || { echo "issue-1480-fixed-vec-shapes-native FAIL ($$name: no inline [n x elem] alloca)"; exit 1; }; \
-	  if grep -qE 'kaix_core_vec_reserve|kaix_core_vec_push|kaix_core_vec_get|kaix_core_vec_tail_from' build/s2-1480fvn.ll; then \
+	  if grep -qE 'kaix_core_vec_reserve|kaix_core_vec_push|kaix_core_vec_get|kaix_core_vec_tail_from' build/s2-1480fvn-root.ll; then \
 	    echo "issue-1480-fixed-vec-shapes-native FAIL ($$name: dynamic-vec op in IR)"; exit 1; fi; \
 	  ./build/s2-1480fvn > build/s2-1480fvn.out 2>&1 \
 	    || { echo "issue-1480-fixed-vec-shapes-native FAIL ($$name: crash)"; exit 1; }; \
 	  diff -q ../examples/perceus/$$name.out.expected build/s2-1480fvn.out > /dev/null \
 	    || { echo "issue-1480-fixed-vec-shapes-native FAIL ($$name: C parity diff)"; diff ../examples/perceus/$$name.out.expected build/s2-1480fvn.out; exit 1; }; \
 	done; \
-	KAI_NATIVE_DUMP_IR=build/s2-1480fvn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/fixed_vec_dynamic_index_1480.kai -o build/s2-1480fvn 2>/dev/null; \
-	grep -q 'kaix_fixed_vec_idx' build/s2-1480fvn.ll \
+	KAI_NATIVE_DUMP_IR=build/s2-1480fvn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/fixed_vec_dynamic_index_1480.kai -o build/s2-1480fvn 2>/dev/null; \
+	../tools/ir-unit.sh build/s2-1480fvn.ll kai_main > build/s2-1480fvn-root.ll; \
+	grep -q 'kaix_fixed_vec_idx' build/s2-1480fvn-root.ll \
 	  && echo "issue-1480-fixed-vec-shapes-native OK (inline [n x elem], bounds-checked dynamic index, C parity)" \
 	  || { echo "issue-1480-fixed-vec-shapes-native FAIL (dynamic index emitted no bounds check)"; exit 1; }
 
@@ -7846,11 +7762,12 @@ test-issue-1491-fixed-vec-param: $(TARGET) build
 test-issue-1491-fixed-vec-param-native: $(TARGET) bin-kai build
 	@set -e; \
 	name=fixed_vec_param_1491; \
-	KAI_NATIVE_DUMP_IR=build/s2-1491fvpn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1491fvpn 2> build/s2-1491fvpn.err \
+	KAI_NATIVE_DUMP_IR=build/s2-1491fvpn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1491fvpn 2> build/s2-1491fvpn.err \
 	  || { echo "issue-1491-fixed-vec-param-native FAIL (native build errored)"; cat build/s2-1491fvpn.err; exit 1; }; \
-	grep -q 'kaix_vec_raw_slot' build/s2-1491fvpn.ll \
+	../tools/ir-unit.sh build/s2-1491fvpn.ll kai_main > build/s2-1491fvpn-root.ll; \
+	grep -q 'kaix_vec_raw_slot' build/s2-1491fvpn-root.ll \
 	  || { echo "issue-1491-fixed-vec-param-native FAIL (no raw-slot read — a boxed base is still GEP'd inline)"; exit 1; }; \
-	grep -qE 'alloca \[3 x i64\]' build/s2-1491fvpn.ll \
+	grep -qE 'alloca \[3 x i64\]' build/s2-1491fvpn-root.ll \
 	  || { echo "issue-1491-fixed-vec-param-native FAIL (no inline [3 x i64] alloca — literal binder lost its inline repr)"; exit 1; }; \
 	./build/s2-1491fvpn > build/s2-1491fvpn.out 2>&1 \
 	  || { echo "issue-1491-fixed-vec-param-native FAIL (crash)"; exit 1; }; \
@@ -7879,11 +7796,12 @@ test-issue-1518-fixed-vec-param-raw: $(TARGET) build
 test-issue-1518-fixed-vec-param-raw-native: $(TARGET) bin-kai build
 	@set -e; \
 	name=fixed_vec_param_raw_1518; \
-	KAI_NATIVE_DUMP_IR=build/s2-1518fvrn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1518fvrn 2> build/s2-1518fvrn.err \
+	KAI_NATIVE_DUMP_IR=build/s2-1518fvrn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1518fvrn 2> build/s2-1518fvrn.err \
 	  || { echo "issue-1518-fixed-vec-param-raw-native FAIL (native build errored)"; cat build/s2-1518fvrn.err; exit 1; }; \
-	grep -q 'kaix_vec_raw_slot' build/s2-1518fvrn.ll \
+	../tools/ir-unit.sh build/s2-1518fvrn.ll kai_main > build/s2-1518fvrn-root.ll; \
+	grep -q 'kaix_vec_raw_slot' build/s2-1518fvrn-root.ll \
 	  || { echo "issue-1518-fixed-vec-param-raw-native FAIL (no raw-slot read — a boxed base is still GEP'd inline)"; exit 1; }; \
-	grep -qE 'alloca \[3 x i64\]' build/s2-1518fvrn.ll \
+	grep -qE 'alloca \[3 x i64\]' build/s2-1518fvrn-root.ll \
 	  || { echo "issue-1518-fixed-vec-param-raw-native FAIL (no inline [3 x i64] alloca — literal binder lost its inline repr)"; exit 1; }; \
 	./build/s2-1518fvrn > build/s2-1518fvrn.out 2>&1 \
 	  || { echo "issue-1518-fixed-vec-param-raw-native FAIL (crash)"; exit 1; }; \
@@ -7914,13 +7832,14 @@ test-issue-1517-linalg-matrix-ops: $(TARGET) build
 test-issue-1517-linalg-matrix-ops-native: $(TARGET) bin-kai build
 	@set -e; \
 	name=linalg_matrix_ops; \
-	KAI_NATIVE_DUMP_IR=build/s2-1517linn.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1517linn 2> build/s2-1517linn.err \
+	KAI_NATIVE_DUMP_IR=build/s2-1517linn.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/$$name.kai -o build/s2-1517linn 2> build/s2-1517linn.err \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (native build errored)"; cat build/s2-1517linn.err; exit 1; }; \
-	grep -q 'kaix_core_vec_reserve' build/s2-1517linn.ll \
+	../tools/ir-unit.sh build/s2-1517linn.ll kai_main > build/s2-1517linn-root.ll; \
+	grep -q 'kaix_core_vec_reserve' build/s2-1517linn-root.ll \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (no vec_reserve — a fixed-vec literal never materialised at the border)"; exit 1; }; \
-	grep -q 'kaix_core_vec_push' build/s2-1517linn.ll \
+	grep -q 'kaix_core_vec_push' build/s2-1517linn-root.ll \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (no vec_push — the materialise emitted no elements)"; exit 1; }; \
-	grep -qE 'alloca \[3 x double\]' build/s2-1517linn.ll \
+	grep -qE 'alloca \[3 x double\]' build/s2-1517linn-root.ll \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (no inline [3 x double] alloca — the fix pushed the pure-inline path onto the heap)"; exit 1; }; \
 	./build/s2-1517linn > build/s2-1517linn.out 2>&1 \
 	  || { echo "issue-1517-linalg-matrix-ops-native FAIL (crash)"; exit 1; }; \
@@ -8666,33 +8585,33 @@ test-native-static-slot-read: $(TARGET) bin-kai build
 # allocating fn carries only `nounwind`. Binary acceptance: `opt -O2`
 # CSEs two identical pure calls to one. Native-gated: a C-only kaic2
 # cannot dump the native IR. Requires the `opt` of the linked libLLVM.
-# KAI_NATIVE_MODULAR=0: the purity attributes are a property of the emitter,
-# identical on both native paths, but this gate INSPECTS the dumped IR for the
-# user fns `@heavy`/`@noisy` — which the native-modular default splits across
-# partition modules (the dumped module then carries them only as `declare`).
-# Pin the whole-program path so the dump is the single module that DEFINES them.
+# Attribute groups are numbered per module, so each check reads the module of
+# the dump that defines the function.
 test-native-purity-attrs: $(TARGET) bin-kai build
 	@set -e; \
 	src=../examples/perceus/purity_licm.kai; \
 	exp=../examples/perceus/purity_licm.out.expected; \
-	KAI_NATIVE_DUMP_IR=build/s2-purity.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build $$src -o build/s2-purity 2> build/s2-purity.err \
+	KAI_NATIVE_DUMP_IR=build/s2-purity.ll KAI_BACKEND=native ../bin/kai build $$src -o build/s2-purity 2> build/s2-purity.err \
 	  || { echo "native-purity FAIL (native build errored)"; cat build/s2-purity.err; exit 1; }; \
 	./build/s2-purity > build/s2-purity.out 2>&1; \
 	diff -q $$exp build/s2-purity.out > /dev/null \
 	  || { echo "native-purity FAIL (native output diff)"; diff $$exp build/s2-purity.out; exit 1; }; \
-	hgrp=$$(grep -oE 'define (internal )?i64 @kaiu_purity_licm__heavy\([^)]*\) #[0-9]+' build/s2-purity.ll | grep -oE '#[0-9]+'); \
-	grep -Eq "^attributes $$hgrp = \{ nounwind memory\(none\) \}" build/s2-purity.ll \
-	  || { echo "native-purity FAIL (heavy $$hgrp not nounwind memory(none))"; grep "^attributes" build/s2-purity.ll; exit 1; }; \
-	ngrp=$$(grep -oE 'define (internal )?ptr @kaiu_purity_licm__noisy\([^)]*\) #[0-9]+' build/s2-purity.ll | grep -oE '#[0-9]+'); \
-	grep -Eq "^attributes $$ngrp = \{ nounwind \}" build/s2-purity.ll \
-	  || { echo "native-purity FAIL (noisy $$ngrp should be nounwind only)"; grep "^attributes" build/s2-purity.ll; exit 1; }; \
-	if grep -q 'willreturn' build/s2-purity.ll; then echo "native-purity FAIL (willreturn stamped)"; exit 1; fi; \
-	KAI_NATIVE_DUMP_IR=build/s2-todo.ll KAI_NATIVE_MODULAR=0 KAI_BACKEND=native ../bin/kai build ../examples/perceus/purity_todo.kai -o build/s2-todo 2> build/s2-todo.err \
+	../tools/ir-unit.sh build/s2-purity.ll kaiu_purity_licm__heavy > build/s2-purity-unit.ll; \
+	hgrp=$$(grep -oE 'define (internal )?i64 @kaiu_purity_licm__heavy\([^)]*\) #[0-9]+' build/s2-purity-unit.ll | grep -oE '#[0-9]+'); \
+	grep -Eq "^attributes $$hgrp = \{ nounwind memory\(none\) \}" build/s2-purity-unit.ll \
+	  || { echo "native-purity FAIL (heavy $$hgrp not nounwind memory(none))"; grep "^attributes" build/s2-purity-unit.ll; exit 1; }; \
+	ngrp=$$(grep -oE 'define (internal )?ptr @kaiu_purity_licm__noisy\([^)]*\) #[0-9]+' build/s2-purity-unit.ll | grep -oE '#[0-9]+'); \
+	grep -Eq "^attributes $$ngrp = \{ nounwind \}" build/s2-purity-unit.ll \
+	  || { echo "native-purity FAIL (noisy $$ngrp should be nounwind only)"; grep "^attributes" build/s2-purity-unit.ll; exit 1; }; \
+	if grep -q 'willreturn' build/s2-purity-unit.ll; then echo "native-purity FAIL (willreturn stamped)"; exit 1; fi; \
+	KAI_NATIVE_DUMP_IR=build/s2-todo.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/purity_todo.kai -o build/s2-todo 2> build/s2-todo.err \
 	  || { echo "native-purity FAIL (purity_todo build errored)"; cat build/s2-todo.err; exit 1; }; \
-	tdef=$$(grep -E 'define .*@kaiu_purity_todo__pending\(' build/s2-todo.ll) \
+	../tools/ir-unit.sh build/s2-todo.ll kaiu_purity_todo__pending > build/s2-todo-unit.ll \
+	  || { echo "native-purity FAIL (no definition of pending)"; exit 1; }; \
+	tdef=$$(grep -E 'define .*@kaiu_purity_todo__pending\(' build/s2-todo-unit.ll) \
 	  || { echo "native-purity FAIL (no definition of pending)"; exit 1; }; \
 	tgrp=$$(echo "$$tdef" | grep -oE '#[0-9]+' || echo '#none'); \
-	if grep -E "^attributes $$tgrp = " build/s2-todo.ll | grep -q nounwind; then \
+	if grep -E "^attributes $$tgrp = " build/s2-todo-unit.ll | grep -q nounwind; then \
 	  echo "native-purity FAIL (a body that is a todo is stamped nounwind)"; exit 1; fi; \
 	printf 'declare i64 @h(i64) #0\ndefine i64 @t(i64 %%a) {\n  %%x = call i64 @h(i64 %%a)\n  %%y = call i64 @h(i64 %%a)\n  %%r = add i64 %%x, %%y\n  ret i64 %%r\n}\nattributes #0 = { nounwind memory(none) }\n' > build/s2-purity-cse.ll; \
 	ncalls=$$("$$($(LLVM_CONFIG) --bindir)/opt" -O2 -S build/s2-purity-cse.ll 2>/dev/null | grep -c 'call i64 @h'); \
@@ -8795,13 +8714,6 @@ test-native-runtime-decl: $(TARGET) bin-kai build
 .PHONY: test-tail-report-linearity
 test-tail-report-linearity: $(TARGET) build
 	@../tools/tail-report-linearity-gate.sh
-
-# A warm native build finds the cached core object before typing, under a
-# pre-key that leaves the core's KIR out: sound only while that KIR does
-# not depend on the program. Two very different programs must share one
-# core object, and their pruned warm builds must match their goldens.
-test-ncore-prekey: $(TARGET) bin-kai build
-	@../tools/ncore-prekey-gate.sh $$(pwd)/../bin/kai $$(pwd)/build/ncore-prekey-work
 
 # The native backend runs `test` blocks. `kai test` on the
 # fixture must produce the SAME summary + exit code on native as on the C
@@ -9442,11 +9354,11 @@ test-json-report: $(TARGET) build
 # A root fn under the name of every core builtin, each call reaching the
 # declaration and every builtin call in the stdlib reaching the builtin.
 test-core-homonym: $(TARGET) bin-kai
-	@sh ../tools/core-homonym-gate.sh c modular
+	@sh ../tools/core-homonym-gate.sh c
 
 ifeq ($(KAI_LLVM),1)
 test-core-homonym-native: $(TARGET) bin-kai
-	@sh ../tools/core-homonym-gate.sh native native-modular
+	@sh ../tools/core-homonym-gate.sh native
 else
 test-core-homonym-native:
 	@echo "core-homonym native: SKIP (KAI_LLVM != 1)"
@@ -10542,17 +10454,15 @@ test-issue-1870-derive-json-contested-field: $(TARGET) build
 
 # `home_tu` per-case partition: one fixture whose c-modular split lands
 # each symbol in the TU `home_tu` names. Asserts every decl-to-TU case
-# from one stream — a root pub fn in main.c, a root private fn + main +
-# lambdas in __root__.c, an imported pub fn in lib__widget.c (`lib.widget`'s home), and its
-# program-dependent mono spec in __root__.c (module TUs stay
-# program-independent for the core-TU cache) — then runs the
+# from one stream — the root module's functions in main.c and an imported
+# one in lib__widget.c (`lib.widget`'s home) — then runs the
 # whole-program build to pin the output. A shift in any case (the
 # empty-TU regression an over-broad `home_tu` causes) fails an
 # assertion; the run pins the partition link-correct.
 test-home-tu-partition: $(TARGET) build
 	@set -e; \
 	fx=../examples/multi-module/home-tu-partition; \
-	KAI_MODULAR=1 KAI_MODULAR_NO_CACHE=1 KAIKAI_STDLIB_PATH=$(STDLIB_ABS) \
+	KAIKAI_STDLIB_PATH=$(STDLIB_ABS) \
 	  $(KAIC2) --emit=c-modular --path ../stdlib --path $$fx $$fx/main.kai \
 	  2>/dev/null > build/home_tu_partition.stream; \
 	tu_of() { awk -v sym="$$1" '/^\/\/KAIFILE:.*\.c$$/{t=$$0;sub(/.*::/,"",t)} $$0 ~ sym && /\{$$/ {print t; exit}' build/home_tu_partition.stream; }; \
@@ -10561,7 +10471,7 @@ test-home-tu-partition: $(TARGET) build
 	  echo "home-tu OK: $$1 -> $$3"; }; \
 	assert_tu "root pub fn"        "^int64_t kaiu_main__badge"       "main.c"; \
 	assert_tu "root private fn"    "^int64_t kaiu_main__helper"       "main.c"; \
-	assert_tu "fn main"            "^KaiValue [*] kai_main"       "__root__.c"; \
+	assert_tu "fn main"            "^KaiValue [*] kai_main"       "main.c"; \
 	$(KAIC2) --path ../stdlib --path $$fx $$fx/main.kai > build/home_tu_partition.c; \
 	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/home_tu_partition.c -o build/home_tu_partition $(LDLIBS_M); \
 	./build/home_tu_partition > build/home_tu_partition.out; \
@@ -10570,16 +10480,15 @@ test-home-tu-partition: $(TARGET) build
 	  || { echo "home-tu DIFF"; diff $$fx/main.out.expected build/home_tu_partition.out; exit 1; }
 
 # Backend incremental lever — parallel cc + .o content-hash cache.
-# Drives kai's KAI_MODULAR path (the parallel + cache driver, not the
+# Drives kai's C path (the parallel driver over the store, not the
 # Makefile's own split loop above) and pins the three cache states from
-# the KAI_MODULAR_STATS summary: cold (empty cache -> every TU compiled),
+# the KAI_UNITS_STATS summary: cold (empty cache -> every TU compiled),
 # warm (no change -> every TU a hit, zero recompiled — the cache win), and
 # a body-only edit (same signature -> shared headers unchanged -> one
 # module recompiled, the rest reused). Each state's binary is diffed
 # against the single-TU golden, so a cache-hit .o is pinned link-correct.
 # Hermetic: build-local cache dir, fixture copied so the edit never
-# dirties the tree, KAI_MODULAR_JOBS capped so the light fan-out doesn't
-# oversubscribe.
+# dirties the tree.
 test-modular-cache: $(TARGET) bin-kai build
 	@set -e; \
 	KAI=../bin/kai; \
@@ -10591,8 +10500,8 @@ test-modular-cache: $(TARGET) bin-kai build
 	cp ../examples/multi-module/geo/shapes.kai $$src/geo/; \
 	exp=../examples/multi-module/main.out.expected; \
 	build_run() { \
-	  KAI_BACKEND=c KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_MODULAR_JOBS=4 \
-	  KAI_MODULAR_CACHE_DIR=$$cache \
+	  KAI_BACKEND=c KAI_UNITS_STATS=1 \
+	  KAI_UNITS_CACHE_DIR=$$cache \
 	    $$KAI build $$src/main.kai -o build/modular-cache.bin 2> build/modular-cache.$$1.log \
 	    || { echo "modular-cache FAIL $$1 (build)"; cat build/modular-cache.$$1.log; exit 1; }; \
 	  ./build/modular-cache.bin > build/modular-cache.$$1.out \
@@ -10601,7 +10510,7 @@ test-modular-cache: $(TARGET) bin-kai build
 	    || { echo "modular-cache DIFF $$1"; diff $$exp build/modular-cache.$$1.out; exit 1; }; \
 	}; \
 	num() { sed -n "s/.*$$2=\([0-9][0-9]*\).*/\1/p" build/modular-cache.$$1.log | head -1; }; \
-	tus() { sed -n "s/.*c-modular: \([0-9][0-9]*\) TUs.*/\1/p" build/modular-cache.$$1.log | head -1; }; \
+	tus() { sed -n "s/.*c units: \([0-9][0-9]*\) units.*/\1/p" build/modular-cache.$$1.log | head -1; }; \
 	build_run cold; \
 	n=$$(tus cold); cc0=$$(num cold compiled); \
 	[ "$$cc0" -gt 0 ] \
@@ -10643,16 +10552,38 @@ test-modular-bridge: bin-kai
 test-unit-text: $(TARGET)
 	@python3 ../tools/unit-text-gate.py $(KAIC2) --path ../stdlib
 
+# After an edit, the units over a kept store are those of an empty one.
+.PHONY: test-unit-edits unit-edits-full
+test-unit-edits: $(TARGET)
+	@python3 ../tools/unit-edit-gate.py --edits 20 $(KAIC2) --path ../stdlib
+
+unit-edits-full: $(TARGET)
+	@for s in 1 2 3 4 5 6 7 8; do python3 ../tools/unit-edit-gate.py --seed $$s --edits 60 --modules 9 $(KAIC2) --path ../stdlib || exit 1; done
+
+# A build over two stores, one it only reads: the record it cannot use sends the
+# front end round again, and nothing emitted before that may be kept.
+.PHONY: test-unit-read-store
+test-unit-read-store: $(TARGET)
+	@set -e; mkdir -p build; work=$$(mktemp -d build/read-store.XXXXXX); mkdir $$work/ahead $$work/own $$work/cc; \
+	printf 'import gen\nimport spawn\n\nfn main() : Unit / Console = print("library")\n' > $$work/lib.kai; \
+	emit() { $(KAIC2) --emit=c-units --path ../stdlib --toolchain-id read-store \
+	  --core-cache-dir $$work/cc --native-obj-dir $$work/$$1 --native-obj-read $$work/ahead $$2 > $$work/units; }; \
+	emit ahead $$work/lib.kai; \
+	emit own ../examples/actor_instances/actor_tyvar_mailbox.kai; \
+	emit own ../examples/copies/awaited_unit_or_lost.kai; \
+	for c in $$(cat $$work/units); do \
+	  $(CC) -std=c99 -w -Werror=implicit-function-declaration -DKAI_SEPARATE_COMPILATION=1 -I. -I../stage0 \
+	    -c $$c -o $$work/unit.o || { echo "unit-read-store: FAIL: a unit lacks a declaration"; exit 1; }; \
+	done; \
+	echo "unit-read-store: ok"
+
 # Per-module emit hermeticity — the property the .o cache reuse rests on:
-# an edit to one module must leave every sibling module's emitted .c AND
-# every sibling's header slices byte-identical (variant tags are
-# name-keyed, lambda symbols are (enc_fn, line, col)-keyed, spec order
-# is name-sorted — none of them global counters; header slices carry
-# only referenced declarations). Three edit shapes are pinned: a
-# body-only edit (only that module's TU changes), a new sum type (only
-# that module's TU + __root__.c's registration tables change — the new
-# type's structs are referenced nowhere, so no slice moves), and a new
-# fn with a lambda (that module's TU + __root__.c + their decls slices).
+# an edit to one module must leave every sibling module's emitted .c
+# byte-identical (variant tags are name-keyed, lambda symbols are
+# (enc_fn, line, col)-keyed, spec order is name-sorted — none of them global
+# counters; a unit declares only what it names). Three edit shapes are pinned:
+# a body-only edit (only that module's TU changes), and a new sum type and a
+# new fn with a lambda (that module's TU + the tables of __program__.c).
 # `square` recurses without a tail call so the inliner keeps it a function of math.c: a body
 # that is inlined into its callers legitimately changes their TUs too.
 test-modular-hermetic: $(TARGET) build
@@ -10692,22 +10623,22 @@ test-modular-hermetic: $(TARGET) build
 	printf '%s\n' "$$base_math" > $$src/math.kai; \
 	printf '\npub type HermProbe = HPA | HPB\n' >> $$src/math.kai; \
 	emit_split sum; \
-	assert_only sum math.c __root__.c; \
-	echo "modular-hermetic OK sum-add (only math.c/__root__.c changed; no header slice moved)"; \
+	assert_only sum math.c __program__.c; \
+	echo "modular-hermetic OK sum-add (only math.c/__program__.c changed)"; \
 	printf '%s\n' "$$base_math" > $$src/math.kai; \
 	printf '\npub fn herm_lam(xs: [Int]) : [Int] = map(xs, (x) => x + 1)\n' >> $$src/math.kai; \
 	emit_split lam; \
-	assert_only lam math.c __root__.c kai_decls_math.h kai_decls___root__.h; \
-	echo "modular-hermetic OK lambda-add (only math.c/__root__.c + their decls slices changed)"; \
+	assert_only lam math.c __program__.c; \
+	echo "modular-hermetic OK lambda-add (only math.c/__program__.c changed)"; \
 	echo "modular-hermetic OK"
 
-# The c-modular .o cache of the full-compiler self-host. Build-local
+# The store of the units of the full-compiler self-host. Build-local
 # (gitignored); CI persists it across runs. The cache keys each .o by a content
-# hash folding the compiler, its flags, the target arch, the TU's header slices,
+# hash folding the compiler, its flags, the target arch, the runtime headers
 # and the emitted .c — a stale hit is impossible, so the cache only elides
 # recompiling byte-identical emitted C. The link (which exercises the
 # shared-pool guard) and the byte-identity checks always run.
-CMODULAR_SELFHOST_CACHE := $(CURDIR)/build/cmodular-selfhost-cache
+UNITS_SELFHOST_CACHE := $(CURDIR)/build/units-selfhost-cache
 
 # The WHOLE compiler built modularly, once per make invocation, for every check
 # that runs it, on the backend the target names: a kaic2 that lacks it fails
@@ -10727,7 +10658,7 @@ modular-selfhost-bin-c modular-selfhost-bin-native: modular-selfhost-bin-%: $(TA
 	out=$$(pwd)/build/modular-selfhost-$*.bin; \
 	rm -f $$out; \
 	echo "== modular-selfhost-bin-$*: the full compiler links modularly =="; \
-	( cd .. && KAI_BACKEND=$* KAI_MODULAR=1 KAI_MODULAR_CACHE_DIR=$(CMODULAR_SELFHOST_CACHE) KAI_MODULAR_STATS=1 CFLAGS="$(CFLAGS)$(if $(filter c,$*), $(COMPILER_DEFS))" bin/kai build stage2/main.kai -o $$out ) \
+	( cd .. && KAI_BACKEND=$* KAI_UNITS_CACHE_DIR=$(UNITS_SELFHOST_CACHE) KAI_UNITS_STATS=1 CFLAGS="$(CFLAGS)$(if $(filter c,$*), $(COMPILER_DEFS))" bin/kai build stage2/main.kai -o $$out ) \
 	  2> build/modular-selfhost-$*.log \
 	  || { echo "modular-selfhost FAIL (build/link, $* backend)"; cat build/modular-selfhost-$*.log; exit 1; }; \
 	[ -x $$out ] || { echo "modular-selfhost FAIL (no binary produced, $* backend)"; exit 1; }
@@ -11041,7 +10972,7 @@ test: $(TARGET) build
 # smoke tests that actually catch regressions on minimal examples,
 # modules, and holes — covers the common feature-work cases.
 # Use `make test` for the end-of-block gate.
-test-fast: test-infer test-infer-check test-lint test-dump-typed test-dump-mono test-purity test-run test-blocks test-modules test-modules-path test-modules-qualified test-modules-qualified-neg test-modules-collision test-modules-derive-export test-modules-const-export test-modules-const-export-native test-modules-transitive-privacy test-modules-uom-privacy test-modules-privacy-matrix test-issue-1723-import-diag-file test-holes test-driver-holes test-effects test-effect-runtime test-dir-sugars test-dir-pipes test-dir-pipes-collections test-match test-dir-literals test-dir-string test-loop test-diagnostics test-reader test-writer test-trace test-time test-intervals test-call-elision test-call-elision-neg test-stdlib test-dir-protocols test-demos-core test-aspirational test-tco test-tco-regression test-tco-zero-arg test-tco-309 test-tco-perceus-wrap test-tco-param-shadow test-foreign-prelude test-prelude-qualified-call test-issue-219-modcall test-issue-318 test-issue-746 test-issue-668 test-trmc-list-build test-region-1123 test-issue-1194-reassigned-record-field-in-interp test-issue-779 test-dir-unions test-aliases test-dir-sequence test-dir-methods test-ffi-scalar-char test-ffi-v2-struct test-ffi-v2-opaque test-ffi-v2-negatives test-ffi-v2-native-struct test-ffi-in-test-blocks test-ffi-cflags-shim test-ffi-cflags-shim-native test-ffi-cflags-include test-ffi-cflags-include-native test-issue-1556-main-thread-affinity test-issue-1556-main-thread-affinity-native test-native-modular test-issue-1706-runner-mode-key test-issue-1426-cross-module-derive-show-native test-issue-1852-cross-module-derive-json-native test-native-core-obj test-ffi-pub-axiom-cross-module test-issue-260-261-extern-c-fn test-numeric-fixed-width test-numeric-bigint test-numeric-decimal-rational test-numeric-div-by-zero-traps test-numeric-literal-mint test-issue-315-no-double-slash test-issue-248-loop-sugars test-issue-1179-var-slot-loop test-issue-1214-nonliteral-init test-tco-rule3-basic test-tco-rule3-no-misfire test-tco-issue-680 test-issue-678-stdout-buffered test-issue-679-cancel-parked test-issue-1539-select-races test-issue-682-cancel-sibling-handler test-issue-1533-remote-cancel-runs-handler test-issue-1565-handler-alias-shadow test-issue-1565-handler-alias-shadow-native test-issue-1537-finally-cancel-scope test-issue-978-spawn-parent-handled-effect test-issue-1051-spawn-parent-handled-builtin-default test-issue-1067-fiber-trap-isolation test-issue-1331-op-arg-release test-issue-1093-divzero-trap test-issue-997-spawn-cell-fiber-local test-unused-bindings test-issue-963-cross-module-mono test-issue-1426-cross-module-derive-show test-issue-1852-cross-module-derive-json test-home-tu-partition test-kir test-packages test-issue-1588-main-exit-status test-issue-1588-main-exit-status-native test-issue-1590-isatty test-issue-1590-isatty-native test-issue-1682-user-symbol-namespace test-issue-1682-user-symbol-namespace-native test-issue-1875-success-diag-forwarded
+test-fast: test-infer test-infer-check test-lint test-dump-typed test-dump-mono test-purity test-run test-blocks test-modules test-modules-path test-modules-qualified test-modules-qualified-neg test-modules-collision test-modules-derive-export test-modules-const-export test-modules-const-export-native test-modules-transitive-privacy test-modules-uom-privacy test-modules-privacy-matrix test-issue-1723-import-diag-file test-holes test-driver-holes test-effects test-effect-runtime test-dir-sugars test-dir-pipes test-dir-pipes-collections test-match test-dir-literals test-dir-string test-loop test-diagnostics test-reader test-writer test-trace test-time test-intervals test-call-elision test-call-elision-neg test-stdlib test-dir-protocols test-demos-core test-aspirational test-tco test-tco-regression test-tco-zero-arg test-tco-309 test-tco-perceus-wrap test-tco-param-shadow test-foreign-prelude test-prelude-qualified-call test-issue-219-modcall test-issue-318 test-issue-746 test-issue-668 test-trmc-list-build test-region-1123 test-issue-1194-reassigned-record-field-in-interp test-issue-779 test-dir-unions test-aliases test-dir-sequence test-dir-methods test-ffi-scalar-char test-ffi-v2-struct test-ffi-v2-opaque test-ffi-v2-negatives test-ffi-v2-native-struct test-ffi-in-test-blocks test-ffi-cflags-shim test-ffi-cflags-shim-native test-ffi-cflags-include test-ffi-cflags-include-native test-issue-1556-main-thread-affinity test-issue-1556-main-thread-affinity-native test-native-units test-issue-1706-runner-mode-key test-issue-1426-cross-module-derive-show-native test-issue-1852-cross-module-derive-json-native test-ffi-pub-axiom-cross-module test-issue-260-261-extern-c-fn test-numeric-fixed-width test-numeric-bigint test-numeric-decimal-rational test-numeric-div-by-zero-traps test-numeric-literal-mint test-issue-315-no-double-slash test-issue-248-loop-sugars test-issue-1179-var-slot-loop test-issue-1214-nonliteral-init test-tco-rule3-basic test-tco-rule3-no-misfire test-tco-issue-680 test-issue-678-stdout-buffered test-issue-679-cancel-parked test-issue-1539-select-races test-issue-682-cancel-sibling-handler test-issue-1533-remote-cancel-runs-handler test-issue-1565-handler-alias-shadow test-issue-1565-handler-alias-shadow-native test-issue-1537-finally-cancel-scope test-issue-978-spawn-parent-handled-effect test-issue-1051-spawn-parent-handled-builtin-default test-issue-1067-fiber-trap-isolation test-issue-1331-op-arg-release test-issue-1093-divzero-trap test-issue-997-spawn-cell-fiber-local test-unused-bindings test-issue-963-cross-module-mono test-issue-1426-cross-module-derive-show test-issue-1852-cross-module-derive-json test-home-tu-partition test-kir test-packages test-issue-1588-main-exit-status test-issue-1588-main-exit-status-native test-issue-1590-isatty test-issue-1590-isatty-native test-issue-1682-user-symbol-namespace test-issue-1682-user-symbol-namespace-native test-issue-1875-success-diag-forwarded
 
 # Package-mode harness: exercises kaikai as a package consumer through
 # tools/test-packages.sh.
@@ -11131,10 +11062,10 @@ test-core-front: $(TARGET)
 # against wrong stdlib symbols — worse than no cache — so this is a hard
 # gate. The kaic2 binary must be built first because the fixtures invoke
 # bin/kai (which uses it) and kaic2 directly.
-CORE_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,corec_*.sh emitc_*.sh wrapper_*.sh ncoreobj_*.sh nmodular_*.sh))))
+CORE_CACHE_FIXTURES := $(notdir $(basename $(wildcard $(addprefix ../examples/cache/,corec_*.sh emitc_*.sh wrapper_*.sh units_*.sh))))
 test-core-cache: $(TARGET) bin-kai
 	@$(MAKE) --no-print-directory -k -j$(TEST_JOBS) $(addprefix test-cache-fixture-,$(CORE_CACHE_FIXTURES))
-	@echo "core-cache OK (post-parse + emit-cache + wrapper-stats + native-core-obj + native-modular fixtures passed)"
+	@echo "core-cache OK (post-parse + emit-cache + wrapper-stats + compiled-units fixtures passed)"
 
 # One cache fixture. They run side by side, so each keeps its caches, and any
 # compiler it alters, in a directory of its own. The report is printed whole.
@@ -11322,18 +11253,10 @@ test-namespace-collisions-neg: $(TARGET) bin-kai build core-cache-warm
 # Native backend. A fix verified only on C proves nothing here: the
 # clause/handler symbol carries the enclosing function on the C path
 # and not on the KIR path, so the two backends diverge on exactly the
-# class this corpus covers. Built whole-program (`KAI_NATIVE_MODULAR=0`):
-# that is where the KIR names its symbols, and the partitioned build of
-# a one-shot fixture costs several times more with no cache to reuse.
+# class this corpus covers. The program links one object per unit, so a
+# homonym two units each define surfaces here at link time.
 test-namespace-collisions-native: $(TARGET) bin-kai build
 	@$(call nscol_axis,native)
-
-# The partitioned native build (`KAI_NATIVE_MODULAR=1`, one object per
-# module, linked afterwards) over the fixtures whose defect lives in
-# emitted or linked symbols: a homonym two partitions each define
-# surfaces at link time here and nowhere in the whole-program build.
-test-namespace-collisions-native-modular: $(TARGET) bin-kai build
-	@$(call nscol_axis,native-modular)
 
 # The negatives on the native backend: a diagnostic the C path emits and
 # the KIR path skips (or vice versa) is a silent acceptance on one of them.
@@ -11345,8 +11268,7 @@ test-namespace-collisions-neg-native: $(TARGET) bin-kai build
 # seeing every module at once, this path has to resolve per TU — a
 # homonym that collapses to one C definition, or an extern prototype
 # that no longer conflicts because each TU declares its own, shows up
-# only here. `KAI_MODULAR=1` forces the split even when the core cache
-# is cold.
+# only here.
 test-namespace-collisions-modular: $(TARGET) bin-kai build
 	@$(call nscol_axis,modular)
 
@@ -11397,7 +11319,7 @@ test-namespace-collisions-nohomespell: $(TARGET) bin-kai build core-cache-warm
 	echo "namespace-collisions-nohomespell OK — no home-spelled name in any diagnostic"
 
 # The C-only axes, in two groups that ride two tier1 shards (no libLLVM
-# there); native/native-modular/neg-native ride tier1-native, asan rides
+# there); native/neg-native ride tier1-native, asan rides
 # tier1-asan, and the unratcheted nohomespell scan is a light target.
 # Every axis of a group runs even when an earlier one is red, so one
 # regression cannot hide another. Each axis already fans out over the

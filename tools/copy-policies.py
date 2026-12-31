@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLICIES = ("none", "default", "all")
@@ -28,6 +29,8 @@ SPECIAL_MARKS = ("# fixture: target", "# fixture: no-stdlib")
 CC = os.environ.get("CC", "cc").split()
 FLAGS = ["-O0", "-w", "-DKAI_SEPARATE_COMPILATION=1",
          "-I", os.path.join(ROOT, "stage2"), "-I", os.path.join(ROOT, "stage0")]
+LOCK = threading.Lock()
+OBJECTS = {}
 EDITION = open(os.path.join(ROOT, "EDITION")).read().strip()
 
 
@@ -54,24 +57,34 @@ def fixtures(index, count):
     return found
 
 
+def compiled(text):
+    """The object of a unit's C text, made once: programs share the units they have in common."""
+    with LOCK:
+        done = OBJECTS.setdefault(text, threading.Lock())
+    with done:
+        obj = text[:-2] + ".o"
+        if not os.path.exists(obj):
+            subprocess.run([*CC, *FLAGS, "-c", text, "-o", obj], capture_output=True, timeout=300)
+        return obj if os.path.exists(obj) else None
+
+
 def outcome(kaic2, owner, work, name, is_test, policy):
-    """The digest of the C of one build and its binary; None where it does not build."""
+    """The names of the units of one build, which tell its C, and its binary; None where it does not build."""
     source = os.path.join(ROOT, name)
     stem = os.path.join(work, hashlib.sha1(f"{name}:{policy}".encode()).hexdigest())
-    cmd = [kaic2, "--copies", policy, "--emit=c-owner", "--edition", EDITION,
+    cmd = [kaic2, "--copies", policy, "--emit=c-units", "--native-obj-dir", work, "--edition", EDITION,
            "--path", os.path.dirname(source), "--path", f"{ROOT}/stdlib"]
     built = subprocess.run(cmd + (["--test"] if is_test else []) + [source],
-                           capture_output=True, timeout=300)
+                           capture_output=True, text=True, timeout=300)
     if built.returncode:
         return None
-    with open(stem + ".c", "wb") as f:
-        f.write(built.stdout)
-    linked = subprocess.run([*CC, *FLAGS, stem + ".c", owner, "-o", stem, "-lm", "-lpthread"],
-                            capture_output=True, timeout=300)
-    os.remove(stem + ".c")
-    if linked.returncode:
+    units = built.stdout.split()
+    objects = [compiled(u) for u in units]
+    if None in objects:
         return None
-    return hashlib.sha1(built.stdout).digest(), stem
+    linked = subprocess.run([*CC, *objects, owner, "-o", stem, "-lm", "-lpthread"],
+                            capture_output=True, timeout=300)
+    return None if linked.returncode else (tuple(units), stem)
 
 
 def behaviour(binary):

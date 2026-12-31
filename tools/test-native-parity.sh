@@ -77,28 +77,23 @@ for fix in "$FIXDIR"/*.kai; do
   name="$(basename "$fix" .kai)"
 
   # --- native backend: emit object in-process, link, run ---
-  obj="$WORK/$name.o"
+  objs="$WORK/$name.objs"
   nbin="$WORK/$name-native"
-  env KAI_NATIVE_RUNTIME_BC="$RUNTIME_LLVM_BC" "$KAIC2" $EDITION_FLAG --emit=native "$fix" >/dev/null 2>"$WORK/$name.nemit.err" || :
-  # The spine derives the object path from the source: foo.kai -> foo.o.
-  src_obj="${fix%.kai}.o"
-  if [ -f "$src_obj" ]; then
-    mv "$src_obj" "$obj"
-  fi
-  if [ ! -f "$obj" ]; then
+  "$KAIC2" $EDITION_FLAG --emit=native --native-obj-dir "$WORK" "$fix" >"$objs" 2>"$WORK/$name.nemit.err" || :
+  if [ ! -s "$objs" ]; then
     echo "FAIL $name — native backend produced no object"
     cat "$WORK/$name.nemit.err" 2>/dev/null || true
     fail=$((fail + 1))
     continue
   fi
-  # With the leaf-only hot bitcode linked in-process, the object needs the cc
+  # With the leaf-only hot bitcode linked in-process, the objects need the cc
   # runtime OWNER object for main + the singletons + the scheduler + non-leaf
   # kaix_* (compiled once above). Without the bitcode, link runtime_llvm.c
   # whole as before (self-contained legacy path).
   if [ -n "$RUNTIME_LLVM_BC" ]; then
-    nlink_cmd='"$CC" "$obj" "$OWNER_O" -o "$nbin" -lm'
+    nlink_cmd='"$CC" $(cat "$objs") "$OWNER_O" -o "$nbin" -lm'
   else
-    nlink_cmd='"$CC" "$obj" "$RUNTIME_LLVM_C" -I "$ROOT/stage2" -I "$ROOT/stage0" -o "$nbin" -lm'
+    nlink_cmd='"$CC" $(cat "$objs") "$RUNTIME_LLVM_C" -I "$ROOT/stage2" -I "$ROOT/stage0" -o "$nbin" -lm'
   fi
   if ! eval "$nlink_cmd" >"$WORK/$name.nlink.err" 2>&1; then
     echo "FAIL $name — native object did not link"

@@ -311,7 +311,7 @@ def main():
     compared = 0
     for name, other in got.items():
         for f in sorted(plain.keys() & other.keys()):
-            if "__root__" in f or "main" in f or (name == EDITED and "shapes" in f):
+            if "__program__" in f or "main" in f or (name == EDITED and "shapes" in f):
                 continue
             compared += 1
             if plain[f] != other[f]:

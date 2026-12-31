@@ -2310,7 +2310,7 @@ void kaix_register_one_impl(int32_t proto_id, int32_t op_id, int32_t head_tag, v
     _kaix_impls_heap[_kaix_impls_count].head_tag = head_tag;
     _kaix_impls_heap[_kaix_impls_count].fn       = fn;
     _kaix_impls_count++;
-    kai_register_impls(_kaix_impls_heap, _kaix_impls_count);
+    kai_register_impl_added(_kaix_impls_heap, _kaix_impls_count);
 }
 
 /* Runtime helpers exposed to LLVM IR via @kaix_* — used by the

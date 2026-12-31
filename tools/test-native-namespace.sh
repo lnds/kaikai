@@ -68,13 +68,12 @@ fn main() : Int / Stdout = {
 }
 PROBE
 
-KAI_NATIVE_CGLEVEL=0 "$KAIC2" $EDITION_FLAG --emit=native --path "$ROOT/stdlib" "$work/probe.kai" >/dev/null 2>"$work/emit.err" \
+KAI_NATIVE_CGLEVEL=0 "$KAIC2" $EDITION_FLAG --emit=native --native-obj-dir "$work" --path "$ROOT/stdlib" "$work/probe.kai" >"$work/objs" 2>"$work/emit.err" \
   || { echo "test-native-namespace FAIL — native emit failed:"; cat "$work/emit.err"; exit 1; }
 
-obj="$work/probe.o"
-[ -f "$obj" ] || { echo "test-native-namespace FAIL — no object emitted at $obj"; exit 1; }
+[ -s "$work/objs" ] || { echo "test-native-namespace FAIL — no object emitted"; exit 1; }
 
-# `--defined-only` keeps just the symbols this object DEFINES — the only ones
+# `--defined-only` keeps just the symbols these objects DEFINE — the only ones
 # that can collide at link. `nm -a` on ELF also lists debug/file entries,
 # among them the LLVM module name (`kai_native`, a compiler constant, not a
 # user identifier), which Mach-O never reports: a plain `-a` reads as a leak
@@ -93,7 +92,7 @@ obj="$work/probe.o"
 # user-derived may appear.
 # Both sides are then compared with any single leading underscore dropped, so
 # the Mach-O `_kai_main` and the source's `kai_main` are one name.
-nm --defined-only "$obj" | awk '{print $NF}' \
+xargs nm --defined-only < "$work/objs" | awk '{print $NF}' \
   | sed 's/^__kai/_kai/; s/^_kaiu_/kaiu_/; s/^_kaiv_/kaiv_/' \
   | sed 's/\$tlv\$init$//; s/\.[A-Za-z0-9_]*$//' \
   | grep -E '^_?kai' | grep -vE '^kai[uv]_' | sed 's/^_//' | sort -u > "$work/emitted.txt"

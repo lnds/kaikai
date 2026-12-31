@@ -41,7 +41,7 @@ gen() { # pairs out
 allocs() { # program pairs
   local objs="$WORK/objs" err="$WORK/err" warned
   rm -rf "$objs"; mkdir -p "$objs"
-  KAIKAI_STDLIB_PATH="$ROOT/stdlib" KAI_TRACE_RC=1 "$KAIC2" --emit=native-modular \
+  KAIKAI_STDLIB_PATH="$ROOT/stdlib" KAI_TRACE_RC=1 "$KAIC2" --emit=native \
     --native-obj-dir "$objs" --path "$ROOT/stdlib" "$1" >/dev/null 2>"$err" \
     || { echo "tail-report-linearity: $1 does not compile" >&2; head -5 "$err" >&2; return 1; }
   warned="$(grep -c 'but not as a guaranteed tail call' "$err")"

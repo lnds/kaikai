@@ -54,15 +54,12 @@ CFLAGS="--target=wasm32-wasip1 -O2 -mllvm -wasm-enable-sjlj -mllvm -wasm-use-leg
         -D_WASI_EMULATED_GETPID -include shim.h -I stubs stubs.c \
         -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks \
         -lwasi-emulated-getpid -lsetjmp" \
-KAI_INCLUDE=<dir with the patched runtime.h> KAI_MODULAR=0 KAI_BACKEND=c \
+KAI_INCLUDE=<dir with the patched runtime.h> KAI_BACKEND=c \
   kai build app.kai -o app.wasm
 ```
 
-Two things in that line are forced, not chosen (M):
+One thing in that line is forced, not chosen (M):
 
-- `KAI_MODULAR=0`. The default modular C build fails at link: the wrapper adds
-  `-Wl,-stack_size,0x8000000` because the *host* is a Mac
-  (`stack_ldflags` in `tools/kai/cli_toolchain.kai`), and `wasm-ld` rejects it.
 - `-mllvm -wasm-use-legacy-eh=false`. Without it clang lowers `setjmp` to the
   legacy exception encoding, which wasmtime 49 refuses
   (`legacy_exceptions feature required for try instruction`).
@@ -334,7 +331,7 @@ numbers are left out on purpose; the function names are stable.
     `uname` into `os` and `arch`; `stack_ldflags` and `dead_strip` choose
     linker flags from the host; `host` folds the host into the object-cache
     key, so a WebAssembly runtime object is cached beside the host's under a
-    key that does not say which it is (M: it landed in `nmodular/runtime/`);
+    key that does not say which it is (M: it landed in `units/runtime/`);
     `reads_scheduler_tls` in `cli_plan.kai` runs the host's `nm`; `cli_build.kai`
     parses no `--target`. Nothing emits the JavaScript that loads the module,
     and `kai run` executes the output as a host binary.
@@ -910,7 +907,7 @@ What each kind of runner is honest for:
 - *Touches*: `tools/kai/cli_build.kai` (the flag), `cli_toolchain.kai` (a
   target in `Toolchain`; compiler, flags, `stack_ldflags`, `dead_strip` and the
   cache key follow the target, not `uname`), `cli_plan.kai` (the `nm` gate),
-  `cli_csingle.kai`, `cli_cmodular.kai`, a new `cli_wasm.kai`;
+  `cli_csingle.kai`, a new `cli_wasm.kai`;
   `scripts/build-release.sh` and `install.sh` (the host ships under
   `share/kaikai/web`); a new `tools/test-web.sh`; `tier1.yml`; a new
   `docs/info/wasm.md`.

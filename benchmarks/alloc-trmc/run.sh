@@ -23,10 +23,11 @@ cp "$HERE/alloc_trmc.kai" "$WORK/"
 "$CC" -std=c99 -O2 -I "$REPO_ROOT/stage2" -I "$REPO_ROOT/stage0" "$WORK/alloc_c.c" -o "$WORK/alloc_c" -lm
 BINS=("$WORK/alloc_c")
 if "$REPO_ROOT/tools/kaic2-native-capable.sh" "$KAIC2"; then
-  (cd "$WORK" && "$KAIC2" --emit=native --path "$REPO_ROOT/stdlib" alloc_trmc.kai) >"$WORK/native.err" 2>&1 \
+  (cd "$WORK" && "$KAIC2" --emit=native --path "$REPO_ROOT/stdlib" alloc_trmc.kai) >"$WORK/native.objs" 2>"$WORK/native.err" \
     || { cat "$WORK/native.err" >&2; echo "native emit failed" >&2; exit 1; }
-  "$CC" -std=c99 -O2 "$WORK/alloc_trmc.o" "$REPO_ROOT/stage0/runtime_llvm.c" \
-    -I "$REPO_ROOT/stage2" -I "$REPO_ROOT/stage0" -o "$WORK/alloc_native" -lm -ldl
+  # shellcheck disable=SC2046
+  (cd "$WORK" && "$CC" -std=c99 -O2 $(cat native.objs) "$REPO_ROOT/stage0/runtime_llvm.c" \
+    -I "$REPO_ROOT/stage2" -I "$REPO_ROOT/stage0" -o "$WORK/alloc_native" -lm -ldl)
   BINS+=("$WORK/alloc_native")
 else
   echo "native column skipped (kaic2 without libLLVM)" >&2

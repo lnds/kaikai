@@ -13,6 +13,3 @@ count added there shows undiluted.
 | `module_chain.kai` | a chain of small functions two modules deep |
 | `closure_across.kai` | a closure made in one module and called in another, by a generic function and by one that is not |
 | `read_only.kai` | a `pub` function of another module that only reads a large structure |
-
-`tools/bench-ab.py --only unit-boundaries bin/kai` compares them with the base
-release (`docs/build-system.md`).

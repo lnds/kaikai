@@ -1,0 +1,172 @@
+#[doc("The graph of the calls of a program, put together from the ones of its units.")]
+
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.ctor_num
+import compiler.emit_shared_proto
+import compiler.emit_shared_syms
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_syms
+
+#[doc("A call as the graph reads it: of a function by its symbol, the making of a closure, the naming of a handler's thunk, a call through a closure, or a call of whichever impl the startup table holds for a protocol and an operation, by their numbers.")]
+#[derive(BinSerialize)]
+pub(pkg) type CallTo
+  = CtFn(String)
+  | CtClosure(String)
+  | CtThunk(String)
+  | CtIndirect
+  | CtImpl(Int, Int)
+
+#[doc("A function of the graph: its symbol, the declaration it was made from, what it calls and the constructors it rebuilds in place.")]
+#[derive(BinSerialize)]
+pub(pkg) type CallNode = { sym: String, decl: SymId, calls: [CallTo], rebuilds: [CtorNum] }
+
+#[doc("The functions of `kp` as nodes of the graph.")]
+pub(pkg) fn call_nodes(kp: KProgram) : [CallNode] = map(
+  ksym_fns(kp_names(kp), kp.fns),
+  r => CallNode {
+    sym: r.sym,
+    decl: fnid_sym(kfn_fid(r.f)),
+    calls: flat_map(r.f.blocks, b => flat_map(b.stmts, stmt_call))
+      ++ map(kfn_thunks(r.f, kp.handlers), CtThunk),
+    rebuilds: kir_rebuilt([r.f])
+  }
+)
+
+fn stmt_call(s: KStmt) : [CallTo] = match s {
+  KLet(_, _, op, _) -> op_call(op)
+  KDo(op, _) -> op_call(op)
+  _ -> []
+}
+
+fn op_call(op: KOp) : [CallTo] = match op {
+  KCall(sym, [KIntV(p), KIntV(o), ..._]) if starts_with(sym, kir_dispatch_stem()) -> [CtImpl(p, o)]
+  KCall(sym, _) -> [CtFn(sym)]
+  KClosure(sym, _, _) -> [CtClosure(sym)]
+  KCallIndirect(_, _) -> [CtIndirect]
+  KCallIndirectBorrow(_, _) -> [CtIndirect]
+  KPrim(KpBin(b, false), _) -> compare_call(b)
+  _ -> []
+}
+
+# The runtime compares boxed operands, and a part of one may have an impl.
+fn compare_call(b: BinOp) : [CallTo] = match b {
+  BoEq -> [impl_call(CpEq, "eq")]
+  BoNe -> [impl_call(CpEq, "eq")]
+  BoLt -> [impl_call(CpOrd, "cmp")]
+  BoGt -> [impl_call(CpOrd, "cmp")]
+  BoLe -> [impl_call(CpOrd, "cmp")]
+  BoGe -> [impl_call(CpOrd, "cmp")]
+  _ -> []
+}
+
+fn impl_call(p: CoreProto, op: String) : CallTo =
+  CtImpl(stdlib_proto_id_int(p), stdlib_proto_op_id_int(p, op))
+
+#[doc("A function by its place in the program.")]
+pub(pkg) type Called = { at: Int, row: CallNode }
+
+#[doc("The functions of a program in their order, by symbol, and by the symbol of the thunk a closure over a named function is made of.")]
+pub(pkg) type CallIndex = {
+  all: [Called],
+  priv fns: NameIndex[Called],
+  priv thunks: NameIndex[Called]
+}
+
+#[doc("The index of the functions `rows`.")]
+pub(pkg) fn call_index(rows: [CallNode]) : CallIndex {
+  let all = map_indexed(rows, (i, r) => Called { at: i, row: r })
+  # Filled from the last function, so the first of a symbol is the newest in its chain.
+  let rev = list_reverse(all)
+  CallIndex {
+    all: all,
+    fns: foldl(rev, idx_empty(), (ix, n) => idx_prepend(ix, n.row.sym, n)),
+    thunks: foldl(rev, idx_empty(), (ix, n) => idx_prepend(ix, c_user_thunk_sym(n.row.sym), n))
+  }
+}
+
+#[doc("The function emitted as `sym`.")]
+pub(pkg) fn called_fn(ix: CallIndex, sym: String) : Option[Called] =
+  find(idx_chain(ix.fns, sym), n => n.row.sym == sym)
+
+#[doc("The function `sym` calls or closes over: a closure stands for a lifted lambda by its symbol, for a named function by its thunk.")]
+pub(pkg) fn called_by(sym: String, ix: CallIndex) : Option[Called] = match called_fn(ix, sym) {
+  Some(n) -> Some(n)
+  None -> find(idx_chain(ix.thunks, sym), n => c_user_thunk_sym(n.row.sym) == sym)
+}
+
+#[doc("An impl the startup table may hold: the numbers of its protocol and operation, and its symbol.")]
+pub(pkg) type TableImpl = { proto: Int, op: Int, sym: String }
+
+#[doc("What a program can run: the constructors its functions rebuild in place, each once, and the symbols of the impls it can look up.")]
+pub(pkg) type Reached = { rebuilds: [CtorNum], impls: NameIndex[String] }
+
+#[doc("What the functions of `ix` named `roots` reach. An impl of `table` is reached once a function looks its operation up, whatever its type.")]
+pub(pkg) fn reached(ix: CallIndex, roots: [String], table: [TableImpl]) : Reached =
+  reach(
+    ix,
+    table,
+    flat_map(roots, s => target(s, ix)),
+    array_make(list_length(ix.all), false),
+    Reached { rebuilds: [], impls: idx_empty() },
+    []
+  )
+
+#[doc("True when `r` holds the impl emitted as `sym`.")]
+pub(pkg) fn reached_impl(r: Reached, sym: String) : Bool = contains(idx_chain(r.impls, sym), sym)
+
+fn reach(
+  ix: CallIndex,
+  table: [TableImpl],
+  work: [Called],
+  seen: Array[Bool],
+  found: Reached,
+  asked: [CallTo]
+) : Reached / Mutable = match work {
+  [] -> found
+  [n, ...rest] if array_get(seen, n.at) -> reach(ix, table, rest, seen, found, asked)
+  [n, ...rest] -> {
+    let looked = foldl(
+      n.row.calls,
+      [],
+      (acc, c) => if is_lookup(c) and (not contains(asked, c)) and (not contains(acc, c)) {
+        [c, ...acc]
+      } else {
+        acc
+      }
+    )
+    let served = filter(table, i => contains(looked, CtImpl(i.proto, i.op)))
+    let called = flat_map(n.row.calls, c => call_targets(c, ix))
+    let more = filter(n.row.rebuilds, r => not any(found.rebuilds, x => cnum_same(x, r)))
+    reach(
+      ix,
+      table,
+      flat_map(served, i => target(i.sym, ix)) ++ called ++ rest,
+      array_set(seen, n.at, true),
+      Reached {
+        rebuilds: more ++ found.rebuilds,
+        impls: foldl(served, found.impls, (acc, i) => idx_prepend(acc, i.sym, i.sym))
+      },
+      looked ++ asked
+    )
+  }
+}
+
+fn is_lookup(c: CallTo) : Bool = match c {
+  CtImpl(_, _) -> true
+  _ -> false
+}
+
+fn call_targets(c: CallTo, ix: CallIndex) : [Called] = match c {
+  CtFn(s) -> target(s, ix)
+  CtClosure(s) -> target(s, ix)
+  CtThunk(s) -> target(s, ix)
+  CtIndirect -> []
+  CtImpl(_, _) -> []
+}
+
+fn target(sym: String, ix: CallIndex) : [Called] = match called_by(sym, ix) {
+  Some(n) -> [n]
+  None -> []
+}

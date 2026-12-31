@@ -1,5 +1,5 @@
 #!/bin/sh
-# c-modular shared-cache soundness — race-free publishes and program-
+# C backend shared-store soundness — race-free publishes and program-
 # dependent units that never leak between programs.
 #
 # Part 1 (sequential): two DIFFERENT programs with the same name-level
@@ -8,7 +8,7 @@
 # instances are program-dependent, and a unit shared from the first build must
 # not carry program A's instances.
 #
-# Part 2 (parallel): N concurrent `KAI_MODULAR=1` builds share fresh
+# Part 2 (parallel): N concurrent builds share fresh
 # core + .o caches. Every publish on the path must be atomic
 # (temp+rename) so no build ever reads a torn entry; all N binaries
 # must build and run correctly.
@@ -20,8 +20,7 @@ KAI="$ROOT/bin/kai"
 PROJ="$(mktemp -d)"
 trap 'rm -rf "$PROJ"' EXIT INT TERM
 
-# The defect and its fix live on the c-modular (C backend) path; pin the
-# backend so the fixture exercises it regardless of the kaic2 default
+# Pin the backend so the fixture exercises it regardless of the kaic2 default
 # (native on the tier1-native runners, C elsewhere).
 BE="--backend=c"
 
@@ -45,14 +44,14 @@ fn main() : Unit / Console {
 }
 EOF
 
-KAI_MODULAR=1 KAI_CORE_CACHE_DIR="$CORE_CACHE" KAI_CORE_CACHE_STATS=1 \
-  KAI_MODULAR_CACHE_DIR="$OBJ_CACHE" \
+KAI_CORE_CACHE_DIR="$CORE_CACHE" KAI_CORE_CACHE_STATS=1 \
+  KAI_UNITS_CACHE_DIR="$OBJ_CACHE" \
   "$KAI" build $BE "$PROJ/a/main.kai" -o "$PROJ/a/out" 2>"$PROJ/a.err" || {
   echo "wrapper_modular_shared_cache FAIL — cold build of program A failed"
   cat "$PROJ/a.err"; exit 1; }
 
-KAI_MODULAR=1 KAI_CORE_CACHE_DIR="$CORE_CACHE" KAI_CORE_CACHE_STATS=1 \
-  KAI_MODULAR_CACHE_DIR="$OBJ_CACHE" \
+KAI_CORE_CACHE_DIR="$CORE_CACHE" KAI_CORE_CACHE_STATS=1 \
+  KAI_UNITS_CACHE_DIR="$OBJ_CACHE" \
   "$KAI" build $BE "$PROJ/b/main.kai" -o "$PROJ/b/out" 2>"$PROJ/b.err" || {
   echo "wrapper_modular_shared_cache FAIL — program B did not build/link on program A's warm core cache"
   cat "$PROJ/b.err"; exit 1; }
@@ -88,8 +87,8 @@ done
 pids=""
 i=1
 while [ "$i" -le "$N" ]; do
-  KAI_MODULAR=1 KAI_CORE_CACHE_DIR="$CORE_CACHE" \
-    KAI_MODULAR_CACHE_DIR="$OBJ_CACHE" \
+  KAI_CORE_CACHE_DIR="$CORE_CACHE" \
+    KAI_UNITS_CACHE_DIR="$OBJ_CACHE" \
     "$KAI" build $BE "$PROJ/p$i/main.kai" -o "$PROJ/p$i/out" \
     2>"$PROJ/p$i.err" &
   pids="$pids $!"

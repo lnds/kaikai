@@ -1,5 +1,5 @@
 #!/bin/sh
-# The C-modular cache keys on the runtime header through a digest kept
+# An object of the C backend keys on the runtime header through a digest kept
 # across builds: a warm build reuses every object, and an edit that
 # leaves the header's size alone still misses.
 
@@ -29,9 +29,9 @@ cp -R "$ROOT/stage2/runtime" "$lay/stage2/runtime"
 printf 'fn main() : Unit / Stdout = Stdout.print("hi")\n' > "$work/hello.kai"
 
 build() {
-  env KAI_BACKEND=c KAI_BIN_MEMO=0 KAI_MODULAR=1 KAI_MODULAR_STATS=1 KAI_THREADS=1 \
-    KAI_MODULAR_CACHE_DIR="$work/cache" KAI_NATIVE_MODULAR_CACHE_DIR="$work/ncache" \
-    "$lay/bin/kai" build "$work/hello.kai" -o "$work/hello" 2>&1 | sed -n 's/.*cache hits=[0-9]* compiled=\([0-9]*\).*/\1/p'
+  env KAI_BACKEND=c KAI_BIN_MEMO=0 KAI_UNITS_STATS=1 KAI_THREADS=1 \
+    KAI_UNITS_CACHE_DIR="$work/cache" \
+    "$lay/bin/kai" build "$work/hello.kai" -o "$work/hello" 2>&1 | sed -n 's/.*reused=[0-9]* compiled=\([0-9]*\).*/\1/p'
 }
 
 fail=0

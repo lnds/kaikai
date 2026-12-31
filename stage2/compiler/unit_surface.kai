@@ -1,0 +1,555 @@
+#[doc("""
+What the other units can see of a module, read off its text: one row for each
+declaration, with the names it answers to, the digest of the part they see and
+the names that part spells.
+
+A function shows its signature. It shows its body too when the units that use
+it compile the body themselves, or when a private function has its type or its
+effects read off it; such a function is an open one.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.cache_key
+import compiler.core_refs
+import compiler.core_types
+import compiler.escapes
+import compiler.expr_positions
+import compiler.infer_index
+import compiler.lex
+import compiler.parse_decls
+import compiler.parse_state
+import compiler.scc
+import compiler.symtab
+import compiler.tparam_scope
+import compiler.written
+
+#[doc("Where a declaration is written in its file.")]
+#[derive(Eq, BinSerialize)]
+pub(pkg) type Place = { line: Int, col: Int }
+
+#[doc("A declaration as the other units see it. `names` are the names it answers to, for an impl the head of its target; `proto` is the protocol an impl gives. Only the unit that declares it reaches a row that is not `shown`.")]
+#[derive(BinSerialize)]
+pub(pkg) type SurfaceRow = {
+  names: [String],
+  proto: String,
+  shown: Bool,
+  text: String,
+  refs: [String]
+}
+
+#[doc("What a module shows. `writes` are all the names its text spells and `open` the functions that keep their body.")]
+#[derive(BinSerialize)]
+pub(pkg) type ModSurface = {
+  mod: String,
+  rows: [SurfaceRow],
+  writes: [String],
+  open: [Place]
+}
+
+#[doc("A module to read: its name, its file and its text.")]
+pub(pkg) type SurfaceSrc = { mod: String, file: String, src: String }
+
+# A function: its head and body as tokens, and why it may have to be open.
+# `copied` functions are compiled by their callers and `read` ones have a
+# signature the typer completes from the body.
+type FnPart = {
+  name: String,
+  place: Place,
+  shown: Bool,
+  copied: Bool,
+  read: Bool,
+  head: [Token],
+  body: [Token],
+  calls: [String]
+}
+
+# A declaration cut in what it always shows, what its readers run, which a
+# message may place, and its functions.
+type Part = {
+  names: [String],
+  proto: String,
+  shown: Bool,
+  head: [Token],
+  run: [Token],
+  fns: [FnPart]
+}
+
+type ModParts = { from: SurfaceSrc, toks: [Token], parts: [Part] }
+
+#[doc("What each module of the unit `srcs` shows; none when one does not parse. `is_fn_type` tells the names that stand for a function type.")]
+pub(pkg) fn unit_surface(
+  srcs: [SurfaceSrc],
+  is_fn_type: (String) -> Bool
+) : Option[[ModSurface]] / Console {
+  let read = map(srcs, s => mod_parts(s, is_fn_type))
+  if any(read, is_none) {
+    None
+  } else {
+    let mods = flat_map(read, option_list)
+    let open = open_fns(mods)
+    Some(map(mods, m => mod_surface(m, open)))
+  }
+}
+
+fn option_list(o: Option[ModParts]) : [ModParts] = match o {
+  Some(m) -> [m]
+  None -> []
+}
+
+fn mod_surface(m: ModParts, open: NameIndex[Place]) : ModSurface = ModSurface {
+  mod: m.from.mod,
+  rows: map(m.parts, p => surface_row(m.from, p, open)),
+  writes: names_in(m.from.src, m.toks),
+  open: map(filter(flat_map(m.parts, .fns), f => is_open(open, m.from, f)), .place)
+}
+
+fn surface_row(from: SurfaceSrc, p: Part, open: NameIndex[Place]) : SurfaceRow {
+  let bodies = map(p.fns, f => if is_open(open, from, f) { f.body } else { [] })
+  let heads = concat([p.head, ...map(p.fns, .head)])
+  let placed = concat([p.run, ...bodies])
+  SurfaceRow {
+    names: p.names,
+    proto: p.proto,
+    shown: p.shown,
+    text: ck_key("ROW1", [
+      ck_compose(map(heads, t => token_text(from.src, t))),
+      ck_compose(map(placed, t => placed_text(from.src, t)))
+    ]),
+    refs: names_in(from.src, list_append(heads, placed))
+  }
+}
+
+# --- the functions that keep their body ----------------------------------
+
+# A place in a file of the unit as a key.
+fn open_key(from: SurfaceSrc, p: Place) : String = "#{from.mod}:#{p.line}:#{p.col}"
+
+fn is_open(open: NameIndex[Place], from: SurfaceSrc, f: FnPart) : Bool =
+  any(idx_chain(open, open_key(from, f.place)), p => p == f.place)
+
+type FnNode = { at: Int, key: String, part: FnPart, cycle: Int }
+
+fn open_fns(mods: [ModParts]) : NameIndex[Place] {
+  let found = flat_map(
+    mods,
+    m => map(flat_map(m.parts, .fns), f => (open_key(m.from, f.place), f))
+  )
+  let nodes = fn_nodes(found)
+  let by_name = foldl(nodes, idx_empty(), (ix, n) => idx_prepend(ix, n.part.name, n))
+  let seeds = filter(nodes, n => n.part.shown and (n.part.copied or n.part.read))
+  let told = flat_map(
+    mods,
+    m => flat_map(m.parts, p => names_in(m.from.src, list_append(p.head, p.run)))
+  )
+  let start = Opened { seen: idx_empty(), cycles: idx_empty() }
+  let named = foldl(told, start, (o, s) => open_named(o, by_name, s))
+  foldl(seeds, named, (o, n) => open_one(o, by_name, n)).seen
+}
+
+# The components of the calls between the functions of a unit tell which of
+# them the tail calls make one function of.
+fn fn_nodes(found: [(String, FnPart)]) : [FnNode] {
+  let plain = map(
+    enumerate(found),
+    p => {
+      let (at, (key, part)) = p
+      FnNode { at: at, key: key, part: part, cycle: 0 }
+    }
+  )
+  let ix = foldl(plain, idx_empty(), (acc, n) => idx_prepend(acc, n.part.name, n))
+  let calls = flat_map(
+    plain,
+    n => flat_map(
+      n.part.calls,
+      s => map(filter(idx_chain(ix, s), t => t.part.name == s), t => (n.at, t.at))
+    )
+  )
+  let groups = scc_components(list_length(plain), calls)
+  let cycle_of: Array[Int] = array_make(list_length(plain), 0)
+  let _done = each(enumerate(groups), g => {
+    let mark = if list_length(g.snd) > 1 { g.fst + 1 } else { 0 }
+    each(g.snd, i => {
+      let _set = array_set(cycle_of, i, mark)
+      ()
+    })
+  })
+  map(plain, n => FnNode { ...n, cycle: array_get(cycle_of, n.at) })
+}
+
+type Opened = { seen: NameIndex[Place], cycles: NameIndex[Int] }
+
+fn open_named(o: Opened, by_name: NameIndex[FnNode], s: String) : Opened =
+  foldl(
+    filter(idx_chain(by_name, s), n => n.part.name == s and must_open(o, n.part, n.cycle)),
+    o,
+    (acc, n) => open_one(acc, by_name, n)
+  )
+
+fn must_open(o: Opened, f: FnPart, cycle: Int) : Bool =
+  f.copied or f.read or (cycle > 0 and idx_chain(o.cycles, int_to_string(cycle)) != [])
+
+fn open_one(o: Opened, by_name: NameIndex[FnNode], n: FnNode) : Opened =
+  if any(idx_chain(o.seen, n.key), p => p == n.part.place) {
+    o
+  } else {
+    let here = Opened {
+      seen: idx_prepend(o.seen, n.key, n.part.place),
+      cycles: if n.cycle > 0 {
+        idx_prepend(o.cycles, int_to_string(n.cycle), n.cycle)
+      } else {
+        o.cycles
+      }
+    }
+    foldl(n.part.calls, here, (acc, s) => open_named(acc, by_name, s))
+  }
+
+# --- a module in parts ---------------------------------------------------
+
+type ReadCx = { src: String, tab: SymTab, is_fn_type: (String) -> Bool }
+
+fn mod_parts(s: SurfaceSrc, is_fn_type: (String) -> Bool) : Option[ModParts] / Console {
+  let toks = tokenize(s.src)
+  let parsed = parse_program_unchecked(s.file, s.src, toks, s.mod)
+  let solid = filter(toks, t => not is_blank(t))
+  let cx = ReadCx { src: s.src, tab: st_of_entries(parsed.names), is_fn_type: is_fn_type }
+  parsed.decls
+    | (ds => {
+      let placed = filter(ds, d => decl_line(d) > 0)
+      let cuts = cut_at(cx.src, solid, map(placed, decl_line))
+      ModParts {
+        from: s,
+        toks: solid,
+        parts: flat_map(zip(placed, cuts), p => decl_part(cx, p.fst, p.snd))
+      }
+    })
+}
+
+fn is_blank(t: Token) : Bool = match t.kind {
+  TkNewline -> true
+  TkEof -> true
+  _ -> false
+}
+
+# The tokens of each declaration, whose first lines are `lines`. The
+# attributes over a declaration are its own and a doc is nobody's.
+fn cut_at(src: String, toks: [Token], lines: [Int]) : [[Token]] = match lines {
+  [] -> []
+  [first, ...rest] -> {
+    let (before, mine) = span(toks, t => t.line < first)
+    cut_loop(src, mine, rest, attributes_at_end(src, before))
+  }
+}
+
+fn cut_loop(src: String, toks: [Token], lines: [Int], lead: [Token]) : [[Token]] {
+  let (mine, later) = match lines {
+    [next, ..._] -> span(toks, t => t.line < next)
+    [] -> (toks, [])
+  }
+  let (own, attrs) = tail_attributes(src, mine)
+  let cut = list_append(lead, own)
+  match lines {
+    [] -> [cut]
+    [_, ...rest] -> [cut, ...cut_loop(src, later, rest, attrs)]
+  }
+}
+
+# The attributes that close `toks`, after the declaration they follow.
+fn tail_attributes(src: String, toks: [Token]) : ([Token], [Token]) {
+  let (lead, decl) = take_attributes(toks, [])
+  let (own, rest) = to_attribute(decl, 0, [])
+  (concat(list_append(filter(lead, g => not is_doc(src, g)), [own])), attributes_at_end(src, rest))
+}
+
+fn attributes_at_end(src: String, toks: [Token]) : [Token] =
+  concat(filter(take_attributes(to_attribute(toks, 0, []).snd, []).fst, g => not is_doc(src, g)))
+
+fn is_doc(src: String, group: [Token]) : Bool = match group {
+  [_, name, ..._] -> token_text(src, name) == "doc"
+  _ -> false
+}
+
+fn take_attributes(toks: [Token], acc: [[Token]]) : ([[Token]], [Token]) = match toks {
+  [t, ...rest] if tk_is(t.kind, TkHashOpen) -> {
+    let (inside, after) = to_close(rest, 1, [t])
+    take_attributes(after, [inside, ...acc])
+  }
+  _ -> (list_reverse(acc), toks)
+}
+
+fn to_close(toks: [Token], depth: Int, acc: [Token]) : ([Token], [Token]) = match toks {
+  [t, ...rest] if depth > 0 -> to_close(rest, depth + nesting(t), [t, ...acc])
+  _ -> (list_reverse(acc), toks)
+}
+
+fn to_attribute(toks: [Token], depth: Int, acc: [Token]) : ([Token], [Token]) = match toks {
+  [t, ...rest] if depth > 0 or (not tk_is(t.kind, TkHashOpen)) ->
+    to_attribute(rest, depth + nesting(t), [t, ...acc])
+  _ -> (list_reverse(acc), toks)
+}
+
+fn nesting(t: Token) : Int = match t.kind {
+  TkLparen -> 1
+  TkLbracket -> 1
+  TkLbrace -> 1
+  TkHashOpen -> 1
+  TkRparen -> -1
+  TkRbracket -> -1
+  TkRbrace -> -1
+  _ -> 0
+}
+
+# --- a declaration -------------------------------------------------------
+
+# A runner block, an import and an opened effect show nothing.
+fn decl_part(cx: ReadCx, d: Decl, toks: [Token]) : [Part] = match d {
+  DFn(shown, _, _, _, _, _, _, _, _, _, _, _) -> {
+    let f = fn_part(cx, d, toks)
+    [Part { names: [f.name], proto: "", shown: shown, head: [], run: [], fns: [f] }]
+  }
+  DImpl(_, _, _, _, _, _, _, _) -> [impl_part(cx, d, toks)]
+  DTest(_, _, _, _, _) -> []
+  DBench(_, _, _, _, _) -> []
+  DCheck(_, _, _, _, _, _) -> []
+  DImport(_, _, _) -> []
+  DUse(_, _, _) -> []
+  DUseKind(_, _, _, _) -> []
+  DModuleDoc(_, _, _, _) -> []
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> decl_part(cx, inner, toks)
+    None -> {
+      let (head, run) = if is_run(d) { to_body(toks, 0, []) } else { (toks, []) }
+      [
+        Part {
+          names: decl_names(cx.tab, d),
+          proto: "",
+          shown: decl_shown(d),
+          head: head,
+          run: run,
+          fns: []
+        }
+      ]
+    }
+  }
+}
+
+# The initialiser of a constant, unless it is one literal, and the default
+# clauses of an effect.
+fn is_run(d: Decl) : Bool = match d {
+  DConst(_, _, _, init, _, _, _, _, _) -> xp_children(init) != []
+  DEffect(_, _, _, _, block, _, _, _, _, _) -> is_some(block)
+  _ -> false
+}
+
+fn decl_names(tab: SymTab, d: Decl) : [String] = match d {
+  DType(_, s, _, body, _, _, _, _, _, _) -> [name_of(tab, s), ...ctor_names(tab, body)]
+  DEffect(_, s, _, ops, _, _, _, _, _, _) -> [name_of(tab, s), ...map(ops, op_name)]
+  DProtocol(_, s, _, ops, _, _, _, _, _) -> [name_of(tab, s), ...map(ops, proto_op_name)]
+  DConst(_, s, _, _, _, _, _, _, _) -> [name_of(tab, s)]
+  DAxiom(_, _, n, _, _, _, _, _, _, _) -> [n]
+  DExternType(_, n, _, _, _, _) -> [n]
+  DUnit(_, n, _, _, _, _, _) -> [n]
+  DTheory(n, _, _, _, _) -> [n]
+  DKind(_, n, _, _, hab, _, _, _) -> [n, kind_hab_intro(hab)]
+  _ -> []
+}
+
+fn decl_shown(d: Decl) : Bool = match d {
+  DType(p, _, _, _, _, _, _, _, _, _) -> p
+  DEffect(p, _, _, _, _, _, _, _, _, _) -> p
+  DProtocol(p, _, _, _, _, _, _, _, _) -> p
+  DConst(p, _, _, _, _, _, _, _, _) -> p
+  DAxiom(p, _, _, _, _, _, _, _, _, _) -> p
+  DExternType(p, _, _, _, _, _) -> p
+  DUnit(p, _, _, _, _, _, _) -> p
+  DKind(p, _, _, _, _, _, _, _) -> p
+  _ -> true
+}
+
+fn ctor_names(tab: SymTab, body: TypeBody) : [String] = match body {
+  TBSum(vs) -> map(
+    vs,
+    v => match v {
+      Var(s, _, _, _) -> name_of(tab, s)
+    }
+  )
+  _ -> []
+}
+
+fn op_name(o: EffectOp) : String = match o {
+  EffOp(n, _, _, _, _, _) -> n
+}
+
+fn proto_op_name(o: ProtoOp) : String = match o {
+  POp(n, _, _, _, _, _) -> n
+}
+
+fn name_of(tab: SymTab, s: SymId) : String = written_text(sym_name(tab, s))
+
+# --- functions and impls -------------------------------------------------
+
+fn fn_part(cx: ReadCx, d: Decl, toks: [Token]) : FnPart = match d {
+  DFn(shown, fid, tps, ps, ret, row, body, l, c, nl, nc, _) -> {
+    let (head, tail) = to_body(toks, 0, [])
+    let contract = has_contract(body)
+    FnPart {
+      name: name_of(cx.tab, fnid_sym(fid)),
+      place: Place { line: l, col: c },
+      shown: shown,
+      copied: tps != []
+        or any(ps, p => takes_fn(cx, p))
+        or tsc_free_names(ps, ret, row, tsc_empty()) != []
+        or contract
+        or forwards(ps, body),
+      read: is_none(ret) or ((not shown) and no_row(row)),
+      head: head,
+      body: tail,
+      calls: names_in(cx.src, tail)
+    }
+  }
+  _ -> panic("unit surface: not a function")
+}
+
+fn to_body(toks: [Token], depth: Int, acc: [Token]) : ([Token], [Token]) = match toks {
+  [t, ...rest] if depth > 0 or (not (tk_is(t.kind, TkEq) or tk_is(t.kind, TkLbrace))) ->
+    to_body(rest, depth + nesting(t), [t, ...acc])
+  _ -> (list_reverse(acc), toks)
+}
+
+fn no_row(row: RowExpr) : Bool = match row {
+  REmpty -> true
+  _ -> false
+}
+
+# A clause of a contract is checked where the function is called.
+fn has_contract(body: Expr) : Bool = match body.kind {
+  ESurface(SfContract(_, _, _)) -> true
+  _ -> false
+}
+
+fn takes_fn(cx: ReadCx, p: Param) : Bool = match p.ptype | .tkind {
+  Some(TyFn(_, _, _)) -> true
+  Some(TyName(r, _)) -> cx.is_fn_type(ref_name(cx.tab, r))
+  _ -> false
+}
+
+fn ref_name(tab: SymTab, r: DeclRef) : String = match r {
+  DrWritten(_, n) -> written_text(n)
+  DrSym(s) -> name_of(tab, s)
+}
+
+# A body that hands the parameters on in order is written where it is called.
+fn forwards(ps: [Param], body: Expr) : Bool = match body.kind {
+  ECall(_, args) -> list_length(args) == list_length(ps)
+    and all(
+      zip(ps, args),
+      p => match p.snd.kind {
+        EName(n) -> written_text(n) == written_text(p.fst.binder.name)
+        _ -> false
+      }
+    )
+  _ -> false
+}
+
+fn impl_part(cx: ReadCx, d: Decl, toks: [Token]) : Part = match d {
+  DImpl(p, _, target, ms, _, _, tbs, _) -> {
+    let (head, inside) = to_body(toks, 0, [])
+    let cuts = cut_at(cx.src, drop(inside, 1), map(ms, decl_line))
+    let fns = map(zip(ms, cuts), m => fn_part(cx, m.fst, m.snd))
+    let generic = tbs != [] or tsc_free_names([], Some(target), REmpty, tsc_empty()) != []
+    Part {
+      names: [type_head(cx.tab, target)],
+      proto: ref_name(cx.tab, p),
+      shown: true,
+      head: head,
+      run: [],
+      fns: map(fns, f => FnPart { ...f, shown: true, copied: f.copied or generic })
+    }
+  }
+  _ -> panic("unit surface: not an impl")
+}
+
+fn type_head(tab: SymTab, t: TypeExpr) : String = match t.tkind {
+  TyName(r, _) -> ref_name(tab, r)
+  _ -> ""
+}
+
+# --- text ----------------------------------------------------------------
+
+fn token_text(src: String, t: Token) : String = string_slice(src, t.start, t.length)
+
+fn placed_text(src: String, t: Token) : String = "#{t.line}:#{t.col}:#{token_text(src, t)}"
+
+# The names `toks` spell, each once, with those inside the holes of a string.
+fn names_in(src: String, toks: [Token]) : [String] =
+  list_reverse(foldl(toks, Spelled { seen: idx_empty(), rev: [] }, (n, t) => spell(n, src, t)).rev)
+
+type Spelled = { seen: NameIndex[String], rev: [String] }
+
+fn spell(n: Spelled, src: String, t: Token) : Spelled = match t.kind {
+  TkIdent -> spell_one(n, token_text(src, t))
+  # `lazy [...]` writes a `Seq` without spelling it.
+  TkLazy -> spell_one(n, core_decl_ty_name(CdSeq))
+  # A pipe calls the function of its name beside the type it is given.
+  TkPipe -> spell_one(n, core_fn_name(CfPipeMap))
+  TkBarBar -> spell_one(n, core_fn_name(CfPipeFlatMap))
+  TkPipeQuestion -> spell_one(n, core_fn_name(CfPipeFilter))
+  TkPipeEach -> spell_one(n, core_fn_name(CfPipeEach))
+  TkString -> foldl(
+    holes_of(token_text(src, t)),
+    n,
+    (acc, hole) => foldl(tokenize(hole), acc, (a, x) => spell(a, hole, x))
+  )
+  _ -> n
+}
+
+fn spell_one(n: Spelled, s: String) : Spelled =
+  if contains(idx_chain(n.seen, s), s) {
+    n
+  } else {
+    Spelled { seen: idx_prepend(n.seen, s, s), rev: [s, ...n.rev] }
+  }
+
+fn holes_of(span: String) : [String] {
+  let triple = starts_with(span, "\"\"\"")
+  if span_interpolates(span, triple) {
+    flat_map(
+      interp_parts(span, triple),
+      p => match p {
+        IpExp(e) -> [e]
+        IpLit(_, _) -> []
+      }
+    )
+  } else {
+    []
+  }
+}
+
+# --- positions -----------------------------------------------------------
+
+# The line a declaration opens on; 0 for one the parser lifted out of another.
+fn decl_line(d: Decl) : Int = match d {
+  DFn(_, _, _, _, _, _, _, l, _, _, _, _) -> l
+  DType(_, _, _, _, l, _, _, _, _, _) -> l
+  DTest(_, _, l, _, _) -> l
+  DBench(_, _, l, _, _) -> l
+  DCheck(_, _, _, l, _, _) -> l
+  DImport(_, l, _) -> l
+  DEffect(_, _, _, _, _, l, _, _, _, _) -> l
+  DProtocol(_, _, _, _, l, _, _, _, _) -> l
+  DImpl(_, _, _, _, l, _, _, _) -> l
+  DModuleDoc(_, _, l, _) -> l
+  DUnit(_, _, _, _, l, _, _) -> l
+  DUse(_, l, _) -> l
+  DUseKind(_, l, _, _) -> l
+  DAxiom(_, _, _, _, _, _, _, _, l, _) -> l
+  DConst(_, _, _, _, _, l, _, _, _) -> l
+  DExternType(_, _, _, l, _, _) -> l
+  DTheory(_, _, l, _, _) -> l
+  DKind(_, _, _, _, _, l, _, _) -> l
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> decl_line(inner)
+    None -> 0
+  }
+}

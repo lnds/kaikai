@@ -1,7 +1,7 @@
 #[doc("""
 The back half of the compiler, from typed declarations to tail-shaped KIR. Every
 pass takes one unit and reads the others only through the door and what it
-established of the units before, and `back_program` joins what they give.
+established of the units before, and `back_join` joins what they give.
 """)]
 
 import compiler.kir_tail_report
@@ -15,6 +15,7 @@ import compiler.cell_promote
 import compiler.infer_index
 import compiler.kir
 import compiler.kir_inline
+import compiler.kir_bounce
 import compiler.kir_inline_beta
 import compiler.kir_lower_fns
 import compiler.kir_syms
@@ -36,50 +37,102 @@ pub(pkg) type UnitDecls = { named: [Decl], unboxed: [Decl], owned: [Decl] }
 #[doc("How much of the KIR passes run: `inline` pastes small functions and `tails` shapes the tail calls.")]
 pub(pkg) type BackOpts = { inline: Bool, tails: Bool }
 
-#[doc("The program out of the back half, and the tail calls of its root unit that could not be shaped.")]
-pub(pkg) type BackOut = { decls: UnitDecls, kp: KProgram, misses: [KtMiss] }
+#[doc("What the units taken so far tell the next ones: how their functions are called, the small ones to paste, and the heads and bodies of all.")]
+pub(pkg) type Known = { calls: CallFacts, leaves: KinTmpls, tails: TailFacts }
+
+#[doc("What is known before any unit is taken.")]
+pub(pkg) fn known_none(door: BackDoor) : Known =
+  Known { calls: door.calls, leaves: kin_tmpls_none(), tails: tail_facts_none() }
+
+#[doc("A unit out of the back half: its declarations, its KIR, what it tells the units after it, and the tail calls that could not be shaped.")]
+pub(pkg) type UnitMade = {
+  unit: BackUnit,
+  decls: UnitDecls,
+  kp: KProgram,
+  calls: CallFacts,
+  leaves: [KinTmpl],
+  bodies: [KbMember],
+  misses: [KtMiss]
+}
 
 #[doc("""
-Every unit of `units` through the back half. A pass takes one unit, the door
-and what the same pass established of the units before.
+Every unit of `units` through the back half, and what is known after the last.
+A pass takes one unit, the door and what the same pass established of the units
+before.
 
 Each pass goes over all the units before the next one starts: a program has
 many small units, and changing pass at every unit would load the code of the
 whole back half again for each.
 """)]
-pub(pkg) fn back_program(
+pub(pkg) fn back_half(
   units: [BackUnit],
+  known: Known,
   door: BackDoor,
   opts: BackOpts
-) : BackOut / Console + Mutable {
+) : ([UnitMade], Known) / Console + Mutable {
   let unboxed = map(units, u => unit_unboxed(u.decls, door))
-  let owned = each_unit(unboxed, door.calls, (u, calls) => unit_owned(u, calls, door))
+  let (owned, calls) = each_unit_last(unboxed, known.calls, (u, cs) => unit_owned(u, cs, door))
   let lowered = map(owned, u => unit_lowered(u, door))
-  let inlined = if opts.inline {
-    each_unit(lowered, kin_tmpls_none(), unit_inlined)
+  let (inlined, leaves) = if opts.inline {
+    each_unit_last(lowered, known.leaves, unit_inlined)
   } else {
-    lowered
+    (map(lowered, kp => Inlined { kp: kp, leaves: [] }), known.leaves)
   }
-  let shaped = if opts.tails {
-    each_unit(inlined, tail_facts_none(), unit_shaped)
+  let (shaped, tails) = if opts.tails {
+    each_unit_last(map(inlined, .kp), known.tails, unit_shaped)
   } else {
-    map(inlined, kp => TailUnit { kp: kp, facts: tail_facts_none(), misses: [] })
+    (map(inlined, unit_unshaped), known.tails)
   }
-  let kps = map(shaped, .kp)
-  BackOut {
+  (
+    made_each(units, zip(unboxed, owned), zip(inlined, shaped), []),
+    Known { calls: calls, leaves: leaves, tails: tails }
+  )
+}
+
+fn made_each(
+  units: [BackUnit],
+  owned: [(Unboxed, Owned)],
+  shaped: [(Inlined, TailUnit)],
+  acc: [UnitMade]
+) : [UnitMade] = match (units, owned, shaped) {
+  ([u, ...us], [(x, o), ...os], [(i, t), ...ts]) -> made_each(us, os, ts, [
+    UnitMade {
+      unit: u,
+      decls: UnitDecls { named: x.named, unboxed: x.unboxed, owned: o.owned },
+      kp: reached(t.kp),
+      calls: o.calls,
+      leaves: i.leaves,
+      bodies: t.bodies,
+      misses: t.misses
+    },
+    ...acc
+  ])
+  _ -> list_reverse(acc)
+}
+
+# The unit without the copies that nothing in it calls once its small ones are pasted.
+fn reached(kp: KProgram) : KProgram =
+  KProgram { ...kp, fns: with_copies(copy_units(kp), filter(kp.fns, f => not kfn_is_copy(f))) }
+
+#[doc("The program the units `made` are.")]
+pub(pkg) type Joined = { decls: UnitDecls, kp: KProgram }
+
+#[doc("The units `made` as one program.")]
+pub(pkg) fn back_join(made: [UnitMade], door: BackDoor) : Joined {
+  let kps = map(made, .kp)
+  Joined {
     decls: UnitDecls {
-      named: bh_join_decls(map(unboxed, .named)),
-      unboxed: bh_join_decls(map(unboxed, .unboxed)),
-      owned: bh_join_decls(map(owned, .owned))
+      named: bh_join_decls(map(made, .decls.named)),
+      unboxed: bh_join_decls(map(made, .decls.unboxed)),
+      owned: bh_join_decls(map(made, .decls.owned))
     },
     kp: KProgram {
       ...door.lowering.frame,
       fns: bh_join_fns(kps),
-      handlers: bh_join_handlers(kps),
+      handlers: bh_join_handlers(flat_map(kps, .handlers)),
       regions: sum(map(kps, .regions)),
       runners: flat_map(kps, .runners)
-    },
-    misses: flat_map(filter(zip(units, shaped), .fst.root), .snd.misses)
+    }
   }
 }
 
@@ -127,10 +180,15 @@ fn unit_lowered(u: Owned, door: BackDoor) : KProgram / Console = lower_unit(
   u.calls.planned
 )
 
-fn unit_inlined(kp: KProgram, leaves: KinTmpls) : (KProgram, KinTmpls) {
+type Inlined = { kp: KProgram, leaves: [KinTmpl] }
+
+fn unit_inlined(kp: KProgram, leaves: KinTmpls) : (Inlined, KinTmpls) {
   let done = kir_inline_unit(kp, leaves)
-  (done.kp, done.leaves)
+  (Inlined { kp: done.kp, leaves: done.own }, done.leaves)
 }
+
+fn unit_unshaped(i: Inlined) : TailUnit =
+  TailUnit { kp: i.kp, facts: tail_facts_none(), bodies: [], misses: [] }
 
 fn unit_shaped(kp: KProgram, known: TailFacts) : (TailUnit, TailFacts) {
   let done = kir_tail_unit(kp, known)
@@ -141,7 +199,8 @@ fn unit_shaped(kp: KProgram, known: TailFacts) : (TailUnit, TailFacts) {
 
 type BhDecls = { seen: NameIndex[FnId], rev: [Decl] }
 
-fn bh_join_decls(units: [[Decl]]) : [Decl] =
+#[doc("The declarations of `units` in order, each copy once.")]
+pub(pkg) fn bh_join_decls(units: [[Decl]]) : [Decl] =
   list_reverse(
     foldl(units, BhDecls { seen: idx_empty(), rev: [] }, (a, ds) => foldl(ds, a, bh_decl)).rev
   )
@@ -180,9 +239,10 @@ fn bh_fn(acc: BhFns, nm: KNames, f: KFn) : BhFns =
 
 type BhHandlers = { seen: NameIndex[String], rev: [KHandlerDecl] }
 
-fn bh_join_handlers(units: [KProgram]) : [KHandlerDecl] =
+#[doc("`hs` with each handler once.")]
+pub(pkg) fn bh_join_handlers(hs: [KHandlerDecl]) : [KHandlerDecl] =
   list_reverse(
-    foldl(flat_map(units, .handlers), BhHandlers { seen: idx_empty(), rev: [] }, bh_handler).rev
+    foldl(hs, BhHandlers { seen: idx_empty(), rev: [] }, bh_handler).rev
   )
 
 fn bh_handler(acc: BhHandlers, h: KHandlerDecl) : BhHandlers =

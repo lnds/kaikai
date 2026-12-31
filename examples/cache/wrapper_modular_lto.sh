@@ -1,5 +1,5 @@
 #!/bin/sh
-# ThinLTO on the modular C link engages only for `--release`, and only on
+# ThinLTO on the C link engages only for `--release`, and only on
 # clang with a linker that keeps an LTO cache; it must not change what a
 # program prints or what a warm rebuild produces:
 #
@@ -33,8 +33,8 @@ EOF
 
 build() {
   tag="$1"; lto="$2"; cc="$3"; mode="${4:-}"
-  env ${lto:+KAI_LTO="$lto"} KAI_BIN_MEMO=0 KAI_MODULAR=1 CC="$cc" \
-    KAI_MODULAR_CACHE_DIR="$PROJ/$tag.objs" KAI_LTO_CACHE_DIR="$PROJ/$tag.lto" KAI_NATIVE_MODULAR_CACHE_DIR="$PROJ/$tag.rt" \
+  env ${lto:+KAI_LTO="$lto"} KAI_BIN_MEMO=0 CC="$cc" \
+    KAI_UNITS_CACHE_DIR="$PROJ/$tag.objs" KAI_LTO_CACHE_DIR="$PROJ/$tag.lto" \
     "$KAI" build --backend=c $mode "$PROJ/main.kai" -o "$PROJ/$tag.bin" 2>"$PROJ/$tag.err" \
     || { echo "wrapper_modular_lto FAIL ($tag build)"; cat "$PROJ/$tag.err"; exit 1; }
 }
@@ -65,8 +65,8 @@ check() {
   [ "$(bitcode_objects "$label-dev")" = 0 ] && ! ls "$PROJ/$label-dev.lto"/probe-* >/dev/null 2>&1 \
     || { echo "wrapper_modular_lto FAIL ($label: a dev build ran LTO or its probe)"; exit 1; }
   build "$label-cold" "" "$cc" --release
-  KAI_BIN_MEMO=0 KAI_MODULAR=1 KAI_MODULAR_STATS=1 CC="$cc" \
-    KAI_MODULAR_CACHE_DIR="$PROJ/$label-cold.objs" KAI_LTO_CACHE_DIR="$PROJ/$label-cold.lto" KAI_NATIVE_MODULAR_CACHE_DIR="$PROJ/$label-cold.rt" \
+  KAI_BIN_MEMO=0 KAI_UNITS_STATS=1 CC="$cc" \
+    KAI_UNITS_CACHE_DIR="$PROJ/$label-cold.objs" KAI_LTO_CACHE_DIR="$PROJ/$label-cold.lto" \
     "$KAI" build --backend=c --release "$PROJ/main.kai" -o "$PROJ/$label-warm.bin" 2>"$PROJ/$label-warm.err"
   grep -q 'compiled=0' "$PROJ/$label-warm.err" \
     || { echo "wrapper_modular_lto FAIL ($label: warm rebuild recompiled)"; cat "$PROJ/$label-warm.err"; exit 1; }

@@ -76,13 +76,13 @@ something the module never mentions does, or needs another module's body.
 | Constructors rebuilt in place, which are not interned | `reusable_tags` | Listed by each unit, joined by the program unit |
 | Defaults `main` installs: any effect some function handles | `emit_shared_rows.kai` | Listed by each unit, joined by the program unit |
 | Op-name collisions: is the effect handled anywhere | `evidence.kai`, `obl_is_collision` | The function's own row and handlers |
-| Impl registry, impl table, runners, exports, `main` | `emit_native_core.kai` | Program unit |
+| Impl registry, impl table, runners, exports, `main` | `emit_native_core.kai`, deleted | Program unit |
 | Which effects unwind: any handler that drops a continuation, any row with `Spawn` or `Link` | `unw_abandoning`, deleted | The row of the callee |
-| Unused code | `ncore_prune_unreachable` | The linker (`--gc-sections`, `-dead_strip`) |
+| Unused code | `ncore_prune_unreachable`, deleted | The linker (`--gc-sections`, `-dead_strip`) |
 | The unit a lambda, a clause or the thunk of a function value is emitted in | the root's unit | The unit that writes it |
 
-> **Status (2026-12-29):** stages 1, 2 and 3 removed every row but one: unused
-> code is still pruned before the link, until stage 5. A lambda, a clause and a
+> **Status (2026-12-29):** stages 1, 2 and 3 removed every row but unused
+> code, which stage 5 leaves to the linker. A lambda, a clause and a
 > test body are emitted in the unit of the declaration they are written in. A
 > thunk is written, under a name local to the object, by each unit that takes the
 > function as a value (`fn_thunks.kai`). A function C calls is the exception: the
@@ -658,6 +658,80 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 >   dictionaries and the purchase of copies receive the joined typed program. The
 >   first changes one declaration at a time and reads only the impl registry. The
 >   other two read generic bodies, which an interface exports.
+
+> **Status (2026-12-30):** stages 5 and 6 have five parts. The first is done,
+> and so is the second but for the core cuts. The rest is pending: the cuts in
+> #3800, interfaces in #3797, bitcode in #3798, scheduling in #3799 and the row
+> `llvm_emit_object` in #3801.
+>
+> The cuts stay because the store does not make up for them yet. With a full
+> store the empty program costs about 1.35 G instructions, and 0.72 G before
+> stage 5. A build reads of a clean unit only the functions it reaches
+> (`unit_load.kai`), but it still opens every module.
+>
+> 1. **The store of units for the native backend, and the library shipped
+>    compiled.** Deleted: the core object with its index, pre-keys and settle
+>    pass, `emit_native_core.kai`, `ncore_prune_unreachable`, the `nmodular`
+>    cache, `KAI_NATIVE_CORE_OBJ`, their tests and
+>    `tools/ncore-prekey-gate.sh`.
+> 2. **The C backend from the same units.** Deletes the `cmodular` cache,
+>    `KAI_MODULAR`, the core cuts, `--full-core`, `KAI_CORE_PRUNE`,
+>    demand-driven typing, `tools/prune-differential.sh` and the
+>    `tools/core-*-gate.sh`, and the row `llvm_emit_object`: `cost-ab` compiles the
+>    sources of the base with the compiler of the branch, so a primitive goes one
+>    pull request after its last call.
+> 3. **Interfaces read in the place of sources.** Deletes `user_cache`, the core
+>    blobs, their flags, `docs/cache-design.md` and the sections of
+>    `docs/build-system.md` about them. Brings the test that traces the files
+>    opened.
+> 4. **Bitcode for the linker under `--release`.**
+> 5. **Units scheduled by import on all cores.** Deletes `warm-core` and the
+>    start-up preparation of the runtime.
+>
+> Part 5 is done as far as it pays. Objects are verified, optimised and emitted
+> on all cores, and the units reach the emitter a batch at a time, in import
+> order. The back half and the front end stay on one thread, since their values
+> are not shared between threads. `warm-core` is gone. The runtime's bitcode is
+> still parsed at process start: that runs beside the front end.
+>
+> The order of 2 and 3 is forced by `cost-ab`: a compile to C keeps no units, so
+> without the cuts the empty program costs 3.91 G instructions and not 1.13 G.
+>
+> Measured on 16 cores with the first one, the compiler as the program (440
+> modules): 39.4 s and 3.9 GB from an empty store, 5.6 s and 0.7 GB after an edit
+> to one body, which compiles one object. The front end still
+> parses every module and reads the interfaces as one program. A one-line program
+> with the shipped library builds in 0.43 s with an empty cache.
+>
+> It differs from this record in these points:
+>
+> - The store is flat, shared by all packages, and named by content, where
+>   [the build](#the-build) replaces one file for each module under a lock. Two
+>   configurations or two checkouts share what is equal, no lock is needed, and
+>   the trim by last use bounds it.
+> - There is no `.kaii` yet. A unit has a record of its text and of what it
+>   shows (`unit_plan.kai`), and a record of its object with the questions it
+>   asked and what it tells the units after it (`unit_record.kai`). The source is
+>   still read, and stands for the interface.
+> - What a unit shows is told by the tokens of its declarations
+>   (`unit_surface.kai`), and what it sees by the rows its text can reach
+>   (`unit_reach.kai`). Both err on the side of compiling more. An exported body
+>   counts with its absolute lines, because a trap in it prints one: moving a
+>   generic function compiles its users again.
+> - A private function reached from an exported body is shown with its body when
+>   its needs are read off it, which includes one that uses type parameters
+>   without listing them.
+> - The interface of the core is told whole to every unit.
+> - The unit of the root file is read whole in each build, and so is a unit that
+>   gave a warning, which is how the warning is given again.
+> - The warning for a recursion that is not in tail position is given for the
+>   root module alone.
+> - A unit is known by what the build made of its test blocks, so a module with
+>   none to run is shared by builds and tests.
+> - The debug profile of the library is not shipped: its objects name the
+>   directory of the sources. The profile of `kai test` is `-O0`, and only the
+>   core is shipped for it. The modules of `web` build only for a browser.
+> - `--coverage` and `--kir-verify` keep no units.
 
 ### What each stage must prove
 

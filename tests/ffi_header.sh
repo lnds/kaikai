@@ -41,7 +41,7 @@ for b in $backends; do
 done
 
 out="$fixture/sbv-single"
-(cd "$fixture" && KAI_MODULAR=0 CFLAGS="v2_struct_shim.c" "$KAI" build --backend=c v2_struct_by_value.kai -o "$out") \
+(cd "$fixture" && CFLAGS="v2_struct_shim.c" "$KAI" build --backend=c v2_struct_by_value.kai -o "$out") \
   || { echo "ffi-header FAIL (build c single)"; fail=1; }
 check "build c single" "$("$out" 2>/dev/null || true)" "$want"
 

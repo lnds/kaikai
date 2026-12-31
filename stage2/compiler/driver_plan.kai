@@ -1,0 +1,344 @@
+#[doc("The compile stage that finds the units already compiled and leaves their interface in the place of their code.")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.cache_key
+import compiler.driver_cli
+import compiler.driver_front
+import compiler.driver_load
+import compiler.driver_policy
+import compiler.edition
+import compiler.block_scope
+import compiler.build_target
+import compiler.import_uses
+import compiler.infer_index
+import compiler.lex
+import compiler.module_table
+import compiler.modules_paths
+import compiler.modules_segments
+import compiler.package_id
+import compiler.symtab
+import compiler.unit_groups
+import compiler.unit_plan
+import compiler.unit_surface
+import compiler.written
+
+# Units compiled ahead are used by the compiler that made them alone, so the
+# id they were made under tells it from any other.
+#[doc("A digest of what shapes the objects of `req` beside their code: the compiler, its options and the kind of build.")]
+pub(pkg) fn build_ident(req: Req) : String {
+  let store = req.core_cache
+  let copies = req.copies
+  ck_key("IDENT1", [
+    if store.prepared == "" { store.toolchain } else { store.prepared_id },
+    edition_key_text(req.edition),
+    if req.backend == BkCUnits { "c" } else { llvm_backend_tag() },
+    target_name(req.target),
+    if req.backend == BkCUnits { "" } else { store.object_env },
+    "#{copies.times ?? 0} #{is_none(copies.times)} #{copies.free} #{copies.own_module}",
+    ck_compose(req.unstable_optins),
+    if store.debug_src == "" {
+      ""
+    } else {
+      let roots =
+        [dir_of(store.debug_src), stdlib_path(), ...list_append(req.pkg_roots, req.search_paths)]
+      ck_compose(map(roots, abspath))
+    }
+  ])
+}
+
+#[doc("Whether `b` makes one file for each unit.")]
+pub(pkg) fn by_units(b: Backend) : Bool = b == BkNative or b == BkCUnits
+
+#[doc("Whether the objects of `req` are kept, and so found again: not when nothing tells this compiler from another, nor when a report wants every unit compiled.")]
+pub(pkg) fn keeps_units(req: Req) : Bool = (req.core_cache.toolchain != ""
+  or req.core_cache.prepared != "")
+  and by_units(req.backend)
+  and req.kir_verify == ""
+  and req.cover.files == []
+  and (not is_core_file(req.path))
+
+#[doc("The directory the objects of `req` go to.")]
+pub(pkg) fn units_dir(req: Req) : String =
+  if req.core_cache.nmod_dir == "" { dir_of(req.path) } else { req.core_cache.nmod_dir }
+
+#[doc("The directories the objects of `req` are read from beside `units_dir`, which it never writes.")]
+pub(pkg) fn units_read(req: Req) : [String] {
+  let store = req.core_cache
+  if store.prepared == "" {
+    store.nmod_read
+  } else {
+    list_append(store.nmod_read, [store.prepared])
+  }
+}
+
+# A build that keeps nothing plans nothing.
+fn plan_units(req: Req, cx: Loaded) : Option[UnitPlan] / Console + File =
+  if keeps_units(req) { unit_plan(plan_in(req, cx)) } else { None }
+
+fn plan_in(req: Req, cx: Loaded) : PlanIn / File = match cx.loaded.expanded {
+  EP_Mod(_, mods, _, _, _, scopes, _, _, ledger, cycles) -> {
+    let root = root_module_name(req.path)
+    let cores = core_mod_names(req.core_mods, [])
+    let groups = unit_groups(cores, cycles)
+    let texts = foldl(ledger.rev_files, idx_empty(), (ix, f) => idx_prepend(ix, f.origin, f))
+    let homes = foldl(
+      list_append(req.core_mods, mods),
+      idx_empty(),
+      (ix, m) => match m {
+        ME(home, _, origin, _, _) ->
+          idx_prepend(idx_prepend(ix, abspath(origin), (origin, home)), origin, (origin, home))
+      }
+    )
+    let loaded = flat_map(
+      mods,
+      m => match m {
+        ME(home, _, origin, _, _) -> text_at(texts, home, origin)
+      }
+    )
+    let core = UnitText {
+      name: unit_of(groups, first_of(cores)),
+      srcs: flat_map(req.core_mods, core_text),
+      imports: "",
+      blocks: "",
+      core: true
+    }
+    let own = SurfaceSrc { mod: root, file: req.path, src: req.src }
+    PlanIn {
+      dir: units_dir(req),
+      ahead: units_read(req),
+      library: abspath(stdlib_path()),
+      ident: build_ident(req),
+      units: [
+        core,
+        ...in_units(
+          groups,
+          list_append(loaded, [own]),
+          root,
+          scopes,
+          homes,
+          blocks_of(req, mods, scopes)
+        )
+      ],
+      aliases: fn_aliases(list_append(req.core_decls, cx.loaded.surface_decls), cx.loaded.tab0),
+      root: unit_of(groups, root),
+      stale: req.stale
+    }
+  }
+}
+
+fn first_of(xs: [String]) : String = match xs {
+  [x, ..._] -> x
+  [] -> ""
+}
+
+fn core_text(m: ModuleEntry) : [SurfaceSrc] / File = match m {
+  ME(home, _, origin, _, _) -> match __file_read(origin) {
+    Ok(src) -> [SurfaceSrc { mod: home, file: origin, src: src }]
+    Err(_) -> []
+  }
+}
+
+fn text_at(texts: NameIndex[FileImports], home: String, origin: String) : [SurfaceSrc] =
+  match find(idx_chain(texts, origin), f => f.origin == origin) {
+    Some(f) -> [SurfaceSrc { mod: home, file: origin, src: f.src }]
+    None -> []
+  }
+
+# The members of a cycle sit side by side.
+fn in_units(
+  groups: UnitGroups,
+  srcs: [SurfaceSrc],
+  root: String,
+  scopes: [ModScope],
+  homes: NameIndex[(String, String)],
+  blocks: (SurfaceSrc) -> String
+) : [UnitText] = match srcs {
+  [] -> []
+  [s, ..._] -> {
+    let name = unit_of(groups, s.mod)
+    let (mine, rest) = partition(srcs, x => unit_of(groups, x.mod) == name)
+    let texts = map(mine, m => scope_text(scopes, if m.mod == root { "" } else { m.mod }, homes))
+    [
+      UnitText {
+        name: name,
+        srcs: mine,
+        imports: ck_compose(texts),
+        blocks: string_join(map(mine, blocks), " "),
+        core: false
+      },
+      ...in_units(groups, rest, root, scopes, homes, blocks)
+    ]
+  }
+}
+
+# What a build that runs blocks makes of those of a module: it leaves out the
+# ones of a module it does not test, and adds law checks to one it does.
+fn blocks_of(req: Req, mods: [ModuleEntry], scopes: [ModScope]) : (SurfaceSrc) -> String =
+  if runs_blocks(req.mode) {
+    let kept = bscope_kept(BlocksOwn(canon_paths(req.test_own)), scopes, mods, req.test_roots)
+    let root = root_module_name(req.path)
+    s => if s.mod == root or bscope_keeps(kept, Some(s.mod)) {
+      if req.law_checks { "laws" } else { "" }
+    } else {
+      if has_blocks(s.src) { "cut" } else { "" }
+    }
+  } else {
+    _s => ""
+  }
+
+fn has_blocks(src: String) : Bool =
+  any(["test", "bench", "check"], w => string_contains(src, w))
+    and any(
+      tokenize(src),
+      t => match t.kind {
+        TkTest -> true
+        TkBench -> true
+        TkCheck -> true
+        _ -> false
+      }
+    )
+
+# What each name a file imports under stands for.
+fn scope_text(scopes: [ModScope], mod: String, homes: NameIndex[(String, String)]) : String =
+  match find(scopes, s => scope_mod(s) == mod) {
+    Some(MScope(_, entries, opened)) -> ck_compose([
+      ck_compose(
+        map(
+          entries,
+          e => match e {
+            ME(name, _, origin, _, pkg) -> "#{name} #{home_of(homes, origin)} #{pkg_text(pkg)}"
+          }
+        )
+      ),
+      ck_compose(map(opened, o => home_of(homes, o)))
+    ])
+    None -> ""
+  }
+
+fn scope_mod(s: ModScope) : String = match s {
+  MScope(m, _, _) -> m
+}
+
+fn home_of(homes: NameIndex[(String, String)], origin: String) : String =
+  match find(idx_chain(homes, origin), h => h.fst == origin) {
+    Some(h) -> h.snd
+    None -> {
+      let path = abspath(origin)
+      map(find(idx_chain(homes, path), h => abspath(h.fst) == path), .snd) ?? origin
+    }
+  }
+
+# --- the names of a function type ----------------------------------------
+
+# The aliases whose body is a function type, or one of these aliases.
+fn fn_aliases(ds: [Decl], tab: SymTab) : [String] {
+  let all = flat_map(ds, d => alias_of(d, tab))
+  sort(alias_loop(all, map(filter(all, a => a.snd == ""), .fst)))
+}
+
+fn alias_loop(all: [(String, String)], found: [String]) : [String] {
+  let more = filter(all, a => contains(found, a.snd) and (not contains(found, a.fst)))
+  if more == [] { found } else { alias_loop(all, list_append(map(more, .fst), found)) }
+}
+
+# An alias and the name it stands for, empty when that is a function type.
+fn alias_of(d: Decl, tab: SymTab) : [(String, String)] = match d {
+  DType(_, s, _, TBAlias(t), _, _, _, _, _, _) -> match t.tkind {
+    TyFn(_, _, _) -> [(written_text(sym_name(tab, s)), "")]
+    TyName(DrWritten(_, n), _) -> [(written_text(sym_name(tab, s)), written_text(n))]
+    TyName(DrSym(r), _) -> [(written_text(sym_name(tab, s)), written_text(sym_name(tab, r)))]
+    _ -> []
+  }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> alias_of(inner, tab)
+    None -> []
+  }
+}
+
+# --- the declarations ----------------------------------------------------
+
+#[doc("The declarations of the program `cx`, with the units already compiled as interfaces.")]
+pub(pkg) fn stage_plan(req: Req, cx: Loaded) : PlanCut / Console + File =
+  match plan_units(req, cx) {
+    None -> PlanCut {
+      plan: None,
+      core: req.core_decls,
+      core_segs: req.core_segs,
+      imported: cx.loaded.surface_decls,
+      expanded: cx.loaded.expanded,
+      unread: []
+    }
+    Some(p) -> plan_cut(p, req, cx)
+  }
+
+fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut = match cx.loaded.expanded {
+  EP_Mod(ds, mods, n, vd, marks, scopes, sels, rows, ledger, cycles) -> {
+    let groups = unit_groups(core_mod_names(req.core_mods, []), cycles)
+    let tab = cx.loaded.tab0
+    let core_all = map(
+      req.core_segs,
+      s => match s {
+        PSeg(m, own) -> planned_mod(p, groups, m, own, tab)
+      }
+    )
+    let (segs, root) = by_mark(marks, ds)
+    let segs_all = map(segs, s => planned_mod(p, groups, s.fst, s.snd, tab))
+    let loads = plan_loads(p, list_append(core_all, segs_all), root, tab)
+    let core_mods = map(core_all, m => loaded_mod(loads, m, tab))
+    let seg_mods = map(segs_all, m => loaded_mod(loads, m, tab))
+    let core = flat_map(core_mods, .decls)
+    let kept = list_append(flat_map(seg_mods, .decls), root)
+    PlanCut {
+      plan: Some(p),
+      core: core,
+      core_segs: map(core_mods, m => PSeg(m.mod, m.decls)),
+      imported: kept,
+      expanded: EP_Mod(
+        kept,
+        mods,
+        n - (list_length(ds) - list_length(kept)),
+        vd,
+        map(seg_mods, m => ISeg(m.mod, list_length(m.decls))),
+        scopes,
+        sels,
+        rows,
+        ledger,
+        cycles
+      ),
+      unread: unread(tab, list_append(req.core_decls, ds), list_append(core, kept))
+    }
+  }
+}
+
+# The declarations of each marked module, and those of the root, which come
+# after them.
+fn by_mark(marks: [ImportSeg], ds: [Decl]) : ([(String, [Decl])], [Decl]) {
+  let (rev, rest) = foldl(
+    marks,
+    ([], ds),
+    (acc, m) => match m {
+      ISeg(home, n) -> ([(home, take(acc.snd, n)), ...acc.fst], drop(acc.snd, n))
+    }
+  )
+  (list_reverse(rev), rest)
+}
+
+# The names of the functions of `whole` that are not in `read`: a message
+# about a name that is nowhere may still offer them.
+fn unread(tab: SymTab, whole: [Decl], read: [Decl]) : [String] {
+  let kept = foldl(flat_map(read, fn_ids), idx_empty(), (ix, s) => idx_prepend_sym(ix, s, s))
+  map(
+    filter(flat_map(whole, fn_ids), s => idx_chain_sym(kept, s) == []),
+    s => written_text(sym_name(tab, s))
+  )
+}
+
+fn fn_ids(d: Decl) : [SymId] = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> [fnid_sym(fid)]
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> fn_ids(inner)
+    None -> []
+  }
+}

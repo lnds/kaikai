@@ -53,7 +53,7 @@ build() {
 # The stores the limit counts, in KiB on disk.
 taken() {
   n=0
-  for s in cmodular lto nmodular nativedep core pkg holds cc-id; do
+  for s in lto units nativedep core pkg holds cc-id; do
     [ -d "$xdg/kai/$s" ] || continue
     n=$((n + $(find "$xdg/kai/$s" -type f -exec du -k {} + | awk '{s += $1} END {print s + 0}')))
   done
@@ -112,14 +112,14 @@ check "the cache is under ${mib} MiB after every edit (at most $peak KiB)" [ "$o
 find "$xdg/kai" -type f -exec perl -e '$t = time - 7200; utime($t, $t, @ARGV)' {} +
 build 1 1 KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0 KAI_CACHE_MAX=0
 mkdir -p "$xdg/kai/core/other/pkg/p"
-head -c 3000000 /dev/zero > "$xdg/kai/cmodular/old.o"
+head -c 3000000 /dev/zero > "$xdg/kai/units/old.o"
 head -c 3000000 /dev/zero > "$xdg/kai/core/other/pkg/p/old.kab"
-perl -e '$t = time - 10800; utime($t, $t, @ARGV)' "$xdg/kai/cmodular/old.o" "$xdg/kai/core/other/pkg/p/old.kab"
+perl -e '$t = time - 10800; utime($t, $t, @ARGV)' "$xdg/kai/units/old.o" "$xdg/kai/core/other/pkg/p/old.kab"
 due
 build 1 1 KAI_BIN_MEMO=0 KAI_CACHE_MAX="${mib}M"
 check "the cache is back under its limit" under "$limit"
-check "the least recently used entries went" [ ! -e "$xdg/kai/cmodular/old.o" -a ! -e "$xdg/kai/core/other/pkg/p/old.kab" ]
-build 1 1 KAI_BIN_MEMO=0 KAI_MODULAR_STATS=1 KAI_CACHE_TRIM=0
+check "the least recently used entries went" [ ! -e "$xdg/kai/units/old.o" -a ! -e "$xdg/kai/core/other/pkg/p/old.kab" ]
+build 1 1 KAI_BIN_MEMO=0 KAI_UNITS_STATS=1 KAI_CACHE_TRIM=0
 check "the last build's objects stayed" grep -q 'compiled=0' "$work/build.out"
 
 # A trim to nothing in the middle of a build: its C compiler, about to link,
@@ -136,7 +136,7 @@ case " \$* " in
       rm -f "$work/hot/kai/trim-stamp"
       (cd "$work/p2" && env -u KAI_BIN_MEMO -u KAI_CACHE_TRIM CC=cc XDG_CACHE_HOME="$work/hot" KAI_CACHE_MAX=1M "$work/cc2/bin/kai" build main.kai -o "$work/nested") > "$work/nested.out" 2>&1
       i=0
-      while [ -e "$work/hot/kai/cmodular/old.o" ] && [ "\$i" -lt 100 ]; do sleep 0.1; i=\$((i + 1)); done
+      while [ -e "$work/hot/kai/units/old.o" ] && [ "\$i" -lt 100 ]; do sleep 0.1; i=\$((i + 1)); done
       sleep 0.5
     fi ;;
 esac
@@ -146,10 +146,10 @@ chmod +x "$work/cc-trims"
 xdg="$work/hot"
 build 1 1 KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0 CC="$work/cc-trims"
 rm -rf "$work/trimming"
-: > "$xdg/kai/cmodular/old.o"
+: > "$xdg/kai/units/old.o"
 find "$xdg/kai" -type f -exec perl -e '$t = time - 7200; utime($t, $t, @ARGV)' {} +
 build 1 1 KAI_CACHE_TRIM=0 KAI_BIN_MEMO=0 CC="$work/cc-trims"
-check "the trim ran while the build was linking" [ -d "$work/trimming" -a ! -e "$xdg/kai/cmodular/old.o" ]
+check "the trim ran while the build was linking" [ -d "$work/trimming" -a ! -e "$xdg/kai/units/old.o" ]
 check "the link reads an object of the cache" [ -s "$work/seen" ]
 check "the trim left it" [ -e "$(head -1 "$work/seen")" ]
 check "no claim outlives its build" [ -z "$(ls "$xdg/kai/running")" ]

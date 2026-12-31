@@ -114,13 +114,13 @@ fi
 if "$KAI" build --backend=native --target=wasm32-wasi examples/wasi/run/exit_status.kai -o "$TMP/native" 2>"$TMP/native.err"; then
   "$KAI" run --backend=native --target=wasm32-wasi examples/wasi/run/exit_status.kai >"$TMP/native.out" 2>&1
   if [ "$?" = 7 ] && [ "$(cat "$TMP/native.out")" = "exiting" ]; then ok "native backend builds and runs"; else bad "native backend run"; cat "$TMP/native.out"; fi
-  # The core-object cache is shared by every target: switching targets with a warm cache must not reuse another's object.
+  # The store of units is shared by every target: switching targets with a warm store must not reuse another's object.
   if "$KAI" build --backend=native examples/wasi/run/exit_status.kai -o "$TMP/host" 2>/dev/null \
     && "$KAI" build --backend=native --target=wasm32-wasi examples/wasi/run/exit_status.kai -o "$TMP/again" 2>/dev/null \
     && [ "$(wasmtime run "$TMP/again.wasm" 2>&1)" = "exiting" ]; then
-    ok "a warm core cache keeps host and wasi objects apart"
+    ok "a warm store keeps host and wasi objects apart"
   else
-    bad "a warm core cache keeps host and wasi objects apart"
+    bad "a warm store keeps host and wasi objects apart"
   fi
   if [ ! -f stage0/runtime_llvm.wasm32-wasi.bc ]; then
     say "skip: bitcode macro guard (no wasm32-wasi bitcode generated)"

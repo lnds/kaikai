@@ -59,8 +59,7 @@ if command -v "$LLVM_CONFIG" >/dev/null 2>&1; then have_native=1; fi
 
 # Native ASAN needs the legacy link path (runtime_llvm.c compiled by cc so
 # ASAN instruments it). Hide BOTH bitcodes for the whole run — the P2
-# whole-program bc AND the sep-comp inline bc (the native-modular default merges
-# it per partition); hiding both forces the runtime to be the cc-compiled owner
+# whole-program bc AND the sep-comp inline bc (merged into every unit); hiding both forces the runtime to be the cc-compiled owner
 # TU, which ASAN instruments. Restore on any exit so a failing fixture never
 # leaves the tree stripped.
 BC="$ROOT/stage0/runtime_llvm.bc"

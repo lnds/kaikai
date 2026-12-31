@@ -9,8 +9,7 @@ from `cost-ab-base`) and the path-gated `tier1-asan`, with `fast-gates` riding
 the `selfhost-fixed-point` job;
 `tier1-native.yml` builds the native `kaic2` and runs its shards, the parity
 corpus, the native self-host gate, `native-fixtures`, `native-rc-leak-gate`,
-`tier1-mn-corpus` and the path-gated `rc-detector`, `pkg-cost-ab` and
-`bench-ab`. The critical path is the slower of the two workflows. The wasm, web,
+`tier1-mn-corpus` and the path-gated `rc-detector` and `pkg-cost-ab`. The critical path is the slower of the two workflows. The wasm, web,
 aarch64, tarball and pruning jobs and `cost-ab-release` run on `main`
 (`docs/testing-tiers.md` §Jobs that a pull request does not run).
 

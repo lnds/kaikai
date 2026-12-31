@@ -1,7 +1,7 @@
 #[doc("""
 Native declaration environment: references, thunks, module keys and definitions.
 
-A native-modular partition's object is content-addressed: a hash of the
+A partition's object is content-addressed: a hash of the
 text of everything it is emitted from. That is the functions it defines,
 body and declaration; the declaration (call ABI and attributes) of every
 function they call or close over in another partition; the operations, in
@@ -132,19 +132,34 @@ pub type NDeclEnv = {
 }
 
 #[doc("The declaration analyses of the program `kp` was lowered from.")]
-pub fn ndecl_env(kp: KProgram, decls: [Decl]) : NDeclEnv {
+pub fn ndecl_env(kp: KProgram, decls: [Decl]) : NDeclEnv =
+  ndecl_unit_env(kp, ndecl_frame_env(kp, decls), kp.fns, decls)
+
+#[doc("The evidence frame every function of a program takes, and its slot labels by symbol.")]
+pub(pkg) type NFrames = { frames: EvFrames, slots: NameIndex[NFrameRow] }
+
+#[doc("The frames of the functions `decls` declares, named as in `kp`.")]
+pub(pkg) fn ndecl_frame_env(kp: KProgram, decls: [Decl]) : NFrames {
   let frames = frames_index(build_evidence_frames(decls, kp.entry))
-  NDeclEnv {
-    fx: nfnx_build(kp.fns, kp_names(kp), kp.ids, frames),
-    slots: ndecl_frames(kp, frames, decls, idx_empty()),
-    # A builtin effect has no handler of its own to give its ops a place, so
-    # each default gets one. The superset of the defaults: a dead perform
-    # still needs its op's place.
-    handlers: list_append(kp.handlers, ndef_synth_handlers(kp.tab, kp.synth_defaults)),
-    frames: frames,
-    const_fns: fn_set_of(purity_const_fns(purity_analyze(decls, kp.entry))),
-    free_fns: fn_set_of(trapfree_fns(decls, kp.tab))
-  }
+  NFrames { frames: frames, slots: ndecl_frames(kp, frames, decls, idx_empty()) }
+}
+
+#[doc("What the unit `kp` is emitted from: `fns` are its functions and the ones it names, `own` its declarations after the ownership pass.")]
+pub(pkg) fn ndecl_unit_env(
+  kp: KProgram,
+  fr: NFrames,
+  fns: [KFn],
+  own: [Decl]
+) : NDeclEnv = NDeclEnv {
+  fx: nfnx_build(fns, kp_names(kp), kp.ids, fr.frames),
+  slots: fr.slots,
+  # A builtin effect has no handler of its own to give its ops a place, so
+  # each default gets one. The superset of the defaults: a dead perform
+  # still needs its op's place.
+  handlers: list_append(kp.handlers, ndef_synth_handlers(kp.tab, kp.synth_defaults)),
+  frames: fr.frames,
+  const_fns: fn_set_of(purity_const_fns(purity_analyze(own, kp.entry))),
+  free_fns: fn_set_of(trapfree_fns(own, kp.tab))
 }
 
 #[doc("The slot labels of the frame a function emitted as `sym` takes.")]
@@ -222,7 +237,7 @@ fn nreach_add(env: NDeclEnv, sym: String, r: NReach) : NReach =
   }
 
 #[doc("What another partition sees of `f`: its signature and the slots of its evidence frame.")]
-fn ndecl_text(kp: KProgram, env: NDeclEnv, f: KFn) : String {
+pub(pkg) fn ndecl_text(kp: KProgram, env: NDeclEnv, f: KFn) : String {
   let fid = kfn_fid(f)
   concat_all([
     kir_dump_fn_sig_pub(kp_names(kp), f),
@@ -244,10 +259,7 @@ fn ndef_ev_slots(ops: [KDefOp]) : Int = nfx_op_base() + list_length(ops)
 # exist before the fn bodies are walked — even for an effect main never
 # installs (a dead-code path) so its reference still links.
 #
-# The linkage follows the TU role: whole-program keeps INTERNAL; a modular
-# OWNER defines the global EXTERNAL so a sibling object resolves it; a
-# modular LEAF emits an EXTERNAL declaration (no initializer) referencing
-# the owner's definition.
+# The program unit defines each global; a unit declares it.
 pub fn nemit_declare_default_globals_for(
   ctx: Handle,
   tab: SymTab,
@@ -265,15 +277,9 @@ pub fn nemit_declare_default_globals_for(
   }
 }
 
-# The one default-global builder, dispatched on the TU role: internal zero-init
-# (whole-program), external zero-init (modular owner), or external declaration
-# (modular leaf).
 fn ndef_add_global(ctx: Handle, ty: Handle, name: String, role: NModRole) : Handle = match role {
-  NModWhole -> llvm_add_global_zeroed(native_ctx_m(ctx), ty, name)
   NModRoot -> llvm_add_global_extern_def(native_ctx_m(ctx), ty, name)
   NModLeaf -> llvm_add_global_extern_decl(native_ctx_m(ctx), ty, name)
-  NModSplitRoot -> llvm_add_global_extern_def(native_ctx_m(ctx), ty, name)
-  NModSplitCore -> llvm_add_global_extern_decl(native_ctx_m(ctx), ty, name)
 }
 
 # Build `void kai_main_install_defaults()`: stamp the handler_id + op fn-ptrs
@@ -500,11 +506,22 @@ pub fn nmodkey_of(c: NKeyCtx, define_fns: [KFn], role_tag: String, owned: String
       owned,
       kir_dump_fns_pub(nm, define_fns),
       concat_all(map(define_fns, f => nmodkey_defined(c, f))),
+      concat_all(map(define_fns, nmodkey_shim)),
       concat_all(map(list_reverse(refs.callees), s => nmodkey_decl(c, s))),
       concat_all(map(list_reverse(refs.effects), e => nmodkey_effect_text(c, e))),
       concat_all(map(list_reverse(refs.installs), h => nmodkey_handler_text(c, h)))
     ]
   )
+}
+
+# The dump of an extern function names its C symbol alone, and its object holds
+# the layout of every struct it marshals.
+fn nmodkey_shim(f: KFn) : String = match f.kind {
+  KFnFfi(sh) -> {
+    let bytes = to_bytes(sh)
+    bytes_get_string(bytes, 0, array_length(bytes))
+  }
+  _ -> ""
 }
 
 # A perform site reads the place of its operation among the effect's, off the
@@ -544,21 +561,4 @@ fn nmodkey_handler_text(c: NKeyCtx, sym: String) : String =
 
 fn nmodkey_op_text(t: KOpThunk) : String = match t {
   KOT(op, sym, arity) -> concat_all([op, "->", sym, "/", int_to_string(arity)])
-}
-
-#[doc("The key text of the split core, which calls into no other partition's analyses: the functions it defines and the signatures of the callees they invoke. Its sources are hashed beside this by its caller, and they are what its frames, attributes and effects derive from, so every program shares one core object.")]
-pub fn nmodkey_core(kp: KProgram, core_fns: [KFn]) : String {
-  let nm = kp_names(kp)
-  let refs = nrefs_of(core_fns)
-  concat_all([
-    "splitcore\n",
-    kir_dump_fns_pub(nm, core_fns),
-    "; externs\n",
-    concat_all(
-      map(
-        filter(kp.fns, f => nrefs_calls(refs, kfn_sym(nm, f))),
-        f => cat2(kir_dump_fn_sig_pub(nm, f), "\n")
-      )
-    )
-  ])
 }

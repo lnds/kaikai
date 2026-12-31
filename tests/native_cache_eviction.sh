@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds racing one shared cache while an evictor keeps ageing and trimming
-# its core objects (a trim takes only entries unused for a while) never fail
+# its compiled units (a trim takes only entries unused for a while) never fail
 # and always run correctly: a cache that loses an entry mid-build costs a
 # recompile, not a build error.
 set -eu
@@ -26,13 +26,13 @@ build() {
   (cd "$WORK/p$1" && XDG_CACHE_HOME="$XDG" KAI_BACKEND=native "$KAI" build main.kai -o "$WORK/out-$1-$2" > "$WORK/log-$1-$2" 2>&1)
 }
 
-# Warm the cache so every later build prunes against an index hit.
+# Warm the store so every later build finds the core compiled.
 build 1 0 || { echo "native-cache-eviction FAIL (warm build)"; cat "$WORK/log-1-0"; exit 1; }
 
 (while :; do
-  find "$XDG/kai/core" -name 'ncore-*.o' -exec touch -t 200001010000 {} + 2> /dev/null || true
+  find "$XDG/kai/units" -maxdepth 1 -name '*.o' -exec touch -t 200001010000 {} + 2> /dev/null || true
   sleep 0.2
-  find "$XDG/kai/core" -name 'ncore-*.o' -mmin +60 -delete 2> /dev/null || true
+  find "$XDG/kai/units" -maxdepth 1 -name '*.o' -mmin +60 -delete 2> /dev/null || true
 done) &
 EVICTOR=$!
 

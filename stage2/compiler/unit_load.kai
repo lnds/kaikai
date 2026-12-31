@@ -1,0 +1,74 @@
+#[doc("""
+Which functions of the units already compiled a build reads.
+
+A function of a clean unit is read only when a name reaches it: from what is
+compiled now, through the bodies and the types read on the way. Everything
+else a unit declares is read always, since a program can meet a type or an
+impl whose name it never writes.
+""")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.core_reach
+import compiler.infer_index
+import compiler.symtab
+import compiler.unit_surface
+import compiler.written
+
+#[doc("What a build reads of its clean units: the names it reaches, and those the text of the units declares.")]
+pub(pkg) type Loads = { priv seen: NameIndex[Bool], priv shown: NameIndex[String] }
+
+#[doc("What `open`, the declarations compiled now, reaches among `clean`, those of the units that show `shown`, without the bodies their objects hold. `writes` are the names the text of `open` spells, some inside a pattern or a type.")]
+pub(pkg) fn loads_of(
+  tab: SymTab,
+  open: [Decl],
+  clean: [Decl],
+  shown: [ModSurface],
+  writes: [String]
+) : Loads {
+  let names =
+    foldl(
+      flat_map(shown, .rows),
+      idx_empty(),
+      (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, n))
+    )
+  let none = Loads { seen: idx_empty(), shown: names }
+  let (always, asked) = partition(clean, d => is_loaded(none, tab, d))
+  Loads {
+    ...none,
+    seen: core_reach(tab, list_append(open, always), asked, list_append(writes, minted()))
+  }
+}
+
+# The compiler writes calls of these into a program after its text is read.
+fn minted() : [String] =
+  ["ignore", "ensure", "panic", "complex", "from_literal", ...reach_minted_names()]
+
+# The modules whose functions the compiler calls for a derived codec, or by
+# identity for a lazy literal.
+fn is_pinned(home: String) : Bool =
+  contains(["seq", "encoding__json", "encoding__json_bind", ...reach_pinned_modules()], home)
+
+#[doc("Whether a build reads `d`, a declaration of a clean unit. One the compiler writes shows in no text, and C knows an exported one by its symbol.")]
+pub(pkg) fn is_loaded(l: Loads, tab: SymTab, d: Decl) : Bool = match d {
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, home) -> {
+    let n = written_text(sym_name(tab, fnid_sym(fid)))
+    reach_has(l.seen, n)
+      or (not contains(idx_chain(l.shown, n), n))
+      or (map(home, is_pinned) ?? true)
+      or is_some(mint_export(sym_mint(tab, fnid_sym(fid))))
+      or is_foreign(body)
+  }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> is_loaded(l, tab, inner)
+    None -> true
+  }
+}
+
+# The header of a program lists all it binds of C, called or not.
+fn is_foreign(body: Expr) : Bool = match body.kind {
+  EExternBody(AbiKai, _) -> false
+  EExternBody(_, _) -> true
+  _ -> false
+}

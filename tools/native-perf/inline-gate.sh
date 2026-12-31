@@ -10,8 +10,7 @@
 # ~2.7x wall native-vs-C blow-up.
 #
 # Only the HOT-PATH `kaix_*` calls count (RC dup/drop and slot/field/variant
-# reads), not the total: under separate compilation (native-modular, the
-# default) the runtime's singletons are `external`, so `is_nil`/`is_cons`
+# reads), not the total: under separate compilation the runtime's singletons are `external`, so `is_nil`/`is_cons`
 # stay as calls there, a structural floor that does not move wall time. A
 # wall-time backstop catches an inlining success that still regresses.
 #
@@ -52,21 +51,19 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/rb_native"
 
-# The default native path (native-modular) needs the sep-comp runtime bitcode to
-# inline the hot ops; without it every partition falls back to runtime-owner
+# A unit needs the sep-comp runtime bitcode to inline the hot ops; without it
+# every unit falls back to runtime-owner
 # calls and this gate fails on the un-inlined count. Fail LOUD and specific if
 # the bc is missing (a build/artifact gap) rather than as a confusing high count.
-if [ "${KAI_NATIVE_MODULAR:-1}" != "0" ]; then
-  BC_INLINE=""
-  for _c in "$ROOT/stage0/runtime_inline.bc" "$ROOT/share/kaikai/include/runtime_inline.bc"; do
-    [ -f "$_c" ] && { BC_INLINE="$_c"; break; }
-  done
-  if [ -z "$BC_INLINE" ]; then
-    echo "::error::native-perf/inline-gate FAIL — runtime_inline.bc missing;"
-    echo "  the native-modular default cannot inline the runtime (run gen-runtime-bc.sh /"
-    echo "  ship stage0/runtime_inline.bc in the build artifact)."
-    exit 1
-  fi
+BC_INLINE=""
+for _c in "$ROOT/stage0/runtime_inline.bc" "$ROOT/share/kaikai/include/runtime_inline.bc"; do
+  [ -f "$_c" ] && { BC_INLINE="$_c"; break; }
+done
+if [ -z "$BC_INLINE" ]; then
+  echo "::error::native-perf/inline-gate FAIL — runtime_inline.bc missing;"
+  echo "  the units cannot inline the runtime (run gen-runtime-bc.sh /"
+  echo "  ship stage0/runtime_inline.bc in the build artifact)."
+  exit 1
 fi
 
 "$KAI" build --backend=native "$SRC" -o "$BIN" >/dev/null 2>"$TMP/build.err" || {
@@ -89,38 +86,38 @@ CALLS="$($DISASM "$BIN" | grep -cE "$HOT_CALL" || true)"
 echo "native-perf/inline-gate: residual hot-path kaix_ calls = $CALLS (threshold $THRESHOLD)"
 if [ "$CALLS" -gt "$THRESHOLD" ]; then
   echo "::error::native-perf/inline-gate FAIL — $CALLS hot-path kaix_ calls exceeds $THRESHOLD;"
-  echo "  the emitter is no longer stamping host target-features (whole-program) or"
-  echo "  runtime_inline.bc is not being merged (native-modular), so the inliner"
+  echo "  the emitter is no longer stamping host target-features or"
+  echo "  runtime_inline.bc is not being merged, so the inliner"
   echo "  cannot fold the per-node runtime ops (see kai_llvm_stamp_host_features /"
   echo "  kai_llvm_link_runtime_bc_modular)."
   exit 1
 fi
 echo "native-perf/inline-gate OK — hot-path runtime ops inline into the loop."
 
-# Perf backstop: the default (native-modular) binary must run within a margin of
-# the whole-program native build. Catches an inline that "succeeded" by the count
-# but regressed via merge code-bloat. This is a SECONDARY, best-effort check —
-# the hot-path count above is the primary gate. Margin 1.6x + 0.1s (a lost
+# Perf backstop: the native binary must run within a margin of the C build of
+# the same program. Catches an inline that "succeeded" by the count but
+# regressed via merge code-bloat. This is a SECONDARY, best-effort check —
+# the hot-path count above is the primary gate. Margin 1.4x + 0.1s (a lost
 # inline is ~2x). CPU time, alternating the two binaries: on a busy runner
 # wall time charges the wait to whichever ran during the burst.
 if command -v /usr/bin/time >/dev/null 2>&1; then
-  KAI_NATIVE_MODULAR=0 "$KAI" build --backend=native "$SRC" -o "$TMP/rb_wp" >/dev/null 2>&1 || true
-  if [ -x "$TMP/rb_wp" ]; then
+  "$KAI" build --backend=c "$SRC" -o "$TMP/rb_c" >/dev/null 2>&1 || true
+  if [ -x "$TMP/rb_c" ]; then
     cpu() { { /usr/bin/time -p "$1" >/dev/null; } 2>&1 | awk '/^user/{u=$2} /^sys/{s=$2} END{if (u != "") print u + s}'; }
     lower() { if [ -z "$1" ] || awk "BEGIN{exit !($2 < $1)}" 2>/dev/null; then echo "$2"; else echo "$1"; fi; }
-    MOD=""; WP=""
+    NAT=""; REF=""
     for _i in 1 2 3; do
-      _t="$(cpu "$BIN")"; [ -n "$_t" ] && MOD="$(lower "$MOD" "$_t")"
-      _t="$(cpu "$TMP/rb_wp")"; [ -n "$_t" ] && WP="$(lower "$WP" "$_t")"
+      _t="$(cpu "$BIN")"; [ -n "$_t" ] && NAT="$(lower "$NAT" "$_t")"
+      _t="$(cpu "$TMP/rb_c")"; [ -n "$_t" ] && REF="$(lower "$REF" "$_t")"
     done
-    if [ -n "$MOD" ] && [ -n "$WP" ]; then
-      echo "native-perf/inline-gate: cpu modular=${MOD}s whole-program=${WP}s"
-      if awk "BEGIN{exit !($MOD > $WP * 1.6 + 0.1)}" 2>/dev/null; then
-        echo "::error::native-perf/inline-gate FAIL — modular ${MOD}s regressed past whole-program ${WP}s * 1.6;"
+    if [ -n "$NAT" ] && [ -n "$REF" ]; then
+      echo "native-perf/inline-gate: cpu native=${NAT}s c=${REF}s"
+      if awk "BEGIN{exit !($NAT > $REF * 1.4 + 0.1)}" 2>/dev/null; then
+        echo "::error::native-perf/inline-gate FAIL — native ${NAT}s regressed past C ${REF}s * 1.4;"
         echo "  the hot-path inlined but CPU time regressed (merge bloat / cache-miss path)."
         exit 1
       fi
-      echo "native-perf/inline-gate OK — modular CPU time within margin of whole-program."
+      echo "native-perf/inline-gate OK — native CPU time within margin of C."
     fi
   fi
 fi
