@@ -20,7 +20,7 @@ pub fn of(dir: String, files: [String]) : [String] / File + Ffi {
     Ok(s) -> cli_memo_key.lines(s)
     Err(_) -> []
   }
-  let rows = rows_of(kept, kept, files)
+  let rows = read_pending(rows_of(kept, kept, files))
   if list.any(rows, r => r.taken and r.settled) {
     let others = kept |? (l => not list.any(files, f => string.starts_with(l, "#{f}\t")))
     let part = "#{store}.#{cli_sys.getpid()}.part"
@@ -33,6 +33,33 @@ pub fn of(dir: String, files: [String]) : [String] / File + Ffi {
   rows | (r => r.digest)
 }
 
+# Read the files of the rows not kept, together, and complete those rows.
+fn read_pending(rows: [DigestRow]) : [DigestRow] / Ffi {
+  rows |> foreach(r => if r.pending != "" {
+    cli_sys.digest_add(r.pending, cli_memo_key.framed(int_to_string(cli_sys.size(r.pending))))
+  })
+  cli_sys.digest_run()
+  filled(rows, 0)
+}
+
+# The `i`th queued digest belongs to the first pending row of `rows`.
+fn filled(rows: [DigestRow], i: Int) : [DigestRow] / Ffi =
+  match rows {
+    [] -> []
+    [r, ...more] -> if r.pending == "" {
+      [r, ...filled(more, i)]
+    } else {
+      let d = cli_sys.digest_take(i)
+      let done = DigestRow {
+        ...r,
+        line: "#{r.line}#{d}",
+        digest: d,
+        settled: cli_sys.settled(r.pending)
+      }
+      [done, ...filled(more, i + 1)]
+    }
+  }
+
 #[doc("The content digest of `f`, read now.")]
 pub fn fresh(f: String) : String / Ffi {
   let h = cli_sys.sha_new()
@@ -42,8 +69,9 @@ pub fn fresh(f: String) : String / Ffi {
 }
 
 # One file's digest: the kept `line` (path, state, digest), whether it was
-# `taken` now, and whether the file is `settled` enough to keep it.
-type DigestRow = { line: String, digest: String, taken: Bool, settled: Bool }
+# `taken` now, and whether the file is `settled` enough to keep it. A row
+# still to be read names its file in `pending`.
+type DigestRow = { line: String, digest: String, taken: Bool, settled: Bool, pending: String }
 
 # The rows are written in the order the files were asked, so each is
 # looked for first at the line after the last one found, which keeps a long
@@ -73,14 +101,16 @@ fn line_at(kept: [String], rest: [String], head: String) : [String] =
     _ -> list.drop_while(kept, l => not string.starts_with(l, head))
   }
 
-fn no_row() : DigestRow = DigestRow { line: "", digest: "", taken: false, settled: false }
+fn no_row() : DigestRow =
+  DigestRow { line: "", digest: "", taken: false, settled: false, pending: "" }
 
 fn kept_row(l: String, head: String) : DigestRow =
   DigestRow {
     line: l,
     digest: string_slice(l, string_length(head), string_length(l)),
     taken: false,
-    settled: true
+    settled: true,
+    pending: ""
   }
 
 # The state in `head` was taken before the file is read, so a write in
@@ -89,6 +119,5 @@ fn read_row(f: String, head: String) : DigestRow / Ffi =
   if not cli_sys.is_file(f) {
     no_row()
   } else {
-    let d = fresh(f)
-    DigestRow { line: "#{head}#{d}", digest: d, taken: true, settled: cli_sys.settled(f) }
+    DigestRow { line: head, digest: "", taken: true, settled: false, pending: f }
   }
