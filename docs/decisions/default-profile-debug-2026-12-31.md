@@ -74,7 +74,11 @@ Instructions retired by programs under `benchmarks/`, same machine.
 | `string-builder` | 0.15 G | 0.12 G | 0.12 G |
 | `hashmap` | 17.41 G | 4.65 G | 4.67 G |
 
-## Known limit
+## Known limits
+
+On macOS two debug builds of the same sources differ in the link's UUID, which
+follows the paths of the objects in the debug map. Byte identity across builds
+is a property of the optimized and release profiles.
 
 A debug build's core objects name the standard library's sources by path, so a
 release's prepared files cannot supply them: the first debug build on a machine

@@ -43,6 +43,7 @@ case_for() {
 
 case_for default -O0 KAI_C_OPT=
 case_for profile -O2 KAI_PROFILE=optimized
+case_for profile-level -O1 KAI_PROFILE=optimized KAI_C_OPT=1
 case_for level -O1 KAI_C_OPT=1
 case_for zero -O0 KAI_C_OPT=0
 case_for bad -O2 KAI_C_OPT=fast
