@@ -9,6 +9,7 @@ import compiler.util
 import compiler.expr_positions
 import compiler.infer_index
 import compiler.core_refs
+import compiler.decl_pieces
 import compiler.symtab
 import compiler.impl_identity
 import compiler.proto_ids
@@ -135,8 +136,50 @@ fn dm_has(ix: NameIndex[a], s: SymId) : Bool = match idx_chain_sym(ix, s) {
 }
 
 #[doc("`st` after asking for what the typed declarations `typed` need.")]
-pub(pkg) fn demand_scan(dm: Demand, st: DmSt, typed: [Decl]) : DmSt =
-  foldl(typed, st, (acc, d) => dm_exprs(dm, cut_decl_exprs(d), acc))
+pub(pkg) fn demand_scan(dm: Demand, st: DmSt, typed: [Decl]) : DmSt / Console + File =
+  match pieces_of(
+    typed
+  ) {
+    [p] -> dm_decls(dm, st, p.snd)
+    ps -> foldl(
+      __par_map(ps, p => dm_decls(dm, st, p.snd)),
+      st,
+      (acc, got) => dm_join(dm, acc, got)
+    )
+  }
+
+fn dm_decls(dm: Demand, st: DmSt, ds: [Decl]) : DmSt =
+  foldl(ds, st, (acc, d) => dm_exprs(dm, cut_decl_exprs(d), acc))
+
+# `st` followed by what `got`, a scan of the next piece begun where `st` was,
+# asked for. Each scan lists its functions in the order first met, so those of
+# the pieces joined in order are those of one scan over all of them. A piece
+# asks again only for functions an earlier one asked for.
+fn dm_join(dm: Demand, st: DmSt, got: DmSt) : DmSt {
+  let wanted = foldl(list_reverse(got.want), st, (acc, s) => dm_want(dm, acc, s))
+  let missed = foldl(list_reverse(got.miss), wanted, (acc, s) => dm_want(dm, acc, s))
+  # A function left without a body that is met counts as asked.
+  let live = foldl(
+    dm.stubs,
+    missed.live,
+    (ix, s) => if dm_has(got.live, s) and (not dm_has(ix, s)) {
+      idx_prepend_sym(ix, s, s)
+    } else {
+      ix
+    }
+  )
+  let fulls = foldl(
+    got.fulls,
+    st.fulls,
+    (acc, p) => if list_has_sym(acc, p) { acc } else { [p, ...acc] }
+  )
+  let lites = foldl(
+    got.lites,
+    st.lites,
+    (acc, p) => if list_has_sym(acc, p) { acc } else { [p, ...acc] }
+  )
+  DmSt { ...missed, live: live, fulls: fulls, lites: lites }
+}
 
 #[doc("The candidates `st` never asked for that are typed all the same, without their bodies, and `st` with them asked.")]
 pub(pkg) fn demand_unasked(dm: Demand, st: DmSt) : DmTake {
