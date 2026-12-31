@@ -87,11 +87,8 @@ static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
             free(pre);
             return 1;
         }
-        err = NULL;
-        if (LLVMParseIRInContext(ctx, buf, &src, &err)) {
-            kai_eprintf("kai: native runtime inline bitcode parse failed (%s): %s\n",
-                    bc_path, err ? err : "?");
-            if (err) LLVMDisposeMessage(err);
+        if (LLVMGetBitcodeModuleInContext2(ctx, buf, &src)) {
+            kai_eprintf("kai: native runtime inline bitcode parse failed (%s)\n", bc_path);
             for (size_t i = 0; i < pre_n; i++) free(pre[i]);
             free(pre);
             return 1;
@@ -106,6 +103,13 @@ static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
         const char *dst_triple = LLVMGetTarget(mod);
         if (dst_triple) LLVMSetTarget(src, dst_triple);
         LLVMSetModuleDataLayout(src, LLVMGetModuleDataLayout(mod));
+    }
+    /* The linker always takes an external body and takes an
+     * available_externally one only where the partition names it, so what the
+     * partition cannot reach is never read from the bitcode. */
+    for (LLVMValueRef f = LLVMGetFirstFunction(src); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMIsDeclaration(f) && LLVMGetLinkage(f) == LLVMExternalLinkage)
+            LLVMSetLinkage(f, LLVMAvailableExternallyLinkage);
     }
     if (LLVMLinkModules2(mod, src)) {
         kai_eprintf("kai: native runtime inline bitcode link failed (%s)\n", bc_path);
@@ -145,8 +149,7 @@ static void *kai_spare_parse(void *arg) {
     char *err = NULL;
     if (LLVMCreateMemoryBufferWithContentsOfFile(bc_path, &buf, &err)) {
         if (err) LLVMDisposeMessage(err);
-    } else if (LLVMParseIRInContext(kai_spare_ctx, buf, &kai_spare_mod, &err)) {
-        if (err) LLVMDisposeMessage(err);
+    } else if (LLVMGetBitcodeModuleInContext2(kai_spare_ctx, buf, &kai_spare_mod)) {
         kai_spare_mod = NULL;
     }
     free(bc_path);
