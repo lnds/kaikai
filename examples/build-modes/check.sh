@@ -93,6 +93,9 @@ def_warm=$(wc -c < "$WORK/probe_w"); rel_warm=$(wc -c < "$WORK/rel_w")
 echo "$("$WORK/probe2" 2>&1 || true)" | grep -q "panic: boom" || fail "default rebuild did not panic"
 echo "build-modes check: default and release keep distinct objects across interleaved builds OK"
 
+# The line tables are read as soon as a build returns.
+export KAI_DSYM=now
+
 # --- --debug: DWARF present + panic prints a .kai:line stack trace ---
 "$KAI" build --debug "$SRC" -o "$WORK/dbg" 2>"$WORK/dbg.err" || fail "debug build errored: $(cat "$WORK/dbg.err")"
 

@@ -193,8 +193,7 @@ fn emit(p: Plan, s: UnitStore) : Result[Outcome, Int] / Stderr + Env + File + Ff
     let defs = if t.inline_bc == "" { [] } else { OWNER_DEFS }
     run_prelink_hook()
     let r = modular_link(p, held ?? listed, defs)
-    collect_dsym(p.job.out)
-    release_hold(dir, p.job.tmp)
+    finish_debug_info(p.job.out, dir, p.job.tmp)
     r | (u => Linked)
   } else if cli_plan.c_only(err) {
     Ok(NoLlvm(err))
@@ -215,14 +214,29 @@ fn check_bc_macros(t: Toolchain) : Result[Unit, Int] / Stderr + File + Ffi =
   }
 
 # A `--debug` build on Mach-O collects the DWARF next to the binary while the objects still exist.
+# Objects held in the shared cache outlive the build, so the build does not wait for it: until
+# the bundle is there, the binary's debug map leads to them. `KAI_DSYM=now` waits.
+fn finish_debug_info(out: String, dir: String, tmp: String) : Unit / Env + Ffi =
+  if not wants_dsym() {
+    release_hold(dir, tmp)
+  } else if dir == tmp
+    or string.starts_with(out, tmp)
+    or cli_caches.env_or("KAI_DSYM", "") == "now" {
+    collect_dsym(out)
+    release_hold(dir, tmp)
+  } else {
+    collect_dsym_later(out, dir)
+  }
+
+fn wants_dsym() : Bool / Env + Ffi =
+  cli_caches.env_or("KAI_BUILD_MODE", "default") == "debug"
+    and (cli_proc.which("dsymutil") |> is_some())
+
 fn collect_dsym(out: String) : Unit / Env + Ffi =
-  if cli_caches.env_or("KAI_BUILD_MODE", "default") == "debug"
-    and (cli_proc.which("dsymutil") |> is_some()) {
-    # The parallel linker writes the same line tables sooner; a dsymutil without it
-    # rejects the flag.
-    if dsymutil(["--linker", "parallel", out]) != 0 {
-      let _ = dsymutil([out])
-    }
+  # The parallel linker writes the same line tables sooner; a dsymutil without it
+  # rejects the flag.
+  if dsymutil(["--linker", "parallel", out]) != 0 {
+    let _ = dsymutil([out])
   }
 
 fn dsymutil(args: [String]) : Int / Env + Ffi =
@@ -230,6 +244,22 @@ fn dsymutil(args: [String]) : Int / Env + Ffi =
     ...cli_proc.inherit(),
     err: "/dev/null"
   })
+
+# The bundle is written aside and moved into place; the objects go once it is written. The
+# shell keeps none of the caller's streams, so a caller reading them does not wait either.
+fn collect_dsym_later(out: String, dir: String) : Unit / Env + Ffi {
+  let script = """
+    rm -rf "$2.dSYM"
+    (
+      new="$2.dSYM.$$"
+      "$1" --linker parallel -o "$new" "$2" || "$1" -o "$new" "$2"
+      [ -d "$new" ] && rm -rf "$2.dSYM" && mv "$new" "$2.dSYM"
+      rm -rf "$new" "$3"
+    ) </dev/null >/dev/null 2>&1 &
+    """
+  let _ =
+    cli_proc.run(["sh", "-c", script, "sh", cli_plan.dsym_tool(), out, dir], cli_proc.inherit())
+}
 
 # A fresh per-build dir inside the shared cache, so linking an object into it
 # stays on the cache's filesystem; the build's scratch dir when none can be made.
