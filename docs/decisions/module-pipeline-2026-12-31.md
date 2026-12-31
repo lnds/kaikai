@@ -68,7 +68,7 @@ It replaces the parse cache (`user_cache.kai`): same key, same directory, same
 moment of writing, a different layout. The key is the content of one file under
 its home, so it needs no invalidation of its own.
 
-```
+```text
 header   KAB2 magic, format, payload digest   (cache.cache_blob)
 summary  decoded whole on every build
            imports     each `import` line: path, intro, line, column
