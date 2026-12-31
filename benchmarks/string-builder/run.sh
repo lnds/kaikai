@@ -3,6 +3,8 @@
 # execution only (compiler startup excluded), print the sweep table.
 # Heap-capped — the naive program is meant to blow past it at large N.
 set -euo pipefail
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 kai="$root/bin/kai"

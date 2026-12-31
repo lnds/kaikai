@@ -54,6 +54,8 @@
 # a fixture with no file must have none.
 
 set -u
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 cd "$(dirname "$0")/.."
 export ROOT="$(pwd)"

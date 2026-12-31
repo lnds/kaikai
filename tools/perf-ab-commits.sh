@@ -18,6 +18,8 @@
 #
 # Run it on an idle machine — check `uptime` first.
 set -u
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 HEAD_WT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE_REF="${1:?usage: $0 <baseline-ref> [iters]}"

@@ -13,7 +13,7 @@ LANGS = {"kaikai": ".kai", "rust": ".rs", "go": ".go"}
 # name: (language, command; {out} is the binary, {cache} the toolchain's cache)
 TOOLS = {
     "kai build": ("kaikai", ["{kai}", "build", "main.kai", "-o", "{out}"]),
-    "kai build --debug": ("kaikai", ["{kai}", "build", "--debug", "main.kai", "-o", "{out}"]),
+    "kai build --optimized": ("kaikai", ["{kai}", "build", "--optimized", "main.kai", "-o", "{out}"]),
     "kai build --release": ("kaikai", ["{kai}", "build", "--release", "main.kai", "-o", "{out}"]),
     "go build": ("go", ["go", "build", "-o", "{out}", "."]),
     "cargo build": ("rust", ["cargo", "build", "--offline", "-q"]),

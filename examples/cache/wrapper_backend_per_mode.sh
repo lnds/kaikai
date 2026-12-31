@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-unset KAI_BACKEND KAI_BUILD_MODE KAI_NATIVE_OPT KAI_NATIVE_TARGET \
+unset KAI_PROFILE KAI_BACKEND KAI_BUILD_MODE KAI_NATIVE_OPT KAI_NATIVE_TARGET \
   KAI_UNITS_CACHE_DIR KAI_CORE_CACHE_DIR KAI_BIN_MEMO
 
 D="$WORK/dev"
@@ -42,7 +42,7 @@ fail() { echo "wrapper_backend_per_mode FAIL — $1"; cat "$run/err"; exit 1; }
 build() {
   flag=
   case "$1" in
-    debug | release) flag="--$1" ;;
+    optimized | debug | release) flag="--$1" ;;
   esac
   : > "$run/log"
   rm -f "$run/h"
@@ -61,7 +61,7 @@ build() {
   fi
 }
 
-KINDS="default debug release"
+KINDS="optimized debug release"
 
 # $1: the kind of the first build from an empty cache.
 first_then_each() {
@@ -77,13 +77,13 @@ first_then_each() {
 # An answer an older kai stored under its own name is not read.
 stale_answer() {
   start stale
-  build default "before the stale answer"
+  build optimized "before the stale answer"
   new="$(find "$run/cache" -name 'native-backend-*')"
   stale="$(dirname "$new")/backend-tag-${new##*/native-backend-}"
   if [ "$want" = native ]; then printf none > "$stale"; else printf llvm > "$stale"; fi
   rm "$new"
   printf 'fn main() : Unit / Console { println("ran") }\n' > "$run/h.kai"
-  build default "with a stale answer"
+  build optimized "with a stale answer"
 }
 
 # kai keeps the answer only of a kaic2 written more than two seconds ago.

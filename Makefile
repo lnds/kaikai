@@ -12,6 +12,9 @@ KAIC2        := ./stage2/kaic2 $(EDITION_FLAG)
 # build and would write there while the directory is removed.
 export KAI_CACHE_TRIM := 0
 
+# The gates measure and check optimised programs, not the debug default.
+export KAI_PROFILE ?= optimized
+
 all: kaic1 kaic2 bin/kai
 
 kaic0:
