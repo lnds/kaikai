@@ -20,7 +20,7 @@ pub fn of(dir: String, files: [String]) : [String] / File + Ffi {
     Ok(s) -> cli_memo_key.lines(s)
     Err(_) -> []
   }
-  let rows = files | (f => digest_row(kept, f))
+  let rows = rows_of(kept, kept, files)
   if list.any(rows, r => r.taken and r.settled) {
     let others = kept |? (l => not list.any(files, f => string.starts_with(l, "#{f}\t")))
     let part = "#{store}.#{cli_sys.getpid()}.part"
@@ -45,23 +45,50 @@ pub fn fresh(f: String) : String / Ffi {
 # `taken` now, and whether the file is `settled` enough to keep it.
 type DigestRow = { line: String, digest: String, taken: Bool, settled: Bool }
 
-# The state is taken before the file is read, so a write in between leaves
-# a state that no longer matches.
-fn digest_row(kept: [String], f: String) : DigestRow / Ffi =
-  if f == "" or (not cli_sys.is_file(f)) {
-    DigestRow { line: "", digest: "", taken: false, settled: false }
-  } else {
-    let head = "#{f}\t#{cli_sys.stat_id(f)}\t"
-    match list.find(kept, l => string.starts_with(l, head)) {
-      Some(l) -> DigestRow {
-        line: l,
-        digest: string_slice(l, string_length(head), string_length(l)),
-        taken: false,
-        settled: true
-      }
-      None -> {
-        let d = fresh(f)
-        DigestRow { line: "#{head}#{d}", digest: d, taken: true, settled: cli_sys.settled(f) }
+# The rows are written in the order the files were asked, so each is
+# looked for first at the line after the last one found, which keeps a long
+# list linear; `rest` is that position in `kept`.
+fn rows_of(kept: [String], rest: [String], files: [String]) : [DigestRow] / File + Ffi =
+  match files {
+    [] -> []
+    [f, ...more] -> {
+      let state = if f == "" { "" } else { cli_sys.stat_id(f) }
+      if state == "" {
+        [no_row(), ...rows_of(kept, rest, more)]
+      } else {
+        let head = "#{f}\t#{state}\t"
+        match line_at(kept, rest, head) {
+          [l, ...after] -> [kept_row(l, head), ...rows_of(kept, after, more)]
+          [] -> [read_row(f, head), ...rows_of(kept, rest, more)]
+        }
       }
     }
+  }
+
+# The lines of `kept` from the one that starts with `head`, trying `rest`
+# first; empty when none does.
+fn line_at(kept: [String], rest: [String], head: String) : [String] =
+  match rest {
+    [l, ..._] if string.starts_with(l, head) -> rest
+    _ -> list.drop_while(kept, l => not string.starts_with(l, head))
+  }
+
+fn no_row() : DigestRow = DigestRow { line: "", digest: "", taken: false, settled: false }
+
+fn kept_row(l: String, head: String) : DigestRow =
+  DigestRow {
+    line: l,
+    digest: string_slice(l, string_length(head), string_length(l)),
+    taken: false,
+    settled: true
+  }
+
+# The state in `head` was taken before the file is read, so a write in
+# between leaves a state that no longer matches.
+fn read_row(f: String, head: String) : DigestRow / Ffi =
+  if not cli_sys.is_file(f) {
+    no_row()
+  } else {
+    let d = fresh(f)
+    DigestRow { line: "#{head}#{d}", digest: d, taken: true, settled: cli_sys.settled(f) }
   }
