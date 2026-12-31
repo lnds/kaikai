@@ -113,12 +113,19 @@ pub type Pending = Pend(String, [String])
 # An import that may turn out unused, with the names that mark it used.
 type ImportCand = ICand(UnusedImport, [String])
 
-#[doc("How `file_imports_cached` met its scan: not needed (no import to check), read from the cache, or run.")]
+#[doc("How `file_imports_cached` met its scan: not needed (no import to check), kept from an earlier build, or run.")]
 pub(pkg) type ScanKind = ScanSkipped | ScanHit | ScanMiss
 
-#[doc("Scan one file's imports; `bindings` are the file's own import entries and `table` the names of every loaded module, keyed by origin. The token scan is read from `cache_dir` when an earlier build ran it on the same text, names and bindings; an empty `tokens` is lexed from `src` only when the scan runs.")]
+#[doc("One scan's answer: the key of what it read, and the imports it found no mention of.")]
+pub type ScanRow = { key: String, left: [String] }
+
+#[doc("The scans one build keeps for the next, in one file.")]
+pub type ScanMemo = [ScanRow]
+
+#[doc("Scan one file's imports; `bindings` are the file's own import entries and `table` the names of every loaded module, keyed by origin. The token scan is taken from `memo`, when `keeps`, if an earlier build ran it on the same text, names and bindings; an empty `tokens` is lexed from `src` only when the scan runs. The row is what a later build takes it from.")]
 pub(pkg) fn file_imports_cached(
-  cache_dir: String,
+  memo: ScanMemo,
+  keeps: Bool,
   origin: String,
   path: String,
   src: String,
@@ -127,31 +134,40 @@ pub(pkg) fn file_imports_cached(
   bindings: [ModuleEntry],
   targets: [ImportTarget],
   table: ModNamesIndex
-) : (FileImports, ScanKind) / Console + File {
+) : (FileImports, ScanKind, Option[ScanRow]) {
   let cands = iu_cands(decls, targets, bindings, table, [])
   let pending = iu_cand_pending(cands, [])
   let cx = iu_cx(src, iu_import_lines(decls, []), iu_module_names(bindings, []), pending)
-  let blob = if cache_dir == "" or list_is_empty(pending) {
-    ""
-  } else {
-    iu_scan_path(cache_dir, cx, pending)
-  }
-  let cached = if blob == "" { None } else { iu_scan_read(blob) }
+  let key = if keeps and (not list_is_empty(pending)) { iu_scan_key(cx, pending) } else { "" }
+  let cached = find(memo, r => r.key == key)
   let left = match cached {
-    Some(keys) -> filter(
+    Some(row) -> filter(
       pending,
       p => match p {
-        Pend(k, _) -> list_has(keys, k)
+        Pend(k, _) -> list_has(row.left, k)
       }
     )
-    None -> iu_scan_run(cx, tokens, pending, blob)
+    None -> iu_scan_run(cx, tokens, pending)
   }
-  let kind = if blob == "" {
+  let kind = if key == "" {
     ScanSkipped
   } else if is_some(cached) {
     ScanHit
   } else {
     ScanMiss
+  }
+  let row = if key == "" {
+    None
+  } else {
+    Some(ScanRow {
+      key: key,
+      left: map(
+        left,
+        p => match p {
+          Pend(k, _) -> k
+        }
+      )
+    })
   }
   let unused = iu_unused(cands, left, [])
   (
@@ -165,56 +181,50 @@ pub(pkg) fn file_imports_cached(
       unused: unused,
       marks: iu_marks(cands, unused, [])
     },
-    kind
+    kind,
+    row
   )
 }
 
-fn iu_scan_run(
-  cx: IuCx,
-  tokens: [Token],
-  pending: [Pending],
-  blob: String
-) : [Pending] / Console + File {
+fn iu_scan_run(cx: IuCx, tokens: [Token], pending: [Pending]) : [Pending] {
   let toks = if list_is_empty(tokens) and (not list_is_empty(pending)) {
     tokenize(cx.src)
   } else {
     tokens
   }
-  let left = iu_scan(cx, toks, 0, pending)
-  if blob != "" {
-    cache_publish(
-      blob,
-      string_join(
-        [
-          "iscan-v1",
-          ...map(
-            left,
-            p => match p {
-              Pend(k, _) -> k
-            }
-          )
-        ],
-        "\n"
-      )
-    )
-  }
-  left
+  iu_scan(cx, toks, 0, pending)
 }
 
-fn iu_scan_read(blob: String) : Option[[String]] / Console + File = match __file_read(blob) {
-  Err(_) -> None
+#[doc("The scans kept in the file at `path`; none when there is no such file.")]
+pub(pkg) fn scan_memo_read(path: String) : ScanMemo / Console + File = match __file_read(path) {
+  Err(_) -> []
   Ok(text) -> match string_split(text, "\n") {
-    ["iscan-v1", ...keys] -> {
-      cache_touch(blob)
-      Some(keys)
+    ["iscan-v2", ...lines] -> {
+      cache_touch(path)
+      foldl(lines, [], iu_scan_line)
     }
-    _ -> None
+    _ -> []
   }
 }
+
+fn iu_scan_line(ix: ScanMemo, line: String) : ScanMemo = match string_split(line, " ") {
+  [key, ...left] -> [ScanRow { key: key, left: left }, ...ix]
+  [] -> ix
+}
+
+#[doc("Keep `rows` in the file at `path`, one scan per line.")]
+pub(pkg) fn scan_memo_write(path: String, rows: [ScanRow]) : Unit / Console + File {
+  let lines = map(rows, r => string_join([r.key, ...r.left], " "))
+  cache_publish(path, string_join(["iscan-v2", ...lines], "\n"))
+}
+
+#[doc("The file holding the scans of the program whose root file is `root`.")]
+pub(pkg) fn scan_memo_path(cache_dir: String, root: String) : String =
+  concat_all([cache_dir, "/iscan-", ck_hex(root)])
 
 # The scan reads only the text, the lines of its imports, the module names
 # it qualifies by and the names each import can be mentioned by.
-fn iu_scan_path(cache_dir: String, cx: IuCx, pending: [Pending]) : String {
+fn iu_scan_key(cx: IuCx, pending: [Pending]) : String {
   let key = concat_all([
     int_to_string(string_length(cx.src)),
     "\n",
@@ -234,7 +244,7 @@ fn iu_scan_path(cache_dir: String, cx: IuCx, pending: [Pending]) : String {
       "|"
     )
   ])
-  concat_all([cache_dir, "/iscan-", ck_hex(key), "-", int_to_string(string_length(key))])
+  concat_all([ck_hex(key), "-", int_to_string(string_length(key))])
 }
 
 #[doc("`f` once `names` count as mentions in it too: an unused import one of them marks is used. For names no token of the file spells, as a derive's expansion refers to.")]

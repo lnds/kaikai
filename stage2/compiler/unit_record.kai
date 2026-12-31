@@ -51,9 +51,9 @@ pub(pkg) type UnitTells = {
 #[derive(Eq, BinSerialize)]
 pub(pkg) type Asked = { sigs: String, facts: String }
 
-#[doc("A unit out of the store or fresh from its compile: what it tells and the file name of its object.")]
+#[doc("A unit out of the store or fresh from its compile: what it tells, the file name of its object and, once a build has read the object, the size and time of the file it read.")]
 #[derive(BinSerialize)]
-pub(pkg) type UnitRecord = { asked: Asked, object: String, tells: UnitTells }
+pub(pkg) type UnitRecord = { asked: Asked, object: String, stamp: String, tells: UnitTells }
 
 #[doc("What the unit `m` tells the others. `is_impl` picks the impl methods, and `root` is the module whose missed tail calls are told.")]
 pub(pkg) fn tells_of(m: UnitMade, is_impl: (SymId) -> Bool, root: String) : UnitTells {
@@ -173,29 +173,62 @@ fn is_split(f: KFn) : Bool = match f.unit {
 
 fn record_path(dir: String, code: String) : String = "#{dir}/#{code}.unit"
 
-#[doc("The record in `dir` of the unit whose code, with all the program tells it, is `code`, and the directory among `objects` that has its object; none when there is no record, it is damaged, or no object of it is whole.")]
-pub(pkg) fn record_read(
-  dir: String,
-  code: String,
-  objects: [String]
-) : Option[(String, UnitRecord)] / Console + File {
-  let path = record_path(dir, code)
-  match __file_read_bytes(path) {
+#[doc("The record in `dir` of the unit whose code, with all the program tells it, is `code`; none when there is none or it is damaged. Its object is not checked: `record_object` does.")]
+pub(pkg) fn record_read(dir: String, code: String) : Option[UnitRecord] / Console + File =
+  match __file_read_bytes(record_path(dir, code)) {
     Err(_) -> None
     Ok(buf) -> match cache_read_header(buf, header_key(code)) {
       None -> None
       Some(CHdr(_, off)) -> match unitrecord_from_bytes(buf, off) {
-        Ok(c) -> {
-          let found = find(objects, d => ck_obj_sealed("#{d}/#{c.value.object}"))
-          if is_some(found) {
-            cache_touch(path)
-          }
-          map(found, d => (d, c.value))
-        }
+        Ok(c) -> Some(c.value)
         Err(_) -> None
       }
     }
   }
+
+#[doc("The directory among `objects` that has the object `r`, read from `dir` as the record of `code`, names, whole; none when no copy is. A copy of the size and time the record holds is taken as whole without reading it. A record with a whole object is marked as used and, when it lives in the first of `objects`, told the size and time of the copy found.")]
+pub(pkg) fn record_object(
+  dir: String,
+  code: String,
+  r: UnitRecord,
+  objects: [String]
+) : Option[String] / Console + File {
+  match find(objects, d => r.stamp != "" and object_stamp("#{d}/#{r.object}") == Some(r.stamp)) {
+    Some(d) -> {
+      cache_touch(record_path(dir, code))
+      Some(d)
+    }
+    None -> map(
+      find(objects, d => ck_obj_sealed("#{d}/#{r.object}")),
+      d => {
+        restamp(dir, code, r, objects, "#{d}/#{r.object}")
+        d
+      }
+    )
+  }
+}
+
+# Only the build's own store is written; the ones ahead of it are read.
+fn restamp(
+  dir: String,
+  code: String,
+  r: UnitRecord,
+  objects: [String],
+  object: String
+) : Unit / Console + File =
+  match (objects, object_stamp(object)) {
+    ([own, ..._], Some(stamp)) if own == dir -> record_write(
+      dir,
+      code,
+      UnitRecord { ...r, stamp: stamp }
+    )
+    _ -> cache_touch(record_path(dir, code))
+  }
+
+# The size and modification time of the file at `path`, as a record holds them.
+fn object_stamp(path: String) : Option[String] / File = match file_metadata(path) {
+  Ok([size, secs, nanos, ..._]) -> Some("#{size} #{secs} #{nanos}")
+  _ -> None
 }
 
 #[doc("Write `r` in `dir` as the record of `code`.")]

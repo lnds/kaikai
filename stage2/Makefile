@@ -120,8 +120,19 @@ LLVM_CPPFLAGS += -DKAI_LLVM_WEBASSEMBLY
 LLVM_WASM_EH_OBJ := build/llvm_wasm_eh.o
 $(shell mkdir -p build; [ $(LLVM_WASM_EH_OBJ) -nt llvm/llvm_wasm_eh.cpp ] || $(CXX) -c $$($(LLVM_CONFIG) --cxxflags | sed 's/-frtti//') -fno-rtti llvm/llvm_wasm_eh.cpp -o $(LLVM_WASM_EH_OBJ) >&2)
 endif
+# Where the libLLVM build has lld's ELF linker, kaic2 carries it for the debug link.
+ifeq ($(UNAME_S),Linux)
+ifneq ($(wildcard $(shell $(LLVM_CONFIG) --libdir)/liblldELF.a),)
+LLVM_COMPONENTS += lto dtlto option x86codegen x86asmparser aarch64codegen aarch64asmparser
+LLVM_LLD_OBJ := build/llvm_lld.o
+# A source build keeps lld's headers beside llvm's; an installed or prebuilt one has them in its include dir.
+LLD_CPPFLAGS := $(addprefix -I,$(wildcard $(shell $(LLVM_CONFIG) --includedir)/../../lld/include $(shell $(LLVM_CONFIG) --prefix)/tools/lld/include))
+$(shell mkdir -p build; [ $(LLVM_LLD_OBJ) -nt llvm/llvm_lld.cpp ] || $(CXX) -c $$($(LLVM_CONFIG) --cxxflags | sed 's/-frtti//') -fno-rtti $(LLD_CPPFLAGS) llvm/llvm_lld.cpp -o $(LLVM_LLD_OBJ) >&2)
+LLVM_LLD_LIBS := -Wl,--wrap=main $(LLVM_LLD_OBJ) -llldELF -llldCommon
+endif
+endif
 LLVM_SYSLIBS  := $(shell $(LLVM_CONFIG) --link-static --system-libs $(LLVM_COMPONENTS))
-LLVM_LDFLAGS  := $(shell $(LLVM_CONFIG) --ldflags) $(shell $(LLVM_CONFIG) --link-static --libs $(LLVM_COMPONENTS)) $(LLVM_SYSLIBS) $(LLVM_CXXLIB) $(LLVM_WASM_EH_OBJ)
+LLVM_LDFLAGS  := $(shell $(LLVM_CONFIG) --ldflags) $(LLVM_LLD_LIBS) $(shell $(LLVM_CONFIG) --link-static --libs $(LLVM_COMPONENTS)) $(LLVM_SYSLIBS) $(LLVM_CXXLIB) $(LLVM_WASM_EH_OBJ)
 # Homebrew LLVM's --system-libs asks for -lzstd, but zstd is a separate
 # formula under the brew prefix, which the macOS linker does not search
 # by default. Gated on -lzstd actually appearing, so a vendored static
