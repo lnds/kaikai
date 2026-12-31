@@ -1,6 +1,7 @@
 #[doc("The native backend: in-process libLLVM objects from kaic2, linked with one cached runtime owner object.")]
 
 import cli_caches
+import cli_debugmap
 import cli_err
 import cli_file_digest
 import cli_fs
@@ -69,12 +70,12 @@ fn sys_libs(t: Toolchain) : [String] = if t.target == "" { ["-lm", "-ldl"] } els
 fn target_set(t: Toolchain) : [(String, String)] =
   if t.target == "" { [] } else { [("KAI_NATIVE_TARGET", t.target)] }
 
-#[doc("Link `objs` with the runtime owner object compiled with `defs`; without a cached owner object the runtime compiles into the link.")]
+#[doc("Link `objs` with the runtime owner object compiled with `defs`; without a cached owner object the runtime compiles into the link. Yields the other objects linked.")]
 pub fn modular_link(
   p0: Plan,
   objs: [String],
   defs: [String]
-) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+) : Result[[String], Int] / Stderr + Env + File + Ffi {
   let p = cli_plan.with_objects(p0)!
   let t = p.t
   let lead = cli_plan.cc(t) ++ t.cflags
@@ -97,6 +98,7 @@ pub fn modular_link(
     cli_err.die(cli_plan.SCHEDULER_TLS_READ)
   } else {
     cli_plan.link(p, argv, "native")
+      | (u => if rt == "" { p.native_objs } else { p.native_objs ++ [rt] })
   }
 }
 
@@ -182,9 +184,16 @@ fn emit(p: Plan, s: UnitStore) : Result[Outcome, Int] / Stderr + Env + File + Ff
   let emitted = rc == 0 and cli_sys.size(objs_file) > 0
   let listed = if emitted { cli_plan.listed(objs_file) } else { [] }
   run_prehold_hook()
-  let shared = cached and emitted
+  let direct = cli_debugmap.active(t)
+  let shared = cached and emitted and (not direct)
   let dir = if shared { hold_dir(p.job.tmp) } else { p.job.tmp }
-  let held = if shared { hold_each(p, dir, listed) } else { Some(listed) }
+  let held = if shared {
+    hold_each(p, dir, listed)
+  } else if cached and emitted {
+    in_place(p, listed)
+  } else {
+    Some(listed)
+  }
   if held == None {
     release_hold(dir, p.job.tmp)
     emit(p, scratch(p))
@@ -193,9 +202,19 @@ fn emit(p: Plan, s: UnitStore) : Result[Outcome, Int] / Stderr + Env + File + Ff
     let defs = if t.inline_bc == "" { [] } else { OWNER_DEFS }
     run_prelink_hook()
     let r = modular_link(p, held ?? listed, defs)
-    collect_dsym(p.job.out)
     release_hold(dir, p.job.tmp)
-    r | (u => Linked)
+    match r {
+      Ok(rest) -> {
+        keep_dwarf(p, direct, (held ?? listed) ++ rest)
+        Ok(Linked)
+      }
+      # An object linked where the store keeps it can be removed under the linker.
+      Err(e) -> if direct and cached and in_place(p, listed) == None {
+        emit(p, scratch(p))
+      } else {
+        Err(e)
+      }
+    }
   } else if cli_plan.c_only(err) {
     Ok(NoLlvm(err))
   } else {
@@ -203,6 +222,23 @@ fn emit(p: Plan, s: UnitStore) : Result[Outcome, Int] / Stderr + Env + File + Ff
     Err(1)
   }
 }
+
+# Objects that go with the scratch dir leave their DWARF only in a dSYM.
+fn keep_dwarf(p: Plan, direct: Bool, objs: [String]) : Unit / Env + File + Ffi {
+  if direct and cli_debugmap.lasting(p.job.tmp, objs) {
+    cli_debugmap.note(p.job.tmp, objs)
+  } else {
+    collect_dsym(p.job.out)
+  }
+  if p.job.verb == "build" {
+    cli_debugmap.claim(p.t.os, p.job.out, cli_debugmap.list_path(p.job.tmp))
+  }
+}
+
+# The listed objects as the link takes them from the store, each marked as used
+# so no trim takes it while this build runs; none when one is gone.
+fn in_place(p: Plan, objs: [String]) : Option[[String]] / Ffi =
+  if list.all(objs, o => stays(p, o) or cli_gc.refresh(o)) { Some(objs) } else { None }
 
 # The bitcode and the owner object must be built with the same -DKAI_* macros.
 fn check_bc_macros(t: Toolchain) : Result[Unit, Int] / Stderr + File + Ffi =

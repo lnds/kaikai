@@ -82,6 +82,13 @@ PARTS = {
     "forms": ["", "pub fn lazy@i(n: Int) : Int = match lazy [n..] {\n  [a, ..._] -> a\n  [] -> 0\n}\n",
               "pub fn even@i(n: Int) : Bool = n % 2 == 0\n\npub fn held@i(n: Int) : Int = {\n  var x: Int where even@i(self) := n * 2\n  x\n}\n"],
     "warn": ["", "fn unused@i(n: Int) : Int = n\n"],
+    # Types and constants a build over a clean module may leave out.
+    "idle": ["", "pub type Idle@i = Rest@i | Wake@i(Int)\n", "pub type Idle@i = { at@i: Int }\n",
+             "pub const IDLE@i : Int = @i + 1\n", "#[derive(Eq, Show)]\npub type Idle@i = Rest@i | Wake@i(Int)\n"],
+    "inner": ["", "pub type In@i = In@i(Int) | Out@i\n\npub fn peek@i(n: Int) : Int = match In@i(n) {\n  In@i(a) -> a\n  Out@i -> 0\n}\n",
+              "pub type Cell@i = { v@i: Int }\n\npub fn peek@i(n: Int) : Int = {\n  let c = Cell@i { v@i: n }\n  c.v@i\n}\n"],
+    "union": ["", "pub type Lw@i = Lo@i | Hi@i\npub type Rw@i = Ri@i | Le@i\npub type Sum@i = Lw@i | Rw@i\n",
+              "pub type Lw@i = Lo@i | Hi@i(Int)\npub type Rw@i = Ri@i | Ku@i\npub type Sum@i = Lw@i | Rw@i\n\npub fn made@i(n: Int) : Sum@i = Hi@i(n)\n"],
     "total": ["pub fn total@i(n: Int) : Int = @p + leaf@i(n) + twice@i((k) => k + hidden@i(n), n) + pick@i([n, 2], 0)\n",
               "pub fn total@i(n: Int) : Int = {\n  let up = @p\n  if same@i(Pt@i { x: n, y: 1 }, Pt@i { x: n, y: 2 }) { up + 1 } else { up + twice@i(leaf@i, n) }\n}\n",
               "pub fn total@i(n: Int) : Int = @p + pick@i(map([n, 3], leaf@i), hidden@i(n))\n"],

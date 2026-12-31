@@ -9,6 +9,7 @@ import compiler.driver_front
 import compiler.driver_load
 import compiler.driver_policy
 import compiler.edition
+import compiler.emit_shared_syms
 import compiler.block_scope
 import compiler.build_target
 import compiler.import_uses
@@ -301,16 +302,24 @@ fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut = match cx.loaded.expan
     let (segs, root) = by_mark(marks, ds)
     let segs_all = map(segs, s => planned_mod(p, groups, s.fst, s.snd, tab))
     # With nothing compiled already there is nothing to load on demand.
-    let cold = not (any(core_all, .clean) or any(segs_all, .clean))
+    let cold = req.core_cache.full_load
+      or (not (any(core_all, .clean) or any(segs_all, .clean)))
     let (core_mods, seg_mods) = if cold {
       (core_all, segs_all)
     } else {
       let loads = plan_loads(p, list_append(core_all, segs_all), root, tab)
+      let segs_fns = map(segs_all, m => loaded_mod(loads, m, tab))
+      # The constructor limit counts every type of the program.
       (
         map(core_all, m => loaded_mod(loads, m, tab)),
-        map(segs_all, m => loaded_mod(loads, m, tab))
+        if variant_ctor_excess(list_append(req.core_decls, ds), tab) > 0 {
+          segs_fns
+        } else {
+          map(segs_fns, m => named_mod(loads, m, tab))
+        }
       )
     }
+
     let core = flat_map(core_mods, .decls)
     let kept = list_append(flat_map(seg_mods, .decls), root)
     PlanCut {
@@ -352,20 +361,31 @@ fn by_mark(marks: [ImportSeg], ds: [Decl]) : ([(String, [Decl])], [Decl]) {
   (list_reverse(rev), rest)
 }
 
-# The names of the functions of `whole` that are not in `read`: a message
-# about a name that is nowhere may still offer them.
+# The names `whole` declares that `read` does not: a message about a name that
+# is nowhere may still offer them.
 fn unread(tab: SymTab, whole: [Decl], read: [Decl]) : [String] {
-  let kept = foldl(flat_map(read, fn_ids), idx_empty(), (ix, s) => idx_prepend_sym(ix, s, s))
+  let kept = foldl(flat_map(read, decl_ids), idx_empty(), (ix, s) => idx_prepend_sym(ix, s, s))
   map(
-    filter(flat_map(whole, fn_ids), s => idx_chain_sym(kept, s) == []),
+    filter(flat_map(whole, decl_ids), s => idx_chain_sym(kept, s) == []),
     s => written_text(sym_name(tab, s))
   )
 }
 
-fn fn_ids(d: Decl) : [SymId] = match d {
+fn decl_ids(d: Decl) : [SymId] = match d {
   DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> [fnid_sym(fid)]
+  DConst(_, s, _, _, _, _, _, _, _) -> [s]
+  DType(_, s, _, TBSum(vs), _, _, _, _, _, _) -> [
+    s,
+    ...map(
+      vs,
+      v => match v {
+        Var(c, _, _, _) -> c
+      }
+    )
+  ]
+  DType(_, s, _, _, _, _, _, _, _, _) -> [s]
   _ -> match decl_transparent_inner(d) {
-    Some(inner) -> fn_ids(inner)
+    Some(inner) -> decl_ids(inner)
     None -> []
   }
 }

@@ -100,8 +100,11 @@ kai build --release app.kai    # -O2, stripped + smaller: ship this
 
 - **`--debug`** (no flag) — `-O0`, full DWARF keyed to the `.kai` source.
   `lldb`/`gdb` break on kaikai lines, and a panic prints a
-  `<file>.kai:<line>` stack trace. On macOS the DWARF lands in a `.dSYM`
-  bundle next to the binary; on Linux it stays in the executable. The
+  `<file>.kai:<line>` stack trace. On Linux the DWARF stays in the
+  executable. On macOS it stays in the objects kai keeps in its cache, which
+  the executable names, so traces and `lldb` need that cache: `kai clean --cache`
+  or copying the binary to another machine loses the line numbers. Run
+  `dsymutil <binary>` to get a self-contained `.dSYM`. The
   program runs slower: code dominated by calls and allocation can take
   several times the instructions of an optimised build.
 - **`--optimized`** — `-O2`, symbols kept, no DWARF. For measuring or using a

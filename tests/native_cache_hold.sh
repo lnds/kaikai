@@ -1,5 +1,5 @@
 #!/bin/sh
-# A native link uses the cached objects the build already holds: trimming every
+# A release link uses the cached objects the build already holds: trimming every
 # one of them between the emit and the link does not fail the build, and the
 # build leaves no hold dir behind. The linker is given files, never /dev/fd
 # names.
@@ -29,13 +29,13 @@ mkdir -p "$WORK/pkg"
 printf 'fn main() : Unit / Console = println("hold-ok")\n' > "$WORK/pkg/main.kai"
 cd "$WORK/pkg"
 XDG_CACHE_HOME="$xdg" KAI_BACKEND=native \
-  "$KAI" build main.kai -o "$WORK/warm" > "$WORK/warm.log" 2>&1 || {
+  "$KAI" build --release main.kai -o "$WORK/warm" > "$WORK/warm.log" 2>&1 || {
   echo "native-cache-hold FAIL (warm build)"; cat "$WORK/warm.log"; exit 1
 }
 [ -n "$(find "$xdg/kai/units" -name '*.o')" ] || { echo "native-cache-hold FAIL (no cached object)"; exit 1; }
 XDG_CACHE_HOME="$xdg" KAI_BACKEND=native \
   KAI_PRELINK_HOOK="find '$xdg/kai/units' -name '*.o' -delete" \
-  "$KAI" build main.kai -o "$WORK/out" > "$WORK/out.log" 2>&1 || {
+  "$KAI" build --release main.kai -o "$WORK/out" > "$WORK/out.log" 2>&1 || {
   echo "native-cache-hold FAIL (link after trim)"; cat "$WORK/out.log"; exit 1
 }
 grep -q "^$xdg/kai/holds/hold\..*\.o$" "$WORK/link.args" || { echo "native-cache-hold FAIL (no held object in the link)"; exit 1; }
