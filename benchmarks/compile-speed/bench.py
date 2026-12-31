@@ -44,6 +44,8 @@ def counting_kai(kai, work):
     counted = os.path.join(copy, "bin", "kai")
     # The prepared library is keyed by the compiler, which is now the wrapper.
     subprocess.run([counted, "__prepare"], check=True, capture_output=True)
+    # kai does not record a file written in the last two seconds as checked.
+    time.sleep(3)
     return counted
 
 
@@ -173,8 +175,13 @@ def prime(lang, work, kai):
             f.write('package main\n\nimport (\n\t_ "strconv"\n\t_ "strings"\n)\n')
     for name, (tool_lang, cmd) in TOOLS.items():
         if tool_lang == lang:
-            subprocess.run([a.format(kai=kai, out=os.path.join(root, "out")) for a in cmd],
-                           cwd=os.path.join(root, lang), env=env, check=True)
+            run = [a.format(kai=kai, out=os.path.join(root, "out")) for a in cmd]
+            subprocess.run(run, cwd=os.path.join(root, lang), env=env, check=True)
+            if lang == "kaikai":
+                # kai learns what a link needs from the second one of a cache.
+                with open(os.path.join(root, lang, "main.kai"), "a") as f:
+                    f.write('\nfn primed_%d() : Int = 0\n' % len(name))
+                subprocess.run(run, cwd=os.path.join(root, lang), env=env, check=True)
     return cache
 
 
