@@ -98,6 +98,7 @@ static KaiValue *kai_llvm_build_cond_br(void *b, void *cond, void *then_bb, void
     return kai_unit();
 }
 static void *kai_llvm_build_switch(void *b, void *val, void *default_bb, int64_t ncases) {
+    kai_llvm_isolate_terminator((LLVMBuilderRef) b);
     return (void *) LLVMBuildSwitch((LLVMBuilderRef) b, (LLVMValueRef) val,
                                     (LLVMBasicBlockRef) default_bb, (unsigned) ncases);
 }

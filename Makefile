@@ -14,6 +14,8 @@ export KAI_CACHE_TRIM := 0
 
 # The gates measure and check optimised programs, not the debug default.
 export KAI_PROFILE ?= optimized
+# Debug builds skip the LLVM module verifier; the suites keep it.
+export KAI_NATIVE_VERIFY ?= 1
 
 all: kaic1 kaic2 bin/kai
 
