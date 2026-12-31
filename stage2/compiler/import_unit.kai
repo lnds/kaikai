@@ -18,10 +18,24 @@ import compiler.infer_index
 import compiler.diag_file
 import compiler.derive_reach
 
-#[doc("What the import check gathers while the unit loads: each loaded module's names and each scanned file, newest first.")]
+#[doc("A file waiting for the scan of its imports, with the module names as they were when it finished loading.")]
+pub type QueuedScan = {
+  cache_dir: String,
+  origin: String,
+  path: String,
+  src: String,
+  tokens: [Token],
+  decls: [Decl],
+  bindings: [ModuleEntry],
+  targets: [ImportTarget],
+  table: ModNamesIndex
+}
+
+#[doc("What the import check gathers while the unit loads: each loaded module's names, the files still to scan and each scanned file, newest first.")]
 pub type ImportLedger = {
   names: [ModNames],
   names_ix: ModNamesIndex,
+  rev_queued: [QueuedScan],
   rev_files: [FileImports],
   scan_hits: Int,
   scan_misses: Int
@@ -32,6 +46,7 @@ pub fn ledger_new(names: [ModNames]) : ImportLedger =
   ImportLedger {
     names: names,
     names_ix: mod_names_index(names),
+    rev_queued: [],
     rev_files: [],
     scan_hits: 0,
     scan_misses: 0
@@ -52,17 +67,11 @@ pub fn ledger_note_names(
   decls: [Decl]
 ) : ImportLedger {
   let mn = mod_names(origin, exports, decls)
-  ImportLedger {
-    names: [mn, ...l.names],
-    names_ix: mod_names_add(l.names_ix, mn),
-    rev_files: l.rev_files,
-    scan_hits: l.scan_hits,
-    scan_misses: l.scan_misses
-  }
+  ImportLedger { ...l, names: [mn, ...l.names], names_ix: mod_names_add(l.names_ix, mn) }
 }
 
-#[doc("Scan the imports of the file at `origin`, reported as `path`, once its own imports have loaded; `bindings` are the entries it wrote. The token scan is read from `cache_dir` when an earlier build ran it; the hit or miss is counted.")]
-pub fn ledger_scan_cached(
+#[doc("Queue the scan of the imports of the file at `origin`, reported as `path`, once its own imports have loaded; `bindings` are the entries it wrote.")]
+pub fn ledger_queue_scan(
   l: ImportLedger,
   cache_dir: String,
   origin: String,
@@ -72,26 +81,53 @@ pub fn ledger_scan_cached(
   decls: [Decl],
   bindings: [ModuleEntry],
   targets: [ImportTarget]
-) : ImportLedger / Console + File {
-  let r =
-    file_imports_cached(
-      cache_dir,
-      origin,
-      path,
-      src,
-      tokens,
-      decls,
-      bindings,
-      targets,
-      l.names_ix
-    )
+) : ImportLedger {
+  let q = QueuedScan {
+    cache_dir: cache_dir,
+    origin: origin,
+    path: path,
+    src: src,
+    tokens: tokens,
+    decls: decls,
+    bindings: bindings,
+    targets: targets,
+    table: l.names_ix
+  }
+  ImportLedger { ...l, rev_queued: [q, ...l.rev_queued] }
+}
+
+# Fewer files than this are scanned on the calling thread.
+const SCAN_PAR : Int = 8
+
+#[doc("Scan every queued file, on every thread. A token scan is read from its cache directory when an earlier build ran it; the hits and misses are counted.")]
+pub fn ledger_scanned(l: ImportLedger) : ImportLedger / Console + File {
+  # Newest first: the root, the costliest scan, is claimed before the rest.
+  let found = if list_length(l.rev_queued) < SCAN_PAR {
+    map(l.rev_queued, scan_queued)
+  } else {
+    __par_map(l.rev_queued, scan_queued)
+  }
   ImportLedger {
     ...l,
-    rev_files: [r.fst, ...l.rev_files],
-    scan_hits: if r.snd == ScanHit { l.scan_hits + 1 } else { l.scan_hits },
-    scan_misses: if r.snd == ScanMiss { l.scan_misses + 1 } else { l.scan_misses }
+    rev_queued: [],
+    rev_files: list_append(map(found, .fst), l.rev_files),
+    scan_hits: l.scan_hits + list_length(filter(found, r => r.snd == ScanHit)),
+    scan_misses: l.scan_misses + list_length(filter(found, r => r.snd == ScanMiss))
   }
 }
+
+fn scan_queued(q: QueuedScan) : (FileImports, ScanKind) / Console + File =
+  file_imports_cached(
+    q.cache_dir,
+    q.origin,
+    q.path,
+    q.src,
+    q.tokens,
+    q.decls,
+    q.bindings,
+    q.targets,
+    q.table
+  )
 
 #[doc("Count what each derived declaration of `minted` refers to as a mention in the file it is homed in. A derive's expansion is source the scan never read.")]
 pub fn ledger_note_derived(l: ImportLedger, minted: [Decl], df: DiagFiles) : ImportLedger =
