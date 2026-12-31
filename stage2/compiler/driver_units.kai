@@ -4,8 +4,10 @@ for it is taken from the store, and the others go through the back half and
 the emitter, in batches.
 
 A unit waits for the units it names only while its record has to be checked
-against them. The units that wait are compiled a batch at a time, in order, so
-that the objects of the first are emitted while the back half takes the next.
+against them. The units that wait are compiled in levels: a level holds the
+units that name no unit of its own or a later level, and its units go through
+the back half and the emitter on every thread. What a unit is compiled with
+depends on the levels alone, so no thread count changes an object.
 """)]
 
 import compiler.ast_decl
@@ -123,7 +125,7 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
   let p = compile_waiting(
     b,
     foldl(enumerate(with_unreached(program_units(req, cx), b.plan)), start, (acc, u) => {
-      full_batch(b, take_unit(b, acc, place(b, u.fst, u.snd)))
+      take_unit(b, acc, place(b, u.fst, u.snd))
     })
   )
   if p.stale != [] {
@@ -238,7 +240,7 @@ fn exports_text(es: [KExport]) : String {
 
 # A clean unit is known by its record, any other by its code.
 fn place(b: Build, at: Int, u: BackUnit) : Placed = match b.plan || (p => planned(p, u.name)) {
-  None -> Placed { at: at, unit: u, code: "", named: [], plan: None }
+  None -> Placed { at: at, unit: u, code: "", named: named_by(b.told, u.decls), plan: None }
   Some(p) -> match p.front {
     Some(f) -> Placed { at: at, unit: u, code: f.code, named: f.named, plan: Some(p) }
     None -> Placed {
@@ -403,55 +405,123 @@ fn add_done(p: Progress, d: Done) : Progress = Progress {
   done: [d, ...p.done]
 }
 
-# --- a batch -------------------------------------------------------------
+# --- a level --------------------------------------------------------------
 
-# Enough units that a pass of the back half stays in the instruction cache, and
-# few enough that the emitter's threads are not left waiting for them.
-const BATCH : Int = 32
+# What a unit gives the build: what it tells, its object, and the unit itself
+# when no record of it is kept.
+type Compiled = { tells: UnitTells, object: Option[String], made: [UnitMade] }
 
-fn full_batch(b: Build, p: Progress) : Progress / Console + File + Mutable =
-  if list_length(p.waiting) < BATCH { p } else { compile_waiting(b, p) }
+# A function of a waiting unit and the level of that unit.
+type AtLevel = { id: SymId, level: Int }
+
+type Levels = { held: NameIndex[AtLevel], rows: [(Int, Placed)], top: Int }
 
 fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable = match p.waiting {
   [] -> p
-  _ -> {
-    let units = list_reverse(p.waiting)
-    let (made, known) = back_half(map(units, .unit), p.known, b.door, b.opts)
-    let kept = if is_some(b.plan) { p.made } else { list_append(p.made, made) }
-    foldl(
-      zip(units, made),
-      Progress { ...p, known: known, made: kept, waiting: [], awaited: idx_empty() },
-      (acc, um) => emit_made(b, acc, um.fst, um.snd)
-    )
+  _ -> foldl(
+    levels_of(list_reverse(p.waiting)),
+    Progress { ...p, waiting: [], awaited: idx_empty() },
+    (acc, units) => compile_level(b, acc, units)
+  )
+}
+
+# `units`, which are in the order of the units, by level and in that order
+# within each.
+fn levels_of(units: [Placed]) : [[Placed]] {
+  let done = foldl(units, Levels { held: idx_empty(), rows: [], top: 0 }, level_one)
+  let rows = list_reverse(done.rows)
+  map([0..done.top], k => map(filter(rows, r => r.fst == k), .snd))
+}
+
+# A unit that holds a copy of a function may still name the function itself,
+# which `named` leaves out as one the unit declares.
+fn level_one(acc: Levels, u: Placed) : Levels {
+  let copied = flat_map(filter(u.unit.decls, bu_is_copy), declared_fn)
+  let level = foldl(
+    list_append(u.named, copied),
+    0,
+    (n, s) => match find(idx_chain_sym(acc.held, s), h => h.id == s) {
+      Some(h) -> if h.level >= n { h.level + 1 } else { n }
+      None -> n
+    }
+  )
+  Levels {
+    held: foldl(
+      u.unit.decls,
+      acc.held,
+      (ix, d) => match d {
+        DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if not bu_is_copy(d) ->
+          idx_prepend_sym(ix, fnid_sym(fid), AtLevel { id: fnid_sym(fid), level: level })
+        _ -> ix
+      }
+    ),
+    rows: [(level, u), ...acc.rows],
+    top: if level > acc.top { level } else { acc.top }
   }
 }
 
-fn emit_made(b: Build, p: Progress, u: Placed, m: UnitMade) : Progress / Console + File {
-  let tells = tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root)
+fn compile_level(
+  b: Build,
+  p: Progress,
+  units: [Placed]
+) : Progress / Console + File + Mutable {
+  let known = p.known
+  let heads = p.heads
   # A stale pass lacks the heads of its stale units: what it emits would be
   # kept under the name of the whole program's.
-  let object = if p.stale == [] {
-    emit_unit_object(b.emit, u.unit.name, m.kp, m.decls.owned, p.heads, b.frames)
-  } else {
-    Some("")
+  let emits = p.stale == []
+  let one = (u: Placed) => compile_unit(b, known, heads, emits, u)
+  let made = match units {
+    [u] -> [one(u)]
+    _ -> __par_map(units, one)
   }
-  match object {
-    None -> Progress { ...p, ok: false }
+  foldl(zip(units, made), p, (acc, um) => take_compiled(b, acc, um.fst, um.snd))
+}
+
+fn compile_unit(
+  b: Build,
+  known: Known,
+  heads: Heads,
+  emits: Bool,
+  u: Placed
+) : Compiled / Console + File + Mutable {
+  let (made, _) = back_half([u.unit], known, b.door, b.opts)
+  match made {
+    [m, ..._] -> {
+      let tells = tells_of(m, s => pid_is_impl(b.door.lowering.frame.ids, s), b.root)
+      let object = if emits {
+        emit_unit_object(b.emit, u.unit.name, m.kp, m.decls.owned, heads, b.frames)
+      } else {
+        Some("")
+      }
+      Compiled { tells: tells, object: object, made: if is_some(b.plan) { [] } else { [m] } }
+    }
+    [] -> panic("the back half lost the unit #{u.unit.name}")
+  }
+}
+
+fn take_compiled(b: Build, p: Progress, u: Placed, c: Compiled) : Progress / Console + File {
+  let next = Progress {
+    ...p,
+    known: known_with(p.known, c.tells),
+    made: list_append(p.made, c.made)
+  }
+  match c.object {
+    None -> Progress { ...next, ok: false }
     Some(path) -> {
-      if is_some(u.plan) and p.stale == [] {
-        let asked = answers(b.told, p.facts, u.at, u.named)
+      if is_some(u.plan) and next.stale == [] {
         record_write(b.emit.dir, u.code, UnitRecord {
-          asked: asked,
+          asked: answers(b.told, next.facts, u.at, u.named),
           object: path_last(path),
-          tells: tells
+          tells: c.tells
         })
         note_front(b, u, tells)
       }
-      add_done(p, Done {
+      add_done(next, Done {
         at: u.at,
         name: u.unit.name,
         object: path,
-        tells: tells
+        tells: c.tells
       })
     }
   }
