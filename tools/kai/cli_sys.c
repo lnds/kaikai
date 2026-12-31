@@ -607,6 +607,26 @@ typedef struct {
     char hex[65];
 } Sha;
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+
+/* The CPU's SHA-256 rounds: a first build digests every file an installation
+   ships, and these are several times faster than the plain ones below. */
+static void sha_compress(Sha *s, const unsigned char *p) {
+    uint32x4_t abcd = vld1q_u32(s->h), efgh = vld1q_u32(s->h + 4);
+    uint32x4_t abcd0 = abcd, efgh0 = efgh, w[4];
+    for (int i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+    for (int i = 0; i < 16; i++) {
+        uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(K + 4 * i)), was = abcd;
+        if (i < 12)
+            w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+        abcd = vsha256hq_u32(abcd, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, was, wk);
+    }
+    vst1q_u32(s->h, vaddq_u32(abcd, abcd0));
+    vst1q_u32(s->h + 4, vaddq_u32(efgh, efgh0));
+}
+#else
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
 static void sha_compress(Sha *s, const unsigned char *p) {
@@ -628,6 +648,7 @@ static void sha_compress(Sha *s, const unsigned char *p) {
     s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
     s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
 }
+#endif
 
 static void sha_feed(Sha *s, const unsigned char *p, size_t n) {
     if (s->done) {
