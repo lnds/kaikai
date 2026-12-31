@@ -10560,6 +10560,23 @@ test-unit-edits: $(TARGET)
 unit-edits-full: $(TARGET)
 	@for s in 1 2 3 4 5 6 7 8; do python3 ../tools/unit-edit-gate.py --seed $$s --edits 60 --modules 9 $(KAIC2) --path ../stdlib || exit 1; done
 
+# A build over two stores, one it only reads: the record it cannot use sends the
+# front end round again, and nothing emitted before that may be kept.
+.PHONY: test-unit-read-store
+test-unit-read-store: $(TARGET)
+	@set -e; mkdir -p build; work=$$(mktemp -d build/read-store.XXXXXX); mkdir $$work/ahead $$work/own $$work/cc; \
+	printf 'import gen\nimport spawn\n\nfn main() : Unit / Console = print("library")\n' > $$work/lib.kai; \
+	emit() { $(KAIC2) --emit=c-units --path ../stdlib --toolchain-id read-store \
+	  --core-cache-dir $$work/cc --native-obj-dir $$work/$$1 --native-obj-read $$work/ahead $$2 > $$work/units; }; \
+	emit ahead $$work/lib.kai; \
+	emit own ../examples/actor_instances/actor_tyvar_mailbox.kai; \
+	emit own ../examples/copies/awaited_unit_or_lost.kai; \
+	for c in $$(cat $$work/units); do \
+	  $(CC) -std=c99 -w -Werror=implicit-function-declaration -DKAI_SEPARATE_COMPILATION=1 -I. -I../stage0 \
+	    -c $$c -o $$work/unit.o || { echo "unit-read-store: FAIL: a unit lacks a declaration"; exit 1; }; \
+	done; \
+	echo "unit-read-store: ok"
+
 # Per-module emit hermeticity — the property the .o cache reuse rests on:
 # an edit to one module must leave every sibling module's emitted .c
 # byte-identical (variant tags are name-keyed, lambda symbols are
