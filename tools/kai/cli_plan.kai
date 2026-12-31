@@ -129,6 +129,21 @@ pub fn kaic2(p: Plan, emit: [String], entry: String) : [String] =
 pub fn kaic2_spawn(set: [(String, String)], out: String, err: String) : Spawn =
   cli_proc.Spawn { ...cli_proc.inherit(), out: out, err: err, set: set, unset: ["KAI_TRACE_RC"] }
 
+#[doc("""
+The variables that put the compiler's and the linker's heaps on huge pages under glibc:
+a build touches hundreds of megabytes and ends before small pages pay for themselves.
+What `$GLIBC_TUNABLES` already says wins.
+""")]
+pub fn heap_env(t: Toolchain) : [(String, String)] / Env {
+  if t.os != "Linux" {
+    []
+  } else {
+    let ours = "glibc.malloc.hugetlb=1:glibc.malloc.top_pad=134217728"
+    let theirs = cli_caches.env_or("GLIBC_TUNABLES", "")
+    [("GLIBC_TUNABLES", if theirs == "" { ours } else { "#{ours}:#{theirs}" })]
+  }
+}
+
 #[doc("The C compiler as a command: `$CC` split into words.")]
 pub fn cc(t: Toolchain) : [String] = cli_proc.words(t.cc)
 
@@ -283,8 +298,11 @@ fn linked_fast(p: Plan, line: Line, sp: cli_proc.Spawn) : Bool / Env + File + Ff
     false
   } else {
     match fast_linker(p.t) {
-      Some(flags) ->
-        cli_budget.run(line.argv ++ flags, cli_proc.Spawn { ...sp, err: "/dev/null" }) == 0
+      Some(flags) -> {
+        let set = sp.set ++ heap_env(p.t)
+        cli_budget.run(line.argv ++ flags, cli_proc.Spawn { ...sp, set: set, err: "/dev/null" })
+          == 0
+      }
       None -> false
     }
   }
@@ -293,7 +311,8 @@ fn linked_fast(p: Plan, line: Line, sp: cli_proc.Spawn) : Bool / Env + File + Ff
 fn fast_linker(t: Toolchain) : Option[[String]] / Env + File + Ffi {
   let own = "#{path.dirname(t.layout.kaic2)}/ld"
   if cli_sys.is_exec("#{own}/ld.lld") {
-    Some(["-B#{own}/", "-fuse-ld=lld"])
+    # `-O0` leaves repeated debug strings apart, a tenth of the link to merge.
+    Some(["-B#{own}/", "-fuse-ld=lld", "-Wl,-O0"])
   } else {
     ["mold", "lld", "gold"]
       |> find(l => installed("ld.#{l}"))
