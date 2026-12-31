@@ -23,7 +23,7 @@ import compiler.unit_surface
 import compiler.user_cache
 import compiler.written
 
-#[doc("What is kept of a unit beside its object. `sources` is the digest of its text and imports, `aliases` that of the names that stood for a function type, `asked` and `chosen` what the program answered it, `code` the name of the record of its object and `named` the functions it names.")]
+#[doc("What is kept of a unit beside its object. `sources` is the digest of its text and imports, `aliases` that of the names that stood for a function type, `asked` and `chosen` what the program answered it, `code` the name of the record of its object, `named` the functions it names and `pasted` those of its own whose body other units compile into theirs.")]
 #[derive(BinSerialize)]
 pub(pkg) type UnitFront = {
   sources: String,
@@ -32,8 +32,13 @@ pub(pkg) type UnitFront = {
   asked: String,
   chosen: String,
   code: String,
-  named: [SymId]
+  named: [SymId],
+  pasted: [PastedFn]
 }
+
+#[doc("A function whose body other units take, by id and written name.")]
+#[derive(BinSerialize)]
+pub(pkg) type PastedFn = { id: SymId, name: String }
 
 #[doc("What a plan is made from: the directory of the store and those of units that are only read, the directory of the standard library, whose files go by their place in it, a digest of all that shapes any object, the units and what each imports, and the unit that is always read whole.")]
 pub(pkg) type PlanIn = {
@@ -103,6 +108,7 @@ type ReadUnit = {
   path: String,
   sources: String,
   front: Option[UnitFront],
+  prior: Option[UnitFront],
   shown: UnitShown,
   same: Bool
 }
@@ -120,14 +126,19 @@ fn read_unit(
   let of_text = f => f.sources == sources
   let front = front_in([p.dir, ...p.ahead], name, of_text)
   match front {
-    Some(f) if f.aliases == aliases -> Some(read_of(u, path, sources, front, f.shown, true))
+    Some(f) if f.aliases == aliases ->
+      Some(read_of(u, path, sources, front, None, f.shown, true))
     _ -> unit_surface(u.srcs, is_alias)
       | (shown => {
         let same = match front {
           Some(f) -> surface_text(f.shown) == surface_text(shown)
           None -> false
         }
-        read_of(u, path, sources, front, shown, same)
+        let prior = match front {
+          Some(_) -> None
+          None -> front_in([p.dir, ...p.ahead], name, _f => true)
+        }
+        read_of(u, path, sources, front, prior, shown, same)
       })
   }
 }
@@ -155,6 +166,7 @@ fn read_of(
   path: String,
   sources: String,
   front: Option[UnitFront],
+  prior: Option[UnitFront],
   shown: [ModSurface],
   same: Bool
 ) : ReadUnit = ReadUnit {
@@ -162,6 +174,7 @@ fn read_of(
   path: path,
   sources: sources,
   front: front,
+  prior: prior,
   shown: UnitShown { name: u.name, mods: shown },
   same: same
 }
@@ -173,6 +186,7 @@ fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan {
   let reach = reach_of(map(filter(units, u => not u.text.core), .shown))
   let told = ck_compose(map(filter(units, .text.core), u => surface_text(u.shown.mods)))
   let answers = text_answers(reach)
+  let moved = moved_pasted(units)
   let planned = map(units, u => {
     let asked =
       if u.text.core { "" } else { ck_key("ASKS1", [told, answer_to(answers, u.shown, false)]) }
@@ -188,6 +202,7 @@ fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan {
           and f.asked == asked
           and u.text.name != p.root
           and (not contains(p.stale, u.text.name))
+          and (not any(f.named, s => idx_chain_sym(moved, s) != []))
       )
     }
   })
@@ -198,6 +213,32 @@ fn judged(p: PlanIn, aliases: String, units: [ReadUnit]) : UnitPlan {
     by_name: foldl(planned, idx_empty(), (ix, u) => idx_prepend(ix, u.text.name, u))
   }
 }
+
+# The pasted functions whose text is not what it was: a unit that names one is
+# compiled again with them, so that it is read whole from the start.
+fn moved_pasted(units: [ReadUnit]) : NameIndex[SymId] = foldl(
+  flat_map(units, moved_in),
+  idx_empty(),
+  (ix, s) => idx_prepend_sym(ix, s, s)
+)
+
+fn moved_in(u: ReadUnit) : [SymId] = match u.prior {
+  Some(f) if f.pasted != [] -> {
+    let was = fn_texts(f.shown)
+    let now = fn_texts(u.shown.mods)
+    map(filter(f.pasted, p => text_of_fn(was, p.name) != text_of_fn(now, p.name)), .id)
+  }
+  _ -> []
+}
+
+fn fn_texts(ms: [ModSurface]) : NameIndex[FnText] = foldl(
+  flat_map(ms, .fns),
+  idx_empty(),
+  (ix, f) => idx_prepend(ix, f.name, f)
+)
+
+fn text_of_fn(ix: NameIndex[FnText], name: String) : String =
+  ck_compose(map(filter(idx_chain(ix, name), f => f.name == name), .digest))
 
 #[doc("The unit of `p` called `name`.")]
 pub(pkg) fn planned(p: UnitPlan, name: String) : Option[PlannedUnit] =
