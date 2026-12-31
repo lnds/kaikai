@@ -210,7 +210,7 @@ accepts() {
   local tree="$1" bin stdlib
   for side in base branch; do
     if [ "$side" = base ]; then bin="$BASE_BIN"; stdlib="$BASE_STDLIB"; else bin="$BRANCH_BIN"; stdlib="$BRANCH_STDLIB"; fi
-    (cd "$tree/$INPUT_DIR" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" "$bin" --edition "$(cat "$tree/EDITION")" --path . --path "$stdlib" main.kai >/dev/null 2>"$WORK/accept-$side.err") \
+    (cd "$tree/$INPUT_DIR" && KAIKAI_STDLIB_PATH="$stdlib" "$bin" --edition "$(cat "$tree/EDITION")" --path . --path "$stdlib" main.kai >/dev/null 2>"$WORK/accept-$side.err") \
       || { REJECTED_BY="$side"; REJECT_ERR="$WORK/accept-$side.err"; return 1; }
   done
 }
@@ -238,7 +238,7 @@ run_probe() {
   else dir="$(dirname "$file")"; file="$(basename "$file")"; fi
   # A kaic2 reads the core from the stdlib path baked at its build; a binary
   # built elsewhere (a CI artifact) must be pointed at this side's tree.
-  (cd "$dir" && KAI_THREADS=1 KAIKAI_STDLIB_PATH="$stdlib" measure_cmd "$bin" --edition "$EDITION" --path . --path "$stdlib" ${cflags[@]+"${cflags[@]}"} "$file") \
+  (cd "$dir" && KAIKAI_STDLIB_PATH="$stdlib" measure_cmd "$bin" --edition "$EDITION" --path . --path "$stdlib" ${cflags[@]+"${cflags[@]}"} "$file") \
     || { head -30 "$out/err" >&2; die "$bin failed on $file"; }
   n="$(cat "$out/count")"
   [ -n "$n" ] || die "no measurement from $bin on $file"

@@ -380,7 +380,7 @@ Checks that the fast path builds the *same compiler* as the one in place: the fa
 
 ## `tools/cost-ab.sh` — compile-cost A/B
 
-A change to the compiler is held to its compile cost: an increase over noise blocks the merge until recovered. `tools/cost-ab.sh` is the one way to measure it. Both binaries compile **the same inputs** — the base tree's `stage2/main.kai` (self-compile, run from that tree's `stage2/`), an empty program, and any `.kai` files given — with the base tree's stdlib on an explicit `--path` (a `kaic2` bakes its stdlib path at build time, and a binary that compiled its own tree would charge the branch's source growth to the compiler). `KAI_THREADS=1`, one warm-up, then N alternating rounds (default 3).
+A change to the compiler is held to its compile cost: an increase over noise blocks the merge until recovered. `tools/cost-ab.sh` is the one way to measure it. Both binaries compile **the same inputs** — the base tree's `stage2/main.kai` (self-compile, run from that tree's `stage2/`), an empty program, and any `.kai` files given — with the base tree's stdlib on an explicit `--path` (a `kaic2` bakes its stdlib path at build time, and a binary that compiled its own tree would charge the branch's source growth to the compiler). Each compile runs on every thread, as a user's does, and the count is the work of all of them; one warm-up, then N alternating rounds (default 3).
 
 ```sh
 tools/cost-ab.sh --base origin/main                      # base built from the ref, branch = ./stage2/kaic2
