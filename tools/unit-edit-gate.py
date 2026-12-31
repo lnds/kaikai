@@ -4,7 +4,8 @@
 A package of generated modules takes a series of random edits. After each one
 the program is compiled over the store the edits share and over an empty one:
 the units, the messages and the exit code must be the same, and a second
-compile over the shared store must make no unit again.
+compile over the shared store must make no unit again and read the sources
+once.
 
   tools/unit-edit-gate.py [--edits N] [--seed N] [--modules N] <kaic2> [flag...]
 """
@@ -18,7 +19,6 @@ import sys
 import tempfile
 
 HEAD = """import m{prev}
-import seq as sq
 
 pub type Shape{i} = Dot{i} | Box{i}(Int, Int)
 
@@ -41,6 +41,20 @@ class Module:
         call = f"m{p}.total{p}(n)" if p >= 0 else "n"
         return head + re.sub(r"@(\w)", lambda m: {"i": str(i), "p": call, "q": str(max(p, 0))}[m.group(1)], body)
 
+
+# A module with one function, which only a function nothing calls names: a build
+# over a compiled caller reads none of it, and must still link its unit.
+UNREACHED = """pub fn refuse(why: String) : Result[Int, Int] / Stderr {
+  Stderr.eprint("no: #{why}")
+  Err(2)
+}
+"""
+# The caller warns of nothing, so it is not read whole in every build.
+CALLER = """import gen
+
+pub fn none() : Result[Int, Int] / Stderr = gen.refuse("no")
+pub fn one() : Int = 1
+"""
 
 PARTS = {
     "space": ["", "\n", "# a line\n\n"],
@@ -73,7 +87,7 @@ PARTS = {
 def main_text(last, others):
     imports = "".join(f"import m{i}\n" for i in sorted({last, *others}))
     lines = "".join(f'  print("#{{m{i}.total{i}({i + 2})}}")\n' for i in sorted({last, *others}))
-    return f"{imports}\nfn main() : Unit / Console = {{\n{lines}}}\n"
+    return f'import caller\n{imports}\nfn main() : Unit / Console = {{\n  print("#{{caller.one()}}")\n{lines}}}\n'
 
 
 class Package:
@@ -84,6 +98,8 @@ class Package:
         self.write()
 
     def write(self):
+        put(os.path.join(self.root, "gen.kai"), UNREACHED)
+        put(os.path.join(self.root, "caller.kai"), CALLER)
         for m in self.mods:
             put(os.path.join(self.root, f"m{m.i}.kai"), m.text())
         put(os.path.join(self.root, "main.kai"), main_text(len(self.mods) - 1, self.others))
@@ -114,14 +130,17 @@ def put(path, text):
             f.write(text)
 
 
-def compile_in(kaic2, store, root):
+def compile_in(kaic2, store, root, env=None):
     os.makedirs(store, exist_ok=True)
     cmd = [*kaic2, "--emit=c-units", "--native-obj-dir", store, "--core-cache-dir", store, "--toolchain-id", "gate",
            os.path.join(root, "main.kai")]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
     units = [os.path.basename(u) for u in r.stdout.split()]
     texts = {u: open(os.path.join(store, u)).read() for u in units}
-    return r.returncode, units, texts, r.stderr
+    lines = r.stderr.splitlines(keepends=True)
+    reads = sum(line.startswith("pass-clock open ") for line in lines)
+    said = "".join(line for line in lines if not line.startswith("pass-clock "))
+    return r.returncode, units, texts, said, reads
 
 
 def differs(kept, clean):
@@ -163,8 +182,10 @@ def main():
             if not why and kept[0] == 0:
                 built += 1
                 before = set(os.listdir(store))
-                again = compile_in(kaic2, store, root)
+                again = compile_in(kaic2, store, root, {**os.environ, "KAI_PASS_CLOCK": "1"})
                 why = differs(again, clean)
+                if not why and again[4] != 1:
+                    why = f"a compile that follows one of the same program reads its sources {again[4]} times"
                 made = {f for f in set(os.listdir(store)) - before if f.endswith(".c")}
                 if made:
                     why = f"a compile that follows one of the same program makes {sorted(made)}"
