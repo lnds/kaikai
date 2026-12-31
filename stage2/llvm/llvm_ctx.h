@@ -8,6 +8,11 @@
 #include <llvm-c/Linker.h>
 #include <llvm-c/IRReader.h>
 #include <llvm-c/BitReader.h>
+#include <llvm-c/BitWriter.h>
+#if defined(__APPLE__)
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
 #include <llvm-c/Support.h>
 #include <llvm-c/DebugInfo.h>
 #include <stdio.h>
