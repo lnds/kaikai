@@ -4,6 +4,8 @@
 # thread and at several must give the same output:
 #
 #   self         the compiler's own package: the emitted C.
+#   units        the same package compiled by units, which go through the back
+#                half and the emitter on every thread: the text of each unit.
 #   diagnostics  examples/check_threads: errors, and holes, spread over
 #                modules and over private fns typed in later waves. The text
 #                is also held to its golden, so a change that reorders every
@@ -39,6 +41,11 @@ self() { # threads
     > "$WORK/self.$1" 2> "$WORK/self-err.$1" || : > "$WORK/self-failed.$1"
 }
 
+units() { # threads
+  (cd stage2 && KAI_THREADS=$1 "$KAIC2" --edition "$EDITION" --emit=c-modular --path . --path "$ROOT/stdlib" main.kai) \
+    > "$WORK/units.$1" 2> "$WORK/units-err.$1" || : > "$WORK/units-failed.$1"
+}
+
 diags() { # threads <name> <file> [flag]
   KAI_THREADS=$1 "$KAIC2" --edition "$EDITION" --path stdlib ${4:+"$4"} "$3" > "$WORK/$2.$1" 2>&1
 }
@@ -58,6 +65,14 @@ widen shapes
 widen holes
 for t in 1 $THREADS; do self "$t" & done
 wait
+for t in 1 $THREADS; do units "$t"; done
+for t in 1 $THREADS; do
+  if [ -e "$WORK/units-failed.$t" ] || [ ! -s "$WORK/units.$t" ]; then
+    echo "check-threads: FAIL — the compiler does not compile by units at $t threads"
+    head -20 "$WORK/units-err.$t"
+    exit 1
+  fi
+done
 for t in 1 $THREADS; do
   if [ -e "$WORK/self-failed.$t" ] || [ ! -s "$WORK/self.$t" ]; then
     echo "check-threads: FAIL — the compiler does not compile at $t threads"
@@ -71,7 +86,7 @@ for t in 1 $THREADS; do
   diags "$t" wide-json "$WORK/wide-shapes/main.kai" --diags-json
   diags "$t" wide-holes "$WORK/wide-holes/main.kai" --holes-json-scope
 done
-for what in self self-err text json holes wide-text wide-json wide-holes; do same "$what"; done
+for what in self self-err units units-err text json holes wide-text wide-json wide-holes; do same "$what"; done
 
 # expect <what> <pattern> <count>: the program still has what it is here to order.
 expect() {
@@ -86,4 +101,4 @@ diff -u "$FIXTURE/main.err.expected" "$WORK/text.shown" \
   || { echo "check-threads: FAIL — the diagnostics of $FIXTURE changed"; fail=1; }
 
 [ "$fail" -eq 0 ] || exit 1
-echo "check-threads OK (1, $(echo $THREADS | sed 's/ /, /g') threads: emitted C, diagnostics and holes are identical)"
+echo "check-threads OK (1, $(echo $THREADS | sed 's/ /, /g') threads: emitted C, unit texts, diagnostics and holes are identical)"
