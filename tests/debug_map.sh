@@ -20,6 +20,7 @@ printf 'fn main() : Unit / Console = panic("boom")\n' > "$WORK/main.kai"
 "$KAI" build --debug "$WORK/main.kai" -o "$WORK/out" > "$WORK/log" 2>&1 || { cat "$WORK/log"; fail "build"; }
 [ ! -e "$WORK/out.dSYM" ] || fail "a dSYM was written"
 traces "no line in the trace"
+"$KAI" run --debug "$WORK/main.kai" 2>&1 | grep -q "main\.kai:1" || fail "no line under kai run"
 
 # The same build again is served from the binary memo.
 rm -rf "$XDG_CACHE_HOME/kai/debug-outputs"
