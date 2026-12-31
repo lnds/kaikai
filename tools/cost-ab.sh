@@ -50,6 +50,8 @@
 # noise too (run-to-run jitter of a self-compile on one binary is ~0.03%). Run on a quiet
 # machine (load < 3); instructions retired are stable under load but not immune.
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ROUNDS=3

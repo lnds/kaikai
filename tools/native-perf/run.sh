@@ -14,6 +14,8 @@
 #   RUNS     timing runs per binary        (default 3, reports best)
 #   ROUTES   space-separated route list    (default "c native")
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 _ZO_DOCTOR=0; export _ZO_DOCTOR
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

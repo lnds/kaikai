@@ -3,6 +3,8 @@
 # held under the ceiling (ms) of tools/binserialize-budget.txt. A benchmark
 # that does not build, crashes or decodes wrong fails: it has no time to compare.
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="${KAI:-$ROOT/bin/kai}"

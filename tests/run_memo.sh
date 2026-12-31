@@ -13,6 +13,8 @@
 # its entries in the shared core cache, a package in its user cache.
 
 set -eu
+# The memo is keyed by the profile a flag names against the default one.
+unset KAI_PROFILE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -105,7 +107,7 @@ printf '#[doc("Adds.")]\npub fn add(a: Int, b: Int) : Int = a + b\n' > "$solo/li
 scenario import-reverted 0 "$solo" -- main.kai
 
 scenario flag-release 1 "$solo" -- --release main.kai
-scenario mode-debug 1 "$solo" -- --debug main.kai
+scenario mode-optimized 1 "$solo" -- --optimized main.kai
 scenario env-changed 1 "$solo" KAI_MEMO_PROBE=1 -- main.kai
 scenario stats 1 "$solo" KAI_CORE_CACHE_STATS=1 -- main.kai
 scenario stats-again 1 "$solo" KAI_CORE_CACHE_STATS=1 -- main.kai

@@ -22,6 +22,8 @@
 # SKIP_BEAM.
 
 set -euo pipefail
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 cd "$(dirname "$0")"
 HERE="$(pwd)"
 ROOT="$(cd ../.. && pwd)"

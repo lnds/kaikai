@@ -1,15 +1,16 @@
 #!/bin/sh
 # The optimisation level of the C compile follows KAI_C_OPT when CFLAGS is
-# unset: -O2 by default, the value when valid, -O2 again for a bad one, and
-# -O0 under `kai test` and `kai build --debug`. An explicit CFLAGS wins over all of them. The fake
-# compiler logs every line and forwards to the real `cc`.
+# unset: -O0 by default (the debug profile) and under `kai test`, -O2 under
+# `--optimized`, `--release` or `KAI_PROFILE`, the value when valid, -O2 again
+# for a bad one. An explicit CFLAGS wins over all of them. The fake compiler
+# logs every line and forwards to the real `cc`.
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 # Both outrank the flags under test, and a CI shard exports a level of its own.
-unset KAI_C_OPT CFLAGS
+unset KAI_C_OPT KAI_NATIVE_OPT KAI_PROFILE CFLAGS
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 
@@ -40,7 +41,9 @@ case_for() {
   [ "$got" = "$want" ] || { echo "c-opt FAIL ($label): compiled at '$got', wanted '$want'"; fail=1; }
 }
 
-case_for default -O2 KAI_C_OPT=
+case_for default -O0 KAI_C_OPT=
+case_for profile -O2 KAI_PROFILE=optimized
+case_for level -O1 KAI_C_OPT=1
 case_for zero -O0 KAI_C_OPT=0
 case_for bad -O2 KAI_C_OPT=fast
 case_for cflags -O1 KAI_C_OPT=0 "CFLAGS=-std=c99 -O1"
@@ -67,7 +70,9 @@ profile_for -O0 build --backend c --debug -o out3 hello.kai
 profile_for -O2 build --backend=c --debug --release hello.kai -o out4
 profile_for -O0 run --backend c --debug hello.kai
 profile_for -O2 run --backend c --release hello.kai
-profile_for -O1 run --backend c hello.kai --debug
+profile_for -O2 build --backend=c --optimized hello.kai -o out5
+profile_for -O2 run --backend c --optimized hello.kai
+profile_for -O0 run --backend c hello.kai --release
 
 # `kai test` defaults the level to -O0 for the program it builds.
 : > "$work/cc.log"

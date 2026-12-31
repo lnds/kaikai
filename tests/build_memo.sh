@@ -13,6 +13,8 @@
 # rebuild with nothing changed builds nothing.
 
 set -eu
+# The memo is keyed by the profile a flag names against the default one.
+unset KAI_PROFILE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -161,7 +163,7 @@ grep -q '^two$' "$work/nested-edited-memo.ran" || { echo "  FAIL nested-edited: 
 
 scenario flag-release 1 "$solo" "$app" -- --release main.kai -o "$app"
 scenario release-warm 0 "$solo" "$app" -- --release main.kai -o "$app"
-scenario mode-debug 1 "$solo" "$app" -- --debug main.kai -o "$app"
+scenario mode-optimized 1 "$solo" "$app" -- --optimized main.kai -o "$app"
 scenario env-changed 1 "$solo" "$app" KAI_MEMO_PROBE=1 -- main.kai -o "$app"
 scenario stats 1 "$solo" "$app" KAI_CORE_CACHE_STATS=1 -- main.kai -o "$app"
 scenario stats-again 1 "$solo" "$app" KAI_CORE_CACHE_STATS=1 -- main.kai -o "$app"

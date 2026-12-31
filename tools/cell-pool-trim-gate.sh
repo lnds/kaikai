@@ -7,6 +7,8 @@
 # is the allocator's call.
 # Usage: tools/cell-pool-trim-gate.sh [kai]
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 cd "$(dirname "$0")/.."
 kai=${1:-./bin/kai}
 src=tools/cell-pool-trim-prog.kai

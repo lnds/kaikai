@@ -1,6 +1,8 @@
 #!/bin/bash
 # bench.sh <kai-binary>: compile and run CPU time (user+sys, children included), kaikai vs GHC, best of N.
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 KAI="$1"; cd "$(dirname "$0")"
 export KAI_BIN_MEMO=0
 N=${N:-5}
