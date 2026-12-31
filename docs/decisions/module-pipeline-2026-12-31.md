@@ -1,7 +1,7 @@
 # Decision: read only what a build reaches, one pipeline per module
 
 **Date:** 2026-12-31
-**Status:** draft, second pass against the code and measurements.
+**Status:** design for implementation; slices S1 to B3 below. None is implemented.
 **Builds on:** [one object and one interface per module](separate-compilation-2026-12-27.md)
 
 ## Goal
@@ -63,8 +63,8 @@ records.
 
 ## Decisions
 
-1. **Types and constants are reached like functions.** A clean nominal type or a
-   constant nothing reaches leaves the program in `stage_plan`.
+1. **Types and constants are reached like functions.** A clean sum or record
+   type or a constant nothing reaches leaves the program in `stage_plan`.
 2. **The reach follows visibility, not the bare name alone.** A name spelled in a
    module resolves in that module, in what its file imports, in the core, or in
    a module it spells as a qualifier (`kai info packages`, Imports). Today one
@@ -106,12 +106,22 @@ root spells that no visible row answers reaches every homonym, as today, so
 "`x` is not imported in this file" still finds its module. A name a dirty module
 *declares* also reaches every homonym, so collision checks see both sides.
 
-**Never dropped:** every declaration of a dirty module and of the root; impls,
-protocols, effects, type and effect aliases, kinds, theories, units, externs, C
-exports, `#[constructor]` functions; the pinned and called core modules
-(`is_pinned`); a row with no name (`Reach.loose`).
+**Never dropped:** every declaration of a dirty module and of the root; the
+core unit's types and constants; impls, protocols, effects, type and effect
+aliases, kinds, theories, units, externs, C exports, `#[constructor]` functions;
+a type under `#[derive]` (its impls are minted from the wrapper and have no row
+of their own); the pinned and called core modules (`is_pinned`); a row with no
+name (`Reach.loose`).
 
-**Dropped when not reached:** functions, constants, sum and record types.
+**Dropped when not reached:** functions, constants, sum and record types without
+`derive`. On bench/up 372 of 1,064 types outside test files are derived and stay.
+
+**Why visibility is enough.** There is no re-export. A package import is the
+entries `load.expand` wrote in the importer's `MScope`. Calls the compiler
+inserts are in `reach_minted_names` (which holds the pipe functions `map`,
+`flat_map`, `filter`, `each`, dispatched by the head type and not by an import)
+or in `reach_called_modules`. A minted name has no referring module, so it
+reaches every homonym.
 
 Counted offline on bench/up (a script over the sources that imitates the rule,
 not the compiler), the clean functions plus types a leaf edit keeps go from about
@@ -119,20 +129,63 @@ not the compiler), the clean functions plus types a leaf edit keeps go from abou
 400, 415 and 500. Widening is loose because local names spell functions of
 unrelated modules; tightening it needs a restart on error and is left for later.
 
+## Slice 1 in detail
+
+**Rows say what may go.** `SurfaceRow` (`unit_surface.kai`) gains `kept: Bool`,
+set by `decl_part`: false for functions, constants and underived sum or record
+types; true for everything else, impls and `#[derive]` wrappers included.
+
+**The names reached.** A breadth-first walk over the rows of every
+`PlannedUnit.shown.mods`, indexed by each of `names`: a row reached by any name
+adds its `refs`. Seeds: `writes` of the dirty units (the root among them),
+`reach_minted_names`, the `refs` of every `kept` row, and the name of every clean
+function `is_loaded` keeps (so its signature's types come in). It needs no
+`Reach` value, which is absent on a memo hit. Function pruning does not change.
+
+**What is filtered.** In `plan_cut` (`driver_plan.kai`), beside `loaded_mod`: a
+`DConst`, or a `DType` with a `TBSum` or `TBRecord` body and no transparent
+wrapper carrying `derive`, of a clean non-core module outside `is_pinned`, whose
+name and constructor names are all unreached. `unread` lists the dropped type,
+constructor and constant names too.
+
+**Capacity.** `validate_variant_capacity` counts over the program. Count the
+variants of the unpruned declarations in `plan_cut`; above
+`variant_ctor_limit()`, drop no type.
+
+**The program unit.** `UnitTells` (`unit_record.kai`) gains `types: [Decl]`, the
+`DType` declarations of `BackUnit.decls`, filled where `tells_of` is called.
+`program_of` (`driver_units.kai`) then takes its input as: the declarations of
+`mono_decls` that are neither functions nor `DType`, then
+`flat_map(tells, .types)`, then `flat_map(tells, .impls)`. Fresh and stored units
+go through the same field, so a pruned and a full build give one program unit.
+Constructor and head numbers follow that order; unit objects name both by symbol
+(`ctor_num_linked`, `HnLinked`), so no object depends on it. A type wider than
+the byte cap is numbered from its own declaration alone. `back_door` of a dirty
+unit runs on the pruned declarations, which hold every type the unit reaches.
+The core unit keeps its order, which matters for the declarations it holds twice.
+
+**`KAI_FULL_LOAD`.** When set, `plan_cut` takes the cold branch (no function,
+type or constant is filtered; bodies are still stripped). Add it to the
+variables `shapes_object` (`object_env.kai`) ignores, so both builds name the
+same objects.
+
 ## Whole-program facts
 
 With the list above kept, what a dropped type or constant can change:
 
 | Fact | Where | What the slice does |
 |---|---|---|
-| Constructor capacity of the program | `validate_variant_capacity` (`variant_ctor_excess` sums every sum type) | when the `NCCtor` rows of the symbol table exceed `variant_ctor_limit()`, prune no type |
-| Constructor rows, type homes, constructor owners | `program_unit` through `register_variants`, `type_home_table`, `ctor_owners` | `UnitTells` gains `types: [Decl]`, beside `impls`; `program_of` concatenates them in program unit order, fresh ones from `mono_decls` |
+| Constructor capacity of the program | `validate_variant_capacity` | no type is dropped above the limit |
+| Constructor rows, type homes, constructor owners | `program_unit` through `register_variants`, `type_home_table`, `ctor_owners` | rows come from `UnitTells.types` |
 | Union variant spelled like a type | `validate_union_collisions_decls`, root unions only | covered: the root declares the variant, so its homonyms are reached |
 | Two declarations of one name | `ts_collect`, `es_collect`, `nu_const_coll`, the `*_name_collisions` checks | covered: a use of the name reaches what is visible, a declaration reaches all |
-| Suggestions naming a dropped declaration | `unread` (`driver_plan.kai`) | it lists dropped types and constants beside functions |
+| Suggestions naming a dropped declaration | `unread` | lists them |
 
-Coherence, extern homes, kind homes, drop bindings and default effects read
-declarations that are never dropped. Two clean modules that conflict were
+Coherence of impls, extern homes, kind homes, drop bindings and default effects
+read declarations that are never dropped, and run where they run today. The tail
+report and the recursion facts run over `UnitTells.nodes` at the end of the
+build (`tail_lines`, `program_of`). Handlers that cross modules are reached
+through effects, which are never dropped. Two clean modules that conflict were
 rejected when the one that made them meet was dirty; this is already the rule
 for dropped functions.
 
@@ -233,25 +286,40 @@ unit store needs no new record for a copy.
 
 ## Migration
 
-Oracle for every slice: the same store built with `KAI_FULL_LOAD=1` (no pruning,
-full decode) gives the same objects, program unit and diagnostics. Plus selfhost
-fixed point, `tools/unit-edit-gate.py`, `tools/core-early-cut-gate.sh` and the
-negative corpus.
+**Gates of every slice**, run from the repo root with `stage2/kaic2` built from
+the branch:
 
-| # | Slice | Files | Moves (leaf edit unless said) | Gate added |
+```sh
+./tools/symid-names-gate.sh --static && ./tools/compiler-lint-ratchet.sh
+./tools/core-early-cut-gate.sh
+make -C stage2 test-unit-edits test-unit-read-store test-modules test-diagnostics
+make -C stage2 selfhost
+```
+
+`bin/kai fmt --check` on each touched file, and `tools/gen-runtime-bc.sh --force`
+if the runtime or stage0 changed.
+
+The oracle for pruning is `tools/unit-edit-gate.py`: it compares each build over
+a kept store with one over an empty store, where nothing is clean and so nothing
+is pruned. On bench/up, copy a warm store twice, edit, build once with
+`KAI_FULL_LOAD=1` and once without: same object names, same program unit, same
+messages.
+
+| # | Slice | Files (`stage2/compiler/` unless said) | Moves | Proof beyond the common gates |
 |---|---|---|---|---|
-| S1 | Unit records carry type rows; the program unit reads them for clean units; sum and record types and constants nothing names are dropped (by bare name first) | `unit_record.kai`, `driver_units.kai`, `unit_load.kai`, `unit_reach.kai`, `unit_plan.kai`, `driver_plan.kai` | generated 100k: about 130 ms measured by experiment | program unit identical to full load |
-| S2 | The reach follows visibility, with the two widenings | `unit_reach.kai` (rows gain their module), `unit_load.kai`, `unit_plan.kai`, `driver_plan.kai` | bench/up: clean declarations 2,600 to 640-1,430 (offline count); estimated 150 to 300 ms of tables to mono | diagnostics identical on the negative corpus; fixtures for unimported name, homonym, qualified unimported module |
-| S3 | Interface file in place of the parse cache; full decode equal to parse | `user_cache.kai`, `cache.kai` | enables S4 | cold against warm fixture |
-| S4 | Summary first, reach before decoding, decode what is reached | `driver_imports.kai`, `driver_front.kai`, `driver_load.kai`, `driver_plan.kai`, `unit_plan.kai` | load.expand and plan, 260 to 380 ms on both programs, target under 80 | same objects |
-| B1 | Per unit closure for check, copies, KIR | `driver_mono.kai`, `copy_front.kai`, `copy_inst.kai`, `driver_units.kai` | from scratch: mono off the serial path | `tools/check-threads-gate.sh`, `tools/copy-policies.py` |
-| B2 | Infer and stamp join the closure | `typed_fold.kai`, `driver_solve.kai`, `resolve_program.kai` | from scratch | same |
-| B3 | Lower, alias, kinds, scope join it; symbol overlay | `driver_lower.kai`, `driver_kinds.kai`, `driver_scope.kai`, `symtab.kai` | from scratch under 3 s | same |
+| S1 | Type rows in unit records; drop unreached underived types and constants, by bare name | `unit_surface`, `unit_load`, `driver_plan`, `unit_record`, `driver_units`, `object_env`; `tools/unit-edit-gate.py` | generated 100k leaf edit: about 130 ms (experiment) | new `PARTS` entries in the gate: a type nothing names, a type named only inside a closed body, a constant nothing names, a derived type nothing names, a union member |
+| S2 | The reach follows visibility, with the two widenings | `unit_reach` (rows gain their module), `unit_load`, `unit_plan`, `driver_plan`; the gate | bench/up leaf edit: clean declarations 2,600 to 640-1,430 (offline count, derived types not subtracted) | gate entries: a name not imported, a homonym in an unimported module, a qualified unimported module, a pipe on a type of an unimported module |
+| S3 | Interface file in place of the parse cache; a full decode equals a parse | `user_cache`, `cache` | nothing alone; enables S4 | `make -C stage2 test-user-cache` with a cold against warm case for every declaration class |
+| S4 | Summary first, reach before decoding, decode what is reached | `driver_imports`, `driver_front`, `driver_load`, `driver_plan`, `unit_plan` | `load.expand` plus `plan`: 260 to 380 ms today, target under 80 | same store contents as S3 on the generated program and bench/up |
+| B1 | Per unit closure for check, copies, KIR | `driver_mono`, `copy_front`, `copy_inst`, `driver_units` | from scratch: `mono` leaves the serial path | `tools/check-threads-gate.sh`, `tools/copy-policies.py` |
+| B2 | Infer and stamp join the closure | `typed_fold`, `driver_solve`, `resolve_program` | from scratch | `tools/check-threads-gate.sh` |
+| B3 | Lower, alias, kinds, scope join it; symbol overlay | `driver_lower`, `driver_kinds`, `driver_scope`, `symtab` | from scratch under 3 s | `tools/check-threads-gate.sh`, `tools/unit-text-gate.py` |
 
-Lanes: S1 then S2 then S4 share `driver_plan.kai` and `unit_load.kai`, so one
-lane, in order. S3 is its own lane beside S1 and S2. B1 is a third lane; it
-shares `driver_units.kai` with S1, so it starts after S1 merges. B2 and B3
-follow B1.
+**Order and lanes.** One lane does S1, S2, S4: they share `driver_plan` and
+`unit_load`. S3 is a second lane, starting at once; S4 needs it. A third lane
+does B1, B2, B3 after S1 merges, since both edit `driver_units`. Branch
+`go/dag` also edits `driver_units` (`build_of`, `finish`) and the segmented
+scope passes: S1, B1 and B3 start from a base that holds it.
 
 ## Risks and unknowns
 
@@ -262,7 +330,9 @@ follow B1.
   cases; the oracle run over the corpus and bench/up is how the rest is found.
 - A type met only through inference has its name on some signature or field the
   reach follows; a type found by shape alone would break this. None is known.
-- The bench/up figures after S1 and S2 are counts from a script, not timings.
+- The bench/up figures after S2 are counts from a script, not timings.
+- What S1 gains on bench/up is not measured; its derived types stay, so it is
+  less than on the generated program.
 - What a clean declaration costs on bench/up (about 130 us, against 40 on the
   generated program) is not broken down per stage.
 - `plan` took 71 to 215 ms on bench/up in three runs; not explained.
