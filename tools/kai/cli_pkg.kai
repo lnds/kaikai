@@ -223,6 +223,45 @@ fn lock_is_stale(
       |> string.trim
       |> (out => out != ""))
 
+# `key = "text"`, for a key that names no table and a value with no escape.
+fn plain_entry(line: String) : Bool =
+  match string.split_once(line, "=") {
+    Some(kv) -> {
+      let parts = string.split(string.trim(kv.snd), "\"")
+      list.any(
+        ["name", "version", "entry", "edition", "description"],
+        k => k == string.trim(kv.fst)
+      )
+        and list.length(parts) == 3
+        and (list.head(parts) ?? "?") == ""
+        and (list.head(list.drop(parts, 2)) ?? "?") == ""
+        and (not string_contains(kv.snd, "\\"))
+    }
+    None -> false
+  }
+
+fn key_of(line: String) : String = string.trim(list.head(string.split(line, "=")) ?? "")
+
+fn plain_entries(ls: [String], seen: [String]) : Bool = match ls {
+  [] -> true
+  ["[dependencies]"] -> true
+  [l, ...rest] ->
+    plain_entry(l)
+      and (not list.any(seen, k => k == key_of(l)))
+      and plain_entries(rest, [key_of(l), ...seen])
+}
+
+# True when `kai-pkg` would resolve nothing and report nothing: no lock, and a
+# manifest of plain package entries with at most an empty dependency table. Any
+# other shape is left to `kai-pkg`, which reads it in full.
+fn resolves_nothing(dir: String) : Bool / File + Ffi {
+  let ls =
+    string.split(cli_fs.read_or_empty("#{dir}/kai.toml"), "\n")
+      |> list.map(l => string.trim(l))
+      |> list.filter(l => l != "" and (not string.starts_with(l, "#")))
+  (not cli_sys.is_file("#{dir}/kai.lock")) and plain_entries(ls, [])
+}
+
 #[doc("The `--path` roots of a package build: the directory of its entry when that is not the package's own, the package, its parent, and each resolved dependency with the directory of its own entry ahead of it, auto-installing first when the lock is stale.")]
 pub fn path_flags(
   t: Toolchain,
@@ -240,6 +279,19 @@ pub fn paths_and_roots(
   let parent = cli_fs.dirname(dir)
   let up =
     if parent != "" and parent != dir and cli_sys.is_dir(parent) { ["--path", parent] } else { [] }
+  if resolves_nothing(dir) {
+    Ok((own_roots(dir) ++ up, []))
+  } else {
+    resolved_paths(t, dir, up, scratch)
+  }
+}
+
+fn resolved_paths(
+  t: Toolchain,
+  dir: String,
+  up: [String],
+  scratch: String
+) : Result[([String], [(String, String)]), Int] / Stderr + Env + File + Ffi {
   let kaipkg = ensure_kaipkg(t)!
   let root = cache_root(t)
   let _ = cli_fs.mkdir_p(root)
