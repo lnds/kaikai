@@ -481,12 +481,15 @@ fn compile_level(
   # A stale pass lacks the heads of its stale units: what it emits would be
   # kept under the name of the whole program's.
   let emits = p.stale == []
-  let one = (u: Placed) => compile_unit(b, known, heads, emits, u)
+  # No unit of a level names one before it in the same level, so the facts of
+  # the levels below answer for each.
+  let facts = p.facts
+  let one = (u: Placed) => kept_unit(b, facts, emits, u, compile_unit(b, known, heads, emits, u))
   let made = match units {
     [u] -> [one(u)]
     _ -> __par_map(units, one)
   }
-  foldl(zip(units, made), p, (acc, um) => take_compiled(b, acc, um.fst, um.snd))
+  foldl(zip(units, made), p, (acc, um) => take_compiled(acc, um.fst, um.snd))
 }
 
 fn compile_unit(
@@ -511,7 +514,29 @@ fn compile_unit(
   }
 }
 
-fn take_compiled(b: Build, p: Progress, u: Placed, c: Compiled) : Progress / Console + File {
+# Leave the record of a unit just compiled for the builds after this one.
+fn kept_unit(
+  b: Build,
+  facts: FactIndex,
+  emits: Bool,
+  u: Placed,
+  c: Compiled
+) : Compiled / Console + File {
+  match c.object {
+    Some(path) if is_some(u.plan) and emits -> {
+      record_write(b.emit.dir, u.code, UnitRecord {
+        asked: answers(b.told, facts, u.at, u.named),
+        object: path_last(path),
+        tells: c.tells
+      })
+      note_front(b, u, c.tells)
+    }
+    _ -> ()
+  }
+  c
+}
+
+fn take_compiled(p: Progress, u: Placed, c: Compiled) : Progress {
   let next = Progress {
     ...p,
     known: known_with(p.known, c.tells),
@@ -519,39 +544,39 @@ fn take_compiled(b: Build, p: Progress, u: Placed, c: Compiled) : Progress / Con
   }
   match c.object {
     None -> Progress { ...next, ok: false }
-    Some(path) -> {
-      if is_some(u.plan) and next.stale == [] {
-        record_write(b.emit.dir, u.code, UnitRecord {
-          asked: answers(b.told, next.facts, u.at, u.named),
-          object: path_last(path),
-          tells: c.tells
-        })
-        note_front(b, u, c.tells)
-      }
-      add_done(next, Done {
-        at: u.at,
-        name: u.unit.name,
-        object: path,
-        tells: c.tells
-      })
-    }
+    Some(path) -> add_done(next, Done {
+      at: u.at,
+      name: u.unit.name,
+      object: path,
+      tells: c.tells
+    })
   }
 }
 
 # --- the program unit ----------------------------------------------------
 
-fn finish(req: Req, cx: Monoed, b: Build, p: Progress) : Int / Console + File {
+fn finish(
+  req: Req,
+  cx: Monoed,
+  b: Build,
+  p: Progress
+) : Int / Console + File + Mutable {
   let done = sort_by(p.done, (x, y) => x.at - y.at)
   let tells = map(done, .tells)
   let frame = b.door.lowering.frame
   let kp = KProgram { ...frame, runners: flat_map(tells, .runners) }
-  report_tails(kp, tells)
+  let endings = __par_map(
+    [() => TailLines(tail_lines(kp.tab, tells)), () => Program(program_of(cx, b, done))],
+    one => one()
+  )
+  let [TailLines(lines), Program(unit)] = endings
+  each(lines, line => eprint(line))
   if req.kir_verify != "" {
     let _k = kir_lin_hook(back_join(p.made, b.door).kp, req.kir_verify)
   } else {
     ()
   }
-  match emit_program_object(b.emit, kp, program_of(cx, b, done), p.heads, b.frames) {
+  match emit_program_object(b.emit, kp, unit, p.heads, b.frames) {
     None -> 1
     Some(program) -> {
       print(match b.emit.form {
@@ -566,12 +591,15 @@ fn finish(req: Req, cx: Monoed, b: Build, p: Progress) : Int / Console + File {
   }
 }
 
+# What the end of a build works out from every unit at once.
+type Ending = TailLines([String]) | Program(ProgramUnit)
+
 # A cycle of calls may pass through a closure another unit runs, so what is
 # recursive is asked of the program.
-fn report_tails(kp: KProgram, tells: [UnitTells]) : Unit / Console =
+fn tail_lines(tab: SymTab, tells: [UnitTells]) : [String] =
   match flat_map(tells, .misses) {
-    [] -> ()
-    ms -> kt_report(kp.tab, flat_map(tells, .nodes), ms)
+    [] -> []
+    ms -> kt_lines(tab, flat_map(tells, .nodes), ms)
   }
 
 # A constructor some code of the program rebuilds in place is not interned, and
