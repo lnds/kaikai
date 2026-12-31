@@ -32,6 +32,12 @@ LLVM_TARBALL_ROOT := llvm-project-$(LLVM_VERSION).src
 LLVM_TARBALL := $(LLVM_THIRD_PARTY)/$(LLVM_TARBALL_ROOT).tar.xz
 LLVM_TARBALL_URL := https://github.com/llvm/llvm-project/releases/download/llvmorg-$(LLVM_VERSION)/$(LLVM_TARBALL_ROOT).tar.xz
 LLVM_TARBALL_MEMBERS := llvm cmake third-party
+# On Linux kaic2 carries lld, the linker of a debug build.
+ifeq ($(shell uname -s),Linux)
+LLVM_PROJECTS := lld
+LLVM_TARBALL_MEMBERS += lld libunwind/include
+LLVM_LLD_TARGETS := lldELF lldCommon LLVMLTO LLVMDTLTO
+endif
 LLVM_CMAKE_DIR := $(LLVM_THIRD_PARTY)/cmake
 # The version the extracted source is: a tree left by an earlier pin would
 # otherwise build under the new pin's name.
@@ -84,12 +90,14 @@ llvm-fetch:
 	@mkdir -p $(LLVM_THIRD_PARTY)
 	@if [ -f "$(LLVM_SRC_DIR)/CMakeLists.txt" ]; then \
 	  have="$$(cat $(LLVM_SOURCE_STAMP) 2>/dev/null || echo unknown)"; \
-	  if [ "$$have" = "$(LLVM_VERSION)" ]; then \
+	  if [ "$$have" != "$(LLVM_VERSION)" ]; then \
+	    echo "llvm-fetch FAIL — $(LLVM_SRC_DIR) holds LLVM $$have, the pin is $(LLVM_VERSION); remove $(LLVM_THIRD_PARTY) and re-run"; \
+	    exit 1; \
+	  fi; \
+	  if [ -z "$(LLVM_PROJECTS)" ] || [ -d "$(LLVM_THIRD_PARTY)/$(LLVM_PROJECTS)" ]; then \
 	    echo "llvm-fetch: $(LLVM_SRC_DIR) already holds LLVM $(LLVM_VERSION), skipping"; \
 	    exit 0; \
 	  fi; \
-	  echo "llvm-fetch FAIL — $(LLVM_SRC_DIR) holds LLVM $$have, the pin is $(LLVM_VERSION); remove $(LLVM_THIRD_PARTY) and re-run"; \
-	  exit 1; \
 	fi; \
 	if [ ! -f "$(LLVM_TARBALL)" ]; then \
 	  echo "llvm-fetch: downloading $(LLVM_TARBALL_URL)"; \
@@ -118,7 +126,7 @@ llvm-configure: llvm-fetch
 	cd $(LLVM_SRC_DIR) && cmake -B build -G Ninja \
 	  -DCMAKE_BUILD_TYPE=$(LLVM_BUILD_TYPE) \
 	  -DLLVM_TARGETS_TO_BUILD="X86;AArch64;WebAssembly" \
-	  -DLLVM_ENABLE_PROJECTS="" \
+	  -DLLVM_ENABLE_PROJECTS="$(LLVM_PROJECTS)" \
 	  -DLLVM_BUILD_TOOLS=OFF \
 	  -DLLVM_BUILD_UTILS=OFF \
 	  -DLLVM_BUILD_EXAMPLES=OFF \
@@ -146,7 +154,7 @@ llvm-build:
 	  exit 0; \
 	fi; \
 	$(MAKE) llvm-configure \
-	  && (cd $(LLVM_SRC_DIR) && cmake --build build --target $(LLVM_CMAKE_TARGETS)) \
+	  && (cd $(LLVM_SRC_DIR) && cmake --build build --target $(LLVM_CMAKE_TARGETS) $(LLVM_LLD_TARGETS)) \
 	  && echo "llvm-build OK — static .a archives under $(LLVM_BUILD_DIR)/lib" \
 	  && $(MAKE) llvm-size
 

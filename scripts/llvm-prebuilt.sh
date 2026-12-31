@@ -59,6 +59,10 @@ pack() {
   cp -R "$LLVM_DIR/include/llvm-c" "$stage/build/include/"
   cp -R "$LLVM_DIR/include/llvm/." "$stage/build/include/llvm/"
   cp -R "$BUILD/include/llvm/." "$stage/build/include/llvm/"
+  if [ -d "$BUILD/tools/lld/include/lld" ]; then
+    cp -R "$LLVM_DIR/../lld/include/lld" "$stage/build/include/"
+    cp -R "$BUILD/tools/lld/include/lld/." "$stage/build/include/lld/"
+  fi
   printf '%s\n' "$NAME" > "$stage/build/.prebuilt"
   tar -cJf "$out/$NAME" -C "$stage" build
   printf '%s  %s\n' "$(sha256 < "$out/$NAME")" "$NAME" > "$out/$NAME.sha256"
