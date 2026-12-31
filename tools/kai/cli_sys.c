@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -87,6 +88,35 @@ int kaicli_same_bytes(const char *a, const char *b) {
     if (fa) fclose(fa);
     if (fb) fclose(fb);
     return same;
+}
+
+/* True when the file holds `text` followed by a NUL: the form a name has in an
+   object's string table, also when it ends a longer one. A file that cannot be
+   read may hold it. */
+int kaicli_has_cstring(const char *path, const char *text) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 1;
+    struct stat st;
+    int found = 1;
+    if (fstat(fd, &st) == 0) {
+        size_t n = strlen(text) + 1, size = (size_t) st.st_size;
+        if (size < n) {
+            found = 0;
+        } else {
+            const char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (map != MAP_FAILED) {
+                const char *p = map, *end = map + size - n + 1;
+                found = 0;
+                while (!found && (p = memchr(p, text[0], (size_t) (end - p))) != NULL) {
+                    found = memcmp(p, text, n) == 0;
+                    p++;
+                }
+                munmap((void *) map, size);
+            }
+        }
+    }
+    close(fd);
+    return found;
 }
 
 /* Copy `from` to `to` with its mode, through a sibling renamed into place:
