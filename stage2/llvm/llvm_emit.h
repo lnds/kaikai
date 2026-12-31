@@ -19,6 +19,11 @@ static void kai_llvm_settle_consts(LLVMModuleRef m) {
     LLVMDeleteFunction(f);
 }
 
+/* The compiler renames nothing it reads, so it keeps its realpath answers. */
+__attribute__((constructor)) static void kai_compiler_keeps_paths(void) {
+    setenv("KAI_ABSPATH_MEMO", "1", 1);
+}
+
 /* Bitcode laid out for another architecture links without complaint once its
  * triple is overwritten, and miscompiles; refuse it. */
 static int kai_llvm_bc_arch_clash(LLVMModuleRef src, const char *dst_triple, const char *bc_path) {
