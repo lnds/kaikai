@@ -104,8 +104,8 @@ static void kai_freeze_root(KaiValue *xs, KaiValue *f) {
     while (!atomic_compare_exchange_weak(&kai_frozen_roots, &r->next, r)) { }
 }
 
-/* A list this long is frozen item by item on every thread. */
-#define KAI_FREEZE_SPLIT 32
+/* A list of this many items or more is frozen item by item on every thread. */
+#define KAI_FREEZE_SPLIT 2
 
 typedef struct {
     KaiValue         *f;
