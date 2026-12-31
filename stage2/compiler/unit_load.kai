@@ -2,9 +2,11 @@
 Which functions of the units already compiled a build reads.
 
 A function of a clean unit is read only when a name reaches it: from what is
-compiled now, through the bodies and the types read on the way. Everything
-else a unit declares is read always, since a program can meet a type or an
-impl whose name it never writes.
+compiled now, through the bodies and the types read on the way. A constant, or
+a sum or record type that derives nothing, is read only when a name reaches it
+through the rows of the clean units. Everything else a unit declares is read
+always, since a program can meet an impl or an effect whose name it never
+writes.
 """)]
 
 import compiler.ast
@@ -16,8 +18,12 @@ import compiler.symtab
 import compiler.unit_surface
 import compiler.written
 
-#[doc("What a build reads of its clean units: the names it reaches, and those the text of the units declares.")]
-pub(pkg) type Loads = { priv seen: NameIndex[String], priv shown: NameIndex[String] }
+#[doc("What a build reads of its clean units: the names it reaches, those the text of the units declares, and those that reach a type or a constant.")]
+pub(pkg) type Loads = {
+  priv seen: NameIndex[String],
+  priv shown: NameIndex[String],
+  priv named: NameIndex[String]
+}
 
 #[doc("What `open`, the declarations compiled now, reaches among `clean`, those of the units that show `shown`, without the bodies their objects hold. `writes` are the names the text of `open` spells, some inside a pattern or a type.")]
 pub(pkg) fn loads_of(
@@ -33,17 +39,105 @@ pub(pkg) fn loads_of(
       idx_empty(),
       (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, n))
     )
-  let none = Loads { seen: idx_empty(), shown: names }
+  let none = Loads { seen: idx_empty(), shown: names, named: idx_empty() }
   let (always, asked) = partition(clean, d => is_loaded(none, tab, d))
-  Loads {
-    ...none,
-    seen: core_reach(
-      tab,
-      list_append(open, always),
-      asked,
-      list_append(writes, reach_minted_names())
-    )
+  let seeds = list_append(writes, reach_minted_names())
+  let loads = Loads { ...none, seen: core_reach(tab, list_append(open, always), asked, seeds) }
+  let read = filter(clean, d => is_loaded(loads, tab, d))
+  Loads { ...loads, named: names_reached(shown, list_append(seeds, map_fn_names(tab, read))) }
+}
+
+fn map_fn_names(tab: SymTab, ds: [Decl]) : [String] = flat_map(
+  ds,
+  d => match wrapped_fn_sym(d) {
+    Some(s) -> [name_of(tab, s)]
+    None -> []
   }
+)
+
+type NamedRow = { name: String, row: SurfaceRow }
+
+# The names `seeds` reach, with those every row that is always read spells,
+# through the rows of the names on the way.
+fn names_reached(shown: [ModSurface], seeds: [String]) : NameIndex[String] {
+  let ix = foldl(
+    flat_map(shown, .rows),
+    idx_empty(),
+    (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, NamedRow { name: n, row: r }))
+  )
+  let always = flat_map(
+    shown,
+    m => flat_map(
+      if is_pinned(m.mod) { m.rows } else { filter(m.rows, .kept) },
+      .refs
+    )
+  )
+  let blocks = flat_map(shown, .blocks)
+  walk_names(ix, concat([seeds, always, blocks, union_names(ix, shown)]), idx_empty())
+}
+
+# A union lists types by their names, and is read whether or not one is named:
+# what the typer finds about it is asked of the whole program.
+fn union_names(ix: NameIndex[NamedRow], shown: [ModSurface]) : [String] =
+  flat_map(
+    flat_map(shown, .rows),
+    r => match r.names {
+      [head, ...ctors] if r.proto == "" and any(ctors, c => c != head and is_row(ix, c)) -> [head]
+      _ -> []
+    }
+  )
+
+# Whether a declaration is spelled `n`, not only a constructor of one.
+fn is_row(ix: NameIndex[NamedRow], n: String) : Bool =
+  any(
+    idx_chain(ix, n),
+    r => r.name == n
+      and (match r.row.names {
+        [head, ..._] -> head == n
+        [] -> false
+      })
+  )
+
+fn walk_names(
+  ix: NameIndex[NamedRow],
+  work: [String],
+  seen: NameIndex[String]
+) : NameIndex[String] = match work {
+  [] -> seen
+  [n, ...rest] -> if reach_has(seen, n) {
+    walk_names(ix, rest, seen)
+  } else {
+    let mine = map(filter(idx_chain(ix, n), r => r.name == n), .row)
+    let more = flat_map(mine, .refs)
+    walk_names(ix, list_append(more, rest), idx_prepend(seen, n, n))
+  }
+}
+
+#[doc("Whether a build reads `d`, a declaration of a clean module `home` outside the core. A type under `derive` is read always: its impls have no row.")]
+pub(pkg) fn is_named(l: Loads, tab: SymTab, home: String, d: Decl) : Bool =
+  is_pinned(home)
+    or (match d {
+      DDerive(_, _, _, _) -> true
+      _ -> match decl_transparent_inner(d) {
+        Some(inner) -> is_named(l, tab, home, inner)
+        None -> (not decl_prunes(d)) or any(declared_names(tab, d), n => reach_has(l.named, n))
+      }
+    })
+
+#[doc("The names a constant or a type declares: its own and those of its constructors.")]
+pub(pkg) fn declared_names(tab: SymTab, d: Decl) : [String] = match d {
+  DConst(_, s, _, _, _, _, _, _, _) -> [name_of(tab, s)]
+  DType(_, s, _, TBSum(vs), _, _, _, _, _, _) -> [
+    name_of(tab, s),
+    ...map(
+      vs,
+      v => match v {
+        Var(c, _, _, _) -> name_of(tab, c)
+      }
+    )
+  ]
+  DType(_, s, _, _, _, _, _, _, _, _) -> [name_of(tab, s)]
+  _ -> []
 }
 
 fn is_pinned(home: String) : Bool =
