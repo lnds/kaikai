@@ -16,6 +16,7 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.cache_key
 import compiler.core_reach
+import compiler.decl_pieces
 import compiler.infer_index
 import compiler.symtab
 import compiler.unit_memo
@@ -65,9 +66,10 @@ pub(pkg) fn loads_of(
   views: Views,
   store: LoadStore
 ) : (Loads, [[Decl]]) / Console + File {
-  let written = distinct_sorted(flat_map(views.made, .surface.writes))
-  let extra = distinct_sorted(unwritten(tab, open, written))
-  let key = ck_key("LOADS3", [
+  let written = written_names(views.made)
+  let spelled = spelled_in(tab, open)
+  let extra = distinct_sorted(unwritten(spelled, written))
+  let key = ck_key("LOADS4", [
     store.shows,
     ck_compose(written),
     ck_compose(extra),
@@ -76,7 +78,7 @@ pub(pkg) fn loads_of(
   let rows = match memo_read(store.dir, key) {
     Some(rows) -> rows
     None -> {
-      let rows = reach_rows(tab, clean, views, extra)
+      let rows = reach_rows(tab, clean, views, written, extra)
       memo_write(store.dir, key, rows)
       rows
     }
@@ -89,9 +91,9 @@ pub(pkg) fn loads_of(
   })
   let called = core_reach(
     tab,
-    list_append(open, flat_map(judged, ds => map(filter(ds, p => is_kept(p.fst)), .snd))),
+    flat_map(judged, ds => map(filter(ds, p => is_kept(p.fst)), .snd)),
     flat_map(judged, ds => map(filter(ds, p => not is_kept(p.fst)), .snd)),
-    list_append(written, reach_minted_bare())
+    concat([written, reach_minted_bare(), spelled])
   )
   let read = map(judged, ds => map(filter(ds, p => is_read(p.fst, called)), .snd))
   (Loads { got: got }, read)
@@ -136,18 +138,22 @@ fn is_read(v: Verdict, called: NameIndex[String]) : Bool = match v {
   VGone -> false
 }
 
-fn distinct_sorted(xs: [String]) : [String] = match sort(xs) {
-  [] -> []
-  [x, ...rest] -> list_reverse(
-    foldl(
-      rest,
-      [x],
-      (acc, y) => match acc {
-        [last, ..._] if last == y -> acc
-        _ -> [y, ...acc]
-      }
-    )
-  )
+# The names are told apart by hash before sorting: a program spells each of
+# them many times.
+# Every name `views` spell, sorted. Each module drops its repeats on its own thread.
+fn written_names(views: [ModView]) : [String] / Console + File =
+  distinct_sorted(concat(__par_map(views, v => distinct(v.surface.writes, idx_empty(), []))))
+
+fn distinct_sorted(xs: [String]) : [String] = sort(distinct(xs, idx_empty(), []))
+
+fn distinct(xs: [String], seen: NameIndex[String], acc: [String]) : [String] = match xs {
+  [] -> acc
+  [x, ...rest] ->
+    if has_key(seen, x) {
+      distinct(rest, seen, acc)
+    } else {
+      distinct(rest, idx_prepend(seen, x, x), [x, ...acc])
+    }
 }
 
 fn keys_answered(rows: [UnitAnswer], answer: String) : NameIndex[String] = foldl(
@@ -163,9 +169,14 @@ fn reach_rows(
   tab: SymTab,
   clean: [(String, [Decl])],
   views: Views,
+  written: [String],
   extra: [String]
 ) : [UnitAnswer] {
-  let all = concat([views.core, views.clean, views.made])
+  # A core row is in sight of every file, so with no other clean unit the
+  # names spelled alone say what is reached, whatever module spells them.
+  let core_only = views.clean == []
+  let all = if core_only { views.core } else { concat([views.core, views.clean, views.made]) }
+  let made_rows = flat_map(views.made, .surface.rows)
   let g = graph_of(views.core, all)
   let forced = flat_map(
     clean,
@@ -177,13 +188,21 @@ fn reach_rows(
       )
     }
   )
+  let spelled_made = if core_only {
+    let shown = foldl(written, idx_empty(), (acc, n) => idx_prepend(acc, n, n))
+    let named = filter(flat_map(made_rows, .names), n => not reach_has(shown, n))
+    anywhere(list_append(written, named))
+  } else {
+    made_seeds(g, views.made)
+  }
+  let heads = if core_only { head_names(made_rows) } else { idx_empty() }
   let seeds = concat([
-    made_seeds(g, views.made),
+    spelled_made,
     anywhere(extra),
     anywhere(reach_minted_names()),
     map(reach_minted_calls(), c => Item { from: c.fst, name: c.snd }),
     kept_seeds(list_append(views.core, views.clean)),
-    anywhere(union_names(g, list_append(views.core, views.clean))),
+    anywhere(union_names(g, heads, list_append(views.core, views.clean))),
     forced
   ])
   let got = walk_names(g, seeds, idx_empty(), idx_empty())
@@ -328,10 +347,14 @@ fn made_seeds(g: Graph, made: [ModView]) : [Item] = flat_map(
   }
 )
 
+# The names `ds` spell, repeated across pieces, each piece read on its own thread.
+fn spelled_in(tab: SymTab, ds: [Decl]) : [String] / Console + File =
+  concat(__par_map(pieces_of(ds), p => reach_spelled(tab, p.snd)))
+
 # The names the compiler wrote into the declarations, which no text shows.
-fn unwritten(tab: SymTab, open: [Decl], written: [String]) : [String] {
+fn unwritten(spelled: [String], written: [String]) : [String] {
   let shown = foldl(written, idx_empty(), (acc, n) => idx_prepend(acc, n, n))
-  filter(reach_spelled(tab, open), n => not reach_has(shown, n))
+  filter(spelled, n => not reach_has(shown, n))
 }
 
 # What the rows that are always read spell, and the heads of the checks.
@@ -352,15 +375,27 @@ fn map_fn_names(tab: SymTab, ds: [Decl]) : [String] = flat_map(
   }
 )
 
-# Whether a declaration is spelled `n`, not only a constructor of one.
-fn spells(g: Graph, n: String) : Bool = any(idx_chain(g.named, n), a => a.name == n and a.head)
+# Whether a declaration is spelled `n`, not only a constructor of one. `heads`
+# holds those of the rows left out of `g`.
+fn spells(g: Graph, heads: NameIndex[String], n: String) : Bool =
+  any(idx_chain(g.named, n), a => a.name == n and a.head) or has_key(heads, n)
+
+fn head_names(rows: [SurfaceRow]) : NameIndex[String] = foldl(
+  rows,
+  idx_empty(),
+  (ix, r) => match r.names {
+    [head, ..._] -> idx_prepend(ix, head, head)
+    [] -> ix
+  }
+)
 
 # A union lists types by their names, and is read whether or not one is named:
 # what the typer finds about it is asked of the whole program.
-fn union_names(g: Graph, views: [ModView]) : [String] = flat_map(
+fn union_names(g: Graph, heads: NameIndex[String], views: [ModView]) : [String] = flat_map(
   flat_map(views, .surface.rows),
   r => match r.names {
-    [head, ...ctors] if r.proto == "" and any(ctors, c => c != head and spells(g, c)) -> [head]
+    [head, ...ctors] if r.proto == "" and any(ctors, c => c != head and spells(g, heads, c)) ->
+      [head]
     _ -> []
   }
 )
