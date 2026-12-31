@@ -555,19 +555,28 @@ fn take_compiled(p: Progress, u: Placed, c: Compiled) : Progress {
 
 # --- the program unit ----------------------------------------------------
 
-fn finish(req: Req, cx: Monoed, b: Build, p: Progress) : Int / Console + File {
+fn finish(
+  req: Req,
+  cx: Monoed,
+  b: Build,
+  p: Progress
+) : Int / Console + File + Mutable {
   let done = sort_by(p.done, (x, y) => x.at - y.at)
   let tells = map(done, .tells)
   let frame = b.door.lowering.frame
   let kp = KProgram { ...frame, runners: flat_map(tells, .runners) }
-  let calls = call_index(flat_map(tells, .nodes))
-  report_tails(kp.tab, calls, tells)
+  let endings = __par_map(
+    [() => TailLines(tail_lines(kp.tab, tells)), () => Program(program_of(cx, b, done))],
+    one => one()
+  )
+  let [TailLines(lines), Program(unit)] = endings
+  each(lines, line => eprint(line))
   if req.kir_verify != "" {
     let _k = kir_lin_hook(back_join(p.made, b.door).kp, req.kir_verify)
   } else {
     ()
   }
-  match emit_program_object(b.emit, kp, program_of(cx, b, done, calls), p.heads, b.frames) {
+  match emit_program_object(b.emit, kp, unit, p.heads, b.frames) {
     None -> 1
     Some(program) -> {
       print(match b.emit.form {
@@ -582,18 +591,21 @@ fn finish(req: Req, cx: Monoed, b: Build, p: Progress) : Int / Console + File {
   }
 }
 
+# What the end of a build works out from every unit at once.
+type Ending = TailLines([String]) | Program(ProgramUnit)
+
 # A cycle of calls may pass through a closure another unit runs, so what is
 # recursive is asked of the program.
-fn report_tails(tab: SymTab, calls: CallIndex, tells: [UnitTells]) : Unit / Console =
+fn tail_lines(tab: SymTab, tells: [UnitTells]) : [String] =
   match flat_map(tells, .misses) {
-    [] -> ()
-    ms -> kt_report(tab, calls, ms)
+    [] -> []
+    ms -> kt_lines(tab, flat_map(tells, .nodes), ms)
   }
 
 # A constructor some code of the program rebuilds in place is not interned, and
 # an impl nothing looks up is not registered: only the functions the program can
 # run are asked, whatever their units hold.
-fn program_of(cx: Monoed, b: Build, done: [Done], calls: CallIndex) : ProgramUnit {
+fn program_of(cx: Monoed, b: Build, done: [Done]) : ProgramUnit {
   let tells = map(done, .tells)
   let tab = b.door.tab
   let types = filter(cx.monoed.mono_decls, d => declared_fn(d) == [])
@@ -601,13 +613,14 @@ fn program_of(cx: Monoed, b: Build, done: [Done], calls: CallIndex) : ProgramUni
   let ids = b.door.lowering.frame.ids
   let fns = register_fn_decls(decls, tab, b.specs, b.door.entry)
   let frame = b.door.lowering.frame
+  let nodes = flat_map(tells, .nodes)
   let roots = concat([
-    flat_map(tells, .nodes) |? (n => n.decl == b.door.entry) | .sym,
+    nodes |? (n => n.decl == b.door.entry) | .sym,
     map(flat_map(tells, .runners), .sym),
     flat_map(concat([frame.defaults, frame.runner_defaults, frame.synth_defaults]), default_syms),
     map(frame.exports, .sym)
   ])
-  let runs = reached(calls, roots, nproto_impls(decls, ids, fns))
+  let runs = reached(call_index(nodes), roots, nproto_impls(decls, ids, fns))
   let pu = program_unit(decls, tab, ids, register_variants(decls, tab), fns, runs.rebuilds)
   ProgramUnit {
     ...pu,
