@@ -1,10 +1,12 @@
 #[doc("""
-Which functions of the units already compiled a build reads.
+Which declarations of the units already compiled a build reads.
 
-A function of a clean unit is read only when a name reaches it: from what is
-compiled now, through the bodies and the types read on the way. A constant, or
-a sum or record type that derives nothing, is read only when a name reaches it
-through the rows of the clean units. Everything else a unit declares is read
+A name spelled in a module resolves in that module, in what its file imports,
+in the core or in a module it spells as a qualifier. A function, a constant, or
+a sum or record type that derives nothing, of a clean unit is read only when a
+name reaches it that way, through the rows of the modules on the way. A name
+the compiler writes, one a compiled file spells and nothing it sees answers,
+and one it declares reach every module. Everything else a unit declares is read
 always, since a program can meet an impl or an effect whose name it never
 writes.
 """)]
@@ -12,40 +14,276 @@ writes.
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
+import compiler.cache_key
 import compiler.core_reach
 import compiler.infer_index
 import compiler.symtab
+import compiler.unit_memo
 import compiler.unit_surface
-import compiler.written
 
-#[doc("What a build reads of its clean units: the names it reaches, those the text of the units declares, and those that reach a type or a constant.")]
+#[doc("A module of the program as the reach sees it: its surface, and the modules its imports bring into its file.")]
+pub(pkg) type ModView = { surface: ModSurface, imports: [String] }
+
+#[doc("The modules of a program: the core's, those of the units already compiled and those compiled now.")]
+pub(pkg) type Views = { core: [ModView], clean: [ModView], made: [ModView] }
+
+#[doc("What a build reads of its clean units: of the rows, by module and name, those a use in sight reaches and those none does, and the names the code read calls.")]
 pub(pkg) type Loads = {
-  priv seen: NameIndex[String],
-  priv shown: NameIndex[String],
-  priv named: NameIndex[String]
+  priv got: NameIndex[String],
+  priv gone: NameIndex[String],
+  priv called: NameIndex[String]
 }
 
-#[doc("What `open`, the declarations compiled now, reaches among `clean`, those of the units that show `shown`, without the bodies their objects hold. `writes` are the names the text of `open` spells, some inside a pattern or a type.")]
+#[doc("Where the reach of a program is kept, and the digest of what all its units show.")]
+pub(pkg) type LoadStore = { dir: String, shows: String }
+
+# A declaration row, under one of the names it answers to. `head` marks the
+# name the declaration is spelled, not that of a constructor or an operation.
+pub(pkg) type At = { name: String, mod: String, head: Bool, refs: [String] }
+
+# A name used in the module `from`, or anywhere when `from` is empty.
+type Item = { from: String, name: String }
+
+# The rows by name, and by module and name; the core modules; and the other
+# modules each file sees, as a list by file and as a set of pairs.
+type Graph = {
+  named: NameIndex[At],
+  placed: NameIndex[(String, At)],
+  core: NameIndex[String],
+  sees: NameIndex[(String, String)],
+  pairs: NameIndex[String]
+}
+
+#[doc("What `open`, the declarations compiled now, reaches among `clean`, those of the clean modules by home. A function is read when the code calls its name and a use in sight of its module reaches it. The reach is kept in `store`: an edit inside a body that spells nothing new leaves it as it is.")]
 pub(pkg) fn loads_of(
   tab: SymTab,
   open: [Decl],
-  clean: [Decl],
-  shown: [ModSurface],
-  writes: [String]
-) : Loads {
-  let names =
-    foldl(
-      flat_map(shown, .rows),
-      idx_empty(),
-      (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, n))
-    )
-  let none = Loads { seen: idx_empty(), shown: names, named: idx_empty() }
-  let (always, asked) = partition(clean, d => is_loaded(none, tab, d))
-  let seeds = list_append(writes, reach_minted_names())
-  let loads = Loads { ...none, seen: core_reach(tab, list_append(open, always), asked, seeds) }
-  let read = filter(clean, d => is_loaded(loads, tab, d))
-  Loads { ...loads, named: names_reached(shown, list_append(seeds, map_fn_names(tab, read))) }
+  clean: [(String, [Decl])],
+  views: Views,
+  store: LoadStore
+) : Loads / Console + File {
+  let written = distinct_sorted(flat_map(views.made, .surface.writes))
+  let extra = distinct_sorted(unwritten(tab, open, written))
+  let key = ck_key("LOADS1", [
+    store.shows,
+    ck_compose(written),
+    ck_compose(extra),
+    ck_compose(map(views.made, v => ck_compose([v.surface.mod, ...v.imports])))
+  ])
+  let rows = match memo_read(store.dir, key) {
+    Some(rows) -> rows
+    None -> {
+      let rows = reach_rows(tab, clean, views, extra)
+      memo_write(store.dir, key, rows)
+      rows
+    }
+  }
+  let loads =
+    Loads { got: keys_answered(rows, "+"), gone: keys_answered(rows, ""), called: idx_empty() }
+  let parted = map(clean, c => partition(c.snd, d => is_always(loads, tab, c.fst, d)))
+  let called = core_reach(
+    tab,
+    list_append(open, flat_map(parted, .fst)),
+    flat_map(parted, .snd),
+    list_append(written, reach_minted_names())
+  )
+  Loads { ...loads, called: called }
 }
+
+fn distinct_sorted(xs: [String]) : [String] = match sort(xs) {
+  [] -> []
+  [x, ...rest] -> list_reverse(
+    foldl(
+      rest,
+      [x],
+      (acc, y) => match acc {
+        [last, ..._] if last == y -> acc
+        _ -> [y, ...acc]
+      }
+    )
+  )
+}
+
+fn keys_answered(rows: [UnitAnswer], answer: String) : NameIndex[String] = foldl(
+  rows,
+  idx_empty(),
+  (ix, r) => if r.answer == answer { idx_prepend(ix, r.unit, r.unit) } else { ix }
+)
+
+# Each row of the program by module and name, answered `+` when it is reached.
+fn reach_rows(
+  tab: SymTab,
+  clean: [(String, [Decl])],
+  views: Views,
+  extra: [String]
+) : [UnitAnswer] {
+  let all = concat([views.core, views.clean, views.made])
+  let g = graph_of(views.core, all)
+  let forced = flat_map(
+    clean,
+    c => map(
+      map_fn_names(tab, filter(c.snd, d => is_forced(tab, c.fst, d))),
+      n => Item { from: c.fst, name: n }
+    )
+  )
+  let seeds = concat([
+    made_seeds(g, views.made),
+    anywhere(extra),
+    anywhere(reach_minted_names()),
+    kept_seeds(list_append(views.core, views.clean)),
+    anywhere(union_names(g, list_append(views.core, views.clean))),
+    forced
+  ])
+  let got = walk_names(g, seeds, idx_empty(), idx_empty())
+  flat_map(
+    all,
+    v => flat_map(
+      v.surface.rows,
+      r => map(
+        r.names,
+        n => {
+          let k = pair_key(v.surface.mod, n)
+          UnitAnswer { unit: k, answer: if has_key(got, k) { "+" } else { "" } }
+        }
+      )
+    )
+  )
+}
+
+fn graph_of(core: [ModView], all: [ModView]) : Graph {
+  let spelled = foldl(
+    all,
+    idx_empty(),
+    (acc, v) => {
+      let home = v.surface.mod
+      let short = last(split(home, "__")) ?? home
+      let named = idx_prepend(acc, home, (home, home))
+      if short == home { named } else { idx_prepend(named, short, (short, home)) }
+    }
+  )
+  let sight = foldl(
+    all,
+    Sight { sees: idx_empty(), pairs: idx_empty() },
+    (acc, v) => {
+      let home = v.surface.mod
+      let imported = foldl(v.imports, acc, (st, m) => seeing(st, home, m))
+      foldl(
+        v.surface.writes,
+        imported,
+        (st, w) => foldl(
+          idx_chain(spelled, w),
+          st,
+          (a, s) => if s.fst == w { seeing(a, home, s.snd) } else { a }
+        )
+      )
+    }
+  )
+  let rows = flat_map(
+    all,
+    v => flat_map(
+      v.surface.rows,
+      r => map(
+        enumerate(r.names),
+        n => At { name: n.snd, mod: v.surface.mod, head: n.fst == 0, refs: r.refs }
+      )
+    )
+  )
+  Graph {
+    named: foldl(rows, idx_empty(), (ix, a) => idx_prepend(ix, a.name, a)),
+    placed: foldl(
+      rows,
+      idx_empty(),
+      (ix, a) => {
+        let k = pair_key(a.mod, a.name)
+        idx_prepend(ix, k, (k, a))
+      }
+    ),
+    core: foldl(core, idx_empty(), (acc, v) => idx_prepend(acc, v.surface.mod, v.surface.mod)),
+    sees: sight.sees,
+    pairs: sight.pairs
+  }
+}
+
+type Sight = { sees: NameIndex[(String, String)], pairs: NameIndex[String] }
+
+fn seeing(st: Sight, from: String, mod: String) : Sight {
+  let k = pair_key(from, mod)
+  if from == mod or has_key(st.pairs, k) {
+    st
+  } else {
+    Sight { sees: idx_prepend(st.sees, from, (from, mod)), pairs: idx_prepend(st.pairs, k, k) }
+  }
+}
+
+fn pair_key(mod: String, name: String) : String = "#{mod} #{name}"
+
+fn has_key(ix: NameIndex[String], k: String) : Bool = contains(idx_chain(ix, k), k)
+
+fn is_declared(g: Graph, name: String) : Bool = any(idx_chain(g.named, name), a => a.name == name)
+
+# The rows of `name` in sight of the module `from`, all of them when it is
+# empty. Whichever is shorter is walked: the homonyms or the modules in sight.
+fn in_sight(g: Graph, from: String, name: String) : [At] {
+  let rows = filter(idx_chain(g.named, name), a => a.name == name)
+  if from == "" or rows == [] {
+    rows
+  } else {
+    let seen = filter(idx_chain(g.sees, from), p => p.fst == from)
+    if list_length(rows) <= list_length(seen) + 16 {
+      filter(rows, a => visible(g, from, a.mod))
+    } else {
+      let mods = [from, ...map(seen, .snd)]
+      list_append(
+        filter(rows, a => has_key(g.core, a.mod) and a.mod != from),
+        flat_map(
+          filter(mods, m => m == from or (not has_key(g.core, m))),
+          m => {
+            let k = pair_key(m, name)
+            map(filter(idx_chain(g.placed, k), p => p.fst == k), .snd)
+          }
+        )
+      )
+    }
+  }
+}
+
+fn visible(g: Graph, from: String, mod: String) : Bool =
+  from == mod or has_key(g.core, mod) or has_key(g.pairs, pair_key(from, mod))
+
+fn anywhere(names: [String]) : [Item] = map(names, n => Item { from: "", name: n })
+
+# What the compiled files spell, and every homonym of what they declare. A name
+# nothing in sight answers reaches them all, so a message can still find it.
+fn made_seeds(g: Graph, made: [ModView]) : [Item] = flat_map(
+  made,
+  v => {
+    let mod = v.surface.mod
+    let used = map(
+      v.surface.writes,
+      n => Item {
+        from: if in_sight(g, mod, n) == [] { "" } else { mod },
+        name: n
+      }
+    )
+    list_append(used, anywhere(flat_map(v.surface.rows, .names)))
+  }
+)
+
+# The names the compiler wrote into the declarations, which no text shows.
+fn unwritten(tab: SymTab, open: [Decl], written: [String]) : [String] {
+  let shown = foldl(written, idx_empty(), (acc, n) => idx_prepend(acc, n, n))
+  filter(reach_spelled(tab, open), n => not reach_has(shown, n))
+}
+
+# What the rows that are always read spell, and the heads of the checks.
+fn kept_seeds(views: [ModView]) : [Item] = flat_map(
+  views,
+  v => {
+    let m = v.surface
+    let rows = if is_pinned(m.mod) { m.rows } else { filter(m.rows, .kept) }
+    map(list_append(flat_map(rows, .refs), m.blocks), n => Item { from: m.mod, name: n })
+  }
+)
 
 fn map_fn_names(tab: SymTab, ds: [Decl]) : [String] = flat_map(
   ds,
@@ -55,61 +293,47 @@ fn map_fn_names(tab: SymTab, ds: [Decl]) : [String] = flat_map(
   }
 )
 
-type NamedRow = { name: String, row: SurfaceRow }
-
-# The names `seeds` reach, with those every row that is always read spells,
-# through the rows of the names on the way.
-fn names_reached(shown: [ModSurface], seeds: [String]) : NameIndex[String] {
-  let ix = foldl(
-    flat_map(shown, .rows),
-    idx_empty(),
-    (acc, r) => foldl(r.names, acc, (a, n) => idx_prepend(a, n, NamedRow { name: n, row: r }))
-  )
-  let always = flat_map(
-    shown,
-    m => flat_map(
-      if is_pinned(m.mod) { m.rows } else { filter(m.rows, .kept) },
-      .refs
-    )
-  )
-  let blocks = flat_map(shown, .blocks)
-  walk_names(ix, concat([seeds, always, blocks, union_names(ix, shown)]), idx_empty())
-}
+# Whether a declaration is spelled `n`, not only a constructor of one.
+fn spells(g: Graph, n: String) : Bool = any(idx_chain(g.named, n), a => a.name == n and a.head)
 
 # A union lists types by their names, and is read whether or not one is named:
 # what the typer finds about it is asked of the whole program.
-fn union_names(ix: NameIndex[NamedRow], shown: [ModSurface]) : [String] =
-  flat_map(
-    flat_map(shown, .rows),
-    r => match r.names {
-      [head, ...ctors] if r.proto == "" and any(ctors, c => c != head and is_row(ix, c)) -> [head]
-      _ -> []
-    }
-  )
+fn union_names(g: Graph, views: [ModView]) : [String] = flat_map(
+  flat_map(views, .surface.rows),
+  r => match r.names {
+    [head, ...ctors] if r.proto == "" and any(ctors, c => c != head and spells(g, c)) -> [head]
+    _ -> []
+  }
+)
 
-# Whether a declaration is spelled `n`, not only a constructor of one.
-fn is_row(ix: NameIndex[NamedRow], n: String) : Bool =
-  any(
-    idx_chain(ix, n),
-    r => r.name == n
-      and (match r.row.names {
-        [head, ..._] -> head == n
-        [] -> false
-      })
-  )
-
+# The modules where each name of `work` is reached, with what their rows of
+# that name spell reached from them.
 fn walk_names(
-  ix: NameIndex[NamedRow],
-  work: [String],
-  seen: NameIndex[String]
+  g: Graph,
+  work: [Item],
+  asked: NameIndex[String],
+  got: NameIndex[String]
 ) : NameIndex[String] = match work {
-  [] -> seen
-  [n, ...rest] -> if reach_has(seen, n) {
-    walk_names(ix, rest, seen)
-  } else {
-    let mine = map(filter(idx_chain(ix, n), r => r.name == n), .row)
-    let more = flat_map(mine, .refs)
-    walk_names(ix, list_append(more, rest), idx_prepend(seen, n, n))
+  [] -> got
+  [it, ...rest] -> {
+    # Most names are locals, which no row answers.
+    let key = if is_declared(g, it.name) { pair_key(it.from, it.name) } else { "" }
+    if key == "" or has_key(asked, key) {
+      walk_names(g, rest, asked, got)
+    } else {
+      let fresh =
+        filter(in_sight(g, it.from, it.name), a => not has_key(got, pair_key(a.mod, a.name)))
+      let now = foldl(
+        fresh,
+        got,
+        (acc, a) => {
+          let k = pair_key(a.mod, a.name)
+          idx_prepend(acc, k, k)
+        }
+      )
+      let more = flat_map(fresh, a => map(a.refs, n => Item { from: a.mod, name: n }))
+      walk_names(g, list_append(more, rest), idx_prepend(asked, key, key), now)
+    }
   }
 }
 
@@ -120,7 +344,8 @@ pub(pkg) fn is_named(l: Loads, tab: SymTab, home: String, d: Decl) : Bool =
       DDerive(_, _, _, _) -> true
       _ -> match decl_transparent_inner(d) {
         Some(inner) -> is_named(l, tab, home, inner)
-        None -> (not decl_prunes(d)) or any(declared_names(tab, d), n => reach_has(l.named, n))
+        None -> (not decl_prunes(d))
+          or any(declared_names(tab, d), n => has_key(l.got, pair_key(home, n)))
       }
     })
 
@@ -143,19 +368,46 @@ pub(pkg) fn declared_names(tab: SymTab, d: Decl) : [String] = match d {
 fn is_pinned(home: String) : Bool =
   contains([...reach_called_modules(), ...reach_pinned_modules()], home)
 
-#[doc("Whether a build reads `d`, a declaration of a clean unit. One the compiler writes shows in no text, and C knows an exported one by its symbol.")]
-pub(pkg) fn is_loaded(l: Loads, tab: SymTab, d: Decl) : Bool = match d {
-  DFn(_, fid, _, _, _, _, body, _, _, _, _, home) -> {
-    let n = written_text(sym_name(tab, fnid_sym(fid)))
-    reach_has(l.seen, n)
-      or (not contains(idx_chain(l.shown, n), n))
+#[doc("Whether a build reads `d`, a declaration of the clean module `mod`. One the compiler writes has no row.")]
+pub(pkg) fn is_loaded(l: Loads, tab: SymTab, mod: String, d: Decl) : Bool = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> {
+    let n = name_of(tab, fnid_sym(fid))
+    let k = pair_key(mod, n)
+    if has_key(l.got, k) {
+      reach_has(l.called, n) or is_forced(tab, mod, d)
+    } else {
+      is_always(l, tab, mod, d)
+    }
+  }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> is_loaded(l, tab, mod, inner)
+    None -> true
+  }
+}
+
+# Read whatever is called: a function with no row, or a forced one.
+fn is_always(l: Loads, tab: SymTab, mod: String, d: Decl) : Bool = match d {
+  DFn(_, fid, _, _, _, _, _, _, _, _, _, _) -> {
+    let k = pair_key(mod, name_of(tab, fnid_sym(fid)))
+    ((not has_key(l.got, k)) and (not has_key(l.gone, k))) or is_forced(tab, mod, d)
+  }
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> is_always(l, tab, mod, inner)
+    None -> true
+  }
+}
+
+# C knows an exported function by its symbol, and the compiler calls those of
+# a pinned module by name.
+fn is_forced(tab: SymTab, mod: String, d: Decl) : Bool = match d {
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, home) ->
+    is_pinned(mod)
       or (map(home, is_pinned) ?? true)
       or is_some(mint_export(sym_mint(tab, fnid_sym(fid))))
       or is_foreign(body)
-  }
   _ -> match decl_transparent_inner(d) {
-    Some(inner) -> is_loaded(l, tab, inner)
-    None -> true
+    Some(inner) -> is_forced(tab, mod, inner)
+    None -> false
   }
 }
 
