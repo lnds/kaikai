@@ -9,6 +9,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -126,6 +129,15 @@ int kaicli_copy_file(const char *from, const char *to) {
     struct stat st;
     char part[4096];
     if (stat(from, &st) != 0 || snprintf(part, sizeof(part), "%s.%ld.part", to, (long) getpid()) >= (int) sizeof(part)) return 0;
+#ifdef __APPLE__
+    /* A clone shares the blocks; it also takes the source's time, so the time is reset.
+       Where the filesystem cannot clone, the bytes are copied below. */
+    unlink(part);
+    if (S_ISREG(st.st_mode) && clonefile(from, part, CLONE_NOOWNERCOPY) == 0) {
+        if (chmod(part, st.st_mode & 0777) == 0 && utimensat(AT_FDCWD, part, NULL, 0) == 0 && rename(part, to) == 0) return 1;
+        unlink(part);
+    }
+#endif
     int in = open(from, O_RDONLY);
     if (in < 0) return 0;
     int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
