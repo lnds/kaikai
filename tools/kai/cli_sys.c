@@ -160,7 +160,12 @@ int kaicli_copy_file(const char *from, const char *to) {
     return ok;
 }
 
-int kaicli_refresh(const char *path);
+/* Marks a kept file as used, unless it was marked within the last minute. */
+static void used_now(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && time(NULL) - st.st_mtime >= 60)
+        (void) utimensat(AT_FDCWD, path, NULL, 0);
+}
 
 /* `ln -f from to`. A free `to` takes the link directly; one that exists is
    replaced through a sibling renamed into place. */
@@ -200,7 +205,7 @@ static void *link_queued(void *arg) {
         size_t i = link_next++;
         pthread_mutex_unlock(&link_lock);
         if (i >= link_n) return arg;
-        if (kaicli_link_file(links[i].from, links[i].to)) (void) kaicli_refresh(links[i].from);
+        if (kaicli_link_file(links[i].from, links[i].to)) used_now(links[i].from);
     }
 }
 
@@ -794,6 +799,60 @@ int kaicli_sha_pieces(void *h, const char *path) {
     }
     free(p.sums);
     return !p.bad;
+}
+
+/* File digests queued by `kaicli_digest_add`, taken together by
+   `kaicli_digest_run`: an installation holds a thousand files to check. */
+static struct { char *path, *head, hex[65]; } *digests;
+static size_t digest_n, digest_cap, digest_next;
+static pthread_mutex_t digest_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void kaicli_digest_add(const char *path, const char *head) {
+    if (digest_n == digest_cap) {
+        digest_cap = digest_cap ? 2 * digest_cap : 64;
+        digests = realloc(digests, digest_cap * sizeof *digests);
+        if (!digests) abort();
+    }
+    digests[digest_n].path = strdup(path);
+    digests[digest_n].head = strdup(head);
+    if (!digests[digest_n].path || !digests[digest_n].head) abort();
+    digests[digest_n].hex[0] = 0;
+    digest_n++;
+}
+
+static void *digest_queued(void *arg) {
+    for (;;) {
+        pthread_mutex_lock(&digest_lock);
+        size_t i = digest_next++;
+        pthread_mutex_unlock(&digest_lock);
+        if (i >= digest_n) return arg;
+        Sha *s = kaicli_sha_new();
+        kaicli_sha_str(s, digests[i].head);
+        (void) kaicli_sha_pieces(s, digests[i].path);
+        memcpy(digests[i].hex, kaicli_sha_hex(s), sizeof digests[i].hex);
+        free(s);
+    }
+}
+
+void kaicli_digest_run(void) {
+    pthread_t threads[HASHERS - 1];
+    digest_next = 0;
+    int64_t started = 0, others = kaicli_ncpu() < HASHERS ? kaicli_ncpu() - 1 : HASHERS - 1;
+    while (started < others && started + 1 < (int64_t) digest_n &&
+           pthread_create(&threads[started], NULL, digest_queued, NULL) == 0)
+        started++;
+    digest_queued(NULL);
+    while (started > 0) pthread_join(threads[--started], NULL);
+}
+
+/* The digest of the `i`th queued file; the last one taken empties the queue. */
+const char *kaicli_digest_take(int64_t i) {
+    static char hex[65];
+    memcpy(hex, digests[i].hex, sizeof hex);
+    free(digests[i].path);
+    free(digests[i].head);
+    if ((size_t) i + 1 == digest_n) digest_n = 0;
+    return hex;
 }
 
 const char *kaicli_sha_hex(void *h) {

@@ -200,14 +200,17 @@ flip() {
 }
 cut_manifest() { sed '$d' "$W/set/MANIFEST" > MANIFEST; }
 swap_core() { cp "$OTHER/$THEIRS" "$OURS"; cp "$OTHER/$THEIRS.sum" "$OURS.sum"; }
-swap_runtime() { cp "$OTHER"/runtime-*.o "$(basename "$W"/set/runtime-*.o)"; }
+swap_runtime() {
+  local theirs=("$OTHER"/runtime-*.o) f
+  for f in runtime-*.o; do cp "${theirs[0]}" "$f"; done
+}
 swap_all() { rm -f ./*; cp "$OTHER"/* .; }
 
 refused_each() { local f; for f in "$@"; do refused "damaged-$f" flip "$f"; done; }
 # The manifest seals every file in one way, so one of each kind stands for it.
 (cd "$W/set" && ls | grep -v '^MANIFEST$') > "$W/files"
 sed '1d;$d' "$W/set/MANIFEST" | cut -d' ' -f2 | sort | cmp - <(sort "$W/files") || fail "the manifest does not name every file"
-names=(MANIFEST "$OURS" "$OURS.sum" "$(grep '^runtime-' "$W/files")")
+names=(MANIFEST "$OURS" "$OURS.sum" "$(grep -m 1 '^runtime-' "$W/files")")
 for e in '^core-.*[.]kab$' '[.]unit$' '[.]front$' '[.]o$'; do
   names+=("$(grep "$e" "$W/files" | grep -vxF -e "$OURS" | grep -v '^runtime-' | tail -n 1)")
 done
@@ -215,7 +218,7 @@ n=${#names[@]}; q=$(((n + 3) / 4))
 all refused_each "${names[@]:0:q}" \; refused_each "${names[@]:q:q}" \; \
   refused_each "${names[@]:2*q:q}" \; refused_each "${names[@]:3*q}" \;
 all refused empty-manifest cp /dev/null MANIFEST \; refused cut-manifest cut_manifest \; \
-  refused no-runtime rm "$(basename "$W"/set/runtime-*.o)" \; refused unnamed-file touch core-0000000000000000.kab \;
+  refused no-runtime sh -c 'rm runtime-*.o' \; refused unnamed-file touch core-0000000000000000.kab \;
 all refused swapped-core swap_core \; refused swapped-runtime swap_runtime \; \
   refused swapped-manifest cp "$OTHER/MANIFEST" MANIFEST \; refused swapped-set swap_all \;
 [ "$(ls -d "$W"/case-*.prefix | wc -l)" -eq $((n + 8)) ] || fail "not every case ran"
