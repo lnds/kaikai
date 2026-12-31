@@ -545,10 +545,14 @@ static const char *kai_llvm_pass_pipeline(void) {
 }
 
 /* Leads with globaldce: the merged runtime bodies are internal, so the
- * ones the module never reaches go before the pipeline spends work on them. */
+ * ones the module never reaches go before the pipeline spends work on them.
+ * An O0 build also promotes the register slots: selecting and allocating their
+ * loads and stores costs more than the promotion. */
 static int64_t kai_llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm) {
     char pipeline[64];
-    snprintf(pipeline, sizeof pipeline, "globaldce,%s", kai_llvm_pass_pipeline());
+    const char *level = kai_llvm_pass_pipeline();
+    snprintf(pipeline, sizeof pipeline, "globaldce,%s%s", level,
+             strcmp(level, "default<O0>") == 0 ? ",function(mem2reg)" : "");
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
     LLVMErrorRef e = LLVMRunPasses(m, pipeline, tm, opts);
     LLVMDisposePassBuilderOptions(opts);
