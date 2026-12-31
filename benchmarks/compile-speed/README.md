@@ -49,5 +49,6 @@ The number in parentheses is billions of instructions retired by `kai` and
 
 `kai build`, `cargo build` and `rustc` are the builds used while editing.
 `go build` has a single profile, and it is an optimised one. Compare
-`kai build --release` with `cargo build --release` and `rustc -O`. `rustc` has
+`kai build --release` with `cargo build --release` and `rustc -O`. `kai build --debug`
+is kaikai's unoptimised build, the one to hold against `cargo build`. `rustc` has
 no incremental state here, so its edit and no-change builds are full builds.
