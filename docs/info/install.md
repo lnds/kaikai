@@ -106,7 +106,10 @@ kai build --release app.kai    # -O2, stripped + smaller: ship this
   or copying the binary to another machine loses the line numbers. Run
   `dsymutil <binary>` to get a self-contained `.dSYM`. The
   program runs slower: code dominated by calls and allocation can take
-  several times the instructions of an optimised build.
+  several times the instructions of an optimised build. On Linux the program
+  is linked by `mold`, `lld` or `gold`, the first one installed, which takes a
+  fraction of the time GNU `ld` does after an edit; a build with its own `CC`,
+  `CFLAGS` or native libraries links as before.
 - **`--optimized`** — `-O2`, symbols kept, no DWARF. For measuring or using a
   program while you still work on it.
 - **`--release`** — `-O2`, and the binary is stripped, so it is smaller. The C
