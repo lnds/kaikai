@@ -160,7 +160,12 @@ int kaicli_copy_file(const char *from, const char *to) {
     return ok;
 }
 
-int kaicli_refresh(const char *path);
+/* Marks a kept file as used, unless it was marked within the last minute. */
+static void used_now(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && time(NULL) - st.st_mtime >= 60)
+        (void) utimensat(AT_FDCWD, path, NULL, 0);
+}
 
 /* `ln -f from to`. A free `to` takes the link directly; one that exists is
    replaced through a sibling renamed into place. */
@@ -200,7 +205,7 @@ static void *link_queued(void *arg) {
         size_t i = link_next++;
         pthread_mutex_unlock(&link_lock);
         if (i >= link_n) return arg;
-        if (kaicli_link_file(links[i].from, links[i].to)) (void) kaicli_refresh(links[i].from);
+        if (kaicli_link_file(links[i].from, links[i].to)) used_now(links[i].from);
     }
 }
 
