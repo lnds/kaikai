@@ -64,31 +64,71 @@ pub(pkg) fn copy_front(
   policy: CopyPolicy
 ) : CopyFront / Console + File + Mutable {
   let r = ready(typed, fx)
-  let got = buy_copies(r.cx, policy, r.prog.decls)
+  let (cx, got, found) = bought_and_checked(typed, fx, r, policy)
   let bindings = map(got.copies, c => CopyBinding { copy: poly_decl_fid(c.decl), bound: c.bound })
   let ds = list_append(got.decls, map(got.copies, .decl))
-  let shared = share_copies(ds, r.needs, r.prog.decls, r.cx, bindings, fx.root)
+  let shared = share_copies(ds, r.needs, r.prog.decls, cx, bindings, fx.root)
   CopyFront {
     prog: r.prog,
     decls: canon_handle_instances(shared.decls),
     specs: copy_names(got.copies),
     rows: shared.rows,
     shared: got.shared,
-    cx: r.cx,
-    verdict: vd_merge([endless_verdict(fx, got), checks(typed, fx, r)])
+    cx: cx,
+    verdict: vd_merge([endless_verdict(fx, got), checks_verdict(found)])
   }
 }
 
 #[doc("The verdict `copy_front` gives, which no policy changes, without the program.")]
 pub(pkg) fn copy_checks(typed: TypedProgram, fx: FrontCx) : Verdict / Console + File + Mutable {
   let r = ready(typed, fx)
-  vd_merge([
-    endless_verdict(fx, buy_copies(r.cx, copies_none(), r.prog.decls)),
-    checks(typed, fx, r)
-  ])
+  let (_, got, found) = bought_and_checked(typed, fx, r, copies_none())
+  vd_merge([endless_verdict(fx, got), checks_verdict(found)])
 }
 
-type Ready = { prog: TypedProgram, needs: ProgramNeeds, cx: InstCx }
+type Ready = {
+  prog: TypedProgram,
+  needs: ProgramNeeds,
+  insts: InstIndex,
+  polys: PolyIx,
+  marked: [SymId]
+}
+
+type Half = Bought(InstCx, Copies) | Checked([[Diagnostic]])
+
+# Buying and checking read the same program and neither reads the other's
+# answer, so they run at once. What instances are made in is built by the
+# thread that fills it.
+fn bought_and_checked(
+  typed: TypedProgram,
+  fx: FrontCx,
+  r: Ready,
+  policy: CopyPolicy
+) : (InstCx, Copies, [[Diagnostic]]) / Console + File + Mutable {
+  let halves = __par_map(
+    [
+      () => {
+        let cx = inst_cx(
+          r.prog.decls,
+          r.needs,
+          r.insts,
+          r.polys,
+          r.marked,
+          fx.reg,
+          ps_tab(fx.ps),
+          fx.root
+        )
+        Bought(cx, buy_copies(cx, policy, r.prog.decls))
+      },
+      () => Checked(checks(typed, fx, r))
+    ],
+    half => half()
+  )
+  match halves {
+    [Bought(cx, got), Checked(found)] -> (cx, got, found)
+    _ -> panic("copies: a half of the front is missing")
+  }
+}
 
 fn ready(typed: TypedProgram, fx: FrontCx) : Ready / Console + File + Mutable {
   let tab = ps_tab(fx.ps)
@@ -111,7 +151,9 @@ fn ready(typed: TypedProgram, fx: FrontCx) : Ready / Console + File + Mutable {
   Ready {
     prog: prog,
     needs: pn,
-    cx: inst_cx(prog.decls, pn, insts, polys, specialize_marks(prog.decls), fx.reg, tab, fx.root)
+    insts: insts,
+    polys: polys,
+    marked: specialize_marks(prog.decls)
   }
 }
 
@@ -127,7 +169,11 @@ fn endless_verdict(fx: FrontCx, got: Copies) : Verdict / Console + File =
   vd_render(dedup_diags(map(got.endless, v => bound_diag(fx.file, v)), []))
 
 # None of these looks at a copy, so what a build buys changes no diagnostic.
-fn checks(typed: TypedProgram, fx: FrontCx, r: Ready) : Verdict / Console + File + Mutable {
+fn checks(
+  typed: TypedProgram,
+  fx: FrontCx,
+  r: Ready
+) : [[Diagnostic]] / Console + File + Mutable {
   let ds = r.prog.decls
   let tab = ps_tab(fx.ps)
   # Each check reads the program and prints nothing, so they run at once.
@@ -142,14 +188,15 @@ fn checks(typed: TypedProgram, fx: FrontCx, r: Ready) : Verdict / Console + File
     ],
     one => one()
   )
-  let [dispatch, cmps, crossings] = found
-  let marks = flat_map(ds, d => useless_mark(r.cx, d, fx.df))
-  vd_merge([vd_render(dispatch), vd_render(cmps), vd_render(crossings), vd_render(marks)])
+  list_append(found, [flat_map(ds, d => useless_mark(r.marked, d, fx.df))])
 }
 
-fn useless_mark(cx: InstCx, d: Decl, df: DiagFiles) : [Diagnostic] = match d {
+fn checks_verdict(found: [[Diagnostic]]) : Verdict / Console + File =
+  vd_merge(map(found, ds => vd_render(ds)))
+
+fn useless_mark(marked: [SymId], d: Decl, df: DiagFiles) : [Diagnostic] = match d {
   DFn(_, fid, tps, _, _, _, _, line, col, _, _, _) ->
-    if any(cx.marked, m => sym_same(m, fnid_sym(fid)))
+    if any(marked, m => sym_same(m, fnid_sym(fid)))
       and tbs_positional(tps) == []
       and fn_param_places(d) == [] {
       let msg =
