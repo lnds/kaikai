@@ -627,37 +627,80 @@ Until stage 5 every build compiles every unit, so stages 3 and 4 gain no time.
 > the core object, `core_cut.kai`, `core_reach.kai`, `core_impl_hold.kai` and
 > `ncore_prune_unreachable` go in stage 5, with the caches.
 
-> **Status (2026-12-30):** stage 4 is done. Every pass from scoping to the
-> checks that follow typing takes the declarations of one unit
-> (`front_units.kai`), callee first. What it needs of the others it reads from
-> tables built over `Ifaces` (`decl_iface.kai`), the declarations of the program
-> without their bodies. Typing has one fold (`typed_fold.kai`); the one that took
-> the program as a single module is gone. `tools/unit-text-gate.py` also checks
-> that what the compiler reports about a unit stays equal, place included, when
-> another unit rewrites its bodies.
+> **Status (2026-12-30):** stages 5 and 6 have five parts. The first is done,
+> and so is the second but for the core cuts, which stay. Bitcode for
+> `--release` was measured and is not worth keeping. Units are compiled in
+> batches in import order; the front end and the back half stay on one thread.
+> Interfaces in the place of sources are pending in #3797.
+>
+> The cuts stay because the store does not make up for them yet. With a full
+> store the empty program costs about 1.35 G instructions, and 0.72 G before
+> stage 5. A build reads of a clean unit only the functions it reaches
+> (`unit_load.kai`), but it still opens every module.
+>
+> 1. **The store of units for the native backend, and the library shipped
+>    compiled.** Deleted: the core object with its index, pre-keys and settle
+>    pass, `emit_native_core.kai`, `ncore_prune_unreachable`, the `nmodular`
+>    cache, `KAI_NATIVE_CORE_OBJ`, their tests and
+>    `tools/ncore-prekey-gate.sh`.
+> 2. **The C backend from the same units.** Deletes the `cmodular` cache,
+>    `KAI_MODULAR`, the core cuts, `--full-core`, `KAI_CORE_PRUNE`,
+>    demand-driven typing, `tools/prune-differential.sh` and the
+>    `tools/core-*-gate.sh`, and the row `llvm_emit_object`: `cost-ab` compiles the
+>    sources of the base with the compiler of the branch, so a primitive goes one
+>    pull request after its last call.
+> 3. **Interfaces read in the place of sources.** Deletes `user_cache`, the core
+>    blobs, their flags, `docs/cache-design.md` and the sections of
+>    `docs/build-system.md` about them. Brings the test that traces the files
+>    opened.
+> 4. **Bitcode for the linker under `--release`.**
+> 5. **Units scheduled by import on all cores.** Deletes `warm-core` and the
+>    start-up preparation of the runtime.
+>
+> Part 5 is done as far as it pays. Objects are verified, optimised and emitted
+> on all cores, and the units reach the emitter a batch at a time, in import
+> order. The back half and the front end stay on one thread, since their values
+> are not shared between threads. `warm-core` is gone. The runtime's bitcode is
+> still parsed at process start: that runs beside the front end.
+>
+> The order of 2 and 3 is forced by `cost-ab`: a compile to C keeps no units, so
+> without the cuts the empty program costs 3.91 G instructions and not 1.13 G.
+>
+> Measured on 16 cores with the first one, the compiler as the program (440
+> modules): 39.4 s and 3.9 GB from an empty store, 5.6 s and 0.7 GB after an edit
+> to one body, which compiles one object. The front end still
+> parses every module and reads the interfaces as one program. A one-line program
+> with the shipped library builds in 0.43 s with an empty cache.
 >
 > It differs from this record in these points:
 >
-> - The interface before typing is a declaration without its body, and not yet
->   the entities of [the interface](#the-interface), which are what the store
->   writes. Five things a body or an initialiser holds belong to it: the
->   `requires` clauses, which open the body; the operation a dispatcher finds;
->   the C symbol of an extern function; the default clauses of an effect; and a
->   constant's value when a contract can be checked against it.
-> - Lowering protocols leaves the functions of an impl and the dispatchers of a
->   protocol in the unit that declares them, where they used to follow the whole
->   program. A derived law check goes to the unit of its impl. Only the order of
->   the `--infer` dump shows it.
-> - A core file compiled as the root is part of the core unit.
-> - As in stage 3, a pass goes over all the units before the next one starts.
->   That also keeps the diagnostics of a pass together.
-> - Choosing which core functions to type (`core_cut.kai`) still looks at the
->   bodies of the whole program. It decides what is typed and never how, and goes
->   in stage 5 with the core cuts.
-> - The rewrite of an operation to its impl (`resolve_protocol_calls`), the
->   dictionaries and the purchase of copies receive the joined typed program. The
->   first changes one declaration at a time and reads only the impl registry. The
->   other two read generic bodies, which an interface exports.
+> - The store is flat, shared by all packages, and named by content, where
+>   [the build](#the-build) replaces one file for each module under a lock. Two
+>   configurations or two checkouts share what is equal, no lock is needed, and
+>   the trim by last use bounds it.
+> - There is no `.kaii` yet. A unit has a record of its text and of what it
+>   shows (`unit_plan.kai`), and a record of its object with the questions it
+>   asked and what it tells the units after it (`unit_record.kai`). The source is
+>   still read, and stands for the interface.
+> - What a unit shows is told by the tokens of its declarations
+>   (`unit_surface.kai`), and what it sees by the rows its text can reach
+>   (`unit_reach.kai`). Both err on the side of compiling more. An exported body
+>   counts with its absolute lines, because a trap in it prints one: moving a
+>   generic function compiles its users again.
+> - A private function reached from an exported body is shown with its body when
+>   its needs are read off it, which includes one that uses type parameters
+>   without listing them.
+> - The interface of the core is told whole to every unit.
+> - The unit of the root file is read whole in each build, and so is a unit that
+>   gave a warning, which is how the warning is given again.
+> - The warning for a recursion that is not in tail position is given for the
+>   root module alone.
+> - A unit is known by what the build made of its test blocks, so a module with
+>   none to run is shared by builds and tests.
+> - The debug profile of the library is not shipped: its objects name the
+>   directory of the sources. The profile of `kai test` is `-O0`, and only the
+>   core is shipped for it. The modules of `web` build only for a browser.
+> - `--coverage` and `--kir-verify` keep no units.
 
 > **Status (2026-12-30):** stages 5 and 6 have five parts. The first is done,
 > and so is the second but for the core cuts. The rest is pending: the cuts in
