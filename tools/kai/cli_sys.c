@@ -118,6 +118,8 @@ int kaicli_copy_file(const char *from, const char *to) {
     return ok;
 }
 
+int kaicli_refresh(const char *path);
+
 /* `ln -f from to`. A free `to` takes the link directly; one that exists is
    replaced through a sibling renamed into place. */
 int kaicli_link_file(const char *from, const char *to) {
@@ -129,6 +131,47 @@ int kaicli_link_file(const char *from, const char *to) {
     if (link(from, part) != 0) return 0;
     if (rename(part, to) != 0) { unlink(part); return 0; }
     return 1;
+}
+
+/* Links queued by `kaicli_link_add`, made together by `kaicli_link_run`: a
+   directory entry costs enough that a few hundred are worth several threads. */
+#define LINKERS 8
+static struct { char *from, *to; } *links;
+static size_t link_n, link_cap, link_next;
+static pthread_mutex_t link_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void kaicli_link_add(const char *from, const char *to) {
+    if (link_n == link_cap) {
+        link_cap = link_cap ? 2 * link_cap : 64;
+        links = realloc(links, link_cap * sizeof *links);
+        if (!links) abort();
+    }
+    links[link_n].from = strdup(from);
+    links[link_n].to = strdup(to);
+    if (!links[link_n].from || !links[link_n].to) abort();
+    link_n++;
+}
+
+static void *link_queued(void *arg) {
+    for (;;) {
+        pthread_mutex_lock(&link_lock);
+        size_t i = link_next++;
+        pthread_mutex_unlock(&link_lock);
+        if (i >= link_n) return arg;
+        if (kaicli_link_file(links[i].from, links[i].to)) (void) kaicli_refresh(links[i].from);
+    }
+}
+
+void kaicli_link_run(void) {
+    pthread_t threads[LINKERS - 1];
+    int started = 0;
+    while (started < LINKERS - 1 && (size_t) started + 1 < link_n &&
+           pthread_create(&threads[started], NULL, link_queued, NULL) == 0)
+        started++;
+    link_queued(NULL);
+    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    for (size_t i = 0; i < link_n; i++) { free(links[i].from); free(links[i].to); }
+    link_n = link_next = 0;
 }
 
 /* Set the file's times to now, as `touch` on a file that exists. */
@@ -591,6 +634,22 @@ int kaicli_sha_file(void *h, const char *path) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sha_feed(h, buf, n);
     int ok = !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+/* Feeds the lines of `path` that name `import`, the only ones that change
+   which modules a source brings in. False when it cannot be read. */
+int kaicli_sha_imports(void *h, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) > 0)
+        if (strstr(line, "import")) sha_feed(h, (const unsigned char *) line, (size_t) n);
+    int ok = !ferror(f);
+    free(line);
     fclose(f);
     return ok;
 }
