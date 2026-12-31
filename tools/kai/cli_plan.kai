@@ -43,29 +43,53 @@ pub const OWNER_OPT : String = "-O2"
 pub const SCHEDULER_TLS_READ : String =
   "a program object reads the scheduler thread-local `kai_worker`; only the runtime owner's `kai_worker_here` may"
 
-# macOS ships `nm` as an `xcrun` shim that costs several times the scan itself; the developer
-# directory's own binary reads the same symbols.
-fn nm_tool() : String / Env + Ffi =
-  if cli_proc.which("nm") == Some("/usr/bin/nm") {
-    let dev = cli_caches.env_or("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
-    let tools = [
-      "#{dev}/Toolchains/XcodeDefault.xctoolchain/usr/bin/nm",
-      "#{dev}/usr/bin/nm",
-      "/Library/Developer/CommandLineTools/usr/bin/nm"
-    ]
-    (tools |> find(c => cli_sys.is_exec(c))) ?? "nm"
+# macOS ships `nm`, `strip` and `cc` in `/usr/bin` as `xcrun` shims that cost
+# several times what some of them do. The selected developer directory's own
+# binary does the same work; a tool that is not the shim is kept.
+fn apple_tool(name: String) : Option[String] / Env + Ffi =
+  if cli_proc.which(name) == Some("/usr/bin/#{name}") { developer_bin(name) } else { None }
+
+fn developer_bin(name: String) : Option[String] / Env + Ffi {
+  let dev = developer_dir()
+  ["#{dev}/Toolchains/XcodeDefault.xctoolchain/usr/bin/#{name}", "#{dev}/usr/bin/#{name}"]
+    |> list.find(t => cli_sys.is_exec(t))
+}
+
+fn developer_sdk() : Option[String] / Env + Ffi {
+  let dev = developer_dir()
+  ["#{dev}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", "#{dev}/SDKs/MacOSX.sdk"]
+    |> list.find(d => cli_sys.stat_id(d) != "")
+}
+
+# The selected developer directory, as `xcode-select` settles it.
+fn developer_dir() : String / Env + Ffi {
+  let chosen = cli_caches.env_or("DEVELOPER_DIR", "")
+  let link = "/var/db/xcode_select_link"
+  let xcode = "/Applications/Xcode.app/Contents/Developer"
+  if chosen != "" {
+    chosen
+  } else if cli_sys.stat_id(link) != "" {
+    link
+  } else if cli_sys.stat_id(xcode) != "" {
+    xcode
   } else {
-    "nm"
+    "/Library/Developer/CommandLineTools"
   }
+}
+
+#[doc("`strip` as a command: the developer directory's own where `/usr/bin/strip` is a shim.")]
+pub fn strip_tool() : String / Env + Ffi = apple_tool("strip") ?? "strip"
 
 #[doc("""
 True when one of `objs` names `kai_worker`. Only `kai_worker_here` reads it: a
 program frame that did could keep its address across a context switch.
 """)]
 pub fn reads_scheduler_tls(p: Plan, objs: [String]) : Bool / File + Env + Ffi =
-  if p.t.target != "" or (cli_proc.which("nm") |> is_some()) {
+  if not may_name_worker(p, objs) {
+    false
+  } else if p.t.target != "" or (cli_proc.which("nm") |> is_some()) {
     cli_proc.capture(
-      [if p.t.target == "" { nm_tool() } else { cli_wasm.nm(p.t) }, ...objs],
+      [if p.t.target == "" { apple_tool("nm") ?? "nm" } else { cli_wasm.nm(p.t) }, ...objs],
       cli_proc.Spawn { ...cli_proc.inherit(), err: "/dev/null" },
       "#{p.job.tmp}/nm.out"
     ).snd
@@ -74,6 +98,12 @@ pub fn reads_scheduler_tls(p: Plan, objs: [String]) : Bool / File + Env + Ffi =
   } else {
     false
   }
+
+# A symbol is in its object's string table whole, so a host object without those
+# bytes cannot name it and `nm` is not asked. A WebAssembly object ends its
+# names otherwise, and is always listed.
+fn may_name_worker(p: Plan, objs: [String]) : Bool / Ffi =
+  p.t.target != "" or list.any(objs, o => cli_sys.has_cstring(o, "kai_worker"))
 
 #[doc("The kaic2 argv for `entry`: the emit flags, the plan's flags, the job's extra flags, then the entry.")]
 pub fn kaic2(p: Plan, emit: [String], entry: String) : [String] =
@@ -188,13 +218,45 @@ pub fn with_objects(p: Plan) : Result[Plan, Int] / Stderr + Env + File + Ffi {
 }
 
 #[doc("Run a link line; on failure name the `[native]` causes and fail with `<what> link failed`.")]
-pub fn link(p: Plan, argv: [String], what: String) : Result[Unit, Int] / Stderr + Env + File + Ffi =
-  if cli_budget.run(argv ++ cli_ffi_header.include(p.ffi_dir), cli_proc.inherit()) == 0 {
+pub fn link(p: Plan, argv: [String], what: String) : Result[Unit, Int] / Stderr + Env + File + Ffi {
+  let line = linker(p.t, argv)
+  let sp = cli_proc.Spawn { ...cli_proc.inherit(), set: line.set }
+  if cli_budget.run(line.argv ++ cli_ffi_header.include(p.ffi_dir), sp) == 0 {
     Ok(())
   } else {
     cli_nativedeps.link_hint(p.native)
     cli_err.die("#{what} link failed")
   }
+}
+
+# A link command and the variables it runs with.
+type Line = { argv: [String], set: [(String, String)] }
+
+# A link of objects through the `cc` shim is run by the developer directory's
+# clang instead, told what the shim tells it. A line that compiles a source
+# keeps `cc`, as does any other compiler.
+fn linker(t: Toolchain, argv: [String]) : Line / Env + Ffi {
+  let kept = Line { argv: argv, set: [] }
+  match argv {
+    ["cc", ...args] if t.os == "Darwin"
+      and t.target == ""
+      and (not list.any(args, a => string.ends_with(a, ".c")))
+      and cli_proc.which("cc") == Some("/usr/bin/cc") ->
+      match (developer_bin("clang"), developer_sdk()) {
+        (Some(clang), Some(sdk)) -> Line { argv: [clang, ...args], set: shim_env(sdk) }
+        _ -> kept
+      }
+    _ -> kept
+  }
+}
+
+fn shim_env(sdk: String) : [(String, String)] / Env {
+  let libs = match cli_caches.env_or("LIBRARY_PATH", "") {
+    "" -> "/usr/local/lib"
+    l -> "#{l}:/usr/local/lib"
+  }
+  [("SDKROOT", cli_caches.env_or("SDKROOT", sdk)), ("LIBRARY_PATH", libs)]
+}
 
 # The flags of the owner compile. `OWNER_OPT` comes after them and settles the
 # level, so the default flags' own is left out and every profile shares one object.
