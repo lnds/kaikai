@@ -84,6 +84,20 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.214.0 (2026-12-30)
+
+### Added
+
+- **compiler**: compile only what an edit reaches, with units kept on disk (#3796)
+
+### Fixed
+
+- **build**: build the native modular self-host natively, without the bridge macro
+
+### Changed
+
+- **native**: drop the llvm_emit_object primitive (#3803)
+
 ## v0.213.0 (2026-12-30)
 
 ### Added
