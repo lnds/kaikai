@@ -132,14 +132,13 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
   # Reading a record checks its object against its digest, so the units are
   # read on every thread.
   let read = __par_map(placed, u => looked_up(b, u))
-  let p = emit_unemitted(
-    b,
-    compile_waiting(b, foldl(read, start, (acc, r) => take_unit(b, acc, r)))
-  )
+  let p = compile_waiting(b, foldl(read, start, (acc, r) => take_unit(b, acc, r)))
   if p.stale != [] {
+    # What was compiled before a unit was found stale is kept for the next build.
+    let _kept = __par_map(list_reverse(p.unemitted), one => kept_unit(b, one))
     UnitsStale(p.stale, cx.checked.noisy)
   } else {
-    UnitsMade(if p.ok { finish(req, cx, b, p) } else { 1 })
+    UnitsMade(finish(req, cx, b, p))
   }
 }
 
@@ -607,30 +606,35 @@ fn compile_unit(
   }
 }
 
-# The objects of the units compiled, all at once: an object names nothing but
-# what its unit was lowered under, so none waits for another.
-fn emit_unemitted(b: Build, p: Progress) : Progress / Console + File + Mutable {
-  let paths = __par_map(list_reverse(p.unemitted), one => kept_unit(b, one))
-  let held = foldl(
-    paths,
-    idx_empty(),
-    (ix, o) => match o {
-      (name, Some(path)) -> idx_prepend(ix, name, (name, path))
-      (_, None) -> ix
+# What is left once every unit is lowered: the object of each unit compiled,
+# the object of the program and the tail calls to report. None waits for
+# another, so they share the threads.
+type Job = TailJob | ProgramJob | UnitJob(Unemitted)
+
+type Ran
+  = TailRan([String])
+  | ProgramRan(Option[String])
+  | UnitRan(String, Option[String])
+
+fn run_job(b: Build, cx: Monoed, p: Progress, done: [Done], job: Job) : Ran / Console + File =
+  match job {
+    TailJob -> TailRan(tail_lines(b, b.door.lowering.frame.tab, map(done, .tells)))
+    ProgramJob -> ProgramRan(program_object(b, cx, p.heads, done))
+    UnitJob(one) -> {
+      let (name, path) = kept_unit(b, one)
+      UnitRan(name, path)
     }
-  )
-  Progress {
-    ...p,
-    unemitted: [],
-    ok: p.ok and all(paths, o => is_some(o.snd)),
-    done: map(
-      p.done,
-      d => match find(idx_chain(held, d.name), e => e.fst == d.name) {
-        Some(e) -> Done { ...d, object: e.snd }
-        None -> d
-      }
-    )
   }
+
+fn program_object(
+  b: Build,
+  cx: Monoed,
+  heads: Heads,
+  done: [Done]
+) : Option[String] / Console + File {
+  let runners = flat_map(map(done, .tells), .runners)
+  let kp = KProgram { ...b.door.lowering.frame, runners: runners }
+  emit_program_object(b.emit, kp, program_of(cx, b, done), heads, b.frames)
 }
 
 # Emit the object of a unit just compiled and leave its record for the builds
@@ -680,38 +684,60 @@ fn finish(
   b: Build,
   p: Progress
 ) : Int / Console + File + Mutable {
+  # A unit's place and what it tells are known before its object is.
   let done = sort_by(p.done, (x, y) => x.at - y.at)
-  let tells = map(done, .tells)
-  let frame = b.door.lowering.frame
-  let kp = KProgram { ...frame, runners: flat_map(tells, .runners) }
-  let endings = __par_map(
-    [() => TailLines(tail_lines(b, kp.tab, tells)), () => Program(program_of(cx, b, done))],
-    one => one()
+  let units = map(list_reverse(p.unemitted), one => UnitJob(one))
+  let ran = __par_map([TailJob, ProgramJob, ...units], j => run_job(b, cx, p, done, j))
+  let [TailRan(lines), ProgramRan(program), ...emitted] = ran
+  let paths = foldl(
+    emitted,
+    idx_empty(),
+    (ix, r) => match r {
+      UnitRan(name, Some(path)) -> idx_prepend(ix, name, (name, path))
+      _ -> ix
+    }
   )
-  let [TailLines(lines), Program(unit)] = endings
-  each(lines, line => eprint(line))
-  if req.kir_verify != "" {
-    let _k = kir_lin_hook(back_join(p.made, b.door).kp, req.kir_verify)
+  let ok = all(
+    emitted,
+    r => match r {
+      UnitRan(_, path) -> is_some(path)
+      _ -> false
+    }
+  )
+  if not ok {
+    1
   } else {
-    ()
-  }
-  match emit_program_object(b.emit, kp, unit, p.heads, b.frames) {
-    None -> 1
-    Some(program) -> {
-      print(match b.emit.form {
-        UfText -> kc_unit_stream(
-          list_append(map(done, d => (d.name, d.object)), [("__program__", program)]),
-          "k748x#{string_length(req.src)}"
-        )
-        _ -> string_join([program, ...map(done, .object)], "\n")
-      })
-      0
+    each(lines, line => eprint(line))
+    if req.kir_verify != "" {
+      let _k = kir_lin_hook(back_join(p.made, b.door).kp, req.kir_verify)
+    } else {
+      ()
+    }
+    match program {
+      None -> 1
+      Some(obj) -> {
+        print_objects(req, b, obj, map(done, d => object_of(paths, d)))
+        0
+      }
     }
   }
 }
 
-# What the end of a build works out from every unit at once.
-type Ending = TailLines([String]) | Program(ProgramUnit)
+# A unit compiled here has its object among `paths`; a reused one already.
+fn object_of(paths: NameIndex[(String, String)], d: Done) : Done =
+  match find(idx_chain(paths, d.name), e => e.fst == d.name) {
+    Some(e) -> Done { ...d, object: e.snd }
+    None -> d
+  }
+
+fn print_objects(req: Req, b: Build, program: String, done: [Done]) : Unit / Console =
+  print(match b.emit.form {
+    UfText -> kc_unit_stream(
+      list_append(map(done, d => (d.name, d.object)), [("__program__", program)]),
+      "k748x#{string_length(req.src)}"
+    )
+    _ -> string_join([program, ...map(done, .object)], "\n")
+  })
 
 # A cycle of calls may pass through a closure another unit runs, so what is
 # recursive is asked of the program.
