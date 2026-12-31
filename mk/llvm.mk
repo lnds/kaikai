@@ -62,7 +62,7 @@ llvm-info:
 	@echo "LLVM_BUILD_DIR  = $(LLVM_BUILD_DIR)"
 	@echo "LLVM_TARBALL    = $(LLVM_TARBALL)"
 	@echo "LLVM_TARBALL_URL= $(LLVM_TARBALL_URL)"
-	@echo "TARGETS         = X86 + AArch64 + WebAssembly (MinSizeRel, no zlib/zstd/libxml2)"
+	@echo "TARGETS         = X86 + AArch64 + WebAssembly ($(LLVM_BUILD_TYPE), no zlib/zstd/libxml2)"
 	@echo "CMAKE_TARGETS   = $(words $(LLVM_CMAKE_TARGETS)) libraries"
 	@echo "Disk required   = ~3.5 GB build tree, ~150-300 MB sum-of-.a (L3 measurement)"
 	@echo "First build     = ~10-30 min on a modern laptop, ~30-60 min on cold CI"
@@ -70,7 +70,7 @@ llvm-info:
 	@echo "Workflow:"
 	@echo "  make llvm-prebuilt    # fetch the published archives, else build from source"
 	@echo "  make llvm-fetch       # download + extract tarball (one-shot)"
-	@echo "  make llvm-configure   # cmake -B build with MinSizeRel"
+	@echo "  make llvm-configure   # cmake -B build"
 	@echo "  make llvm-build       # cmake --build (the long step)"
 	@echo "  make llvm-pack        # archive a finished build as the prebuilt asset"
 	@echo "  make llvm-size        # sum sizes of the .a archives"
@@ -104,15 +104,19 @@ llvm-fetch:
 	echo "$(LLVM_VERSION)" > $(LLVM_SOURCE_STAMP); \
 	echo "llvm-fetch OK — source at $(LLVM_SRC_DIR), cmake modules at $(LLVM_CMAKE_DIR)"
 
-# llvm-configure: run cmake. MinSizeRel + only X86 + AArch64 + WebAssembly targets +
+# llvm-configure: run cmake. only X86 + AArch64 + WebAssembly targets +
 # disable optional features that bloat the static link (zlib, zstd,
 # libxml2). Requires cmake + ninja in PATH; we don't add
 # them to stage0 deps. If cmake/ninja are missing the failure is loud.
+# GCC's size optimisation leaves LLVM's small functions out of line, and code
+# generation takes several times as long.
+LLVM_BUILD_TYPE := $(if $(filter Darwin,$(shell uname -s)),MinSizeRel,Release)
+
 llvm-configure: llvm-fetch
 	@command -v cmake >/dev/null 2>&1 || { echo "llvm-configure FAIL — cmake not in PATH"; exit 2; }
 	@command -v ninja >/dev/null 2>&1 || { echo "llvm-configure FAIL — ninja not in PATH"; exit 2; }
 	cd $(LLVM_SRC_DIR) && cmake -B build -G Ninja \
-	  -DCMAKE_BUILD_TYPE=MinSizeRel \
+	  -DCMAKE_BUILD_TYPE=$(LLVM_BUILD_TYPE) \
 	  -DLLVM_TARGETS_TO_BUILD="X86;AArch64;WebAssembly" \
 	  -DLLVM_ENABLE_PROJECTS="" \
 	  -DLLVM_BUILD_TOOLS=OFF \

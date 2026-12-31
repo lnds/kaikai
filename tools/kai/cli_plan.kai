@@ -234,6 +234,7 @@ pub fn link(p: Plan, argv: [String], what: String) : Result[Unit, Int] / Stderr 
   let stamps = cli_debugmap.link_env(p.t)
   let sp = cli_proc.Spawn { ...cli_proc.inherit(), set: line.set ++ stamps }
   if linked_by_ld(p, line, stamps)
+    or linked_fast(p, line, sp)
     or cli_budget.run(line.argv ++ cli_ffi_header.include(p.ffi_dir), sp) == 0 {
     Ok(())
   } else {
@@ -245,15 +246,8 @@ pub fn link(p: Plan, argv: [String], what: String) : Result[Unit, Int] / Stderr 
 # The developer clang's link of the program's objects with the default flags and
 # no libraries of its own is what `ld` can be asked for directly.
 fn linked_by_ld(p: Plan, line: Line, stamps: [(String, String)]) : Bool / Env + File + Ffi {
-  let flags = p.t.cflags ++ cli_toolchain.dead_strip(p.t) ++ ["-o", p.job.out, "-lm", "-ldl"]
   let objs = line.argv |? (a => string.ends_with(a, ".o") and a != p.job.out)
-  let plain = line.argv
-    |> list.drop(1)
-    |> list.all(a => string.ends_with(a, ".o") or list.any(flags, f => f == a))
-  if line.set == []
-    or p.t.cflags_from_env
-    or (not plain)
-    or cli_ffi_header.include(p.ffi_dir) != [] {
+  if line.set == [] or (not own_objects(p, line)) {
     false
   } else {
     cli_ld_line.linked(cli_ld_line.Job {
@@ -266,6 +260,40 @@ fn linked_by_ld(p: Plan, line: Line, stamps: [(String, String)]) : Bool / Env + 
     })
   }
 }
+
+# A link of the program's objects with the default flags and nothing of the user's.
+fn own_objects(p: Plan, line: Line) : Bool / Env + File + Ffi {
+  let flags = p.t.cflags ++ cli_toolchain.dead_strip(p.t) ++ ["-o", p.job.out, "-lm", "-ldl"]
+  let plain = line.argv
+    |> list.drop(1)
+    |> list.all(a => string.ends_with(a, ".o") or list.any(flags, f => f == a))
+  (not p.t.cflags_from_env) and plain and cli_ffi_header.include(p.ffi_dir) == []
+}
+
+# GNU ld is most of the time of a Linux debug build after an edit, so the fastest
+# other linker installed goes first; a failure leaves the plain link to report.
+fn linked_fast(p: Plan, line: Line, sp: cli_proc.Spawn) : Bool / Env + File + Ffi {
+  if p.t.os != "Linux"
+    or p.t.target != ""
+    or p.t.cc != "cc"
+    or cli_caches.env_or("KAI_BUILD_MODE", "default") != "debug"
+    or (not own_objects(p, line)) {
+    false
+  } else {
+    match ["mold", "lld", "gold"] |> find(l => installed("ld.#{l}")) {
+      Some(l) ->
+        cli_budget.run(line.argv ++ ["-fuse-ld=#{l}"], cli_proc.Spawn { ...sp, err: "/dev/null" })
+          == 0
+      None -> false
+    }
+  }
+}
+
+fn installed(tool: String) : Bool / Env + File + Ffi =
+  match cli_proc.which(tool) {
+    Some(_) -> true
+    None -> false
+  }
 
 # A link command and the variables it runs with.
 type Line = { argv: [String], set: [(String, String)] }
