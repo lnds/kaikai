@@ -178,7 +178,10 @@ def prime(lang, work, kai):
             run = [a.format(kai=kai, out=os.path.join(root, "out")) for a in cmd]
             subprocess.run(run, cwd=os.path.join(root, lang), env=env, check=True)
             if lang == "kaikai":
-                # kai learns what a link needs from the second one of a cache.
+                # kai learns what a link needs from the second one of a cache. The first
+                # use of an installation's objects changes their state once, and kai
+                # does not record a file changed in the last two seconds as checked.
+                time.sleep(3)
                 with open(os.path.join(root, lang, "main.kai"), "a") as f:
                     f.write('\nfn primed_%d() : Int = 0\n' % len(name))
                 subprocess.run(run, cwd=os.path.join(root, lang), env=env, check=True)
