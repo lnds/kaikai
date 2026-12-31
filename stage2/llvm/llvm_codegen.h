@@ -98,6 +98,7 @@ static KaiValue *kai_llvm_build_cond_br(void *b, void *cond, void *then_bb, void
     return kai_unit();
 }
 static void *kai_llvm_build_switch(void *b, void *val, void *default_bb, int64_t ncases) {
+    kai_llvm_isolate_terminator((LLVMBuilderRef) b);
     return (void *) LLVMBuildSwitch((LLVMBuilderRef) b, (LLVMValueRef) val,
                                     (LLVMBasicBlockRef) default_bb, (unsigned) ncases);
 }
@@ -544,10 +545,14 @@ static const char *kai_llvm_pass_pipeline(void) {
 }
 
 /* Leads with globaldce: the merged runtime bodies are internal, so the
- * ones the module never reaches go before the pipeline spends work on them. */
+ * ones the module never reaches go before the pipeline spends work on them.
+ * An O0 build also promotes the register slots: selecting and allocating their
+ * loads and stores costs more than the promotion. */
 static int64_t kai_llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm) {
     char pipeline[64];
-    snprintf(pipeline, sizeof pipeline, "globaldce,%s", kai_llvm_pass_pipeline());
+    const char *level = kai_llvm_pass_pipeline();
+    snprintf(pipeline, sizeof pipeline, "globaldce,%s%s", level,
+             strcmp(level, "default<O0>") == 0 ? ",function(mem2reg)" : "");
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
     LLVMErrorRef e = LLVMRunPasses(m, pipeline, tm, opts);
     LLVMDisposePassBuilderOptions(opts);

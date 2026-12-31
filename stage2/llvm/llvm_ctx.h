@@ -714,6 +714,21 @@ static int kai_llvm_never_unwinds(LLVMValueRef fn) {
         bsearch(name, names, sizeof names / sizeof names[0], sizeof names[0],
                 kai_llvm_name_cmp) != NULL;
 }
+/* FastISel selects neither `invoke` nor `switch`, and on either one hands
+ * what is left of its block to SelectionDAG, which costs far more per
+ * instruction. Unoptimised codegen therefore gives such a terminator a
+ * block of its own, leaving the rest of the code to FastISel. */
+static void kai_llvm_isolate_terminator(LLVMBuilderRef b) {
+    if (kai_llvm_cgen_level() != LLVMCodeGenLevelNone) return;
+    LLVMBasicBlockRef here = LLVMGetInsertBlock(b);
+    if (!LLVMGetFirstInstruction(here)) return;
+    LLVMBasicBlockRef next = LLVMAppendBasicBlockInContext(
+        LLVMGetTypeContext(LLVMTypeOf(LLVMGetBasicBlockParent(here))),
+        LLVMGetBasicBlockParent(here), "");
+    LLVMMoveBasicBlockAfter(next, here);
+    LLVMBuildBr(b, next);
+    LLVMPositionBuilderAtEnd(b, next);
+}
 static void *kai_native_build_call(void *cv, void *fn, void *fnty, void *buf) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
     KaiLlvmBuf *bf = (KaiLlvmBuf *) buf;
@@ -723,6 +738,8 @@ static void *kai_native_build_call(void *cv, void *fn, void *fnty, void *buf) {
         (kai_llvm_cgen_level() == LLVMCodeGenLevelNone && kai_llvm_never_unwinds((LLVMValueRef) fn)))
         return (void *) LLVMBuildCall2(b, (LLVMTypeRef) fnty, (LLVMValueRef) fn,
                                        (LLVMValueRef *) bf->xs, (unsigned) bf->n, "");
+    kai_llvm_isolate_terminator(b);
+    here = LLVMGetInsertBlock(b);
     LLVMBasicBlockRef next = LLVMAppendBasicBlockInContext(
         LLVMGetModuleContext((LLVMModuleRef) c->m), LLVMGetBasicBlockParent(here), "");
     LLVMMoveBasicBlockAfter(next, here);
