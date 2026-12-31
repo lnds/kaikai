@@ -16,6 +16,7 @@ import compiler.const_pattern
 import compiler.copy_inst
 import compiler.core_builtins
 import compiler.core_refs
+import compiler.decl_pieces
 import compiler.diag_file
 import compiler.dictionary
 import compiler.expr_positions
@@ -55,15 +56,14 @@ pub(pkg) fn share_copies(
   made: InstCx,
   bindings: [CopyBinding],
   root: String
-) : SharedCopies / Mutable {
+) : SharedCopies / Console + File + Mutable {
   let reg = pn.cx.reg
-  let minted_decls: Array[[(SymId, ConstInits)]] = array_make(1, [])
   let dict = DictCx {
     needs: pn.cx,
     hidden: index_hidden(pn, generics),
     methods: index_methods(generics, reg.ids),
     root: root,
-    made: minted_decls,
+    made: array_make(1, []),
     minted: array_make(1, 0)
   }
   let cx = CopyCx {
@@ -73,8 +73,9 @@ pub(pkg) fn share_copies(
     bindings: foldl(bindings, idx_empty(), (ix, b) => idx_prepend_sym(ix, fnid_sym(b.copy), b))
   }
   let kept = filter(ds, d => not pid_is_disp(reg.ids, poly_decl_sym(d)))
-  let shared = flat_map(kept, d => share_decl(cx, d))
-  let minted = map(list_reverse(array_get(minted_decls, 0)), .snd)
+  let done = __par_map(pieces_of(kept), p => share_piece(cx, p.snd))
+  let shared = flat_map(done, .fst)
+  let minted = map(declared_once(flat_map(done, .snd), idx_empty(), []), .snd)
   SharedCopies {
     decls: list_append(shared, flat_map(minted, .decls)),
     rows: list_append(
@@ -82,6 +83,33 @@ pub(pkg) fn share_copies(
       flat_map(minted, .rows)
     )
   }
+}
+
+# A piece of the program shared, with what it had to declare, newest last. What a function mints is
+# numbered within it, so no piece waits for another.
+fn share_piece(
+  cx: CopyCx,
+  ds: [Decl]
+) : ([Decl], [(SymId, ConstInits)]) / Mutable {
+  let dict = DictCx { ...cx.dict, made: array_make(1, []), minted: array_make(1, 0) }
+  let own = CopyCx { ...cx, dict: dict }
+  let shared = flat_map(ds, d => share_decl(own, d))
+  (shared, list_reverse(array_get(dict.made, 0)))
+}
+
+# Pieces that need one dictionary each declare it: the first declaration stands.
+fn declared_once(
+  made: [(SymId, ConstInits)],
+  seen: NameIndex[SymId],
+  acc: [(SymId, ConstInits)]
+) : [(SymId, ConstInits)] = match made {
+  [] -> list_reverse(acc)
+  [m, ...rest] ->
+    if any(idx_chain_sym(seen, m.fst), s => sym_same(s, m.fst)) {
+      declared_once(rest, seen, acc)
+    } else {
+      declared_once(rest, idx_prepend_sym(seen, m.fst, m.fst), [m, ...acc])
+    }
 }
 
 fn index_methods(ds: [Decl], ids: ProtoIds) : NameIndex[Decl] = foldl(

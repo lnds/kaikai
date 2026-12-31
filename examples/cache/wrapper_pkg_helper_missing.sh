@@ -19,7 +19,8 @@ cp "$ROOT/VERSION" "$ROOT/EDITION" "$TREE/"
 
 PROJ="$TREE/proj"
 mkdir -p "$PROJ"
-printf 'name = "p"\nversion = "0.1.0"\nedition = "%s"\n' "$(cat "$ROOT/EDITION")" > "$PROJ/kai.toml"
+# A dependency, so that the manifest has something for the helper to resolve.
+printf 'name = "p"\nversion = "0.1.0"\nedition = "%s"\n\n[dependencies]\nq = { path = "../q" }\n' "$(cat "$ROOT/EDITION")" > "$PROJ/kai.toml"
 printf 'fn main() : Unit = ()\n' > "$PROJ/main.kai"
 
 start=$(date +%s)
