@@ -457,24 +457,51 @@ type AtLevel = { id: SymId, level: Int }
 
 type Levels = { held: NameIndex[AtLevel], rows: [(Int, Placed)], top: Int }
 
-# The ownership pass goes level by level, since a unit needs the calls of the
-# ones it names. What comes before it and the lowering after it need no other
-# unit, so every unit takes them at once. What is left goes by level again.
+# Lowering and compiling need no other unit, so every unit takes them at once.
+# The ownership pass needs the private calls of the units below, and compiling
+# needs what every function named below turned out to do: each goes by levels
+# of its own.
 fn compile_waiting(b: Build, p: Progress) : Progress / Console + File + Mutable = match p.waiting {
   [] -> p
   _ -> {
-    let by_level = levels_of(list_reverse(p.waiting))
-    let ready = __par_map(concat(by_level), u => unbox_step(b, u))
+    let units = list_reverse(p.waiting)
+    let owning = levels_of(units, asks_after)
+    let ready = __par_map(concat(owning), u => unbox_step(b, u))
     let owned = foldl(
-      split_levels(ready, by_level, []),
+      split_levels(ready, owning, []),
       Owning { calls: p.known.calls, levels: [] },
-      (acc, units) => own_level(b, acc, units)
+      (acc, ready_level) => own_level(b, acc, ready_level)
     )
-    let levels = list_reverse(owned.levels)
-    let lowered = __par_map(concat(levels), s => lower_step(b, s))
-    compile_levels(b, Progress { ...p, waiting: [], awaited: idx_empty() }, lowered, levels)
+    let lowered = __par_map(concat(list_reverse(owned.levels)), s => lower_step(b, s))
+    let by_level = levels_of(units, declares_body)
+    compile_levels(
+      b,
+      Progress { ...p, waiting: [], awaited: idx_empty() },
+      in_order(lowered, concat(by_level)),
+      by_level
+    )
   }
 }
+
+# Whether a unit that names `d` needs the unit that declares it to go first.
+type Holds = (Decl) -> Bool
+
+fn declares_body(d: Decl) : Bool = match d {
+  DFn(_, _, _, _, _, _, _, _, _, _, _, _) -> not bu_is_copy(d)
+  _ -> false
+}
+
+# How an exported function is called is written in its signature.
+fn asks_after(d: Decl) : Bool = declares_body(d) and (not cf_exported(d))
+
+fn in_order(lowered: [Halfway], units: [Placed]) : [Halfway] {
+  let by_name =
+    foldl(lowered, idx_empty(), (ix, h) => idx_prepend(ix, h.stepped.unit.unit.name, h))
+  flat_map(units, u => by_name_of(by_name, u.unit.name))
+}
+
+fn by_name_of(ix: NameIndex[Halfway], name: String) : [Halfway] =
+  take(filter(idx_chain(ix, name), h => h.stepped.unit.unit.name == name), 1)
 
 # A unit before its ownership pass, after it, and after its lowering.
 type Readied = { unit: Placed, unboxed: Unboxed }
@@ -530,7 +557,7 @@ fn compile_levels(
   b: Build,
   p: Progress,
   lowered: [Halfway],
-  levels: [[Stepped]]
+  levels: [[Placed]]
 ) : Progress / Console + File + Mutable = match levels {
   [] -> p
   [level, ...more] -> {
@@ -541,15 +568,19 @@ fn compile_levels(
 
 # `units`, which are in the order of the units, by level and in that order
 # within each.
-fn levels_of(units: [Placed]) : [[Placed]] {
-  let done = foldl(units, Levels { held: idx_empty(), rows: [], top: 0 }, level_one)
+fn levels_of(units: [Placed], holds: Holds) : [[Placed]] {
+  let done = foldl(
+    units,
+    Levels { held: idx_empty(), rows: [], top: 0 },
+    (acc, u) => level_one(acc, u, holds)
+  )
   let rows = list_reverse(done.rows)
   map([0..done.top], k => map(filter(rows, r => r.fst == k), .snd))
 }
 
 # A unit that holds a copy of a function may still name the function itself,
 # which `named` leaves out as one the unit declares.
-fn level_one(acc: Levels, u: Placed) : Levels {
+fn level_one(acc: Levels, u: Placed, holds: Holds) : Levels {
   let copied = flat_map(filter(u.unit.decls, bu_is_copy), declared_fn)
   let level = foldl(
     list_append(u.named, copied),
@@ -564,7 +595,7 @@ fn level_one(acc: Levels, u: Placed) : Levels {
       u.unit.decls,
       acc.held,
       (ix, d) => match d {
-        DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if not bu_is_copy(d) ->
+        DFn(_, fid, _, _, _, _, _, _, _, _, _, _) if holds(d) ->
           idx_prepend_sym(ix, fnid_sym(fid), AtLevel { id: fnid_sym(fid), level: level })
         _ -> ix
       }
