@@ -9,6 +9,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -126,6 +129,15 @@ int kaicli_copy_file(const char *from, const char *to) {
     struct stat st;
     char part[4096];
     if (stat(from, &st) != 0 || snprintf(part, sizeof(part), "%s.%ld.part", to, (long) getpid()) >= (int) sizeof(part)) return 0;
+#ifdef __APPLE__
+    /* A clone shares the blocks; it also takes the source's time, so the time is reset.
+       Where the filesystem cannot clone, the bytes are copied below. */
+    unlink(part);
+    if (S_ISREG(st.st_mode) && clonefile(from, part, CLONE_NOOWNERCOPY) == 0) {
+        if (chmod(part, st.st_mode & 0777) == 0 && utimensat(AT_FDCWD, part, NULL, 0) == 0 && rename(part, to) == 0) return 1;
+        unlink(part);
+    }
+#endif
     int in = open(from, O_RDONLY);
     if (in < 0) return 0;
     int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
@@ -148,6 +160,13 @@ int kaicli_copy_file(const char *from, const char *to) {
     return ok;
 }
 
+/* Marks a kept file as used, unless it was marked within the last minute. */
+static void used_now(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && time(NULL) - st.st_mtime >= 60)
+        (void) utimensat(AT_FDCWD, path, NULL, 0);
+}
+
 /* `ln -f from to`. A free `to` takes the link directly; one that exists is
    replaced through a sibling renamed into place. */
 int kaicli_link_file(const char *from, const char *to) {
@@ -159,6 +178,47 @@ int kaicli_link_file(const char *from, const char *to) {
     if (link(from, part) != 0) return 0;
     if (rename(part, to) != 0) { unlink(part); return 0; }
     return 1;
+}
+
+/* Links queued by `kaicli_link_add`, made together by `kaicli_link_run`: a
+   directory entry costs enough that a few hundred are worth several threads. */
+#define LINKERS 8
+static struct { char *from, *to; } *links;
+static size_t link_n, link_cap, link_next;
+static pthread_mutex_t link_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void kaicli_link_add(const char *from, const char *to) {
+    if (link_n == link_cap) {
+        link_cap = link_cap ? 2 * link_cap : 64;
+        links = realloc(links, link_cap * sizeof *links);
+        if (!links) abort();
+    }
+    links[link_n].from = strdup(from);
+    links[link_n].to = strdup(to);
+    if (!links[link_n].from || !links[link_n].to) abort();
+    link_n++;
+}
+
+static void *link_queued(void *arg) {
+    for (;;) {
+        pthread_mutex_lock(&link_lock);
+        size_t i = link_next++;
+        pthread_mutex_unlock(&link_lock);
+        if (i >= link_n) return arg;
+        if (kaicli_link_file(links[i].from, links[i].to)) used_now(links[i].from);
+    }
+}
+
+void kaicli_link_run(void) {
+    pthread_t threads[LINKERS - 1];
+    int started = 0;
+    while (started < LINKERS - 1 && (size_t) started + 1 < link_n &&
+           pthread_create(&threads[started], NULL, link_queued, NULL) == 0)
+        started++;
+    link_queued(NULL);
+    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    for (size_t i = 0; i < link_n; i++) { free(links[i].from); free(links[i].to); }
+    link_n = link_next = 0;
 }
 
 /* Set the file's times to now, as `touch` on a file that exists. */
@@ -564,6 +624,26 @@ typedef struct {
     char hex[65];
 } Sha;
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+
+/* The CPU's SHA-256 rounds: a first build digests every file an installation
+   ships, and these are several times faster than the plain ones below. */
+static void sha_compress(Sha *s, const unsigned char *p) {
+    uint32x4_t abcd = vld1q_u32(s->h), efgh = vld1q_u32(s->h + 4);
+    uint32x4_t abcd0 = abcd, efgh0 = efgh, w[4];
+    for (int i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+    for (int i = 0; i < 16; i++) {
+        uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(K + 4 * i)), was = abcd;
+        if (i < 12)
+            w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+        abcd = vsha256hq_u32(abcd, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, was, wk);
+    }
+    vst1q_u32(s->h, vaddq_u32(abcd, abcd0));
+    vst1q_u32(s->h + 4, vaddq_u32(efgh, efgh0));
+}
+#else
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
 static void sha_compress(Sha *s, const unsigned char *p) {
@@ -585,6 +665,7 @@ static void sha_compress(Sha *s, const unsigned char *p) {
     s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
     s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
 }
+#endif
 
 static void sha_feed(Sha *s, const unsigned char *p, size_t n) {
     if (s->done) {
@@ -621,6 +702,22 @@ int kaicli_sha_file(void *h, const char *path) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sha_feed(h, buf, n);
     int ok = !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+/* Feeds the lines of `path` that name `import`, the only ones that change
+   which modules a source brings in. False when it cannot be read. */
+int kaicli_sha_imports(void *h, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) > 0)
+        if (strstr(line, "import")) sha_feed(h, (const unsigned char *) line, (size_t) n);
+    int ok = !ferror(f);
+    free(line);
     fclose(f);
     return ok;
 }

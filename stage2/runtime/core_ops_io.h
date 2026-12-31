@@ -249,7 +249,7 @@ KAI_RT_SHARED KaiValue *kai_op_gt(KaiValue *a, KaiValue *b) {
 /* Two `Real`s compare with the C operator itself: a NaN is unordered, so
  * `<=` is not the negation of `>`. Sets `*out` and consumes both on a
  * match; returns 0, consuming neither, otherwise. */
-static int kai_real_cmp(KaiValue *a, KaiValue *b, int le, int *out) {
+KAI_RT_SHARED int kai_real_cmp(KaiValue *a, KaiValue *b, int le, int *out) {
     if (!kai_is_ptr(a) || a->tag != KAI_REAL || !kai_is_ptr(b) || b->tag != KAI_REAL) return 0;
     *out = le ? a->as.r <= b->as.r : a->as.r >= b->as.r;
     kai_decref(a); kai_decref(b);

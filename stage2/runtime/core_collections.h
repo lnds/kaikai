@@ -262,7 +262,7 @@ static KaiValue *kai_core_ref_store(KaiValue *r, KaiValue *v) {
 
 /* ---------- core: lists ---------- */
 
-static KaiValue *kai_core_list_length(KaiValue *xs) {
+KAI_RT_SHARED KaiValue *kai_core_list_length(KaiValue *xs) {
     KaiValue *r = kai_int(kai_list_len(xs));
     if (xs) kai_decref(xs);
     return r;
@@ -287,14 +287,14 @@ static KaiValue *kai_list_append_borrow(KaiValue *xs, KaiValue *ys) {
     return head;
 }
 
-static KaiValue *kai_core_list_append(KaiValue *xs, KaiValue *ys) {
+KAI_RT_SHARED KaiValue *kai_core_list_append(KaiValue *xs, KaiValue *ys) {
     KaiValue *r = kai_list_append_borrow(xs, ys);
     if (xs) kai_decref(xs);
     if (ys) kai_decref(ys);
     return r;
 }
 
-static KaiValue *kai_core_list_reverse(KaiValue *xs) {
+KAI_RT_SHARED KaiValue *kai_core_list_reverse(KaiValue *xs) {
     /* A pure range reverses in O(1): same elements walked from the
      * last actually-generated one back to `from` with the step
      * negated. */
@@ -824,7 +824,7 @@ static KaiValue *kai_const_once(KaiValue **slot, KaiValue *init) {
     return v;
 }
 
-static KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
+KAI_RT_SHARED KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
     KaiValue *held[3] = { xs, f, kai_nil() };
     KaiFiber *uf = kai_unw_push(held, 3);
     KaiSeqIt it;
@@ -843,7 +843,7 @@ static KaiValue *kai_core_map(KaiValue *xs, KaiValue *f) {
 /* Backs the flat-map pipe (`||`): like `kai_core_map`, but each piece `f(elem)`
  * returns is cons-prepended onto the reversed accumulator and decref'd in the
  * same step. */
-static KaiValue *kai_core_flat_map(KaiValue *xs, KaiValue *f) {
+KAI_RT_SHARED KaiValue *kai_core_flat_map(KaiValue *xs, KaiValue *f) {
     KaiValue *held[3] = { xs, f, kai_nil() };
     KaiFiber *uf = kai_unw_push(held, 3);
     KaiSeqIt it;
@@ -866,7 +866,7 @@ static KaiValue *kai_core_flat_map(KaiValue *xs, KaiValue *f) {
     return result;
 }
 
-static KaiValue *kai_core_filter(KaiValue *xs, KaiValue *pred) {
+KAI_RT_SHARED KaiValue *kai_core_filter(KaiValue *xs, KaiValue *pred) {
     KaiValue *held[4] = { xs, pred, kai_nil(), NULL };
     KaiFiber *uf = kai_unw_push(held, 4);
     KaiSeqIt it;
@@ -914,7 +914,7 @@ static KaiValue *kai_core_reduce(KaiValue *xs, KaiValue *init, KaiValue *f) {
     return held[2];
 }
 
-static KaiValue *kai_core_each(KaiValue *xs, KaiValue *f) {
+KAI_RT_SHARED KaiValue *kai_core_each(KaiValue *xs, KaiValue *f) {
     KaiValue *held[2] = { xs, f };
     KaiFiber *uf = kai_unw_push(held, 2);
     KaiSeqIt it;

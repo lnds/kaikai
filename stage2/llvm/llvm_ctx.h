@@ -7,6 +7,7 @@
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm-c/Linker.h>
 #include <llvm-c/IRReader.h>
+#include <llvm-c/BitReader.h>
 #include <llvm-c/Support.h>
 #include <llvm-c/DebugInfo.h>
 #include <stdio.h>
@@ -17,7 +18,7 @@
  * the backend's lifetime (disposed by the process exit, like the
  * out-of-process backends). A handle crosses to kaikai as a raw
  * `void *` (`TyHandle`, never boxed, never RC). */
-/* The context and the emit pool are process-global: a partition queued from
+/* The emit pool is process-global: a partition queued from
  * one translation unit is drained by the exit taken in another. Under
  * KAI_SEPARATE_COMPILATION each therefore gets one shared copy; a per-TU
  * copy drains an empty queue and the process exits before the object is
@@ -26,7 +27,6 @@
  * compiled without this block. */
 #if defined(KAI_SEPARATE_COMPILATION)
 #  define KAI_LLVM_STATE
-extern LLVMContextRef kai_llvm_ctx;
 #else
 #  define KAI_LLVM_STATE static
 #endif
@@ -35,10 +35,6 @@ extern LLVMContextRef kai_llvm_ctx;
 #else
 #  define KAI_LLVM_STATE_HERE 0
 #endif
-#if KAI_LLVM_STATE_HERE
-KAI_LLVM_STATE LLVMContextRef kai_llvm_ctx = NULL;
-#endif
-
 /* The runtime bitcode a modular partition merges is parsed on a thread started
  * at process load, while the front end runs, into a context the first
  * partition module then adopts. State: 0 none, 1 parsing or parsed, 2 adopted. */
@@ -55,9 +51,10 @@ KAI_LLVM_STATE pthread_t kai_spare_th;
 KAI_LLVM_STATE int kai_spare_state = 0;
 #endif
 
-static LLVMContextRef kai_llvm_spare_claim(void) {
+/* Modules are built on several threads: exactly one adopts the spare context. */
+static LLVMContextRef kai_llvm_new_context(void) {
+    if (!__sync_bool_compare_and_swap(&kai_spare_state, 1, 2)) return LLVMContextCreate();
     pthread_join(kai_spare_th, NULL);
-    kai_spare_state = 2;
     return kai_spare_ctx;
 }
 
@@ -65,8 +62,7 @@ static LLVMContextRef kai_llvm_spare_claim(void) {
  * handle. `name` is a kaikai `String` (a boxed `KaiValue *`); read its
  * bytes with `->as.s.bytes` (the canonical String payload accessor). */
 static void *kai_llvm_module_new(KaiValue *name) {
-    kai_llvm_ctx = kai_spare_state == 1 ? kai_llvm_spare_claim() : LLVMContextCreate();
-    LLVMModuleRef m = LLVMModuleCreateWithNameInContext(name->as.s.bytes, kai_llvm_ctx);
+    LLVMModuleRef m = LLVMModuleCreateWithNameInContext(name->as.s.bytes, kai_llvm_new_context());
     kai_decref(name);
     return (void *) m;
 }

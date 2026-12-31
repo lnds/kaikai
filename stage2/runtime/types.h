@@ -825,14 +825,23 @@ __attribute__((constructor(101))) static void kai_rc_traffic_init(void) {
 #else
 #  define KAI_RC_LEDGER_ON() __builtin_expect(kai_rc_traffic_on, 0)
 #endif
-static inline void kai_rc_count_alloc(int tag) {
-    if (!KAI_RC_LEDGER_ON()) return;
+/* The ledger's writes stay out of line, so every site that inlines an
+ * allocation or a free carries only the test. */
+__attribute__((noinline, cold)) KAI_RT_SHARED void kai_rc_ledger_alloc(int tag) {
     if (kai_rc_mt) kai_rc_tls_alloc(tag); else kai_rc_hot_alloc(&kai_rc_hot_st, tag);
 }
-static inline void kai_rc_count_free(void) {
-    if (!KAI_RC_LEDGER_ON()) return;
+__attribute__((noinline, cold)) KAI_RT_SHARED void kai_rc_ledger_free(void) {
     if (kai_rc_mt) kai_rc_tls_free();
     else { kai_rc_hot_st.free_total++; kai_rc_hot_st.live_now--; }
+}
+__attribute__((noinline, cold)) KAI_RT_SHARED void kai_rc_ledger_reuse(void) {
+    if (kai_rc_mt) kai_rc_tls_reuse(); else kai_rc_hot_st.reuse_total++;
+}
+static inline void kai_rc_count_alloc(int tag) {
+    if (KAI_RC_LEDGER_ON()) kai_rc_ledger_alloc(tag);
+}
+static inline void kai_rc_count_free(void) {
+    if (KAI_RC_LEDGER_ON()) kai_rc_ledger_free();
 }
 static inline void kai_rc_count_live_inc(void) {
     if (!KAI_RC_LEDGER_ON()) return;
@@ -843,8 +852,7 @@ static inline void kai_rc_count_live_sub(int64_t n) {
     if (kai_rc_mt) kai_rc_tls_live_sub(n); else kai_rc_hot_st.live_now -= n;
 }
 static inline void kai_rc_count_reuse(void) {
-    if (!KAI_RC_LEDGER_ON()) return;
-    if (kai_rc_mt) kai_rc_tls_reuse(); else kai_rc_hot_st.reuse_total++;
+    if (KAI_RC_LEDGER_ON()) kai_rc_ledger_reuse();
 }
 __attribute__((noinline))
 static void kai_vec_count_inplace(void) { kai_vec_inplace_total++; }

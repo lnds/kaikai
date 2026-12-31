@@ -410,7 +410,7 @@ pub(pkg) fn sv_resolve_type(t: SymTab, v: ScopeView, name: String) : SvRes =
 pub(pkg) fn pkgs_root(ps: PkgMap, m: SymId) : PkgId = unwrap_or(sv_pkg_of(ps, m), pkg_none())
 
 #[doc("Every file's scope view, each found by its home module's id, and the view a home with no recorded file falls back to.")]
-pub(pkg) type FileViews = FileViews([ScopeView], ScopeView)
+pub(pkg) type FileViews = FileViews(NameIndex[ScopeView], ScopeView)
 
 #[doc("""
 The per-file views for a program: for each file the loader recorded,
@@ -430,22 +430,26 @@ pub(pkg) fn fv_build(
   pkgs: PkgMap
 ) : FileViews {
   let core_ids = fv_ids(cores, [])
-  FileViews(
-    map(
-      fv_entries(
-        imports,
-        sels,
-        scopes,
-        fv_origins(global, idx_empty()),
-        core_ids,
-        root,
-        []
-      ),
-      v => sv_with_pkgs(v, pkgs)
-    ),
-    sv_with_pkgs(fv_bare(core_ids, root), pkgs)
+  let views = fv_entries(
+    imports,
+    sels,
+    scopes,
+    fv_origins(global, idx_empty()),
+    core_ids,
+    root,
+    []
   )
+  FileViews(fv_index(views, pkgs), sv_with_pkgs(fv_bare(core_ids, root), pkgs))
 }
+
+# The first view listed for a home answers for it: prepending in reverse
+# leaves that one at the head of its bucket.
+fn fv_index(views: [ScopeView], pkgs: PkgMap) : NameIndex[ScopeView] =
+  foldl(
+    list_reverse(views),
+    idx_empty(),
+    (ix, v) => idx_prepend_sym(ix, v.home, sv_with_pkgs(v, pkgs))
+  )
 
 #[doc("""
 Every selective import with the constructors of each sum type it picks
@@ -463,7 +467,11 @@ pub(pkg) fn sel_with_ctors(
 ) : [SelImport] = match sels {
   [] -> []
   _ -> {
-    let sums = fv_sums(decls, tab, root, [])
+    let sums = foldl(
+      decls,
+      idx_empty(),
+      (ix, d) => fv_sum(d, tab, root, ix)
+    )
     map(
       sels,
       s => match s {
@@ -499,19 +507,14 @@ fn fv_writes_value(tab: SymTab, p: SvPick, name: String) : Bool = match p {
 }
 
 #[doc("No file views: every home resolves seeing only its own declarations, the shape a caller with no loader tables gets.")]
-pub(pkg) fn fv_empty() : FileViews = FileViews([], sv_of_home(sym_none()))
+pub(pkg) fn fv_empty() : FileViews = FileViews(idx_empty(), sv_of_home(sym_none()))
 
 #[doc("The view of the file owned by the module `home`; a view seeing only that home and the cores when no file was recorded for it.")]
 pub(pkg) fn fv_of(v: FileViews, home: SymId) : ScopeView = match v {
-  FileViews(vs, fallback) -> match fv_find(vs, home) {
-    Some(sv) -> sv
-    None -> sv_at_home(fallback, home)
+  FileViews(ix, fallback) -> match idx_chain_sym(ix, home) {
+    [sv, ..._] -> sv
+    [] -> sv_at_home(fallback, home)
   }
-}
-
-fn fv_find(vs: [ScopeView], home: SymId) : Option[ScopeView] = match vs {
-  [] -> None
-  [sv, ...rest] -> if sym_raw(sv.home) == sym_raw(home) { Some(sv) } else { fv_find(rest, home) }
 }
 
 # A file the loader spells `""` is the root file, whose declarations are
@@ -590,18 +593,16 @@ fn fv_view(
 # A sum type a module declares: its name, its home, its constructors.
 type FvSum = FvSum(String, String, [String])
 
-fn fv_sums(ds: [Decl], tab: SymTab, root: String, acc: [FvSum]) : [FvSum] = match ds {
-  [] -> acc
-  [d, ...rest] -> fv_sums(rest, tab, root, fv_sum(d, tab, root, acc))
-}
-
 # A pick is written as a name, so the sum is filed under the names the
 # table holds for it and for its constructors.
-fn fv_sum(d: Decl, tab: SymTab, root: String, acc: [FvSum]) : [FvSum] = match decl_unwrap(d) {
-  DType(_, s, _, TBSum(vs), _, _, _, _, mo, _) ->
-    [FvSum(written_text(sym_name(tab, s)), fv_mo_home(mo, root), fv_variant_names(vs, tab)), ...acc]
-  _ -> acc
-}
+fn fv_sum(d: Decl, tab: SymTab, root: String, acc: NameIndex[FvSum]) : NameIndex[FvSum] =
+  match decl_unwrap(d) {
+    DType(_, s, _, TBSum(vs), _, _, _, _, mo, _) -> {
+      let name = written_text(sym_name(tab, s))
+      idx_prepend(acc, name, FvSum(name, fv_mo_home(mo, root), fv_variant_names(vs, tab)))
+    }
+    _ -> acc
+  }
 
 fn fv_mo_home(mo: Option[String], root: String) : String = unwrap_or(mo, root)
 
@@ -613,8 +614,8 @@ fn fv_variant_names(vs: [Variant], tab: SymTab) : [String] =
     }
   )
 
-fn fv_ctor_picks(sums: [FvSum], p: SvPick) : [SvPick] = match p {
-  SvPick(n, m) -> map(fv_ctors_of(sums, n, m), c => SvPick(c, m))
+fn fv_ctor_picks(sums: NameIndex[FvSum], p: SvPick) : [SvPick] = match p {
+  SvPick(n, m) -> map(fv_ctors_of(idx_chain(sums, n), n, m), c => SvPick(c, m))
 }
 
 fn fv_ctors_of(sums: [FvSum], n: String, m: SymId) : [String] = match sums {

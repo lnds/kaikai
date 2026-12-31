@@ -285,7 +285,7 @@ struct KaiEvidence {
     uint32_t     disp_hops;
 };
 
-static KAI_RC_NOINLINE void kai_unw_grow(KaiFiber *f) {
+static __attribute__((noinline, cold)) void kai_unw_grow(KaiFiber *f) {
     uint32_t cap = f->unw_cap ? f->unw_cap * 2 : 64;
     KaiUnwEntry *buf = (KaiUnwEntry *) realloc(f->unw_buf, (size_t) cap * sizeof(KaiUnwEntry));
     if (buf == NULL) {

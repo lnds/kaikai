@@ -422,7 +422,7 @@ __attribute__((noinline)) static KaiValue *kai_bounce_post(KaiValue *post) {
     return kai_unit();
 }
 
-__attribute__((noinline)) static KaiValue *kai_bounce_take(KaiValue **args, int *n, KaiValue ***big, KaiValue **post) {
+__attribute__((noinline)) KAI_RT_SHARED KaiValue *kai_bounce_take(KaiValue **args, int *n, KaiValue ***big, KaiValue **post) {
     KaiBounce *b = &kai_bounce_slot;
     *post = b->post;
     b->post = NULL;
@@ -448,7 +448,7 @@ static KaiValue **kai_bounce_keep(KaiValue **posts, int *np, int *cap, KaiValue 
     return posts;
 }
 
-static KaiValue *kai_bounce_run(void) {
+KAI_RT_SHARED KaiValue *kai_bounce_run(void) {
     KaiValue *args[KAI_BOUNCE_MAX];
     int n;
     KaiValue *r;

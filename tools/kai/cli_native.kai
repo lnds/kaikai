@@ -135,7 +135,15 @@ pub fn build(p: Plan) : Result[Outcome, Int] / Stderr + Env + File + Ffi =
     )
   } else {
     check_bc_macros(p.t)!
-    emit(p, store(p))
+    emit(Plan { ...p, t: runtime_inlining(p.t) }, store(p))
+  }
+
+# A debug build links the runtime as one object instead of merging its bitcode into every unit.
+fn runtime_inlining(t: Toolchain) : Toolchain / Env =
+  if cli_caches.env_or("KAI_BUILD_MODE", "default") == "debug" and t.target == "" {
+    Toolchain { ...t, inline_bc: "" }
+  } else {
+    t
   }
 
 # Tells the runtime's bitcode by its content: an installation may be moved.
@@ -171,7 +179,7 @@ fn emit(p: Plan, s: UnitStore) : Result[Outcome, Int] / Stderr + Env + File + Ff
   run_prehold_hook()
   let shared = cached and emitted
   let dir = if shared { hold_dir(p.job.tmp) } else { p.job.tmp }
-  let held = if shared { hold_each(p, dir, listed, 0) } else { Some(listed) }
+  let held = if shared { hold_each(p, dir, listed) } else { Some(listed) }
   if held == None {
     release_hold(dir, p.job.tmp)
     emit(p, scratch(p))
@@ -242,20 +250,26 @@ fn stays(p: Plan, o: String) : Bool =
 # The listed objects, each one in the shared cache held so the trim cannot
 # take it before the link and marked used so the trim keeps hot entries; none
 # when one is gone.
-fn hold_each(p: Plan, dir: String, objs: [String], i: Int) : Option[[String]] / Ffi =
-  match objs {
+fn hold_each(p: Plan, dir: String, objs: [String]) : Option[[String]] / Ffi {
+  let pairs = list.enumerate(objs)
+    | (n => (n.snd, if stays(p, n.snd) { n.snd } else { held_name(dir, n.fst, n.snd) }))
+  pairs |? (h => h.fst != h.snd) |> foreach(h => cli_sys.link_add(h.fst, h.snd))
+  cli_sys.link_run()
+  taken(pairs)
+}
+
+fn held_name(dir: String, i: Int, o: String) : String = "#{dir}/held-#{i}-#{cli_fs.basename(o)}"
+
+# What the links left out, a filesystem that refuses them included, is copied.
+fn taken(pairs: [(String, String)]) : Option[[String]] / Ffi =
+  match pairs {
     [] -> Some([])
-    [o, ...rest] -> {
-      let held = if stays(p, o) {
-        Some(o)
+    [(o, mine), ...rest] ->
+      if o == mine or cli_sys.is_file(mine) or (hold_one(o, mine) |> is_some()) {
+        taken(rest) |> option.map(r => [mine, ...r])
       } else {
-        hold_one(o, "#{dir}/held-#{i}-#{cli_fs.basename(o)}")
+        None
       }
-      match held {
-        Some(h) -> hold_each(p, dir, rest, i + 1) |> option.map(r => [h, ...r])
-        None -> None
-      }
-    }
   }
 
 # Test seams: a command run before the objects are held, and one run after they are held and before the link.

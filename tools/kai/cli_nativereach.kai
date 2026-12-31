@@ -1,10 +1,16 @@
 #[doc("Which `[native.<module>]` tables join a build: those whose module the build imports, as kaic2 lists it.")]
 
+import cli_caches
+import cli_fs
+import cli_gc
+import cli_hash
 import cli_manifest
+import cli_memo_key
 import cli_nativedeps
 import cli_proc
 import cli_sys
 import cli_toolchain
+import fs.file
 
 fn has_module_tables(info: [Native]) : Bool = info |> list.any(n => n.module != "")
 
@@ -15,22 +21,77 @@ pub fn in_build(
   flags: [String],
   src: String,
   tmp: String
-) : Result[[Native], Int] / Stderr + File + Ffi =
+) : Result[[Native], Int] / Stderr + Env + File + Ffi =
   if not has_module_tables(info) {
     Ok(cli_nativedeps.dedupe(info, []))
   } else {
-    let err = "#{tmp}/guard-inputs.err"
-    let quiet = cli_proc.Spawn { ...cli_proc.inherit(), err: err, unset: ["KAI_TRACE_RC"] }
-    let argv = [t.layout.kaic2, ...flags] ++ ["--guard-inputs", src]
-    let r = cli_proc.capture(argv, quiet, "#{tmp}/guard-inputs.out")
-    if r.fst != 0 {
-      if cli_sys.size(err) > 0 { cli_sys.copy_to_stderr(err) }
-      Err(r.fst)
-    } else {
-      let listed = string.split(r.snd, "\n") |? (l => l != "" and (not string.starts_with(l, "-")))
-      Ok(cli_nativedeps.dedupe(reached(info, [abspath(src), ...listed]), []))
+    let listed = sources_of(t, flags, src, tmp)!
+    Ok(cli_nativedeps.dedupe(reached(info, [abspath(src), ...listed]), []))
+  }
+
+# The sources the build of `src` reads. An answer holds while every file in it
+# names the same imports and every path kaic2 tried and missed is still missing,
+# so an edit that leaves the imports alone asks no compiler.
+fn sources_of(
+  t: Toolchain,
+  flags: [String],
+  src: String,
+  tmp: String
+) : Result[[String], Int] / Stderr + Env + File + Ffi {
+  let root = "#{cli_caches.root("KAI_UNITS_CACHE_DIR", "units", t.os)}/reach"
+  let asked = cli_hash.digest([
+    cli_hash.lines([t.layout.kaic2, cli_sys.stat_id(t.layout.kaic2), ...flags]),
+    cli_hash.lines(cli_memo_key.kai_env()),
+    cli_hash.Text(abspath(src))
+  ])
+  let memo = "#{root}/#{asked}"
+  let _ = cli_gc.refresh(memo)
+  match cli_memo_key.lines(cli_fs.read_or_empty(memo)) {
+    [was, ...listed] if was == imports_digest(src, listed) -> Ok(present(listed))
+    _ -> {
+      let listed = queried(t, flags, src, tmp)!
+      let part = "#{memo}.#{cli_sys.getpid()}.part"
+      let body = string.join([imports_digest(src, listed), ...listed], "\n")
+      if cli_fs.mkdir_p(root) and (file.write(part, body) |> is_ok()) {
+        let _ = file.rename(part, memo)
+      }
+      Ok(present(listed))
     }
   }
+}
+
+fn present(listed: [String]) : [String] = listed |? (l => not string.starts_with(l, "-"))
+
+fn imports_digest(src: String, listed: [String]) : String / Ffi {
+  let h = cli_sys.sha_new()
+  [src, ...listed]
+    |> foreach(l => {
+      cli_memo_key.field(h, l)
+      match string.drop_prefix(l, "-") {
+        Some(p) -> cli_memo_key.field(h, if cli_sys.exists(p) { "there" } else { "missing" })
+        None -> cli_memo_key.field(h, if cli_sys.sha_imports(h, l) { "read" } else { "gone" })
+      }
+    })
+  cli_sys.sha_hex(h)
+}
+
+fn queried(
+  t: Toolchain,
+  flags: [String],
+  src: String,
+  tmp: String
+) : Result[[String], Int] / Stderr + File + Ffi {
+  let err = "#{tmp}/guard-inputs.err"
+  let quiet = cli_proc.Spawn { ...cli_proc.inherit(), err: err, unset: ["KAI_TRACE_RC"] }
+  let argv = [t.layout.kaic2, ...flags] ++ ["--guard-inputs", src]
+  let r = cli_proc.capture(argv, quiet, "#{tmp}/guard-inputs.out")
+  if r.fst != 0 {
+    if cli_sys.size(err) > 0 { cli_sys.copy_to_stderr(err) }
+    Err(r.fst)
+  } else {
+    Ok(cli_memo_key.lines(r.snd))
+  }
+}
 
 # Every `[native]` declaration, and a `[native.<module>]` one when `reads` holds that module's file.
 fn reached(info: [Native], reads: [String]) : [Native] / File + Ffi {

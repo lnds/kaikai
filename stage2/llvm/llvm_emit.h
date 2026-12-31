@@ -87,11 +87,8 @@ static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
             free(pre);
             return 1;
         }
-        err = NULL;
-        if (LLVMParseIRInContext(ctx, buf, &src, &err)) {
-            kai_eprintf("kai: native runtime inline bitcode parse failed (%s): %s\n",
-                    bc_path, err ? err : "?");
-            if (err) LLVMDisposeMessage(err);
+        if (LLVMGetBitcodeModuleInContext2(ctx, buf, &src)) {
+            kai_eprintf("kai: native runtime inline bitcode parse failed (%s)\n", bc_path);
             for (size_t i = 0; i < pre_n; i++) free(pre[i]);
             free(pre);
             return 1;
@@ -106,6 +103,13 @@ static int64_t kai_llvm_link_runtime_bc_modular(void *m) {
         const char *dst_triple = LLVMGetTarget(mod);
         if (dst_triple) LLVMSetTarget(src, dst_triple);
         LLVMSetModuleDataLayout(src, LLVMGetModuleDataLayout(mod));
+    }
+    /* The linker always takes an external body and takes an
+     * available_externally one only where the partition names it, so what the
+     * partition cannot reach is never read from the bitcode. */
+    for (LLVMValueRef f = LLVMGetFirstFunction(src); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMIsDeclaration(f) && LLVMGetLinkage(f) == LLVMExternalLinkage)
+            LLVMSetLinkage(f, LLVMAvailableExternallyLinkage);
     }
     if (LLVMLinkModules2(mod, src)) {
         kai_eprintf("kai: native runtime inline bitcode link failed (%s)\n", bc_path);
@@ -145,8 +149,7 @@ static void *kai_spare_parse(void *arg) {
     char *err = NULL;
     if (LLVMCreateMemoryBufferWithContentsOfFile(bc_path, &buf, &err)) {
         if (err) LLVMDisposeMessage(err);
-    } else if (LLVMParseIRInContext(kai_spare_ctx, buf, &kai_spare_mod, &err)) {
-        if (err) LLVMDisposeMessage(err);
+    } else if (LLVMGetBitcodeModuleInContext2(kai_spare_ctx, buf, &kai_spare_mod)) {
         kai_spare_mod = NULL;
     }
     free(bc_path);
@@ -258,6 +261,12 @@ static LLVMTargetMachineRef kai_llvm_create_target_machine(LLVMTargetRef target,
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         target, triple, cpu ? cpu : "", features ? features : "",
         kai_llvm_cgen_level(), LLVMRelocPIC, LLVMCodeModelDefault);
+    /* Unoptimised codegen selects with FastISel, which costs less than the
+     * GlobalISel some targets default to at that level. */
+    if (tm && kai_llvm_cgen_level() == LLVMCodeGenLevelNone) {
+        LLVMSetTargetMachineGlobalISel(tm, 0);
+        LLVMSetTargetMachineFastISel(tm, 1);
+    }
     if (cpu) LLVMDisposeMessage(cpu);
     if (features) LLVMDisposeMessage(features);
     return tm;
@@ -300,6 +309,13 @@ static void kai_llvm_wasm_prepare(LLVMModuleRef m) {
  * published by rename before the object itself so a reader that sees the new
  * record with the old object, or the reverse, finds a mismatch. A cached
  * object is trusted only while its bytes match this record. */
+/* Two threads of one process may publish the same content-named file, so a
+ * temporary name carries a serial besides the process id. */
+static unsigned long kai_tmp_serial(void) {
+    static unsigned long next = 0;
+    return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+}
+
 static void kai_obj_seal(const char *obj, const char *dest) {
     FILE *fp = fopen(obj, "rb");
     if (!fp) return;
@@ -323,7 +339,7 @@ static void kai_obj_seal(const char *obj, const char *dest) {
     if (bad) return;
     char sum[4096], tmp[4096];
     snprintf(sum, sizeof sum, "%s.sum", dest);
-    snprintf(tmp, sizeof tmp, "%s.tmp%ld", sum, (long) getpid());
+    snprintf(tmp, sizeof tmp, "%s.tmp%ld.%lu", sum, (long) getpid(), kai_tmp_serial());
     FILE *out = fopen(tmp, "wb");
     if (!out) return;
     int wrote = fprintf(out, "%lld", (long long) h) > 0;
@@ -483,7 +499,7 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
      * observable half-written; rename within one directory is atomic. */
     {
         char tmp_out[4096];
-        snprintf(tmp_out, sizeof tmp_out, "%s.tmp%ld", out, (long) getpid());
+        snprintf(tmp_out, sizeof tmp_out, "%s.tmp%ld.%lu", out, (long) getpid(), kai_tmp_serial());
         if (LLVMTargetMachineEmitToFile(tm, (LLVMModuleRef) m, tmp_out, LLVMObjectFile, &err)) {
             kai_eprintf("kai: native object emit failed: %s: %s\n", tmp_out, err ? err : "?");
             if (err) LLVMDisposeMessage(err);
