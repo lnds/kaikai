@@ -303,6 +303,13 @@ static void kai_llvm_wasm_prepare(LLVMModuleRef m) {
  * published by rename before the object itself so a reader that sees the new
  * record with the old object, or the reverse, finds a mismatch. A cached
  * object is trusted only while its bytes match this record. */
+/* Two threads of one process may publish the same content-named file, so a
+ * temporary name carries a serial besides the process id. */
+static unsigned long kai_tmp_serial(void) {
+    static unsigned long next = 0;
+    return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+}
+
 static void kai_obj_seal(const char *obj, const char *dest) {
     FILE *fp = fopen(obj, "rb");
     if (!fp) return;
@@ -326,7 +333,7 @@ static void kai_obj_seal(const char *obj, const char *dest) {
     if (bad) return;
     char sum[4096], tmp[4096];
     snprintf(sum, sizeof sum, "%s.sum", dest);
-    snprintf(tmp, sizeof tmp, "%s.tmp%ld", sum, (long) getpid());
+    snprintf(tmp, sizeof tmp, "%s.tmp%ld.%lu", sum, (long) getpid(), kai_tmp_serial());
     FILE *out = fopen(tmp, "wb");
     if (!out) return;
     int wrote = fprintf(out, "%lld", (long long) h) > 0;
@@ -486,7 +493,7 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
      * observable half-written; rename within one directory is atomic. */
     {
         char tmp_out[4096];
-        snprintf(tmp_out, sizeof tmp_out, "%s.tmp%ld", out, (long) getpid());
+        snprintf(tmp_out, sizeof tmp_out, "%s.tmp%ld.%lu", out, (long) getpid(), kai_tmp_serial());
         if (LLVMTargetMachineEmitToFile(tm, (LLVMModuleRef) m, tmp_out, LLVMObjectFile, &err)) {
             kai_eprintf("kai: native object emit failed: %s: %s\n", tmp_out, err ? err : "?");
             if (err) LLVMDisposeMessage(err);
