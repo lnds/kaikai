@@ -4,7 +4,7 @@
 #   --debug   : binary (or its .dSYM) carries DWARF whose line table names
 #               the .kai source, AND a panic prints a kaikai-source stack
 #               trace naming the .kai file.
-#   --release : binary is stripped and measurably smaller than the default.
+#   --release : binary is stripped and measurably smaller than --optimized.
 #   --debug   : bounce_stub.kai, whose stubs call user functions, builds
 #               and prints its golden output.
 #               closure_call_line.kai: a panic under a closure call names
@@ -13,7 +13,8 @@
 #               export_from_module: C code of the link reaches an exported fn.
 #               The code generator runs at its fast level, and guaranteed tail
 #               calls hold there. The entry of a loop carries no line.
-#   default   : still builds and runs (no regression).
+#   --optimized : builds and runs.
+#   no flag   : is the --debug build (same trace), unless KAI_PROFILE names one.
 #
 # Usage: check.sh <path-to-bin/kai> [workdir]
 # Exits 0 on pass, non-zero on the first failed assertion (with a message).
@@ -22,6 +23,7 @@
 # (a cc-only kaic2): DWARF is a native-only feature, so a C-only build has
 # nothing to assert. CI runs this only on the KAI_LLVM=1 native build.
 set -eu
+unset KAI_PROFILE KAI_NATIVE_OPT KAI_C_OPT
 
 KAI="${1:?usage: check.sh <bin/kai> [workdir]}"
 KAI="$(cd "$(dirname "$KAI")" && pwd)/$(basename "$KAI")"
@@ -57,20 +59,21 @@ else
   fail "default build errored: $(cat "$WORK/probe.err")"
 fi
 
-# --- default: runs, exits non-zero via the panic, prints the message ---
-def_out="$("$WORK/probe" 2>&1 || true)"
-echo "$def_out" | grep -q "before panic" || fail "default binary did not run the body"
-echo "$def_out" | grep -q "panic: boom" || fail "default binary did not panic"
-def_size=$(wc -c < "$WORK/probe")
+# --- --optimized: runs, exits non-zero via the panic, prints the message ---
+"$KAI" build --optimized "$SRC" -o "$WORK/probe" 2>"$WORK/probe.err" || fail "optimized build errored: $(cat "$WORK/probe.err")"
+opt_out="$("$WORK/probe" 2>&1 || true)"
+echo "$opt_out" | grep -q "before panic" || fail "optimized binary did not run the body"
+echo "$opt_out" | grep -q "panic: boom" || fail "optimized binary did not panic"
+opt_size=$(wc -c < "$WORK/probe")
 
-# --- --release: stripped, smaller than default ---
+# --- --release: stripped, smaller than --optimized ---
 "$KAI" build --release "$SRC" -o "$WORK/rel" 2>"$WORK/rel.err" || fail "release build errored: $(cat "$WORK/rel.err")"
 rel_size=$(wc -c < "$WORK/rel")
-[ "$rel_size" -lt "$def_size" ] || fail "release ($rel_size) not smaller than default ($def_size)"
+[ "$rel_size" -lt "$opt_size" ] || fail "release ($rel_size) not smaller than --optimized ($opt_size)"
 "$WORK/rel" >/dev/null 2>&1 || true   # must still run (panics, so non-zero is fine)
-echo "build-modes check: release $rel_size < default $def_size bytes (stripped) OK"
+echo "build-modes check: release $rel_size < optimized $opt_size bytes (stripped) OK"
 
-# --- default and --release must not share a cached object ---
+# --- --optimized and --release must not share a cached object ---
 # They emit at different codegen levels, so their objects differ. The shared
 # store of units is keyed by the backend tag; if the tag omitted the
 # codegen level, whichever profile built first would serve its object to the
@@ -82,16 +85,16 @@ echo "build-modes check: release $rel_size < default $def_size bytes (stripped) 
 # input differ in bytes anyway — the Mach-O link stamps a build UUID — while
 # keeping the same size. Size is what discriminates a served-from-the-wrong-
 # profile object here.
-"$KAI" build "$SRC" -o "$WORK/probe_w" 2>/dev/null || fail "default warm rebuild errored"
+"$KAI" build --optimized "$SRC" -o "$WORK/probe_w" 2>/dev/null || fail "optimized warm rebuild errored"
 "$KAI" build --release "$SRC" -o "$WORK/rel_w" 2>/dev/null || fail "release warm rebuild errored"
-def_warm=$(wc -c < "$WORK/probe_w"); rel_warm=$(wc -c < "$WORK/rel_w")
-"$KAI" build "$SRC" -o "$WORK/probe2" 2>"$WORK/probe2.err" || fail "default rebuild after release errored: $(cat "$WORK/probe2.err")"
+opt_warm=$(wc -c < "$WORK/probe_w"); rel_warm=$(wc -c < "$WORK/rel_w")
+"$KAI" build --optimized "$SRC" -o "$WORK/probe2" 2>"$WORK/probe2.err" || fail "optimized rebuild after release errored: $(cat "$WORK/probe2.err")"
 "$KAI" build --release "$SRC" -o "$WORK/rel2" 2>"$WORK/rel2.err" || fail "release rebuild after default errored: $(cat "$WORK/rel2.err")"
-[ "$(wc -c < "$WORK/probe2")" -eq "$def_warm" ] || fail "default build changed size after a release build interleaved (unit key ignores the codegen level)"
-[ "$(wc -c < "$WORK/rel2")" -eq "$rel_warm" ] || fail "release build changed size after a default build interleaved (unit key ignores the codegen level)"
-[ "$rel_warm" -ne "$def_warm" ] || fail "release and default produced identical-size binaries (the codegen level is not reaching the emitter)"
-echo "$("$WORK/probe2" 2>&1 || true)" | grep -q "panic: boom" || fail "default rebuild did not panic"
-echo "build-modes check: default and release keep distinct objects across interleaved builds OK"
+[ "$(wc -c < "$WORK/probe2")" -eq "$opt_warm" ] || fail "optimized build changed size after a release build interleaved (unit key ignores the codegen level)"
+[ "$(wc -c < "$WORK/rel2")" -eq "$rel_warm" ] || fail "release build changed size after an optimized build interleaved (unit key ignores the codegen level)"
+[ "$rel_warm" -ne "$opt_warm" ] || fail "release and optimized produced identical-size binaries (the codegen level is not reaching the emitter)"
+echo "$("$WORK/probe2" 2>&1 || true)" | grep -q "panic: boom" || fail "optimized rebuild did not panic"
+echo "build-modes check: optimized and release keep distinct objects across interleaved builds OK"
 
 # --- --debug: DWARF present + panic prints a .kai:line stack trace ---
 "$KAI" build --debug "$SRC" -o "$WORK/dbg" 2>"$WORK/dbg.err" || fail "debug build errored: $(cat "$WORK/dbg.err")"
@@ -131,6 +134,15 @@ echo "$dbg_out" | grep -q "panic: boom" || fail "--debug binary did not panic"
 echo "$dbg_out" | grep -q "stack trace (kaikai source)" || fail "--debug panic printed no stack-trace header"
 echo "$dbg_out" | grep -q "panic_trace.kai" || fail "--debug panic stack trace did not resolve to panic_trace.kai"
 echo "build-modes check: --debug panic stack trace resolves to panic_trace.kai OK"
+
+# --- no profile flag: the debug build ---
+"$KAI" build "$SRC" -o "$WORK/plain" 2>"$WORK/plain.err" || fail "plain build errored: $(cat "$WORK/plain.err")"
+plain_out="$("$WORK/plain" 2>&1 || true)"
+echo "$plain_out" | grep -q "panic_trace.kai" || fail "a build with no profile flag is not a debug build"
+KAI_PROFILE=optimized "$KAI" build "$SRC" -o "$WORK/named" 2>"$WORK/named.err" || fail "KAI_PROFILE build errored: $(cat "$WORK/named.err")"
+named_out="$("$WORK/named" 2>&1 || true)"
+echo "$named_out" | grep -q "panic_trace.kai" && fail "KAI_PROFILE=optimized still built a debug binary"
+echo "build-modes check: no flag is --debug, KAI_PROFILE names another OK"
 
 # --- --debug: a call in compiler-generated code carries a location ---
 # LLVM's verifier rejects the module otherwise.

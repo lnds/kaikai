@@ -16,6 +16,8 @@
 #
 # Native-only. SKIP where libLLVM is absent (no native backend to gate).
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 _ZO_DOCTOR=0; export _ZO_DOCTOR
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

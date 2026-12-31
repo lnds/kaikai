@@ -17,6 +17,8 @@
 # Usage: native-cgen-quality-gate.sh <path-to-bin/kai> [workdir]
 # Skips (exit 0) only when the native backend is absent — nothing to measure.
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 KAI="${1:?usage: native-cgen-quality-gate.sh <bin/kai> [workdir]}"
 WORK="${2:-$(mktemp -d)}"

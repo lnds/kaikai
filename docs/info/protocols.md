@@ -62,7 +62,7 @@ A generic function is compiled once, over any type: it is handed the
 operations it needs of its type parameters. It is also copied for the types
 and the functions it is used with, which makes a loop over `Int` as fast as
 one written for `Int`. Each function pays for the copies it runs with a
-budget of its own size — more under `--release`, less under `--debug` — and
+budget of its own size — more under `--release`, less in a debug build (the default) — and
 a call it cannot pay for runs the shared code, with the same result.
 
 `kai build --explain` notes each call left on the shared copy, the size of

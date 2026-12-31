@@ -3,6 +3,8 @@
 #
 #   ./run.sh [N]    CPU time (user+sys), median of 15 runs per backend, then the RC ledger
 set -euo pipefail
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$REPO_ROOT/benchmarks/vec-layout"

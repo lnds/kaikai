@@ -18,6 +18,8 @@
 # (native folds a drop the C path pays), so a floating default would read a
 # tree built with KAI_LLVM=1 against numbers taken from the other backend.
 set -eu
+# Measures optimised code.
+export KAI_PROFILE="${KAI_PROFILE:-optimized}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"

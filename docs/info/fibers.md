@@ -200,7 +200,8 @@ KAI_TIME_SCALE=100 ./my_program   # a 5 s receive_timeout lasts 50 ms
 ## `main`'s stack — `KAI_MAIN_STACK_SIZE`
 
 `main` has one stack budget at every `KAI_THREADS`, on every host,
-whatever `ulimit -s` says: 32 MiB. It is a reserved, guard-paged stack
+whatever `ulimit -s` says: 32 MiB, or 128 MiB in a debug build (the
+default), whose unoptimised frames are several times larger. It is a reserved, guard-paged stack
 the runtime allocates itself, so overflowing it prints `fiber stack
 overflow` and exits non-zero at any thread count. Set
 `KAI_MAIN_STACK_SIZE` (bytes, at least 1 MiB) to override it at run time:
@@ -209,7 +210,8 @@ overflow` and exits non-zero at any thread count. Set
 KAI_MAIN_STACK_SIZE=8388608 ./my_program
 ```
 
-Spawned fibers and the stack segments of handlers that keep their continuation reserve 8 MiB each (`KAI_FIBER_STACK_SIZE`, in bytes); only the pages a fiber touches are committed.
+Spawned fibers and the stack segments of handlers that keep their continuation reserve 8 MiB each (`KAI_FIBER_STACK_SIZE`, in bytes); only the pages a fiber touches are committed. A debug build keeps that size, so
+deep recursion inside a spawned fiber reaches less far than in an optimised one.
 
 Scheduler worker threads (every thread but the one `main` runs on) get a pthread stack of `KAI_WORKER_STACK_SIZE` bytes (1 MiB to 1 GiB, default 32 MiB), reserved and committed on touch. Fibers do not run on it; it is where a `#[native_stack]` call lands (`kai info ffi`).
 

@@ -5,6 +5,9 @@
 # and from a copy at a second path, with the binary memo off and on.
 
 set -eu
+# Byte identity is promised of optimised builds; a debug one records where its
+# objects were.
+export KAI_PROFILE=optimized
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KAI="$ROOT/bin/kai"
