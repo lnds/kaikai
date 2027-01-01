@@ -415,7 +415,8 @@ pub fn experimental() : Int = 0
 pub type Wallet = { owner: String, pin: Int }
 #[constructor]                                 # enables Wallet("ana") —
 pub fn wallet(owner: String) : Wallet          #   call syntax on the
-  = Wallet { owner: owner, pin: 0 }            #   TYPE name
+  = Wallet { owner: owner, pin: 0 }            #   TYPE name; importers may
+                                               #   qualify it: mod.Wallet("ana")
 
 fn main() : Int = addone(double(20)) + experimental() + Wallet("ana").pin
 ```
