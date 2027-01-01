@@ -550,6 +550,46 @@ fn double(text: String) : Int {
 fn main() : Unit / Stdout = Stdout.print("#{double("4")} #{double("x")}")
 ```
 
+## Local functions
+
+`fn` in statement position declares a function for the rest of its
+block. It sees its own name, so it may recurse, and it reads the
+variables in scope where it is declared. Both body forms work.
+
+```kaikai
+fn sum_to(n: Int) : Int = {
+  fn go(i: Int, acc: Int) : Int =              # recursive, captures n
+    if i > n { acc } else { go(i + 1, acc + i) }
+  go(1, 0)
+}
+
+fn report(prefix: String) : Unit / Stdout = {
+  fn line(k: Int) : Unit / Stdout {            # block body
+    Stdout.print("#{prefix}#{k}")
+  }
+  line(1)
+  line(2)
+}
+
+fn main() : Unit / Stdout = report("sum=#{sum_to(3)} ")
+```
+
+- Parameters are annotated. The return type and effect row are
+  optional, as for a private function; a row is written after a return
+  type (`: Unit / Stdout`). `!` needs the return type.
+- A function that captures nothing is a plain function. One that
+  captures receives the captures as hidden arguments, and builds a
+  closure only where it is used as a value. A self call in tail
+  position is a loop.
+- The name shadows an outer one as a `let` does, and is not visible
+  before its declaration, so two local functions cannot call each
+  other.
+- No type parameters (the enclosing function's are in scope), no
+  contracts, no attributes, no `^` borrows.
+- A function that calls itself cannot reach a handler alias
+  (`with Eff as a`) declared outside it. A `var` is fine.
+- One with effects that passes itself as a value writes its row.
+
 ## Lambdas
 
 ```kaikai
@@ -1660,6 +1700,21 @@ fn main() : String = "\u1b"                   # \u needs braces: \u{1b}
 
 ```kaikai-neg
 fn main() : Int = (fn x -> x + 1)(5)          # ML lambda
+```
+
+```kaikai-neg
+fn main() : Int = {
+  fn id[a](x: a) : a = x                       # no generic local function
+  id(1)
+}
+```
+
+```kaikai-neg
+fn main() : Bool = {
+  fn even(n: Int) : Bool = n == 0 or odd(n - 1)   # no mutual recursion
+  fn odd(n: Int) : Bool = n != 0 and even(n - 1)  #   between local functions
+  even(4)
+}
 ```
 
 ```kaikai-neg

@@ -98,6 +98,10 @@ PARTS = {
     "total": ["pub fn total@i(n: Int) : Int = @p + leaf@i(n) + twice@i((k) => k + hidden@i(n), n) + pick@i([n, 2], 0)\n",
               "pub fn total@i(n: Int) : Int = {\n  let up = @p\n  if same@i(Pt@i { x: n, y: 1 }, Pt@i { x: n, y: 2 }) { up + 1 } else { up + twice@i(leaf@i, n) }\n}\n",
               "pub fn total@i(n: Int) : Int = @p + pick@i(map([n, 3], leaf@i), hidden@i(n))\n"],
+    # Local functions: a loop, one read as a value and one in a generic.
+    "local": ["", "pub fn loc@i(n: Int) : Int = {\n  fn go(k: Int) : Int = if k <= 0 { n } else { go(k - 1) }\n  go(3)\n}\n",
+              "pub fn loc@i(n: Int) : Int = {\n  fn add(k: Int) : Int = k + n\n  list_length(map([n, 2], add))\n}\n",
+              "pub fn loc@i[t](xs: [t], d: t) : t = {\n  fn go(r: [t]) : t = match r {\n    [] -> d\n    [_, ...tl] -> go(tl)\n  }\n  go(xs)\n}\n\npub fn use@i() : Int = loc@i([1], 2)\n"],
     "fault": ["", "pub fn wrong@i() : Int = \"text\"\n", "pub fn lost@i() : Int = nowher@i(1)\n",
               "pub fn far@i() : Int = STEP0\n", "pub fn far@i(n: Int) : Int = shared(n)\n"],
 }
