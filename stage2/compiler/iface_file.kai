@@ -1,55 +1,37 @@
 #[doc("""
-The stored form of a parsed module: a summary that is always read, and the
-declarations behind it, each decodable alone.
-
-The declarations lie together as the list the parser produced, so reading the
-whole module never looks at the summary of its declarations.
+The stored form of a parsed module: its table rows, its declarations with a
+mark in the place of each body an object holds, and then those bodies. A
+reader that needs no body never decodes one.
 """)]
 
-import compiler.ast_ids
+import compiler.ast
 import compiler.ast_decl
 import compiler.symtab
 import compiler.cache
+import compiler.unit_strip
 
-#[doc("What a declaration is, as far as leaving it unread goes: a function, a constant, a sum or record type, or one that is always read.")]
-#[derive(Eq, BinSerialize)]
-pub(pkg) type IfaceClass
-  = ICFn
-  | ICConst
-  | ICData
-  | ICOther
-
-#[doc("One declaration in the summary: the symbols it declares, its class, and where it lies, counted from the start of the declarations region.")]
-#[derive(BinSerialize)]
-pub(pkg) type IfaceEntry = {
-  names: [SymId],
-  class: IfaceClass,
-  at: Int
-}
-
-#[doc("A stored module that has passed its checks: its table rows, and where in the blob its declarations and its entries lie.")]
+#[doc("A stored module that has passed its checks: its table rows, and where in the blob its declarations and its bodies lie.")]
 pub(pkg) type IfaceFile = {
   rows: [NEnt],
   buf: Array[Byte],
   decls_at: Int,
-  entries_at: Int
+  bodies_at: Int
 }
 
 #[doc("The blob of a module's declarations and table rows, under the 64-char key `sha`.")]
 pub(pkg) fn iface_encode(decls: [Decl], rows: [NEnt], sha: String) : Array[Byte] {
-  let blobs = map(decls, decl_bytes)
-  # The declarations are a count and then each one.
-  let region = region_of([len4(list_length(decls)), ...blobs])
-  let entries = entry_bytes(place(decls, blobs, 4, []))
+  let head = counted(map(strip_parsed(decls), d => to_bytes(d)))
+  let bodies = counted(map(parsed_bodies(decls), e => to_bytes(e)))
   cache_blob(
     sha,
     region_of(
-      [bin_list_to_bytes(rows, r => to_bytes(r)), len4(array_length(region)), region, entries]
+      [bin_list_to_bytes(rows, r => to_bytes(r)), len4(array_length(head)), head, bodies]
     )
   )
 }
 
-fn decl_bytes(d: Decl) : Array[Byte] = to_bytes(d)
+# The chunks behind their count, as a list is decoded.
+fn counted(chunks: [Array[Byte]]) : Array[Byte] = region_of([len4(list_length(chunks)), ...chunks])
 
 fn len4(n: Int) : Array[Byte] {
   let buf = array_make(4, bin_byte(0))
@@ -71,52 +53,6 @@ fn pair_up(chunks: [Array[Byte]], acc: [Array[Byte]]) : [Array[Byte]] = match ch
   [] -> list_reverse(acc)
 }
 
-fn entry_bytes(entries: [IfaceEntry]) : Array[Byte] = bin_list_to_bytes(entries, e => to_bytes(e))
-
-fn place(ds: [Decl], blobs: [Array[Byte]], at: Int, acc: [IfaceEntry]) : [IfaceEntry] =
-  match (ds, blobs) {
-    ([d, ...dr], [b, ...br]) -> {
-      let e = IfaceEntry { names: declared(d), class: class_of(d), at: at }
-      place(dr, br, at + array_length(b), [e, ...acc])
-    }
-    _ -> list_reverse(acc)
-  }
-
-fn declared(d: Decl) : [SymId] = match d {
-  DFn(_, f, _, _, _, _, _, _, _, _, _, _) -> [fnid_sym(f)]
-  DConst(_, s, _, _, _, _, _, _, _) -> [s]
-  DType(_, s, _, body, _, _, _, _, _, _) -> [s, ...variants(body)]
-  DEffect(_, s, _, _, _, _, _, _, _, _) -> [s]
-  DProtocol(_, s, _, _, _, _, _, _, _) -> [s]
-  _ -> match decl_transparent_inner(d) {
-    Some(inner) -> declared(inner)
-    None -> []
-  }
-}
-
-fn variants(body: TypeBody) : [SymId] = match body {
-  TBSum(vs) -> map(
-    vs,
-    v => match v {
-      Var(s, _, _, _) -> s
-    }
-  )
-  _ -> []
-}
-
-# A wrapped declaration is always read: a derive is a wrapper, and its impls
-# are written from it.
-fn class_of(d: Decl) : IfaceClass = match d {
-  DFn(_, _, _, _, _, _, _, _, _, _, _, _) -> ICFn
-  DConst(_, _, _, _, _, _, _, _, _) -> ICConst
-  DType(_, _, _, body, _, _, _, _, _, _) -> match body {
-    TBSum(_) -> ICData
-    TBRecord(_) -> ICData
-    _ -> ICOther
-  }
-  _ -> ICOther
-}
-
 #[doc("Check a stored module and read its table rows; `None` on any header, key, checksum or payload mismatch, which the caller treats as a miss.")]
 pub(pkg) fn iface_open(buf: Array[Byte], sha: String) : Option[IfaceFile] =
   cache_read_header(buf, sha)
@@ -128,30 +64,24 @@ pub(pkg) fn iface_open(buf: Array[Byte], sha: String) : Option[IfaceFile] =
               rows: r.value,
               buf: buf,
               decls_at: r.pos + 4,
-              entries_at: r.pos + 4 + n
+              bodies_at: r.pos + 4 + n
             }
           )
         Err(_) -> None
       }
     })
 
-#[doc("The entry of every declaration, in program order.")]
-pub(pkg) fn iface_entries(f: IfaceFile) : Option[[IfaceEntry]] =
-  match bin_list_from_bytes(f.buf, f.entries_at, ifaceentry_from_bytes) {
-    Ok(es) -> Some(es.value)
-    Err(_) -> None
-  }
-
-#[doc("The declaration at `e`, as the parser produced it.")]
-pub(pkg) fn iface_decl(f: IfaceFile, e: IfaceEntry) : Option[Decl] =
-  match decl_from_bytes(f.buf, f.decls_at + e.at) {
-    Ok(c) -> Some(c.value)
+#[doc("Every declaration, with a mark in the place of each body `unit_strip.strip_parsed` leaves out; `None` when one does not decode.")]
+pub(pkg) fn iface_lean(f: IfaceFile) : Option[[Decl]] =
+  match bin_list_from_bytes(f.buf, f.decls_at, decl_from_bytes) {
+    Ok(ds) -> Some(ds.value)
     Err(_) -> None
   }
 
 #[doc("Every declaration as the parser produced it, in program order; `None` when one does not decode.")]
 pub(pkg) fn iface_all(f: IfaceFile) : Option[[Decl]] =
-  match bin_list_from_bytes(f.buf, f.decls_at, decl_from_bytes) {
-    Ok(ds) -> Some(ds.value)
-    Err(_) -> None
-  }
+  iface_lean(f)
+    || (ds => match bin_list_from_bytes(f.buf, f.bodies_at, expr_from_bytes) {
+      Ok(bodies) -> Some(unstrip_parsed(ds, bodies.value))
+      Err(_) -> None
+    })
