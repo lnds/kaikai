@@ -1,5 +1,7 @@
 #[doc("Checking of patterns against an expected type: bindings, literals, lists, tuples, variants and records.")]
 
+import compiler.arg_labels
+import compiler.infer_labels
 import compiler.infer_handle_walk
 import compiler.util
 import compiler.diag
@@ -159,6 +161,181 @@ fn check_variant_pattern(
   expected: Ty,
   line: Int,
   col: Int
+) : PatChecked / Console + File + Mutable =
+  match al_pat_labels(subpats) {
+    Some(pl) -> check_labelled_pattern(st, r, pl, expected, line, col)
+    None -> check_positional_pattern(st, r, subpats, expected, line, col)
+  }
+
+# Labels and `..` become positions: a wildcard for each payload `..` leaves
+# out. On a record type they become its field patterns.
+fn check_labelled_pattern(
+  st: InferState,
+  r: DeclRef,
+  pl: PatLabels,
+  expected: Ty,
+  line: Int,
+  col: Int
+) : PatChecked / Console + File + Mutable =
+  match pattern_ctor(st, r, expected) {
+    SetOne(c) -> check_labelled_ctor(st, c, pl, expected, line, col)
+    SetTie(ss) -> check_tied_pattern(st, r, ss, pl.subs, line, col)
+    _ -> match head_record(st.recs, record_head_sym(st, r, expected, line, col).sym) {
+      Some(ri) -> check_record_by_parens(st, r, ri, pl, expected, line, col)
+      None -> check_positional_pattern(st, r, pl.subs, expected, line, col)
+    }
+  }
+
+fn check_labelled_ctor(
+  st: InferState,
+  c: SymId,
+  pl: PatLabels,
+  expected: Ty,
+  line: Int,
+  col: Int
+) : PatChecked / Console + File + Mutable {
+  let arity = ctor_arity(st, c)
+  let head = DrSym(c)
+  if list_is_empty(pl.labels) and (not pl.rest) {
+    let subs = if arity == 1 { [mk_pat(PWild, line, col)] } else { [] }
+    check_positional_pattern(st, head, subs, expected, line, col)
+  } else {
+    let what = "`#{written_text(decl_name(st.env.tab, c))}`"
+    match declared_names(st.env.sources, c) {
+      Some(names) if not list_is_empty(names) -> {
+        let a = arrange(names, list_length(pl.subs), pl.labels, what, pl.rest)
+        let errs = rest_errors(a.errs, pl, what)
+        if list_is_empty(errs) {
+          let full = filled_payload(pl.subs, a.slots, 0, arity, line, col)
+          check_positional_pattern(st, head, full, expected, line, col)
+        } else {
+          rejected_pattern(st, head, pl.subs, errs, line, col)
+        }
+      }
+      _ -> rejected_pattern(
+        st,
+        head,
+        pl.subs,
+        ["#{what} declares no names for its payloads, so its pattern takes no labels or `..`"],
+        line,
+        col
+      )
+    }
+  }
+}
+
+fn ctor_arity(st: InferState, c: SymId) : Int = match ctor_entry(st.env, c) {
+  Some(CtorPick(_, entry)) -> match entry.scheme {
+    Scheme(_, _, _, _, TyFnT(params, _, _)) -> list_length(params)
+    _ -> 0
+  }
+  None -> 0
+}
+
+fn rest_errors(errs: [String], pl: PatLabels, what: String) : [String] =
+  if pl.rest and (not list_is_empty(pl.subs)) and all(pl.labels, l => l == AlPos) {
+    ["`..` follows labelled entries: name the ones #{what} keeps", ...errs]
+  } else {
+    errs
+  }
+
+fn filled_payload(
+  subs: [Pattern],
+  slots: [Int],
+  i: Int,
+  arity: Int,
+  line: Int,
+  col: Int
+) : [Pattern] =
+  if i >= arity {
+    []
+  } else {
+    let here = match pattern_at_slot(subs, slots, i) {
+      Some(p) -> p
+      None -> mk_pat(PWild, line, col)
+    }
+    [here, ...filled_payload(subs, slots, i + 1, arity, line, col)]
+  }
+
+fn pattern_at_slot(subs: [Pattern], slots: [Int], want: Int) : Option[Pattern] = match subs {
+  [] -> None
+  [p, ...rest] -> match slots {
+    [] -> None
+    [s, ...more] -> if s == want { Some(p) } else { pattern_at_slot(rest, more, want) }
+  }
+}
+
+fn rejected_pattern(
+  st: InferState,
+  r: DeclRef,
+  subs: [Pattern],
+  errs: [String],
+  line: Int,
+  col: Int
+) : PatChecked / Console + File + Mutable {
+  let typed = check_unknown_subpats(report_all(st, errs, line, col), subs, [])
+  PatChecked { st: typed.st, pat: mk_pat(PVariant(r, typed.pats), line, col) }
+}
+
+# `Point(a, b)` and `Point(x: a, ..)` on a record type.
+fn check_record_by_parens(
+  st: InferState,
+  r: DeclRef,
+  ri: RecInfo,
+  pl: PatLabels,
+  expected: Ty,
+  line: Int,
+  col: Int
+) : PatChecked / Console + File + Mutable =
+  match ri {
+    RI(_, _, fds, _) -> {
+      let names = map(
+        fds,
+        fd => match fd {
+          FD(_, n, _, _, _, _) -> n
+        }
+      )
+      let what = "`#{ref_text(st.env.tab, r)}`"
+      let a = arrange(names, list_length(pl.subs), pl.labels, what, pl.rest)
+      let errs = rest_errors(a.errs, pl, what)
+      if list_is_empty(errs) {
+        let fields = paren_fields(pl.subs, pl.labels, a.slots, names)
+        check_variant_record_pattern(st, r, fields, expected, line, col)
+      } else {
+        rejected_pattern(st, r, pl.subs, errs, line, col)
+      }
+    }
+  }
+
+fn paren_fields(
+  subs: [Pattern],
+  labels: [ArgLabel],
+  slots: [Int],
+  names: [String]
+) : [PField] = match subs {
+  [] -> []
+  [p, ...rest] -> match slots {
+    [] -> []
+    [s, ...more] -> match drop(names, s) {
+      [] -> []
+      [n, ..._] -> {
+        let punned = match labels {
+          [AlPun(_), ..._] -> true
+          _ -> false
+        }
+        [PField(n, p, punned), ...paren_fields(rest, drop(labels, 1), more, names)]
+      }
+    }
+  }
+}
+
+fn check_positional_pattern(
+  st: InferState,
+  r: DeclRef,
+  subpats: [Pattern],
+  expected: Ty,
+  line: Int,
+  col: Int
 ) : PatChecked / Console + File + Mutable {
   let cname = ref_text(st.env.tab, r)
   let picked = match pattern_ctor(st, r, expected) {
@@ -168,14 +345,25 @@ fn check_variant_pattern(
   }
   match picked {
     PcTie(ss) -> check_tied_pattern(st, r, ss, subpats, line, col)
-    PcOne(None) -> {
-      let perr = match r {
-        DrWritten(Some(q), n) if qualifier_names_type(written_text(q)) ->
-          mk_diag(SevError, st.file, line, col, "type `#{q}` has no variant `#{n}`", [])
-        _ -> unknown_variant_diag(st, cname, subpats, expected, line, col)
+    # Only `R(a, ..)` reads a record here: a bare name names a variant.
+    PcOne(None) -> match if list_is_empty(subpats) {
+      None
+    } else {
+      head_record(st.recs, record_head_sym(st, r, expected, line, col).sym)
+    } {
+      Some(ri) -> {
+        let by_place = PatLabels { subs: subpats, labels: [], rest: false }
+        check_record_by_parens(st, r, ri, by_place, expected, line, col)
       }
-      let subs = check_unknown_subpats(st_bump_err(st_push_diag(st, perr)), subpats, [])
-      PatChecked { st: subs.st, pat: mk_pat(PVariant(r, subs.pats), line, col) }
+      None -> {
+        let perr = match r {
+          DrWritten(Some(q), n) if qualifier_names_type(written_text(q)) ->
+            mk_diag(SevError, st.file, line, col, "type `#{q}` has no variant `#{n}`", [])
+          _ -> unknown_variant_diag(st, cname, subpats, expected, line, col)
+        }
+        let subs = check_unknown_subpats(st_bump_err(st_push_diag(st, perr)), subpats, [])
+        PatChecked { st: subs.st, pat: mk_pat(PVariant(r, subs.pats), line, col) }
+      }
     }
     PcOne(Some(CtorPick(c, entry))) -> {
       let inst = st_instantiate(st, entry.scheme)

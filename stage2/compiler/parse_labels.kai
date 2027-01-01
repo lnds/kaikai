@@ -1,0 +1,200 @@
+#[doc("Parsing of labels: `name: value` arguments, labelled payload patterns and named variant payloads.")]
+
+import compiler.lex
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.parse_state
+import compiler.parse_types
+import compiler.util
+import compiler.arg_labels
+
+# A label is an identifier followed by `:`; no expression, pattern or
+# payload type starts that way.
+fn at_label(p: Parser) : Bool = tk_is(p_peek(p).kind, TkIdent) and tk_is(p_peek1(p).kind, TkColon)
+
+fn at_entry_end(p: Parser) : Bool = p_at(p, TkComma) or p_at(p, TkRparen)
+
+#[doc("One call argument, `value`, `name: value` or the pun `name:`; `value` parses the expression.")]
+pub(pkg) fn parse_labelled_arg(p: Parser, value: (Parser) -> PExpr / Console) : PExpr / Console {
+  if not at_label(p) {
+    value(p)
+  } else {
+    let t = p_peek(p)
+    let name = tok_source(p.src, t)
+    let p1 = p_advance_nl(p_advance(p))
+    if at_entry_end(p1) {
+      ok_e(p1, al_wrap(AlPun(name), mk_name(name, t.line, t.col)))
+    } else {
+      let r = value(p1)
+      match r.r {
+        None -> r
+        Some(v) -> ok_e(r.p, al_wrap(AlNamed(name), v))
+      }
+    }
+  }
+}
+
+#[doc("""
+The arguments of a call once `all` holds the `parens` parsed inside the
+parentheses followed by the trailing blocks. `lower` rewrites the values;
+a labelled call gets its marker last.
+""")]
+pub(pkg) fn collect_labels(
+  all: [Expr],
+  parens: Int,
+  lower: ([Expr]) -> [Expr],
+  line: Int,
+  col: Int
+) : [Expr] =
+  if not any(all, x => is_some(al_wrapped(x))) {
+    lower(all)
+  } else {
+    let values = map(
+      all,
+      x => match al_wrapped(x) {
+        Some((_, v)) -> v
+        None -> x
+      }
+    )
+    list_append(lower(values), [al_marker(labels_from(all, 0, parens), line, col)])
+  }
+
+fn labels_from(all: [Expr], i: Int, parens: Int) : [ArgLabel] = match all {
+  [] -> []
+  [x, ...rest] -> {
+    let l = match al_wrapped(x) {
+      Some((named, _)) -> named
+      None -> if i < parens { AlPos } else { AlTail }
+    }
+    [l, ...labels_from(rest, i + 1, parens)]
+  }
+}
+
+#[doc("True when the next payload sub-pattern is a label or the closing `..`.")]
+pub(pkg) fn at_pattern_label(p: Parser) : Bool = at_label(p) or p_at(p, TkDotDot)
+
+#[doc("`Ctor()`: empty parentheses, marked so the typer can fill a `Unit` payload.")]
+pub(pkg) fn empty_payload_pattern(p: Parser, head: DeclRef, t: Token) : PPat =
+  ok_p(p, pat_at(PVariant(head, [al_pat_marker([], false, t.line, t.col)]), t))
+
+#[doc("""
+The rest of a variant pattern from its first label or `..`, through the
+`)`. `subs` and `labels` are the positional entries before it, newest
+first; `sub` parses a pattern.
+""")]
+pub(pkg) fn parse_labelled_subs(
+  p: Parser,
+  head: DeclRef,
+  subs: [Pattern],
+  labels: [ArgLabel],
+  sub: (Parser) -> PPat / Console,
+  t: Token
+) : PPat / Console {
+  let p0 = p_skip_newlines(p)
+  if p_at(p0, TkDotDot) {
+    let p1 = p_advance_nl(p0)
+    if p_at(p1, TkRparen) {
+      labelled_pattern(p_advance(p1), head, subs, labels, true, t)
+    } else {
+      fail_p(p1, "`..` must come last in a variant pattern")
+    }
+  } else {
+    let r = labelled_sub(p0, sub)
+    match r.r {
+      None -> err_p(r.p)
+      Some(pat) -> {
+        let ls = [label_of(p0), ...labels]
+        let p1 = p_skip_newlines(r.p)
+        if p_at(p1, TkComma) {
+          parse_labelled_subs(p_advance(p1), head, [pat, ...subs], ls, sub, t)
+        } else if p_at(p1, TkRparen) {
+          labelled_pattern(p_advance(p1), head, [pat, ...subs], ls, false, t)
+        } else {
+          fail_p(p1, "expected `,` or `)` in variant pattern")
+        }
+      }
+    }
+  }
+}
+
+fn label_of(p: Parser) : ArgLabel =
+  if not at_label(p) {
+    AlPos
+  } else if at_entry_end(p_advance_nl(p_advance(p))) {
+    AlPun(tok_source(p.src, p_peek(p)))
+  } else {
+    AlNamed(tok_source(p.src, p_peek(p)))
+  }
+
+fn labelled_sub(p: Parser, sub: (Parser) -> PPat / Console) : PPat / Console =
+  match label_of(p) {
+    AlPun(name) -> {
+      let t = p_peek(p)
+      ok_p(p_advance_nl(p_advance(p)), pat_at(PBind(binder_written(name)), t))
+    }
+    AlNamed(_) -> sub(p_advance_nl(p_advance(p)))
+    _ -> sub(p)
+  }
+
+fn labelled_pattern(
+  p: Parser,
+  head: DeclRef,
+  subs: [Pattern],
+  labels: [ArgLabel],
+  rest: Bool,
+  t: Token
+) : PPat {
+  let marker = al_pat_marker(list_reverse(labels), rest, t.line, t.col)
+  ok_p(p, pat_at(PVariant(head, list_reverse([marker, ...subs])), t))
+}
+
+#[doc("A variant's payload types and their names, empty when unnamed.")]
+pub(pkg) type PPayload = { p: Parser, r: Option[[TypeExpr]], names: [String] }
+
+#[doc("Parses a variant payload after its `(`: every entry named (`x: Int`) or none.")]
+pub(pkg) fn parse_variant_payload(p: Parser) : PPayload / Console = payload_loop(p, [], [])
+
+fn payload_done(p: Parser, tys: [TypeExpr], names: [String]) : PPayload =
+  PPayload { p: p, r: Some(list_reverse(tys)), names: list_reverse(names) }
+
+fn payload_fail(p: Parser, msg: String) : PPayload / Console =
+  PPayload { p: p_error_here(p, msg), r: None, names: [] }
+
+fn payload_loop(p: Parser, tys: [TypeExpr], names: [String]) : PPayload / Console {
+  let p0 = p_skip_newlines(p)
+  if p_at(p0, TkRparen) {
+    payload_done(p_advance(p0), tys, names)
+  } else {
+    let labelled = at_label(p0)
+    if (not list_is_empty(tys)) and labelled == list_is_empty(names) {
+      payload_fail(p0, "name every payload of a variant or none of them")
+    } else if labelled {
+      let name = tok_source(p0.src, p_peek(p0))
+      if any(names, n => n == name) {
+        payload_fail(p0, "payload name `#{name}` is used twice")
+      } else {
+        payload_entry(p_advance_nl(p_advance(p0)), tys, [name, ...names])
+      }
+    } else {
+      payload_entry(p0, tys, names)
+    }
+  }
+}
+
+fn payload_entry(p: Parser, tys: [TypeExpr], names: [String]) : PPayload / Console {
+  let r = parse_type(p)
+  match r.r {
+    None -> PPayload { p: r.p, r: None, names: [] }
+    Some(ty) -> {
+      let p1 = p_skip_newlines(r.p)
+      if p_at(p1, TkComma) {
+        payload_loop(p_advance(p1), [ty, ...tys], names)
+      } else if p_at(p1, TkRparen) {
+        payload_done(p_advance(p1), [ty, ...tys], names)
+      } else {
+        payload_fail(p1, "expected `,` or `)` in variant payload")
+      }
+    }
+  }
+}
