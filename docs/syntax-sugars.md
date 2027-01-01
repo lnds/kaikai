@@ -527,6 +527,10 @@ The parser picks the correct desugar from the LHS shape: a
 plain identifier is a capability write (§2); an `IndexLhs`
 followed by `[...]` is an array write.
 
+When the indexed name holds a `Vec` and is a `var`, `v[i] := e` rebinds
+it: `v := vec.set(v, i, e)`. A `Vec` that is not held by a `var` cannot
+be written this way.
+
 ### Map dispatch
 
 When `e1 : Map[k, v]`, the same `e1[e2]` postfix lowers instead
@@ -686,7 +690,8 @@ let (a, b) = pair     ≡  let Pair { fst: a, snd: b } = pair
 let (a, b, c) = trip
 let (a, b, c, d) = q
 
-# Field access stays nominal — same as Pair today.
+# Elements by position, `.0` to `.3`, or by field name.
+pair.0    pair.1
 pair.fst  pair.snd
 trip.fst  trip.snd  trip.trd
 quad.fst  quad.snd  quad.trd  quad.frt

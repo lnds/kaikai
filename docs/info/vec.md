@@ -64,6 +64,22 @@ fn main() : Unit / Stdout = {
 }
 ```
 
+## Indexed write on a `var`
+
+When a `var` holds the vector, `v[i] := x` is `v := vec.set(v, i, x)`,
+with the same in-place update when no other reference is alive:
+
+```kaikai
+import collections.vec
+
+fn main() : Unit / Stdout = {
+  var v := vec.make(3, 0)
+  let before = v
+  v[1] := 5
+  println("#{vec.to_list(v)} #{vec.to_list(before)}")
+}
+```
+
 ## Slices — O(1) views
 
 `xs[i]` reads an element; `xs[a..b]` (inclusive, like the range

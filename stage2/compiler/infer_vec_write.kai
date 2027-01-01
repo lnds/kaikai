@@ -1,0 +1,60 @@
+#[doc("""
+`v[i] := e` on a `var` holding a `Vec`: the write of `vec.set(v, i, e)`
+to the cell, so it reuses the vector in place whenever that spelling does.
+""")]
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.index_coll
+import compiler.infer_arms_vec
+import compiler.infer_env
+import compiler.ast_build
+import compiler.diag
+import compiler.core_builtins
+import compiler.infer_state
+import compiler.infer_call_labels
+
+#[doc("The two halves of the base of an index write: what it reads, and the cell write when the base is a cell.")]
+pub type IndexBase = { read: Expr, write: Option[Expr] }
+
+#[doc("The base of an index write as the resolver left it.")]
+pub fn index_base_of(b: Expr) : IndexBase = match b.kind {
+  ECall(f, [read, write]) -> match f.kind {
+    EMark(MkIndexCell) -> IndexBase { read: read, write: Some(write) }
+    _ -> IndexBase { read: b, write: None }
+  }
+  _ -> IndexBase { read: b, write: None }
+}
+
+#[doc("Types `base[i] := v` where the base is a `Vec`.")]
+pub fn synth_vec_write(
+  st: InferState,
+  base: IndexBase,
+  i: Expr,
+  v: Expr,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable = match base.write {
+  Some(write) -> {
+    # The read is typed on its own and spliced back, as an index read types its collection.
+    let probe = w_synth(st, base.read)
+    let bound = env_bind_local(probe.st.env, binder_minted(ixc_name()), mono(probe.ty))
+    let ph = ixc_ref(base.read)
+    let next = mk_expr(ECall(builtin_mk(CbVecSet, line, col), [ph, i, v]), line, col)
+    let r = w_synth(st_set_env(probe.st, bound), storing(write, next))
+    mk_inferred(st_restore_entries(probe.st, r.st), r.ty, ixc_splice(r.expr, probe.expr))
+  }
+  None -> {
+    let msg =
+      "`v[i] := e` rebinds a `var` holding a `Vec` — declare `v` with `var`, or take the new vector: `vec.set(v, i, e)`"
+    let perr = mk_diag(SevError, st.file, line, col, msg, [])
+    mk_inferred(st_bump_err(st_push_diag(st, perr)), TyUnit, mk_expr(EUnit, line, col))
+  }
+}
+
+# The cell's write with `value` where the resolver left the stored value open, however the cell was lowered since.
+fn storing(e: Expr, value: Expr) : Expr = match e.kind {
+  EMark(MkIndexCell) -> value
+  _ -> Expr { ...e, kind: prc_map_expr_kind(e.kind, x => storing(x, value)) }
+}
