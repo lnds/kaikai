@@ -6,6 +6,11 @@ import compiler.ast_ids
 import compiler.cache_key
 import compiler.driver_cli
 import compiler.driver_front
+import compiler.unit_strip
+import compiler.user_cache
+import compiler.import_unit
+import compiler.default_wrappers
+import compiler.driver_exports
 import compiler.driver_load
 import compiler.driver_policy
 import compiler.edition
@@ -68,6 +73,82 @@ pub(pkg) fn units_read(req: Req) : [String] {
   }
 }
 
+# --- the bodies left unread ----------------------------------------------
+
+#[doc("Whether the load of `req` may leave unread the bodies that `stage_plan` strips.")]
+pub(pkg) fn reads_lean(req: Req) : Bool =
+  keeps_units(req)
+    and req.user_cache
+    and (not req.core_cache.full_load)
+    and (not runs_blocks(req.mode))
+    and (not is_migrate(req.mode))
+
+# The declarations of the module `home` with every body, when `ds` lacks some.
+fn whole_module(
+  req: Req,
+  mods: [ModuleEntry],
+  texts: NameIndex[FileImports],
+  home: String,
+  ds: [Decl]
+) : [Decl] / Console + File =
+  if not is_lean(ds) {
+    ds
+  } else {
+    match mt_lookup(mods, home) {
+      Some(ME(_, _, origin, _, _)) ->
+        match find(idx_chain(texts, origin), f => f.origin == origin) {
+          Some(f) -> whole_source(req.core_cache.proj_dir, home, origin, f.src, ds)
+          None -> ds
+        }
+      None -> ds
+    }
+  }
+
+# The store answers; a blob gone since the load is parsed again.
+fn whole_source(
+  cache_dir: String,
+  home: String,
+  origin: String,
+  src: String,
+  lean: [Decl]
+) : [Decl] / Console + File {
+  let probe = uc_lookup(cache_dir, home, src)
+  let tokens = match probe {
+    UcHit(_, _) -> []
+    UcMiss(_) -> tokenize(src)
+  }
+  match uc_resolve_decls(probe, origin, home, src, tokens, cache_dir, false) {
+    UCDcls(decls, rows, _) -> default_wrapper_decls(
+      tag_decls_module_origin(non_import_decls(decls), home),
+      rows
+    ).decls
+    UCFailed(_) -> lean
+  }
+}
+
+fn file_texts(ledger: ImportLedger) : NameIndex[FileImports] =
+  foldl(ledger.rev_files, idx_empty(), (ix, f) => idx_prepend(ix, f.origin, f))
+
+# A program nothing plans is read whole.
+fn whole_program(req: Req, cx: Loaded) : PlanCut / Console + File = match cx.loaded.expanded {
+  EP_Mod(ds, mods, n, vd, marks, scopes, sels, rows, ledger, cycles) -> {
+    let (segs, root) = by_mark(marks, ds)
+    let texts = file_texts(ledger)
+    let whole = list_append(
+      flat_map(segs, s => whole_module(req, mods, texts, s.fst, s.snd)),
+      root
+    )
+    PlanCut {
+      plan: None,
+      core: req.core_decls,
+      core_segs: req.core_segs,
+      imported: whole,
+      expanded: EP_Mod(whole, mods, n, vd, marks, scopes, sels, rows, ledger, cycles),
+      unread: []
+    }
+  }
+}
+
 # A build that keeps nothing plans nothing.
 fn plan_units(req: Req, cx: Loaded) : Option[UnitPlan] / Console + File + Mutable =
   if keeps_units(req) { unit_plan(plan_in(req, cx)) } else { None }
@@ -77,7 +158,7 @@ fn plan_in(req: Req, cx: Loaded) : PlanIn / File = match cx.loaded.expanded {
     let root = root_module_name(req.path)
     let cores = core_mod_names(req.core_mods, [])
     let groups = unit_groups(cores, cycles)
-    let texts = foldl(ledger.rev_files, idx_empty(), (ix, f) => idx_prepend(ix, f.origin, f))
+    let texts = file_texts(ledger)
     let homes = homes_of(req.core_mods, mods)
     let loaded = flat_map(
       mods,
@@ -324,14 +405,7 @@ fn alias_of(d: Decl, tab: SymTab) : [(String, String)] = match d {
 #[doc("The declarations of the program `cx`, with the units already compiled as interfaces.")]
 pub(pkg) fn stage_plan(req: Req, cx: Loaded) : PlanCut / Console + File + Mutable =
   match plan_units(req, cx) {
-    None -> PlanCut {
-      plan: None,
-      core: req.core_decls,
-      core_segs: req.core_segs,
-      imported: cx.loaded.surface_decls,
-      expanded: cx.loaded.expanded,
-      unread: []
-    }
+    None -> whole_program(req, cx)
     Some(p) -> plan_cut(p, req, cx)
   }
 
@@ -347,7 +421,18 @@ fn plan_cut(p: UnitPlan, req: Req, cx: Loaded) : PlanCut / Console + File =
         }
       )
       let (segs, root) = by_mark(marks, ds)
-      let segs_all = map(segs, s => planned_mod(p, groups, s.fst, s.snd, tab))
+      let texts = file_texts(ledger)
+      let segs_all = map(
+        segs,
+        s => {
+          let ds = if reads_bodies(p, groups, s.fst) {
+            whole_module(req, mods, texts, s.fst, s.snd)
+          } else {
+            s.snd
+          }
+          planned_mod(p, groups, s.fst, ds, tab)
+        }
+      )
       let cold = req.core_cache.full_load or loads_whole(core_all, segs_all, root)
       let (core_mods, seg_mods) = if cold {
         (core_all, segs_all)
