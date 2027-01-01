@@ -305,10 +305,11 @@ static void kai_llvm_wasm_prepare(LLVMModuleRef m) {
 }
 
 /* --- object emission --- */
-/* Record the FNV-1a digest of the object at `obj` (decimal) in `<dest>.sum`,
- * published by rename before the object itself so a reader that sees the new
- * record with the old object, or the reverse, finds a mismatch. A cached
- * object is trusted only while its bytes match this record. */
+/* Record the FNV-1a digest of the object at `obj` (decimal), then its size and
+ * modification time, in `<dest>.sum`, published by rename before the object
+ * itself so a reader that sees the new record with the old object, or the
+ * reverse, finds a mismatch. A cached object is trusted only while its size
+ * and time, or else its bytes, match this record. */
 /* Two threads of one process may publish the same content-named file, so a
  * temporary name carries a serial besides the process id. */
 static unsigned long kai_tmp_serial(void) {
@@ -336,13 +337,20 @@ static void kai_obj_seal(const char *obj, const char *dest) {
     fclose(fp);
     int64_t h = (int64_t) kai_fnv1a64((const char *) all, len);
     free(all);
-    if (bad) return;
+    struct stat st;
+    if (bad || stat(obj, &st) != 0) return;
+#if defined(__APPLE__)
+    struct timespec mt = st.st_mtimespec;
+#else
+    struct timespec mt = st.st_mtim;
+#endif
     char sum[4096], tmp[4096];
     snprintf(sum, sizeof sum, "%s.sum", dest);
     snprintf(tmp, sizeof tmp, "%s.tmp%ld.%lu", sum, (long) getpid(), kai_tmp_serial());
     FILE *out = fopen(tmp, "wb");
     if (!out) return;
-    int wrote = fprintf(out, "%lld", (long long) h) > 0;
+    int wrote = fprintf(out, "%lld %lld %lld %lld", (long long) h, (long long) st.st_size,
+                        (long long) mt.tv_sec, (long long) mt.tv_nsec) > 0;
     if (fclose(out) != 0) wrote = 0;
     if (!wrote || rename(tmp, sum) != 0) unlink(tmp);
 }

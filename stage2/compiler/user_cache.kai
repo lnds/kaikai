@@ -7,9 +7,8 @@
 # The blob is what `parse_program` and the doc strip make of one file's text
 # under its home: imports are only recorded (DImport nodes), and resolution,
 # derive expansion and everything else that reads another module runs after the
-# lookup, over the decls. A second blob holds the same without the bodies the
-# module's own object holds, for a build that reads the module already
-# compiled; the first such build writes it. So the key is the file's own content:
+# lookup, over the decls. The bodies lie apart in it, so a build that reads the
+# module already compiled decodes none. The key is the file's own content:
 #
 #   content_hash = string_hash(key version ++ home ++ source_bytes)
 #
@@ -29,7 +28,6 @@ import compiler.cache_key
 import compiler.iface_file
 import compiler.symtab
 import compiler.lex
-import compiler.unit_strip
 import compiler.modules_paths
 import compiler.util
 
@@ -43,9 +41,6 @@ fn uc_header_sha(content_hex: String) : String =
 #[doc("Path of the cache blob for a module's content hash inside the cache directory.")]
 pub fn uc_blob_path(cache_dir: String, content_hex: String) : String =
   concat_all([cache_dir, "/", content_hex, "-0000000000000000.kab"])
-
-fn uc_lean_path(cache_dir: String, content_hex: String) : String =
-  concat_all([cache_dir, "/", content_hex, "-0000000000000001.kab"])
 
 # ---- import scan -------------------------------------------------------
 
@@ -115,24 +110,13 @@ pub type UcLookup
 #[doc("Look up the cache for a file from its source. The key is the content over a key version, `home` and src; a hit hands back the deserialised decls and rows, a miss (absent, version or format drift, corruption) the key to write the blob under after parsing. Never parses.")]
 pub fn uc_lookup(cache_dir: String, home: String, src: String) : UcLookup / Console + File {
   let content_hex = uc_key(home, src)
-  uc_read(uc_blob_path(cache_dir, content_hex), content_hex)
+  uc_read(uc_blob_path(cache_dir, content_hex), content_hex, iface_all)
 }
 
-#[doc("`uc_lookup` of the declarations without the bodies the module's own object holds, as `unit_strip.is_lean` tells. The first such read of a module answers them whole and keeps the short blob for the next.")]
+#[doc("`uc_lookup` of the declarations without the bodies the module's own object holds, as `unit_strip.is_lean` tells.")]
 pub fn uc_lookup_lean(cache_dir: String, home: String, src: String) : UcLookup / Console + File {
   let content_hex = uc_key(home, src)
-  let path = uc_lean_path(cache_dir, content_hex)
-  match uc_read(path, content_hex) {
-    UcHit(decls, rows) -> UcHit(decls, rows)
-    UcMiss(_) -> {
-      let whole = uc_read(uc_blob_path(cache_dir, content_hex), content_hex)
-      match whole {
-        UcHit(decls, rows) -> uc_publish(path, content_hex, strip_parsed(decls), rows)
-        UcMiss(_) -> ()
-      }
-      whole
-    }
-  }
+  uc_read(uc_blob_path(cache_dir, content_hex), content_hex, iface_lean)
 }
 
 fn uc_publish(
@@ -145,14 +129,18 @@ fn uc_publish(
 
 # The blob holds ids derived from the home the file was parsed under.
 fn uc_key(home: String, src: String) : String =
-  ck_hex(concat_all(["iface-v2\n", home, "\n", src]))
+  ck_hex(concat_all(["iface-v3\n", home, "\n", src]))
 
-fn uc_read(blob_path: String, content_hex: String) : UcLookup / Console + File =
+fn uc_read(
+  blob_path: String,
+  content_hex: String,
+  read: (IfaceFile) -> Option[[Decl]]
+) : UcLookup / Console + File =
   match __file_read_bytes(blob_path) {
     Err(_) -> UcMiss(content_hex)
     Ok(blob) -> match iface_open(blob, uc_header_sha(content_hex)) {
       None -> UcMiss(content_hex)
-      Some(f) -> match iface_all(f) {
+      Some(f) -> match read(f) {
         None -> UcMiss(content_hex)
         Some(decls) -> {
           cache_touch(blob_path)
