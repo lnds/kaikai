@@ -131,6 +131,12 @@ LLVM_LLD_OBJ := build/llvm_lld.o
 LLD_CPPFLAGS := $(addprefix -I,$(wildcard $(shell $(LLVM_CONFIG) --includedir)/../../lld/include $(shell $(LLVM_CONFIG) --prefix)/tools/lld/include))
 $(shell mkdir -p build; [ $(LLVM_LLD_OBJ) -nt llvm/llvm_lld.cpp ] || $(CXX) -c $$($(LLVM_CONFIG) --cxxflags | sed 's/-frtti//') -fno-rtti $(LLD_CPPFLAGS) llvm/llvm_lld.cpp -o $(LLVM_LLD_OBJ) >&2)
 LLVM_LLD_LIBS := -Wl,--wrap=main $(LLVM_LLD_OBJ) -llldELF -llldCommon
+# KAI_JEMALLOC=/path/to/libjemalloc_pic.a links that allocator into this kaic2,
+# which then spends less time allocating than on glibc's. glibc's malloc_trim
+# would walk a heap nobody allocates from, so it is wrapped away.
+ifneq ($(KAI_JEMALLOC),)
+LLVM_LLD_LIBS += -Wl,--wrap=malloc_trim $(KAI_JEMALLOC)
+endif
 endif
 endif
 LLVM_SYSLIBS  := $(shell $(LLVM_CONFIG) --link-static --system-libs $(LLVM_COMPONENTS))
