@@ -9,8 +9,7 @@
 # that emits an internal binder name, passes both nets and still
 # corrupts the user's file — silently, in place.
 #
-# For every source in the corpus this gate asserts seven properties, (a) to (f)
-# over the printer alone (`--fmt-plain`) and (g) over `kai fmt` with its rewrites:
+# For every source in the corpus this gate asserts seven properties:
 #
 #   (a) exit 0        — fmt does not refuse the file
 #   (b) re-parse      — fmt's output is still valid kaikai
@@ -20,9 +19,6 @@
 #                       contain
 #   (f) retention     — fmt drops no occurrence of any identifier the
 #                       source contains
-#   (g) rewrites      — `--ast-canon` (the parse tree with the rewrites
-#                       applied) agrees between source and output, and the
-#                       output is a fixed point
 #
 # (b) is what catches a writer emitting internal syntax; (c) is what
 # catches a writer that produces parseable but DIFFERENT code; (d) is
@@ -390,7 +386,7 @@ check_one() {
   fi
 
   # (a) fmt must not refuse.
-  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-plain "$abs" > "$p1" 2> "$b.err"; then
+  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$abs" > "$p1" 2> "$b.err"; then
     { echo "  FAIL $rel — (a) fmt errored:"; sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
     rm -f "$p1"
@@ -444,7 +440,7 @@ check_one() {
   fi
 
   # (d) idempotency.
-  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-plain "$p1" > "$p2" 2> "$b.err"; then
+  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$p1" > "$p2" 2> "$b.err"; then
     { echo "  FAIL $rel — (d) fmt refused its own output:"
       sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
@@ -518,12 +514,12 @@ check_one() {
     return 0
   fi
 
-  # (g) the rewrites `kai fmt` adds on top of the printer keep the program
+  # (g) the rewrites `--fmt-rewrite` adds on top of the printer keep the program
   # and settle in one pass.
-  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$abs" > "$p1" 2> "$b.err" ||
+  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-rewrite "$abs" > "$p1" 2> "$b.err" ||
      ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$abs" > "$b.ast0" 2> "$b.err" ||
      ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$p1" > "$b.ast1" 2> "$b.err" ||
-     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$p1" > "$p2" 2> "$b.err"; then
+     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-rewrite "$p1" > "$p2" 2> "$b.err"; then
     { echo "  FAIL $rel — (g) the canonical output does not format or re-parse:"
       sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
@@ -533,7 +529,7 @@ check_one() {
   strip_pos "$b.ast0" > "$b.n0"
   strip_pos "$b.ast1" > "$b.n1"
   if ! diff -u "$b.n0" "$b.n1" > "$b.astdiff" || ! diff -u "$p1" "$p2" >> "$b.astdiff"; then
-    { echo "  FAIL $rel — (g) kai fmt changed the program or is not idempotent:"
+    { echo "  FAIL $rel — (g) --fmt-rewrite changed the program or is not idempotent:"
       head -40 "$b.astdiff" | sed 's/^/      /'; } >> "$failures"
     printf 'F' >> "$results"
     rm -f "$p1" "$p2"

@@ -73,8 +73,8 @@ check() {
 write_clean_package() {
   mkdir -p "$pkg/demo" "$pkg/tests"
   printf 'name = "demo"\nversion = "0.1.0"\nentry = "main.kai"\n' > "$pkg/kai.toml"
-  printf 'import demo.util\n\nfn main(): Unit / Stdout = Stdout.print(util.greet())\n' > "$pkg/main.kai"
-  printf '## Greeting.\npub fn greet(): String = "hi"\n' > "$pkg/demo/util.kai"
+  printf 'import demo.util\n\nfn main() : Unit / Stdout = Stdout.print(util.greet())\n' > "$pkg/main.kai"
+  printf '#[doc("Greeting.")]\npub fn greet() : String = "hi"\n' > "$pkg/demo/util.kai"
   printf 'import demo.util\n\ntest "greet" {\n  assert util.greet() == "hi"\n}\n' > "$pkg/tests/util_test.kai"
 }
 

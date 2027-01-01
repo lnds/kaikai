@@ -107,8 +107,10 @@ fn canon_node(e: Expr, cx: Cx) : Expr = match e.kind {
     _ -> e
   }
   ERecordLit(r, fields) -> with_kind(e, ERecordLit(r, pun_fields(fields)))
-  ECall(callee, args_) ->
-    if cx.trailing { with_kind(e, ECall(callee, trail_last(callee, args_))) } else { e }
+  ECall(callee, args_) -> {
+    let punned = pun_call(args_)
+    with_kind(e, ECall(callee, if cx.trailing { trail_last(callee, punned) } else { punned }))
+  }
   _ -> e
 }
 
@@ -155,9 +157,9 @@ fn trail_last(callee: Expr, args_: [Expr]) : [Expr] = match reverse(args_) {
 # where `Name {` opens a record literal and `f(x) {` joins the inner call.
 fn takes_block(callee: Expr, before: [Expr]) : Bool = match callee.kind {
   EMark(_) -> false
-  EName(w) -> not list_is_empty(before) or starts_lower(written_text(w))
-  EField(_, name) -> not list_is_empty(before) or starts_lower(name)
-  EModCall(_, name) -> not list_is_empty(before) or starts_lower(written_text(name))
+  EName(w) -> (not list_is_empty(before)) or starts_lower(written_text(w))
+  EField(_, name) -> (not list_is_empty(before)) or starts_lower(name)
+  EModCall(_, name) -> (not list_is_empty(before)) or starts_lower(written_text(name))
   _ -> not list_is_empty(before)
 }
 
@@ -174,11 +176,62 @@ fn trailing_block(lam: Expr, body: Expr) : Expr {
   with_kind(lam, ESurface(SfLamBlock(with_kind(lam, ELambda([], block)), true)))
 }
 
+# A label naming the variable it receives is written as the pun.
+fn pun_labels(labels: [ArgLabel], names: [Option[String]]) : [ArgLabel] = match labels {
+  [] -> []
+  [l, ...rest] -> match names {
+    [] -> labels
+    [n, ...more] -> {
+      let punned = match l {
+        AlNamed(name) -> if n == Some(name) { AlPun(name) } else { l }
+        _ -> l
+      }
+      [punned, ...pun_labels(rest, more)]
+    }
+  }
+}
+
+fn pun_call(args_: [Expr]) : [Expr] = match reverse(args_) {
+  [marker, ...rest] -> match marker.kind {
+    ESurface(SfLabels(labels)) -> {
+      let values = reverse(rest)
+      let named = drop(values, list_length(values) - list_length(labels))
+      let punned = pun_labels(labels, map(named, variable_name))
+      list_append(values, [with_kind(marker, ESurface(SfLabels(punned)))])
+    }
+    _ -> args_
+  }
+  [] -> args_
+}
+
+fn variable_name(e: Expr) : Option[String] = match e.kind {
+  EName(w) -> Some(written_text(w))
+  _ -> None
+}
+
+fn pun_payload(subs: [Pattern]) : [Pattern] = match reverse(subs) {
+  [marker, ...rest] -> match marker.pkind {
+    PSurface(PsLabels(labels, open)) -> {
+      let values = reverse(rest)
+      let named = drop(values, list_length(values) - list_length(labels))
+      let punned = pun_labels(labels, map(named, binder_name))
+      list_append(values, [Pattern { ...marker, pkind: PSurface(PsLabels(punned, open)) }])
+    }
+    _ -> subs
+  }
+  [] -> subs
+}
+
+fn binder_name(p: Pattern) : Option[String] = match p.pkind {
+  PBind(b) -> Some(written_text(b.name))
+  _ -> None
+}
+
 fn canon_pat(p: Pattern) : Pattern = Pattern { ...p, pkind: canon_pkind(p.pkind) }
 
 fn canon_pkind(k: PatKind) : PatKind = match k {
   PList(subs, rest) -> PList(map(subs, canon_pat), rest)
-  PVariant(r, subs) -> PVariant(r, map(subs, canon_pat))
+  PVariant(r, subs) -> PVariant(r, pun_payload(map(subs, canon_pat)))
   PVariantRecord(r, fields) -> PVariantRecord(r, map(fields, canon_pfield))
   PRecord(ty, fields) -> PRecord(ty, map(fields, canon_pfield))
   PAs(b, sub) -> PAs(b, canon_pat(sub))
@@ -192,6 +245,7 @@ fn canon_psurface(ps: PatSurface) : PatSurface = match ps {
   PsAs(name, sub) -> PsAs(name, canon_pat(sub))
   PsAnonRest(subs, wild) -> PsAnonRest(map(subs, canon_pat), wild)
   PsRefine(_, _) -> ps
+  PsLabels(_, _) -> ps
   PsOr(alts) -> PsOr(map(alts, canon_pat))
   PsOpen(sub) -> PsOpen(canon_pat(sub))
 }

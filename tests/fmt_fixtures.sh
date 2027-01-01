@@ -82,18 +82,36 @@ for input in "$ROOT"/examples/fmt/*.input.kai "$ROOT"/examples/fmt/width/*.input
   pass=$((pass + 1))
 done
 
-# `#[doc]` is rewritten as `##` runs: the output is pinned, is a fixed point,
-# and carries the same docs.
+# `--fmt-docs` rewrites `#[doc]` as `##` runs: its output is pinned, is a
+# fixed point of both formats, and carries the same docs.
 for input in "$ROOT"/examples/fmt/doc_rewrite/*.input.kai; do
   name=$(basename "$input" .input.kai)
   expected="${input%.input.kai}.expected.kai"
-  if "$KAIC2" $EDITION_FLAG --fmt "$input" > "$tmp/docs.kai" 2> "$tmp/err" \
+  if "$KAIC2" $EDITION_FLAG --fmt-docs "$input" > "$tmp/docs.kai" 2> "$tmp/err" \
      && diff -u "$expected" "$tmp/docs.kai" >> "$tmp/err" \
+     && "$KAIC2" $EDITION_FLAG --fmt-docs-check "$expected" >> "$tmp/err" 2>&1 \
      && "$KAIC2" $EDITION_FLAG --fmt-check "$expected" >> "$tmp/err" 2>&1; then
     echo "  OK   $name (doc rewrite)"
     pass=$((pass + 1))
   else
     echo "  FAIL $name — doc rewrite:"
+    sed 's/^/      /' "$tmp/err"
+    fail=$((fail + 1))
+  fi
+done
+
+# The rewrites `--fmt-rewrite` adds: output pinned and a fixed point.
+for input in "$ROOT"/examples/fmt/rewrite/*.input.kai; do
+  name=$(basename "$input" .input.kai)
+  expected="${input%.input.kai}.expected.kai"
+  if "$KAIC2" $EDITION_FLAG --fmt-rewrite "$input" > "$tmp/rw.kai" 2> "$tmp/err" \
+     && diff -u "$expected" "$tmp/rw.kai" >> "$tmp/err" \
+     && "$KAIC2" $EDITION_FLAG --fmt-rewrite "$expected" > "$tmp/rw2.kai" 2>> "$tmp/err" \
+     && diff -u "$expected" "$tmp/rw2.kai" >> "$tmp/err"; then
+    echo "  OK   $name (rewrite)"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL $name — rewrite:"
     sed 's/^/      /' "$tmp/err"
     fail=$((fail + 1))
   fi

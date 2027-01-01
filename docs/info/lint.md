@@ -76,8 +76,7 @@ here: the compiler itself warns on it (`rule: must_use_discard`, see
 second report.
 
 To drop a value on purpose, say so with `let _ =`; `|> ignore` (a core
-function) means the same and `kai fmt` rewrites a statement of that form.
-Neither is flagged:
+function) means the same. Neither is flagged:
 
 ```kaikai
 fn parse(s: String): Result[Int, String] / Stdout {
