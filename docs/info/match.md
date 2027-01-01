@@ -16,6 +16,18 @@ match expr {
 }
 ```
 
+A `let` pattern has no second arm, so it must match every value of the
+bound type: names, `_`, tuples, records, and constructors of a
+single-variant type, nested in any way. A pattern some value would miss
+is a compile error naming that case; use `match` instead.
+
+```kaikai-neg
+fn main() : Unit / Stdout = {
+  let Some(n) = [1] |> head                  # error: missing None
+  Stdout.print("#{n}")
+}
+```
+
 ## Patterns
 
 ```text
