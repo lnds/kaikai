@@ -4,8 +4,8 @@
 #   (no argument)  clang, for the C backend
 #   llvm           clang plus the libLLVM major mk/llvm.mk pins, with its
 #                  clang and llvm-* tools; exports LLVM_CONFIG
-#   bitcode        only that major's clang and llvm-* tools, for a build
-#                  that brings its own libLLVM
+#   bitcode        only that major's clang and llvm-* tools (with BOLT on
+#                  x86_64), for a build that brings its own libLLVM
 #   packages P...  the named distribution packages
 #
 # A runner image that already carries clang skips apt for the C-only case;
@@ -81,6 +81,10 @@ case "$mode" in
     [ -n "$major" ] || { echo "::error::no LLVM_VERSION in mk/llvm.mk"; exit 1; }
     pkgs="clang-$major llvm-$major libclang-rt-$major-dev"
     [ "$mode" = bitcode ] || pkgs="clang clang-$major llvm-$major-dev lld"
+    # A release on x86_64 lays kaic2 out with BOLT.
+    if [ "$mode" = bitcode ] && [ "$(uname -m)" = x86_64 ]; then
+      pkgs="$pkgs bolt-$major libbolt-$major-dev"
+    fi
     add_llvm_apt_source
     apt_retry update
     # shellcheck disable=SC2086

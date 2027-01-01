@@ -33,9 +33,9 @@ sha256() {
 }
 
 VERSION="${LLVM_VERSION:-$(sed -n 's/^LLVM_VERSION ?= *//p' mk/llvm.mk)}"
-# The two files that decide what the asset contains: how libLLVM is built
-# and how it is packed. Editing either names a new asset.
-CFG_HASH="$(cat mk/llvm.mk scripts/llvm-prebuilt.sh | sha256 | cut -c1-12)"
+# The files that decide what the asset contains: how libLLVM is built, what
+# its profile is recorded from and how it is packed. Editing one names a new asset.
+CFG_HASH="$(cat mk/llvm.mk scripts/llvm-prebuilt.sh scripts/llvm-pgo.sh tools/kaic2-train.sh | sha256 | cut -c1-12)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 TAG="llvm-static-$VERSION"
