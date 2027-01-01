@@ -9,8 +9,8 @@ Each line is a habit from another language and the kaikai form.
 Every entry is verified against the compiler; when in doubt,
 `kai info syntax` (its NOT IN KAIKAI section) is ground truth.
 
-- Comments are `#`, not `//`. Doc comments are `#[doc("...")]` above
-  the declaration, not `///`.
+- Comments are `#`, not `//`. Doc comments are `##` lines (or
+  `#[doc("...")]`) above the declaration, not `///`.
 - `Int / Int` truncates toward zero (`7 / 2 == 3`, `-7 / 2 == -3`);
   it never promotes to `Real`. `%` is the remainder.
 - No `i++` / `i--`. `++` exists but it is CONCAT — `[1] ++ [2]`,

@@ -416,6 +416,21 @@ A body that calls an extern function (the call's row carries `Ffi`), and
 an `extern "C" fn` declaration itself (its body IS the foreign call),
 are both left alone.
 
+### dangling_doc_comment
+
+A `##` run that documents nothing: no declaration stands directly under
+it, so it reads as a doc and is an ordinary comment.
+
+```kaikai
+## A blank line follows, so this documents nothing.
+
+fn one() : Int = 1
+
+fn main() : Int = one()
+```
+
+Move it directly above a declaration, or write `#`.
+
 ## Output
 
 The JSON form mirrors `--diags-json` / `--holes-json`: a single array,
@@ -438,7 +453,8 @@ equivalent, the rule stays silent.
 Today's rules: `discard_pure_value`, `point_free_nudge`,
 `and_then_to_map_nudge`, `match_option_to_combinator`, `redundant_if_bool`,
 `redundant_match_catchall`, `list_concat_literal_to_spread`,
-`non_tail_list_recursion`, `dead_code_unused_priv`, `effect_over_declared`,
+`non_tail_list_recursion`, `dead_code_unused_priv`, `dangling_doc_comment`,
+`effect_over_declared`,
 `effect_ffi_without_extern`, `tuple_record_literal`, `tuple_record_type`,
 `nested_tuple_access`. More land over time as new equivalences
 earn their place.

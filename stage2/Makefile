@@ -10302,8 +10302,8 @@ test-attributes: $(TARGET) build
 # examples/negative/doc/ under tools/test-negative.sh.
 test-doc-attr: $(TARGET) build
 	@set -e; \
-	for f in doc_json_basic doc_json_contract; do \
-	  $(KAIC2) $(TEST_CORE_CACHE) --doc-json ../examples/doc/$$f.kai > build/$$f.out; \
+	for f in doc_json_basic doc_json_contract doc_comments; do \
+	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib --doc-json ../examples/doc/$$f.kai > build/$$f.out; \
 	  diff ../examples/doc/$$f.doc.expected build/$$f.out > /dev/null \
 	    && echo "doc-attr OK $$f golden" \
 	    || { echo "doc-attr DIFF $$f golden"; \
