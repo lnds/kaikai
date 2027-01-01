@@ -11,6 +11,7 @@ import compiler.parse_state
 import compiler.parse_lexical
 import compiler.lit_mint
 import compiler.parse_types
+import compiler.or_pattern
 import compiler.util
 
 #[doc("Parses a pattern.")]
@@ -19,7 +20,81 @@ pub fn parse_pattern(p: Parser) : PPat / Console {
     err_p(p_too_deep(p))
   } else {
     let r = parse_pattern_in(p_at_depth(p, p.depth + 1))
-    PPat { p: p_at_depth(r.p, p.depth), r: r.r }
+    pattern_alternatives(PPat { p: p_at_depth(r.p, p.depth), r: r.r })
+  }
+}
+
+fn pattern_alternatives(r: PPat) : PPat / Console =
+  match r.r {
+    Some(first) if p_at(r.p, TkPipe) -> more_alternatives(p_advance_nl(r.p), [first], first)
+    _ -> r
+  }
+
+fn more_alternatives(p: Parser, acc: [Pattern], first: Pattern) : PPat / Console {
+  let r = parse_pattern_in(p)
+  match r.r {
+    None -> err_p(r.p)
+    Some(alt) ->
+      if p_at(r.p, TkPipe) {
+        more_alternatives(p_advance_nl(r.p), [alt, ...acc], first)
+      } else {
+        ok_p(r.p, alternation(list_reverse([alt, ...acc]), first))
+      }
+  }
+}
+
+fn alternation(alts: [Pattern], first: Pattern) : Pattern =
+  Pattern { pkind: PSurface(PsOr(alts)), line: first.line, col: first.col }
+
+#[doc("""
+The pattern of an `is` test. In a condition, where a `{` opens the branch,
+a constructor before one is the whole alternative.
+""")]
+pub fn parse_is_pattern(p: Parser) : PPat / Console {
+  let r = parse_is_alternative(p)
+  match r.r {
+    Some(first) if p_at(r.p, TkPipe) -> more_is_alternatives(p_advance_nl(r.p), [first], first)
+    _ -> r
+  }
+}
+
+fn more_is_alternatives(p: Parser, acc: [Pattern], first: Pattern) : PPat / Console {
+  let r = parse_is_alternative(p)
+  match r.r {
+    None -> err_p(r.p)
+    Some(alt) ->
+      if p_at(r.p, TkPipe) {
+        more_is_alternatives(p_advance_nl(r.p), [alt, ...acc], first)
+      } else {
+        ok_p(r.p, alternation(list_reverse([alt, ...acc]), first))
+      }
+  }
+}
+
+fn parse_is_alternative(p: Parser) : PPat / Console =
+  if p.allow_record_lit {
+    parse_pattern_in(p)
+  } else {
+    match head_before_brace(p) {
+      Some(r) -> r
+      None -> parse_pattern_in(p)
+    }
+  }
+
+fn head_before_brace(p: Parser) : Option[PPat] / Console {
+  let t = p_peek(p)
+  if not tk_is(t.kind, TkIdent) {
+    None
+  } else if at_qualified_member(p, t)
+    or (is_upper_ident(p.src, t) and at_type_variant(p_advance(p))) {
+    and_then(
+      head_before_brace(p_advance(p_advance(p))),
+      r => (r.r | (sub => ok_p(r.p, pat_at(PSurface(PsQualified(tok_source(p.src, t), sub)), t))))
+    )
+  } else if is_upper_ident(p.src, t) and p_at(p_advance(p), TkLbrace) {
+    Some(bare_variant(p_advance(p), tok_source(p.src, t), t))
+  } else {
+    None
   }
 }
 
@@ -349,6 +424,7 @@ fn parse_record_pattern_fields(
   match ft.kind {
     TkRbrace -> record_pattern_closed(p_advance(p0), acc, ctor, t)
     TkIdent -> parse_record_pattern_field(p_advance(p0), tok_source(p0.src, ft), ft, acc, ctor, t)
+    TkDotDot -> record_pattern_open(p_skip_newlines(p_advance(p0)), acc, ctor, t)
     _ ->
       fail_p(p0, expected_name_msg(p0.src, ft, "a field", "expected field name in record pattern"))
   }
@@ -358,6 +434,17 @@ fn record_pattern_closed(p: Parser, acc: [PField], ctor: Option[String], t: Toke
   match ctor {
     None -> ok_p(p, pat_at(PRecord(TyAny, list_reverse(acc)), t))
     Some(name) -> ok_p(p, pat_at(PVariantRecord(ref_written(name), list_reverse(acc)), t))
+  }
+
+fn record_pattern_open(p: Parser, acc: [PField], ctor: Option[String], t: Token) : PPat / Console =
+  if p_at(p, TkRbrace) {
+    let r = record_pattern_closed(p_advance(p), acc, ctor, t)
+    match r.r {
+      None -> r
+      Some(pat) -> ok_p(r.p, pat_at(PSurface(PsOpen(pat)), t))
+    }
+  } else {
+    fail_p(p, "`..` must come last in a record pattern")
   }
 
 fn parse_record_pattern_field(
@@ -634,30 +721,51 @@ pub fn parse_let(p: Parser, t: Token) : PStmt / Console {
   let rp = parse_pattern(p_advance(p))
   match rp.r {
     None -> err_s(rp.p)
-    Some(pat) -> parse_let_rest(p_skip_newlines(rp.p), pat)
+    Some(pat) -> parse_let_rest(p_skip_newlines(rp.p), pat, t)
   }
 }
 
-fn parse_let_rest(pa: Parser, pat: Pattern) : PStmt / Console {
+fn parse_let_rest(pa: Parser, pat: Pattern, t: Token) : PStmt / Console {
   let ty = parse_optional_type(pa)
   if p_failed(ty.p) and (not p_failed(pa)) {
     err_s(ty.p)
   } else {
-    let_eq(p_skip_newlines(ty.p), pat, ty.r)
+    let_eq(p_skip_newlines(ty.p), pat, ty.r, t)
   }
 }
 
-fn let_eq(p_eq: Parser, pat: Pattern, ty: Option[TypeExpr]) : PStmt / Console =
+fn let_eq(p_eq: Parser, pat: Pattern, ty: Option[TypeExpr], t: Token) : PStmt / Console =
   if p_at(p_eq, TkEq) {
-    let_done(p_expr(p_advance_nl(p_eq)), pat, ty)
+    let_done(p_expr(p_advance_nl(p_eq)), pat, ty, t)
   } else {
     fail_s(p_eq, "expected `=` in let binding")
   }
 
-fn let_done(re: PExpr, pat: Pattern, ty: Option[TypeExpr]) : PStmt =
+fn let_done(re: PExpr, pat: Pattern, ty: Option[TypeExpr], t: Token) : PStmt / Console =
   match re.r {
     None -> err_s(re.p)
-    Some(rhs) -> ok_s(re.p, SLet(pat, ty, rhs))
+    Some(rhs) -> {
+      let pe = p_skip_newlines(re.p)
+      if p_at(pe, TkElse) {
+        let_else_done(p_expr(p_advance_nl(pe)), pat, ty, rhs, t)
+      } else if pat_has_or(pat) {
+        fail_s(re.p, "an or-pattern in `let` needs an `else`, or use `match`")
+      } else {
+        ok_s(re.p, SLet(pat, ty, rhs))
+      }
+    }
+  }
+
+fn let_else_done(
+  ro: PExpr,
+  pat: Pattern,
+  ty: Option[TypeExpr],
+  rhs: Expr,
+  t: Token
+) : PStmt =
+  match ro.r {
+    None -> err_s(ro.p)
+    Some(other) -> ok_s(ro.p, SLet(pat, ty, expr_at(ESurface(SfElse(rhs, other)), t)))
   }
 
 #[doc("Parses a `var` statement.")]
@@ -694,10 +802,15 @@ fn var_eq(p_eq: Parser, name: String, ty: Option[TypeExpr], t: Token) : PStmt / 
     var_done(p_expr(p_advance_nl(p_eq)), name, ty, t)
   }
 
-fn var_done(re: PExpr, name: String, ty: Option[TypeExpr], t: Token) : PStmt =
+fn var_done(re: PExpr, name: String, ty: Option[TypeExpr], t: Token) : PStmt / Console =
   match re.r {
     None -> err_s(re.p)
-    Some(rhs) -> ok_s(re.p, SVar(binder_written(name), ty, rhs, t.line, t.col))
+    Some(rhs) ->
+      if p_at(re.p, TkElse) {
+        fail_s(re.p, "`else` goes on a `let` pattern; a `var` binds a name")
+      } else {
+        ok_s(re.p, SVar(binder_written(name), ty, rhs, t.line, t.col))
+      }
   }
 
 fn parse_assert(p: Parser) : PStmt / Console {

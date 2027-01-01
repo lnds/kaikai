@@ -567,6 +567,18 @@ in the wrong case is a parse error that names the convention; `let Foo =
 1` reads `Foo` as a constructor or constant pattern, and the error says a
 binder must be lowercase when none exists.
 
+A `let` pattern must match every value, unless an `else` says what the
+block is worth when it does not (`kai info match`):
+
+```kaikai
+fn double(text: String) : Int {
+  let Some(n) = string_to_int(text) else 0      # `n` from here on
+  n * 2
+}
+
+fn main() : Unit / Stdout = Stdout.print("#{double("4")} #{double("x")}")
+```
+
 ## Local functions
 
 `fn` in statement position declares a function for the rest of its
@@ -1520,6 +1532,25 @@ fn main() : Unit / Stdout = {
 }
 ```
 
+Alternatives, the `..` rest of a record, and the `is` test:
+
+```kaikai
+type Point = { x: Int, y: Int }
+
+type Color = Red | Blue | Green
+
+fn warm(c: Color) : Bool = match c {
+  Red          -> true
+  Blue | Green -> false                         # or-pattern, any depth
+}
+
+fn on_axis(p: Point) : Bool = p is { x: 0, .. } | { y: 0, .. }
+
+fn main() : Unit / Stdout = {
+  Stdout.print("#{warm(Red)} #{on_axis(Point { x: 0, y: 3 })}")
+}
+```
+
 Literal patterns (`0`, `-1`, `"hi"`, `'c'`, `true`, and fixed-width
 forms like `0u8` / `42i32`), record patterns (`{ x: 0, y }`), and
 tuple patterns (`(a, b)`) all appear in `match` arms, `let` LHS, and
@@ -1914,6 +1945,12 @@ fn main() : Int = {
 }
 ```
 
+```kaikai-neg
+fn main() : Int = {
+  if let Some(n) = Some(1) { n } else { 0 }    # no if-let
+}
+```
+
 Use instead:
 
 - `fn f(0) = ...` / `fn f(n) when ... = ...` (Elixir multi-clause head) → a clause-block `fn f(n: Int) : T { case 0 -> ...; case _ -> ... }`
@@ -1930,7 +1967,8 @@ Use instead:
 - `async` / `await` → `Spawn` effect (see `kai info fibers`)
 - `interface I { ... }` → `protocol P { ... }`
 - `for x in xs { ... }` → `xs | (x => ...)`, or `xs |! f(.)` for effects
-- `return expr` → the last expression of a block IS the value
+- `return expr` → the last expression of a block IS the value; to leave early when a pattern fails, `let PATTERN = value else other`
+- `if let PATTERN = value` → `match`, `let ... else`, or `value is PATTERN` when nothing is bound
 - `self.x` / `this.x` → no implicit receiver; methods take explicit params
 
 ## See also

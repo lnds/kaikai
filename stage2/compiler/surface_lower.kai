@@ -56,6 +56,7 @@ import compiler.refinements
 import compiler.interp_check
 import compiler.escapes
 import compiler.multi_match
+import compiler.or_pattern
 import compiler.core_types
 import compiler.core_refs
 import compiler.lazy_seq
@@ -160,8 +161,12 @@ fn sfl_fn_body(body: Expr, ps: [Param], tab: SymTab, owner: FnId) : Expr / Conso
       SfEndlessRange(_, _) -> sfl_expr(body)
       SfLazy(_) -> sfl_expr(body)
       SfInterp(_, _, _, _) -> sfl_expr(body)
+      SfElse(_, _) -> sfl_expr(body)
+      SfIs(_, _) -> sfl_expr(body)
       # `case`-arms discriminate on the owning fn's params: one param
       # lowers to a plain match, several to the multi-match chain.
+      SfCaseBlock(arms) if mmarms_have_or(arms) ->
+        sfl_columns(map(ps, pm => sfl_param_var(pm)), arms, body.line, body.col)
       SfCaseBlock(arms) -> {
         let low = map(arms, a => sfl_mmarm(a))
         match ps {
@@ -231,6 +236,10 @@ fn sfl_expr(e: Expr) : Expr / Console = match e.kind {
       )
     SfDeref(target) ->
       mk_expr(ECall(mk_expr(EMark(MkDeref), e.line, e.col), [sfl_expr(target)]), e.line, e.col)
+    SfElse(_, _) -> panic("surface_lower: `else` outside a `let`")
+    SfIs(value, pat) -> sfl_is(value, pat, e.line, e.col)
+    SfMultiMatch(scruts, arms) if mmarms_have_or(arms) ->
+      sfl_columns(scruts, arms, e.line, e.col)
     SfMultiMatch(scruts, arms) ->
       desugar_multi_match(
         map(scruts, x => sfl_expr(x)),
@@ -270,11 +279,14 @@ fn sfl_expr(e: Expr) : Expr / Console = match e.kind {
   # child-mapper does not rewrite; ELambda / EHandle / EVariantsOf
   # carry type annotations it does not reach. They recurse here.
   EMatch(scrut, arms) ->
-    sfl_rebuild(e, EMatch(sfl_expr(scrut), map(arms, a => ub_arm(sfl_arm(a)))))
-  EBlock(stmts, tail) -> {
-    let t = sfl_opt(tail)
-    sfl_rebuild(e, EBlock(ub_block(map(stmts, st => sfl_stmt(st)), t), t))
-  }
+    sfl_rebuild(e, EMatch(sfl_expr(scrut), sfl_arms(arms)))
+  EBlock(stmts, tail) ->
+    if any_let_else(stmts) {
+      sfl_expr(sfl_rebuild(e, let_else_tail(stmts, tail, [])))
+    } else {
+      let t = sfl_opt(tail)
+      sfl_rebuild(e, EBlock(ub_block(map(stmts, st => sfl_stmt(st)), t), t))
+    }
   ELambda(ps, body) -> sfl_rebuild(e, ELambda(sfl_params(ps), sfl_expr(body)))
   EHandle(body, eff, tyargs, init, alias, cs, ret) ->
     sfl_rebuild(
@@ -517,6 +529,114 @@ fn sfl_arm(a: Arm) : Arm / Console = match a {
   }
 }
 
+fn sfl_arms(arms: [Arm]) : [Arm] / Console =
+  if any(
+    arms,
+    a => match a {
+      Arm(pat, _, _) -> pat_has_or(pat)
+    }
+  ) {
+    flat_map(arms, a => sfl_alternatives(a))
+  } else {
+    map(arms, a => ub_arm(sfl_arm(a)))
+  }
+
+# An arm with alternatives becomes one arm per alternative, each lowered
+# against the whole body before the later ones give it up.
+fn sfl_alternatives(a: Arm) : [Arm] / Console = match a {
+  Arm(pat, guard, body) ->
+    if pat_has_or(pat) {
+      echo_bodies(map(expand_or(pat), q => ub_arm(sfl_arm(Arm(q, guard, body)))))
+    } else {
+      [ub_arm(sfl_arm(a))]
+    }
+}
+
+fn mmarms_have_or(arms: [MMArm]) : Bool = any(
+  arms,
+  a => match a {
+    MMArm(pats, _, _) -> any(pats, p => pat_has_or(p))
+  }
+)
+
+# Columns with alternatives are matched as one tuple, whose arms expand like
+# any other.
+fn sfl_columns(scruts: [Expr], arms: [MMArm], line: Int, col: Int) : Expr / Console {
+  let scrut = match scruts {
+    [one] -> one
+    _ -> mk_expr(ESurface(SfTuple(scruts)), line, col)
+  }
+  sfl_expr(mk_expr(EMatch(scrut, map(arms, a => column_arm(a))), line, col))
+}
+
+fn column_arm(a: MMArm) : Arm = match a {
+  MMArm(pats, guard, body) -> match pats {
+    [p] -> Arm(p, guard, body)
+    [first, ..._] -> Arm(mk_pat(PSurface(PsTuple(pats)), first.line, first.col), guard, body)
+    [] -> panic("surface_lower: a match arm with no pattern")
+  }
+}
+
+# The wildcard carries the match's own position, which marks it as not
+# written: nothing reports it unreachable.
+fn sfl_is(value: Expr, pat: Pattern, line: Int, col: Int) : Expr / Console {
+  let yes = Arm(pat, None, mk_expr(EMark(MkIsArm), line, col))
+  let no = Arm(mk_pat(PWild, line, col), None, mk_expr(EBool(false), line, col))
+  sfl_expr(mk_expr(EMatch(value, [yes, no]), line, col))
+}
+
+fn any_let_else(stmts: [Stmt]) : Bool = match stmts {
+  [] -> false
+  [SLet(_, _, e), ...rest] -> match e.kind {
+    ESurface(SfElse(_, _)) -> true
+    _ -> any_let_else(rest)
+  }
+  [_, ...rest] -> any_let_else(rest)
+}
+
+# A block with a `let ... else` ends in the match of that `let`, whose first
+# arm is the rest of the block.
+fn let_else_tail(stmts: [Stmt], tail: Option[Expr], before: [Stmt]) : ExprKind =
+  match stmts {
+    [] -> EBlock(list_reverse(before), tail)
+    [s, ...rest] -> match s {
+      SLet(pat, ty, e) -> match e.kind {
+        ESurface(SfElse(value, other)) -> {
+          let m =
+            let_else_match(pat, ty, value, other, mk_expr(EBlock(rest, tail), e.line, e.col), e)
+          EBlock(list_reverse(before), Some(m))
+        }
+        _ -> let_else_tail(rest, tail, [s, ...before])
+      }
+      _ -> let_else_tail(rest, tail, [s, ...before])
+    }
+  }
+
+fn let_else_match(
+  pat: Pattern,
+  ty: Option[TypeExpr],
+  value: Expr,
+  other: Expr,
+  rest: Expr,
+  at: Expr
+) : Expr {
+  let scrut = match ty {
+    None -> value
+    Some(_) -> {
+      let name = concat_all(["__le_", int_to_string(at.line), "_", int_to_string(at.col)])
+      let bound =
+        SLet(mk_pat(PBind(binder_written(name)), at.line, at.col), ty, value)
+      mk_expr(EBlock([bound], Some(mk_name(name, at.line, at.col))), at.line, at.col)
+    }
+  }
+  let fallback = Arm(
+    mk_pat(PWild, at.line, at.col),
+    None,
+    else_arm_body(other, other.line, other.col)
+  )
+  mk_expr(EMatch(scrut, [Arm(pat, None, rest), fallback]), at.line, at.col)
+}
+
 # An interpolated string pattern hands its string to the guard, so the
 # guard is lowered after the pattern settled.
 fn sfl_arm_exprs(a: Arm) : Arm / Console = match a {
@@ -552,6 +672,8 @@ fn sfl_hreturn_opt(o: Option[HReturn]) : Option[HReturn] / Console = match o {
 
 fn sfl_pat(p: Pattern) : Pattern / Console = match p.pkind {
   PSurface(ps) -> match ps {
+    PsOr(_) -> panic("surface_lower: or-pattern outside a match arm")
+    PsOpen(inner) -> sfl_pat(inner)
     PsTuple(pats) ->
       mk_pat(
         PVariantRecord(
