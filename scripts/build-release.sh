@@ -33,7 +33,6 @@
 #       prepared/                  # the runtime object and the core, already made
 #     README.md
 #     LICENSE-APACHE, LICENSE-MIT
-#     LICENSE-jemalloc           # Linux, where kaic2 links jemalloc
 
 set -eu
 
@@ -169,16 +168,6 @@ make -C tools/kai kai >&2
 # On Linux cc is GCC, whose kaic2 compiles markedly slower: the one that ships
 # is built by clang from a profile. The boot and its fixed point stay on cc.
 if [ "$OS" = linux ]; then
-  # jemalloc, statically linked, is the compiler's allocator. An empty
-  # KAI_JEMALLOC keeps glibc's.
-  if [ -z "${KAI_JEMALLOC+set}" ]; then
-    KAI_JEMALLOC="$("$HOP_CC" -print-file-name=libjemalloc_pic.a)"
-    if [ ! -f "$KAI_JEMALLOC" ]; then
-      echo "build-release.sh: no libjemalloc_pic.a (apt-get install libjemalloc-dev); kaic2 keeps glibc's allocator" >&2
-      KAI_JEMALLOC=
-    fi
-  fi
-  export KAI_JEMALLOC
   echo "==> relinking kaic2 with clang and a profile"
   tools/kaic2-pgo.sh "$LLVM_CONFIG" >&2
 fi
@@ -272,10 +261,6 @@ cp stage2/wasi/switch.wat "$STAGE/share/kaikai/wasi/switch.wat"
 cp README.md           "$STAGE/README.md"
 cp LICENSE-APACHE      "$STAGE/LICENSE-APACHE"
 cp LICENSE-MIT         "$STAGE/LICENSE-MIT"
-# The notice a binary carrying jemalloc must travel with.
-if [ -n "${KAI_JEMALLOC:-}" ]; then
-  cp LICENSE-jemalloc  "$STAGE/LICENSE-jemalloc"
-fi
 
 # The runtime object and the core entries every user's first build would make.
 echo "==> preparing the runtime object and the core"
