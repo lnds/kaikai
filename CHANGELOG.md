@@ -84,6 +84,12 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.216.1 (2027-01-01)
+
+### Fixed
+
+- **compiler**: keep the outer scrutinee across a match nested in a reuse arm (#3844)
+
 ## v0.216.0 (2027-01-01)
 
 ### Added
