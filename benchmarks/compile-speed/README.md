@@ -38,8 +38,9 @@ line counts of all three are in the table.
 - **scratch**: toolchain and standard library warm (each cache has built hello
   world), nothing of the program built.
 - **no change**: the same build again.
-- **leaf edit**: a string literal changes inside a function of a module that
-  only `main` imports.
+- **first leaf edit**: a string literal changes inside a function of a module
+  that only `main` imports, right after a build from scratch.
+- **leaf edit**: the edits of that module after the first one.
 - **base edit**: the same in `base`, which every module imports.
 
 The number in parentheses is billions of instructions retired by `kai` and

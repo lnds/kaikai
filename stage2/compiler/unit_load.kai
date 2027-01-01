@@ -212,30 +212,69 @@ fn reach_rows(
     anywhere(union_names(g, heads, list_append(views.core, views.clean))),
     forced
   ])
-  let got = walk_names(g, seeds, idx_empty(), idx_empty())
-  list_append(rows_reached(all, got), rowless_fns(tab, clean, all))
+  let got = walk_names(g, seeds, idx_empty(), idx_empty(), [])
+  list_append(map(got, k => UnitAnswer { unit: k, answer: "+" }), rowless_fns(tab, clean, g))
 }
 
-fn row_keys(v: ModView) : [String] =
-  flat_map(v.surface.rows, r => map(r.names, n => pair_key(v.surface.mod, n)))
-
-fn rows_reached(all: [ModView], got: NameIndex[String]) : [UnitAnswer] = flat_map(
-  all,
-  v => map(filter(row_keys(v), k => has_key(got, k)), k => UnitAnswer { unit: k, answer: "+" })
+fn rowless_fns(tab: SymTab, clean: [(String, [Decl])], g: Graph) : [UnitAnswer] = flat_map(
+  clean,
+  c => {
+    let keys = map(map_fn_names(tab, c.snd), n => pair_key(c.fst, n))
+    map(filter(keys, k => not has_row(g, k)), k => UnitAnswer { unit: k, answer: "?" })
+  }
 )
 
-fn rowless_fns(tab: SymTab, clean: [(String, [Decl])], all: [ModView]) : [UnitAnswer] {
-  let rowed = foldl(flat_map(all, v => row_keys(v)), idx_empty(), (ix, k) => idx_prepend(ix, k, k))
-  flat_map(
-    clean,
-    c => {
-      let keys = map(map_fn_names(tab, c.snd), n => pair_key(c.fst, n))
-      map(filter(keys, k => not has_key(rowed, k)), k => UnitAnswer { unit: k, answer: "?" })
-    }
-  )
+fn has_row(g: Graph, k: String) : Bool = any(idx_chain(g.placed, k), p => p.fst == k)
+
+# The indices read nothing of each other, so each is built on its own thread.
+type GraphPart
+  = GNamed(NameIndex[At])
+  | GPlaced(NameIndex[(String, At)])
+  | GSight(Sight)
+
+fn graph_of(core: [ModView], all: [ModView]) : Graph / Console + File {
+  let [GNamed(named), GPlaced(placed), GSight(sight)] =
+    __par_map([0, 1, 2], j => graph_part(j, all))
+  Graph {
+    named: named,
+    placed: placed,
+    core: foldl(core, idx_empty(), (acc, v) => idx_prepend(acc, v.surface.mod, v.surface.mod)),
+    sees: sight.sees,
+    pairs: sight.pairs
+  }
 }
 
-fn graph_of(core: [ModView], all: [ModView]) : Graph {
+fn graph_part(j: Int, all: [ModView]) : GraphPart {
+  if j == 0 {
+    GNamed(foldl(rows_of(all), idx_empty(), (ix, a) => idx_prepend(ix, a.name, a)))
+  } else if j == 1 {
+    GPlaced(
+      foldl(
+        rows_of(all),
+        idx_empty(),
+        (ix, a) => {
+          let k = pair_key(a.mod, a.name)
+          idx_prepend(ix, k, (k, a))
+        }
+      )
+    )
+  } else {
+    GSight(sight_of(all))
+  }
+}
+
+fn rows_of(all: [ModView]) : [At] = flat_map(
+  all,
+  v => flat_map(
+    v.surface.rows,
+    r => map(
+      enumerate(r.names),
+      n => At { name: n.snd, mod: v.surface.mod, head: n.fst == 0, refs: r.refs }
+    )
+  )
+)
+
+fn sight_of(all: [ModView]) : Sight {
   let spelled = foldl(
     all,
     idx_empty(),
@@ -246,7 +285,7 @@ fn graph_of(core: [ModView], all: [ModView]) : Graph {
       if short == home { named } else { idx_prepend(named, short, (short, home)) }
     }
   )
-  let sight = foldl(
+  foldl(
     all,
     Sight { sees: idx_empty(), pairs: idx_empty() },
     (acc, v) => {
@@ -263,30 +302,6 @@ fn graph_of(core: [ModView], all: [ModView]) : Graph {
       )
     }
   )
-  let rows = flat_map(
-    all,
-    v => flat_map(
-      v.surface.rows,
-      r => map(
-        enumerate(r.names),
-        n => At { name: n.snd, mod: v.surface.mod, head: n.fst == 0, refs: r.refs }
-      )
-    )
-  )
-  Graph {
-    named: foldl(rows, idx_empty(), (ix, a) => idx_prepend(ix, a.name, a)),
-    placed: foldl(
-      rows,
-      idx_empty(),
-      (ix, a) => {
-        let k = pair_key(a.mod, a.name)
-        idx_prepend(ix, k, (k, a))
-      }
-    ),
-    core: foldl(core, idx_empty(), (acc, v) => idx_prepend(acc, v.surface.mod, v.surface.mod)),
-    sees: sight.sees,
-    pairs: sight.pairs
-  }
 }
 
 type Sight = { sees: NameIndex[(String, String)], pairs: NameIndex[String] }
@@ -312,23 +327,32 @@ fn in_sight(g: Graph, from: String, name: String) : [At] {
   let rows = filter(idx_chain(g.named, name), a => a.name == name)
   if from == "" or rows == [] {
     rows
+  } else if list_length(rows) <= FEW_HOMONYMS {
+    filter(rows, a => visible(g, from, a.mod))
   } else {
-    let seen = filter(idx_chain(g.sees, from), p => p.fst == from)
-    if list_length(rows) <= list_length(seen) + 16 {
-      filter(rows, a => visible(g, from, a.mod))
-    } else {
-      let mods = [from, ...map(seen, .snd)]
-      list_append(
-        filter(rows, a => has_key(g.core, a.mod) and a.mod != from),
-        flat_map(
-          filter(mods, m => m == from or (not has_key(g.core, m))),
-          m => {
-            let k = pair_key(m, name)
-            map(filter(idx_chain(g.placed, k), p => p.fst == k), .snd)
-          }
-        )
+    in_sight_among(g, from, name, rows)
+  }
+}
+
+# Below this many homonyms, testing each costs less than counting what is in sight.
+const FEW_HOMONYMS : Int = 16
+
+fn in_sight_among(g: Graph, from: String, name: String, rows: [At]) : [At] {
+  let seen = filter(idx_chain(g.sees, from), p => p.fst == from)
+  if list_length(rows) <= list_length(seen) + FEW_HOMONYMS {
+    filter(rows, a => visible(g, from, a.mod))
+  } else {
+    let mods = [from, ...map(seen, .snd)]
+    list_append(
+      filter(rows, a => has_key(g.core, a.mod) and a.mod != from),
+      flat_map(
+        filter(mods, m => m == from or (not has_key(g.core, m))),
+        m => {
+          let k = pair_key(m, name)
+          map(filter(idx_chain(g.placed, k), p => p.fst == k), .snd)
+        }
       )
-    }
+    )
   }
 }
 
@@ -413,27 +437,28 @@ fn walk_names(
   g: Graph,
   work: [Item],
   asked: NameIndex[String],
-  got: NameIndex[String]
-) : NameIndex[String] = match work {
-  [] -> got
+  got: NameIndex[String],
+  keys: [String]
+) : [String] = match work {
+  [] -> keys
   [it, ...rest] -> {
     # Most names are locals, which no row answers.
     let key = if is_declared(g, it.name) { pair_key(it.from, it.name) } else { "" }
     if key == "" or has_key(asked, key) {
-      walk_names(g, rest, asked, got)
+      walk_names(g, rest, asked, got, keys)
     } else {
       let fresh =
         filter(in_sight(g, it.from, it.name), a => not has_key(got, pair_key(a.mod, a.name)))
-      let now = foldl(
-        fresh,
-        got,
-        (acc, a) => {
-          let k = pair_key(a.mod, a.name)
-          idx_prepend(acc, k, k)
-        }
-      )
+      let found = map(fresh, a => pair_key(a.mod, a.name))
+      let now = foldl(found, got, (acc, k) => idx_prepend(acc, k, k))
       let more = flat_map(fresh, a => map(a.refs, n => Item { from: a.mod, name: n }))
-      walk_names(g, list_append(more, rest), idx_prepend(asked, key, key), now)
+      walk_names(
+        g,
+        list_append(more, rest),
+        idx_prepend(asked, key, key),
+        now,
+        list_append(found, keys)
+      )
     }
   }
 }
@@ -471,6 +496,7 @@ pub(pkg) fn is_pinned(home: String) : Bool =
 # C knows an exported function by its symbol, and the compiler calls those of
 # a pinned module by name. `pinned` is that of `mod`.
 fn is_forced(tab: SymTab, mod: String, pinned: Bool, d: Decl) : Bool = match d {
+  DConstructor(_, _, _) -> true
   DFn(_, fid, _, _, _, _, body, _, _, _, _, home) ->
     pinned
       or (map(home, h => h != mod and is_pinned(h)) ?? true)
