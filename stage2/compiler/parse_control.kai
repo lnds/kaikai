@@ -490,9 +490,18 @@ pub fn parse_handle(p: Parser, t: Token) : PExpr / Console =
     let b = parse_block(p, p_peek(p))
     match b.r {
       None -> b
-      Some(body) -> handle_with(p_skip_newlines(b.p), t, body)
+      Some(body) -> chain_handlers(handle_with(p_skip_newlines(b.p), t, body))
     }
   }
+
+# A further `with` wraps the handle before it, so the first clause block is the innermost handler.
+fn chain_handlers(r: PExpr) : PExpr / Console = match r.r {
+  None -> r
+  Some(inner) -> {
+    let p = p_skip_newlines(r.p)
+    if p_at(p, TkWith) { chain_handlers(handle_with(p, p_peek(p), inner)) } else { r }
+  }
+}
 
 fn handle_with(p: Parser, t: Token, body: Expr) : PExpr / Console {
   let p1 = p_eat(p, TkWith, "expected `with` after handle body")
@@ -670,7 +679,39 @@ fn op_clause(p: Parser, id_t: Token, a: ClauseAcc) : PClauses / Console {
 }
 
 fn op_clause_body(p: Parser, id_t: Token, params: [Param], a: ClauseAcc) : PClauses / Console {
-  let p1 = p_eat(p, TkArrow, "expected `->` after operation parameters")
+  if p_at(p, TkEq) {
+    answer_clause(p, id_t, params, a)
+  } else {
+    arrow_clause(p, id_t, params, a)
+  }
+}
+
+# `op(args) = v` resumes once with `v`: the clause `op(args, k) -> k(v)`.
+fn answer_clause(p: Parser, id_t: Token, params: [Param], a: ClauseAcc) : PClauses / Console {
+  let name = tok_source(p.src, id_t)
+  if name == "return" {
+    clause_fail(p, id_t, "the `return` clause is written `return(x) -> value`")
+  } else if any(params, pm => written_text(pm.binder.name) == "resume") {
+    clause_fail(
+      p,
+      id_t,
+      "a `=` clause takes no `resume`: drop the parameter, or write `->` and call it"
+    )
+  } else {
+    let rb = p_expr(p_advance_nl(p))
+    match rb.r {
+      None -> pclauses_err(rb.p)
+      Some(v) -> {
+        let k = mk_expr(EName(written("__answer")), v.line, v.col)
+        let body = mk_expr(ECall(k, [v]), v.line, v.col)
+        op_clause_done(rb.p, p, id_t, [...params, answer_param()], body, a)
+      }
+    }
+  }
+}
+
+fn arrow_clause(p: Parser, id_t: Token, params: [Param], a: ClauseAcc) : PClauses / Console {
+  let p1 = p_eat(p, TkArrow, "expected `->` or `=` after operation parameters")
   if p_failed(p1) {
     pclauses_err(p1)
   } else {

@@ -46,6 +46,7 @@ fn synth_resume_call_stateless(
   k: LocalId,
   args_: [Expr],
   callee: Expr,
+  answer: Bool,
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
@@ -58,7 +59,15 @@ fn synth_resume_call_stateless(
   let fr = subst_fresh_row(rv.st.sub)
   let st_fresh = st_set_sub(rv.st, fr.subst)
   let expected = TyFnT(ra.tys, rv.ty, Row { labels: [], tail: Some(fr.id), display_alias: None })
-  let st_unif = st_unify_call(st_fresh, callee, callee_ty, ra.tys, ra.exprs, expected, line, col)
+  # A mistyped `= value` is reported as such, not as a call the author did not write.
+  let st_value = if answer { check_answer_value(st_fresh, callee_ty, ra.tys, line, col) } else {
+    st_fresh
+  }
+  let st_unif = if st_value.errs > st_fresh.errs {
+    st_value
+  } else {
+    st_unify_call(st_value, callee, callee_ty, ra.tys, ra.exprs, expected, line, col)
+  }
   let ty = apply_ty(st_unif.sub, rv.ty)
   let resume_root =
     with_ty(mk_local(local_minted(canonical_continuation()), callee.line, callee.col), callee_ty)
@@ -236,7 +245,11 @@ fn try_resume_local(
 ) : Option[Inferred] / Console + File + Mutable =
   match st.in_clause {
     CcOwn(k) ->
-      if local_eq(l, k.id) { Some(resume_in_clause(st, l, args_, callee, line, col)) } else { None }
+      if local_eq(l, k.id) {
+        Some(resume_in_clause(st, l, args_, callee, written_text(k.name) == "__answer", line, col))
+      } else {
+        None
+      }
     CcInLambda(k) ->
       if local_eq(l, k.id) { Some(lambda_resume_call(st, k.name, callee)) } else { None }
     CcNone -> None
@@ -247,22 +260,36 @@ fn resume_in_clause(
   l: LocalId,
   args_: [Expr],
   callee: Expr,
+  answer: Bool,
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable =
   match st.clause_resume {
-    Some(rb) -> synth_resume_call(st, rb, args_, callee, line, col)
-    None -> synth_resume_call_stateless(st, l, args_, callee, line, col)
+    Some(rb) -> synth_resume_call(st, rb, args_, callee, answer, line, col)
+    None -> synth_resume_call_stateless(st, l, args_, callee, answer, line, col)
   }
+
+fn check_answer_value(
+  st: InferState,
+  resume_ty: Ty,
+  value_tys: [Ty],
+  line: Int,
+  col: Int
+) : InferState / Console + File + Mutable = match (resume_ty, value_tys) {
+  (TyFnT([want], _, _), [got]) -> st_unify_flow(st, want, got, "answer clause value", line, col)
+  _ -> st
+}
 
 fn synth_resume_call(
   st: InferState,
   rb: ResumeBind,
   args_: [Expr],
   callee: Expr,
+  answer: Bool,
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
+  let what = if answer { "answer clause value" } else { "resume answer" }
   match rb {
     RB(answer_ty, state_ty, result_ty) -> {
       let ra = synth_many(st, args_)
@@ -275,7 +302,7 @@ fn synth_resume_call(
           rv.st,
           answer_ty,
           a,
-          "resume answer",
+          what,
           line,
           col
         )
