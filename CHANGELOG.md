@@ -84,6 +84,24 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.216.0 (2027-01-01)
+
+### Added
+
+- **cli**: make the debug profile the default of build and run (#3830)
+
+### Changed
+
+- go parity train 11 (#3842)
+- go parity train 10 (#3841)
+- go parity train 9 (#3839)
+- go parity train 8 (#3838)
+- go parity train 7 (#3837)
+- go parity train 6 (#3835)
+- go parity train 5 (#3834)
+- go parity train 4 (#3833)
+- go parity train 3 (#3832)
+
 ## v0.215.0 (2026-12-31)
 
 ### Changed
