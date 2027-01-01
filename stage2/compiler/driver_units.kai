@@ -105,6 +105,7 @@ type Progress = {
   made: [UnitMade],
   waiting: [Placed],
   awaited: NameIndex[SymId],
+  added: NameIndex[SymId],
   unemitted: [Unemitted],
   stale: [String],
   ok: Bool
@@ -124,6 +125,7 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed) : UnitsEnd / Console + File + Muta
     made: [],
     waiting: [],
     awaited: idx_empty(),
+    added: idx_empty(),
     unemitted: [],
     stale: [],
     ok: true
@@ -326,7 +328,7 @@ fn take_unit(b: Build, p: Progress, found: LookedUp) : Progress / Console + File
     [first, ...rest] -> {
       let ready =
         if any(u.named, s => idx_chain_sym(p.awaited, s) != []) { compile_waiting(b, p) } else { p }
-      match find([first, ...rest], answered(b, ready, u)) {
+      match find([first, ...rest], answered(b, ready, u, found.facts)) {
         Some(k) if stands(b, u) -> {
           note_front(b, u, k.record.tells)
           reuse(ready, u, k, held)
@@ -338,11 +340,12 @@ fn take_unit(b: Build, p: Progress, found: LookedUp) : Progress / Console + File
   }
 }
 
-# A unit and the records the store has for it.
-type LookedUp = { unit: Placed, kept: [Kept] }
+# A unit and the records the store has for it. `facts` is the answer to a
+# clean unit of the units whose records are sole.
+type LookedUp = { unit: Placed, kept: [Kept], facts: Option[String] }
 
 fn looked_up(b: Build, u: Placed) : LookedUp / Console + File =
-  LookedUp { unit: u, kept: if is_some(u.plan) { records(b, u) } else { [] } }
+  LookedUp { unit: u, kept: if is_some(u.plan) { records(b, u) } else { [] }, facts: None }
 
 # A record and the directory it was read from, which `checked` replaces with
 # the one its object is in.
@@ -359,7 +362,7 @@ fn records(b: Build, u: Placed) : [Kept] / Console + File = flat_map(
 # The records of `found` whose object is whole.
 fn checked(found: LookedUp, objects: [String]) : LookedUp / Console + File =
   LookedUp {
-    unit: found.unit,
+    ...found,
     kept: flat_map(
       found.kept,
       k => match record_object(k.dir, found.unit.code, k.record, objects) {
@@ -379,7 +382,7 @@ fn sole_record(found: LookedUp) : Option[Kept] = match found.kept {
 type Told1 = { at: Int, tells: UnitTells }
 
 type Seed
-  = FactSeed(FactIndex)
+  = FactSeed(FactIndex, [(Int, String)])
   | CallSeed(CallFacts)
   | LeafSeed(KinTmpls)
   | TailSeed(TailFacts)
@@ -387,6 +390,12 @@ type Seed
   | Checked(LookedUp)
 
 type SeedJob = Index(Int) | Check(LookedUp)
+
+# A clean unit with a sole record, by its place, and what it names.
+type Asking = { at: Int, named: [SymId] }
+
+# The answers are made in this many shares, each on its own thread.
+const ANSWER_SHARES : Int = 8
 
 # `read` with each record's object checked against its digest, and `start` with
 # what the sole records tell. The indices and the checks read nothing of each
@@ -398,13 +407,21 @@ fn seeded(
   objects: [String]
 ) : ([LookedUp], Progress) / Console + File {
   let held = sole_told(read)
+  let asking = flat_map(
+    read,
+    f => if is_clean(f.unit) and is_some(sole_record(f)) {
+      [Asking { at: f.unit.at, named: f.unit.named }]
+    } else {
+      []
+    }
+  )
   let none = start.known
   let jobs = list_append(
     map([0, 1, 2, 3, 4], j => Index(j)),
     map(read, f => Check(f))
   )
-  let parts = __par_map(jobs, j => seed_job(j, none, held, objects))
-  let [FactSeed(facts), CallSeed(calls), LeafSeed(leaves), TailSeed(tails), HeadSeed(heads), ...checks] =
+  let parts = __par_map(jobs, j => seed_job(j, none, held, asking, objects))
+  let [FactSeed(facts, asked), CallSeed(calls), LeafSeed(leaves), TailSeed(tails), HeadSeed(heads), ...checks] =
     parts
   let sealed = flat_map(
     checks,
@@ -415,7 +432,7 @@ fn seeded(
   )
   if same_records(read, sealed) {
     (
-      sealed,
+      with_facts(sealed, asked),
       Progress {
         ...start,
         facts: facts,
@@ -442,16 +459,55 @@ fn sole_told(read: [LookedUp]) : [Told1] = flat_map(
   }
 )
 
-fn seed_job(j: SeedJob, none: Known, held: [Told1], objects: [String]) : Seed / Console + File =
+# `asking` in `n` runs, in order.
+fn shares(asking: [Asking], n: Int) : [[Asking]] =
+  shares_of(asking, (list_length(asking) + n - 1) / n, n, [])
+
+fn shares_of(rest: [Asking], size: Int, left: Int, acc: [[Asking]]) : [[Asking]] =
+  if left == 0 {
+    list_reverse(acc)
+  } else {
+    shares_of(drop(rest, size), size, left - 1, [take(rest, size), ...acc])
+  }
+
+# `answered` and `units` are in the same order.
+fn with_facts(units: [LookedUp], answered: [(Int, String)]) : [LookedUp] =
+  fill_facts(units, answered, [])
+
+fn fill_facts(units: [LookedUp], answered: [(Int, String)], acc: [LookedUp]) : [LookedUp] =
+  match (units, answered) {
+    ([u, ...us], [(at, facts), ...rest]) if u.unit.at == at ->
+      fill_facts(us, rest, [LookedUp { ...u, facts: Some(facts) }, ...acc])
+    ([u, ...us], _) -> fill_facts(us, answered, [u, ...acc])
+    ([], _) -> list_reverse(acc)
+  }
+
+fn seed_job(
+  j: SeedJob,
+  none: Known,
+  held: [Told1],
+  asking: [Asking],
+  objects: [String]
+) : Seed / Console + File =
   match j {
-    Index(n) -> seed_of(n, none, held)
+    Index(n) -> seed_of(n, none, held, asking)
     Check(f) -> Checked(checked(f, objects))
   }
 
-fn seed_of(j: Int, none: Known, held: [Told1]) : Seed = match j {
-  0 -> FactSeed(
-    foldl(held, fact_index_none(), (ix, h) => fact_index_with(ix, h.at, h.tells))
-  )
+fn seed_of(
+  j: Int,
+  none: Known,
+  held: [Told1],
+  asking: [Asking]
+) : Seed / Console + File = match j {
+  0 -> {
+    let facts = foldl(held, fact_index_none(), (ix, h) => fact_index_with(ix, h.at, h.tells))
+    let answered = __par_map(
+      shares(asking, ANSWER_SHARES),
+      share => map(share, a => (a.at, facts_answer(facts, a.at, a.named)))
+    )
+    FactSeed(facts, concat(answered))
+  }
   1 -> CallSeed(foldl(held, none.calls, (c, h) => facts_with_private(c, h.tells.calls)))
   2 -> LeafSeed(foldl(held, none.leaves, (l, h) => kin_tmpls_over(h.tells.leaves, l)))
   3 -> TailSeed(foldl(held, none.tails, (t, h) => known_tails(t, h.tells)))
@@ -476,9 +532,12 @@ fn reuse(p: Progress, u: Placed, k: Kept, held: Bool) : Progress {
 # Whether a record of `u` was made under what the program answers now. How the
 # functions a clean unit names are declared is what told it clean, and some may
 # not have been read.
-fn answered(b: Build, p: Progress, u: Placed) : (Kept) -> Bool =
+fn answered(b: Build, p: Progress, u: Placed, seen: Option[String]) : (Kept) -> Bool =
   if is_clean(u) {
-    let facts = facts_answer(p.facts, u.at, u.named)
+    let facts = match seen {
+      Some(facts) if not any(u.named, s => idx_chain_sym(p.added, s) != []) -> facts
+      _ -> facts_answer(p.facts, u.at, u.named)
+    }
     k => k.record.asked.facts == facts
   } else {
     let asked = answers(b.told, p.facts, u.at, u.named)
@@ -550,6 +609,7 @@ fn wait(p: Progress, u: Placed) : Progress = Progress {
 
 fn add_done(p: Progress, d: Done) : Progress = Progress {
   ...p,
+  added: foldl(d.tells.facts, p.added, (ix, f) => idx_prepend_sym(ix, f.id, f.id)),
   facts: fact_index_with(p.facts, d.at, d.tells),
   heads: heads_with(p.heads, d.tells.heads),
   done: [d, ...p.done]
