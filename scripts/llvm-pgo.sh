@@ -57,7 +57,7 @@ printf '#!/bin/sh\nexec "%s" -fprofile-generate="%s" "$@"\n' "$clangxx" "$work/r
 chmod +x "$work/cxx"
 (
   export LLVM_CONFIG="$ROOT/$gen/bin/llvm-config" CC="$clang" CXX="$work/cxx"
-  export KAIC_BOOT=seed KAIC_BOOT_MODULAR= HOP_CC="$clang" HOP_OPT=-O0
+  export KAIC_BOOT=seed KAIC_BOOT_MODULAR='' HOP_CC="$clang" HOP_OPT=-O0
   "$MAKE" -C stage0 kaic0
   "$MAKE" -C stage1 kaic1
   rm -f stage2/build/stage2.c stage2/build/llvm_lld.o stage2/build/llvm_wasm_eh.o stage2/kaic2

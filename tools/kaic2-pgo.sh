@@ -52,6 +52,6 @@ mkdir "$work/fdata"
 "$MERGE_FDATA" "$work"/fdata/* > "$work/kaic2.fdata"
 "$BOLT" "$work/kaic2.linked" -data="$work/kaic2.fdata" -o "$work/kaic2.bolt" \
   -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
-  -split-all-cold -split-eh -icf=all -use-gnu-stack
+  -split-all-cold -split-eh -icf=all -use-gnu-stack -use-old-text
 mv "$work/kaic2.bolt" "$BIN"
 "$ROOT/tools/native-probe.sh" "$BIN"
