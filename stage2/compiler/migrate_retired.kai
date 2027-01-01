@@ -1,0 +1,388 @@
+#[doc("""
+`kai migrate` for the spellings that have one replacement: `{ case ... }` function bodies,
+`name @ pattern`, the prefixed builtin names and `from_list`. Each is respelled over the
+tokens it occupies, so comments and layout stay; the parse says where the retired forms are
+and which names the file binds.
+""")]
+
+import compiler.ast
+import compiler.ast_binders
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag
+import compiler.escapes
+import compiler.lex
+import compiler.migrate
+import compiler.migrate_calls
+import compiler.migrate_spans
+import compiler.parse_decls
+import compiler.parse_state
+import compiler.symtab
+import compiler.written
+
+#[doc("A source with its retired spellings replaced, how many there were, and those a human has to change.")]
+pub(pkg) type Respelled = { src: String, count: Int, manual: [MigrateManual] }
+
+#[doc("Respell every retired form of `src`, the source of `path`; a source that does not parse is returned as it is.")]
+pub(pkg) fn respell_retired(path: String, src: String) : Respelled / Console {
+  let parsed = parse_program_legacy(path, src, tokenize(src), module_name(path))
+  match parsed.decls {
+    None -> Respelled { src: src, count: 0, manual: [] }
+    Some(ds) -> {
+      let cx = Cx {
+        src: src,
+        bound: bound_names(ds, st_of_entries(parsed.names)),
+        quals: from_list_qualifiers(ds),
+        sites: sites_of(parsed.p.warns, ds),
+        nested: false
+      }
+      let acc = walk(cx, [], tokenize(src), empty_acc())
+      let acc2 = if acc.vec { with_vec_import(cx, ds, acc) } else { acc }
+      Respelled {
+        src: apply(src, list.sort_by(list.reverse(acc2.edits), edit_order)),
+        count: acc2.count,
+        manual: list.reverse(acc2.manual)
+      }
+    }
+  }
+}
+
+fn module_name(path: String) : String =
+  string.drop_suffix(list.last(string.split(path, "/")) ?? path, ".kai") ?? path
+
+# ---- what the file declares ----
+
+fn bound_names(ds: [Decl], tab: SymTab) : [String] {
+  let facts = ds |> list.flat_map(d => decl_facts(d, tab))
+  let binders = facts |> list.flat_map(f => match f {
+    FBind(_, n, _, _) -> [n]
+    _ -> []
+  })
+  binders ++ list.flat_map(ds, declared_names)
+}
+
+# The externs and the selective imports bind names no binder fact records.
+fn declared_names(d: Decl) : [String] = match d {
+  DAxiom(_, _, n, _, _, _, _, _, _, _) -> [n]
+  DImport(IkSelective(_, picks), _, _) -> picks
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> declared_names(inner)
+    None -> []
+  }
+}
+
+fn from_list_qualifiers(ds: [Decl]) : [String] =
+  ds |> list.flat_map(d => match d {
+    DImport(IkPath(p), _, _) -> qualifier(p, list.last(string.split(p, ".")) ?? p)
+    DImport(IkAlias(p, a), _, _) -> qualifier(p, a)
+    _ -> []
+  })
+
+fn qualifier(path: String, written: String) : [String] =
+  if list.contains(
+    ["collections.vec", "collections.stack", "collections.queue", "stream"],
+    path
+  ) {
+    [written]
+  } else {
+    []
+  }
+
+fn sites_of(warns: [Diagnostic], ds: [Decl]) : [Site] {
+  let blocks = list.flat_map(ds, case_bodies)
+  warns |> list.map(w => match w {
+    D(_, _, l, c, _, _, _) -> site_at(blocks, l, c)
+  })
+}
+
+# A block's warning sits on its first `case`, just before the pattern it is keyed by.
+fn site_at(blocks: [(Int, Int, [String])], line: Int, col: Int) : Site =
+  match list.find(blocks, b => b.fst == line and b.snd > col and b.snd <= col + 6) {
+    Some((_, _, params)) -> Clauses(line, col, params)
+    None -> AsAt(line, col)
+  }
+
+# The case blocks of `d`, each at its first pattern, with the parameters it discriminates.
+fn case_bodies(d: Decl) : [(Int, Int, [String])] = match d {
+  DFn(_, _, _, ps, _, _, body, _, _, _, _, _) -> case_body(body, ps)
+  DImpl(_, _, _, ms, _, _, _, _) -> list.flat_map(ms, case_bodies)
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> case_bodies(inner)
+    None -> []
+  }
+}
+
+fn case_body(body: Expr, ps: [Param]) : [(Int, Int, [String])] = match body.kind {
+  ESurface(SfContract(_, _, inner)) -> case_body(inner, ps)
+  ESurface(SfCaseBlock([MMArm([p, ..._], _, _), ..._])) ->
+    [(p.line, p.col, list.map(ps, pm => written_text(pm.binder.name)))]
+  _ -> []
+}
+
+# ---- the walk over the tokens ----
+
+fn walk(cx: Cx, prev: [Token], rest: [Token], acc: Acc) : Acc / Console =
+  match rest {
+    [] -> acc
+    [t, ...more] -> walk(cx, [t, ...prev], more, visit(cx, prev, t, more, acc))
+  }
+
+fn visit(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc) : Acc / Console {
+  let s = text_of(cx, t)
+  if string.starts_with(s, "\"") {
+    in_string(cx, prev, t, acc)
+  } else if s == "@" and is_as_site(cx.sites, t.line, t.col) {
+    at_as(cx, t, acc)
+  } else if s == "{" {
+    clause_block(cx, t, more, acc)
+  } else if before(cx, prev) == "." {
+    member(cx, prev, t, acc)
+  } else if before(cx, prev) != "fn" {
+    named(cx, prev, t, more, s, acc)
+  } else {
+    acc
+  }
+}
+
+fn is_as_site(sites: [Site], line: Int, col: Int) : Bool =
+  list.any(
+    sites,
+    s => match s {
+      AsAt(l, c) -> l == line and c == col
+      _ -> false
+    }
+  )
+
+fn at_as(cx: Cx, t: Token, acc: Acc) : Acc {
+  let left = if byte_before(cx.src, t.start) == " " { "" } else { " " }
+  let right = if byte_before(cx.src, t.start + 2) == " " { "" } else { " " }
+  edited(acc, [Edit(t.start, t.length, "#{left}as#{right}")], 1)
+}
+
+# ---- case blocks ----
+
+fn clause_block(cx: Cx, brace: Token, more: [Token], acc: Acc) : Acc =
+  match clause_params(cx, more) {
+    None -> acc
+    Some(params) -> if list.contains(params, "_") {
+      by_hand(acc, brace, "a `case` block over a parameter named `_`: name it and write a `match`")
+    } else {
+      let head = "= match #{string.join(params, ", ")} {"
+      let opened = edited(acc, [Edit(brace.start, brace.length, head)], 1)
+      block_arms(cx, [brace], more, 1, opened)
+    }
+  }
+
+# The scrutinees, when the first token of the block is the `case` the parser recorded.
+fn clause_params(cx: Cx, more: [Token]) : Option[[String]] = match more {
+  [] -> None
+  [t, ...rest] -> if is_break(t) or text_of(cx, t) == ";" {
+    clause_params(cx, rest)
+  } else if text_of(cx, t) == "case" {
+    params_at(cx.sites, t.line, t.col)
+  } else {
+    None
+  }
+}
+
+fn params_at(sites: [Site], line: Int, col: Int) : Option[[String]] =
+  list.find_map(
+    sites,
+    s => match s {
+      Clauses(l, c, ps) -> if l == line and c == col { Some(ps) } else { None }
+      _ -> None
+    }
+  )
+
+# `case` goes and `when` reads `if`, on the arms of this block alone.
+fn block_arms(cx: Cx, prev: [Token], rest: [Token], depth: Int, acc: Acc) : Acc =
+  match rest {
+    [] -> acc
+    [t, ...more] -> {
+      let s = text_of(cx, t)
+      let d = depth + nesting(s)
+      let next = if depth == 1 and s == "case" {
+        edited(acc, [case_edit(cx, prev, t)], 0)
+      } else if depth == 1 and s == "when" {
+        edited(acc, [Edit(t.start, t.length, "if")], 0)
+      } else {
+        acc
+      }
+      if d == 0 { next } else { block_arms(cx, [t, ...prev], more, d, next) }
+    }
+  }
+
+# Two arms on one line need the separator `case` used to be.
+fn case_edit(cx: Cx, prev: [Token], t: Token) : Edit {
+  let open = match prev {
+    [] -> true
+    [p, ..._] -> is_break(p) or text_of(cx, p) == ";" or text_of(cx, p) == "{"
+  }
+  let spaced = if byte_before(cx.src, t.start + t.length + 1) == " " { 1 } else { 0 }
+  if open { Edit(t.start, t.length + spaced, "") } else { Edit(t.start, t.length, ";") }
+}
+
+# ---- `q.from_list` ----
+
+fn member(cx: Cx, prev: [Token], t: Token, acc: Acc) : Acc =
+  match prev {
+    [_, q, ..._] -> if text_of(cx, t) == "from_list"
+      and list.contains(cx.quals, text_of(cx, q))
+      and not list.contains(cx.bound, text_of(cx, q)) {
+      edited(acc, [Edit(t.start, t.length, "from")], 1)
+    } else {
+      acc
+    }
+    _ -> acc
+  }
+
+# ---- the prefixed builtin names ----
+
+type Rule
+  = Renamed(String, String)
+  | Concat
+  | Joined
+  | Shown
+  | ByHand(String)
+
+fn rule_of(name: String) : Option[Rule] = match name {
+  "list_length" -> Some(Renamed("list", "length"))
+  "list_reverse" -> Some(Renamed("list", "reverse"))
+  "string_length" -> Some(Renamed("string", "length"))
+  "string_join" -> Some(Renamed("string", "join"))
+  "string_split" -> Some(Renamed("string", "split"))
+  "string_contains" -> Some(Renamed("string", "contains"))
+  "string_to_int" -> Some(Renamed("string", "to_int"))
+  "string_to_real" -> Some(Renamed("string", "to_real"))
+  "string_reverse" -> Some(Renamed("string", "reverse"))
+  "vec_from_list" -> Some(Renamed("vec", "from"))
+  "vec_length" -> Some(Renamed("vec", "length"))
+  "vec_get" -> Some(Renamed("vec", "get"))
+  "vec_set" -> Some(Renamed("vec", "set"))
+  "vec_push" -> Some(Renamed("vec", "push"))
+  "vec_slice" -> Some(Renamed("vec", "slice"))
+  "vec_make" -> Some(Renamed("vec", "make"))
+  "vec_empty" -> Some(Renamed("vec", "empty"))
+  "vec_reserve" -> Some(Renamed("vec", "reserve"))
+  "list_append" -> Some(Concat)
+  "string_concat" -> Some(Concat)
+  "string_concat_all" -> Some(Joined)
+  "int_to_string" -> Some(Shown)
+  "real_to_string" -> Some(Shown)
+  "char_at" -> Some(
+    ByHand("`char_at` reads one byte as a `Char`; `string.byte_at` gives it as a `Byte`")
+  )
+  _ -> None
+}
+
+fn named(cx: Cx, prev: [Token], t: Token, more: [Token], name: String, acc: Acc) : Acc =
+  if list.contains(cx.bound, name) {
+    acc
+  } else {
+    match rule_of(name) {
+      None -> acc
+      Some(Renamed(m, f)) -> renamed(cx, t, m, f, acc)
+      Some(Concat) -> concatenated(cx, prev, t, more, name, acc)
+      Some(Joined) -> joined(cx, prev, t, more, acc)
+      Some(Shown) -> shown(cx, prev, t, more, acc)
+      Some(ByHand(why)) -> by_hand(acc, t, why)
+    }
+  }
+
+fn renamed(cx: Cx, t: Token, m: String, f: String, acc: Acc) : Acc =
+  if list.contains(cx.bound, m) {
+    by_hand(acc, t, "`#{m}` names a binding here, so `#{m}.#{f}` cannot be written")
+  } else {
+    let next = edited(acc, [Edit(t.start, t.length, "#{m}.#{f}")], 1)
+    if m == "vec" { Acc { ...next, vec: true } } else { next }
+  }
+
+# ---- interpolation bodies ----
+
+fn in_string(cx: Cx, prev: [Token], t: Token, acc: Acc) : Acc / Console {
+  let lit = text_of(cx, t)
+  let triple = string.starts_with(lit, "\"\"\"")
+  if not span_interpolates(lit, triple) {
+    acc
+  } else {
+    let r = bodies(cx, t, interp_parts(lit, triple), 0, acc)
+    r.edits |> list.reverse |> splice(t, lit, r.acc)
+  }
+}
+
+type Bodies = { edits: [Edit], acc: Acc }
+
+fn splice(edits: [Edit], t: Token, lit: String, acc: Acc) : Acc =
+  if list.is_empty(edits) {
+    acc
+  } else {
+    Acc { ...acc, edits: [Edit(t.start, t.length, apply(lit, edits)), ...acc.edits] }
+  }
+
+# Each body is respelled on its own; `from` is where the previous one ended in the literal.
+fn bodies(cx: Cx, at_tok: Token, parts: [IPart], from: Int, acc: Acc) : Bodies / Console {
+  let lit = text_of(cx, at_tok)
+  match parts {
+    [] -> Bodies { edits: [], acc: acc }
+    [IpLit(_, _), ...rest] -> bodies(cx, at_tok, rest, from, acc)
+    [IpExp(body), ...rest] -> {
+      let at = match string.index_of(rest_of(lit, from), hole_open() ++ body ++ "}") {
+        Some(i) -> from + i + 2
+        None -> -1
+      }
+      if at < 0 {
+        bodies(cx, at_tok, rest, from, acc)
+      } else {
+        let inner = Cx { ...cx, src: body, nested: true }
+        let r = walk(inner, [], tokenize(body), empty_acc())
+        let next = Acc {
+          ...acc,
+          count: acc.count + r.count,
+          # A body's own positions are relative to it; the literal is what can be pointed at.
+          manual: list.map(r.manual, m => at_literal(m, at_tok)) ++ acc.manual,
+          vec: acc.vec or r.vec
+        }
+        let done = bodies(cx, at_tok, rest, at + string.length(body), next)
+        if list.is_empty(r.edits) {
+          done
+        } else {
+          let fresh = apply(body, list.sort_by(list.reverse(r.edits), edit_order))
+          Bodies { ...done, edits: done.edits ++ [Edit(at, string.length(body), fresh)] }
+        }
+      }
+    }
+  }
+}
+
+fn at_literal(m: MigrateManual, t: Token) : MigrateManual = match m {
+  MM(_, _, msg) -> MM(t.line, t.col, msg)
+}
+
+# ---- `import collections.vec` ----
+
+fn with_vec_import(cx: Cx, ds: [Decl], acc: Acc) : Acc {
+  let imports = ds |> list.flat_map(d => match d {
+    DImport(IkPath(p), l, _) -> [(p, l)]
+    DImport(IkAlias(p, _), l, _) -> [(p, l)]
+    DImport(IkSelective(p, _), l, _) -> [(p, l)]
+    _ -> []
+  })
+  if list.any(imports, i => i.fst == "collections.vec") {
+    acc
+  } else {
+    let at = match list.last(imports) {
+      Some((_, line)) -> line_start(cx.src, line + 1, 1, 0)
+      None -> 0
+    }
+    let gap = if list.is_empty(imports) { "\n\n" } else { "\n" }
+    Acc { ...acc, edits: [Edit(at, 0, "import collections.vec#{gap}"), ...acc.edits] }
+  }
+}
+
+fn line_start(src: String, line: Int, cur: Int, at: Int) : Int =
+  if cur == line or at >= string.length(src) {
+    at
+  } else {
+    let next = if string.byte_slice(src, at, 1) == Some("\n") { cur + 1 } else { cur }
+    line_start(src, line, next, at + 1)
+  }
