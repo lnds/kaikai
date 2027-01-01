@@ -820,6 +820,28 @@ unifies with the caller's row); `/ ?e` is a row hole (`kai info
 holes`); and a composed row can sit in type-arg position
 (`Stream[Int, Stdout + Random]`).
 
+A clause that only resumes is written `op(args) = value`, which means
+`op(args, resume) -> resume(value)`; `->` stays for clauses that control
+`resume`, and both mix in one handler. A further `with` wraps the handle
+before it, so the first is the innermost:
+
+```kaikai
+effect Ask { ask() : Int }
+effect Log { say(s: String) : Unit }
+
+fn main() : Unit / Stdout = {
+  let n = handle {
+    Log.say("asking")
+    Ask.ask()
+  } with Ask {
+    ask() = 41
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print("#{n}")
+}
+```
+
 More handler surface (all in `kai info effects`): `with E as name`
 rebinds the capability as a first-class value (ops go through the
 rebound name — the way to nest two handlers of one effect);
@@ -1641,6 +1663,15 @@ the benchmark in `docs/benchmarks/region-120-2026-05-31.md`.
 ## NOT IN KAIKAI
 
 These look plausible but DO NOT EXIST. Do not write them.
+
+```kaikai-neg
+effect Ask { ask() : Int }
+
+fn main() : Int =
+  handle { Ask.ask() } with Ask {
+    ask() = resume(1)            # a `=` clause has no `resume`: write `ask() = 1`
+  }
+```
 
 ```kaikai-neg
 fn main() : Int = (\x -> x + 1)(5)            # Haskell lambda

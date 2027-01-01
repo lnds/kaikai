@@ -1437,6 +1437,37 @@ above each top-level declaration, so no token and no lookahead is added.
 `kai fmt` prints a run as the comment it is, and
 `kai fmt --doc-comments` rewrites `#[doc]` attributes into runs.
 
+## 15. Answer clauses and chained handlers
+
+Two shorthands on `handle`, both resolved by the parser.
+
+| Written | Means |
+|---|---|
+| `op(a, b) = e` | `op(a, b, resume) -> resume(e)` |
+| `handle { b } with A { .. } with B { .. }` | `handle { handle { b } with A { .. } } with B { .. }` |
+
+```kaikai
+effect Ask { ask() : Int }
+effect Log { say(s: String) : Unit }
+
+fn main() : Unit / Stdout = {
+  let n = handle {
+    Log.say("asking")
+    Ask.ask()
+  } with Ask {
+    ask() = 41
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print("#{n}")
+}
+```
+
+An answer clause is a tail resume, so it runs in place: no continuation
+is captured. The continuation it binds has no name in the source, and
+`resume` inside the value is not that clause's. Handler semantics are in
+`docs/effects.md` §*Handling*.
+
 ## Cross-sugar interaction
 
 All five sugars compose without ambiguity because their grammar

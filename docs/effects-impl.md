@@ -413,6 +413,8 @@ adds is the evidence its op calls dispatch through.
   handle's node (running every `finally` on the way) and longjmps
   to the handle's landing pad: the value is the handle's result as
   is, and `return` does not run.
+- An answer clause (`op(args) = v`) reaches every pass as a clause whose
+  body is a tail `resume(v)`, so it takes this path by construction.
 - **`resume(v)` in tail position** is the whole one-shot cost:
   `kai_cont_resume` checks and flips the status and returns `v`,
   which the clause returns to the op site. No closure, no heap.
