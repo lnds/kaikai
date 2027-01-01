@@ -1,0 +1,225 @@
+#[doc("""
+Lowering of a record update the typer has to do: `{ ...src, x: v }`, whose
+record is the type of `src`, and an override of a field of a field,
+`a.b: v`. Both become a record literal naming every field.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag
+import compiler.expr_positions
+import compiler.infer_apply
+import compiler.infer_head_dispatch
+import compiler.infer_state
+import compiler.symtab
+import compiler.written
+
+#[doc("What an update of a record lowers to: the bindings that keep evaluation order, and the literal that names every field.")]
+pub(pkg) type Update = { st: InferState, stmts: [Stmt], lit: [FieldInit] }
+
+#[doc("The record a spread value of type `ty` is, reporting at `line`:`col` why it is none.")]
+pub(pkg) type UpdateRec = { st: InferState, rec: Option[RecInfo] }
+
+#[doc("The record the value of type `ty` can be updated as.")]
+pub(pkg) fn update_record(st: InferState, ty: Ty, line: Int, col: Int) : UpdateRec / Console + File {
+  match ty_dispatch_head(apply_ty(st.sub, ty)) {
+    TyCon(s, _) -> match rec_find(st.recs, s) {
+      Some(ri) -> UpdateRec { st: st, rec: Some(ri) }
+      None -> update_refused(
+        st,
+        line,
+        col,
+        "`...` updates a record, but this value is a `#{written_text(decl_name(st.env.tab, s))}`"
+      )
+    }
+    TyVarT(_) -> update_refused(
+      st,
+      line,
+      col,
+      "cannot tell which record `...` updates: the type of this value is not known here — annotate it, or write the record's name: `T { ...value, field: v }`"
+    )
+    TyAny -> UpdateRec { st: st, rec: None }
+    _ -> update_refused(st, line, col, "`...` updates a record, and this value is not one")
+  }
+}
+
+fn update_refused(st: InferState, line: Int, col: Int, msg: String) : UpdateRec / Console + File =
+  UpdateRec { st: update_error(st, line, col, msg), rec: None }
+
+fn update_error(st: InferState, line: Int, col: Int, msg: String) : InferState / Console + File =
+  st_bump_err(st_push_diag(st, mk_diag(SevError, st.file, line, col, msg, [])))
+
+#[doc("True when reading `src` twice does its work once: a local or a declared constant.")]
+pub(pkg) fn update_src_is_ref(src: Expr) : Bool = match src.kind {
+  ELocal(_) -> true
+  ESym(_, _) -> true
+  _ -> false
+}
+
+#[doc("The binder holding the value of an update written at `line`:`col`: its source for slot -1, else the override of that slot.")]
+pub(pkg) fn update_binder(line: Int, col: Int, slot: Int) : Binder =
+  binder_minted("__up_#{line}_#{col}_#{slot + 1}__")
+
+# A read of `src` for the field at `slot`, at a position of its own: the reads
+# of one local are told apart by where they sit.
+fn update_read(src: Expr, field: String, slot: Int, line: Int, col: Int) : Expr =
+  mk_expr(EField(Expr { ...src, line: line, col: col + 100000 + slot }, field), line, col)
+
+#[doc("The overrides of an update of `rsym`, one per field: paths that share a first field become one update of that field. Unknown and repeated fields are reported.")]
+pub(pkg) fn update_group(
+  st: InferState,
+  rsym: SymId,
+  fds: [FieldDecl],
+  overrides: [FieldInit],
+  line: Int,
+  col: Int
+) : UpdateGroups / Console + File = update_group_loop(
+  UpdateGroups { st: st, groups: [] },
+  written_text(decl_name(st.env.tab, rsym)),
+  fds,
+  overrides,
+  line,
+  col
+)
+
+#[doc("The overrides of an update by field: the value written for the field itself, if any, and the paths into it.")]
+pub(pkg) type UpdateGroups = { st: InferState, groups: [UpdateField] }
+
+#[doc("One field an update overrides.")]
+pub(pkg) type UpdateField = { name: String, whole: Option[Expr], paths: [FieldInit] }
+
+fn update_group_loop(
+  acc: UpdateGroups,
+  rec: String,
+  fds: [FieldDecl],
+  overrides: [FieldInit],
+  line: Int,
+  col: Int
+) : UpdateGroups / Console + File = match overrides {
+  [] -> acc
+  [FI(path, v), ...rest] -> {
+    let dot = string_find(path, ".")
+    let head = if dot < 0 { path } else { string_slice(path, 0, dot) }
+    let next = if not any(fds, fd => update_field_name(fd) == head) {
+      UpdateGroups {
+        ...acc,
+        st: update_error(acc.st, v.line, v.col, "record `#{rec}` has no field `#{head}`")
+      }
+    } else {
+      let tail = if dot < 0 {
+        None
+      } else {
+        Some(string_slice(path, dot + 1, string_length(path) - dot - 1))
+      }
+      update_add(acc, head, tail, v)
+    }
+    update_group_loop(next, rec, fds, rest, line, col)
+  }
+}
+
+fn update_field_name(fd: FieldDecl) : String = match fd {
+  FD(_, n, _, _, _, _) -> n
+}
+
+fn update_add(
+  acc: UpdateGroups,
+  head: String,
+  tail: Option[String],
+  v: Expr
+) : UpdateGroups / Console + File {
+  let seen = find(acc.groups, g => g.name == head)
+  let clash = match (seen, tail) {
+    (Some(g), None) -> true
+    (Some(g), Some(_)) -> is_some(g.whole)
+    (None, _) -> false
+  }
+  if clash {
+    UpdateGroups {
+      ...acc,
+      st: update_error(acc.st, v.line, v.col, "field `#{head}` is overridden twice in this update")
+    }
+  } else {
+    let g = match seen {
+      Some(g) -> g
+      None -> UpdateField { name: head, whole: None, paths: [] }
+    }
+    let g1 = match tail {
+      None -> UpdateField { ...g, whole: Some(v) }
+      Some(t) -> UpdateField { ...g, paths: list_append(g.paths, [FI(t, v)]) }
+    }
+    let groups = match seen {
+      Some(_) -> map(acc.groups, x => if x.name == head { g1 } else { x })
+      None -> list_append(acc.groups, [g1])
+    }
+    UpdateGroups { ...acc, groups: groups }
+  }
+}
+
+#[doc("The value a field takes: the one written, or an update of the source's field.")]
+pub(pkg) fn update_value(g: UpdateField, src: Expr, slot: Int, line: Int, col: Int) : Expr =
+  match g.whole {
+    Some(v) -> v
+    None -> {
+      let at = match g.paths {
+        [FI(_, v), ..._] -> v
+        [] -> src
+      }
+      let inner = mk_field_spread(update_read(src, g.name, slot, line, col))
+      mk_expr(ERecordLit(ref_written(""), [inner, ...g.paths]), at.line, at.col)
+    }
+  }
+
+#[doc("True when a value of `groups` reads the local `src` is, so it has to be evaluated before the fields copied from it.")]
+pub(pkg) fn update_reads_src(groups: [UpdateField], src: Expr) : Bool = match src.kind {
+  ELocal(l) -> any(
+    groups,
+    g => match g.whole {
+      Some(v) -> expr_reads_local(v, l)
+      None -> any(
+        g.paths,
+        p => match p {
+          FI(_, v) -> expr_reads_local(v, l)
+        }
+      )
+    }
+  )
+  _ -> false
+}
+
+fn expr_reads_local(e: Expr, l: LocalId) : Bool = match e.kind {
+  ELocal(x) -> x == l
+  _ -> any(xp_positions(e), x => xp_reads_local(x, l))
+}
+
+fn xp_reads_local(x: XPos, l: LocalId) : Bool = match x {
+  XP(_, c) -> expr_reads_local(c, l)
+}
+
+#[doc("The place of the field `name` among `fds`.")]
+pub(pkg) fn update_field_slot(fds: [FieldDecl], name: String, i: Int) : Int = match fds {
+  [] -> i
+  [fd, ...rest] ->
+    if update_field_name(fd) == name { i } else { update_field_slot(rest, name, i + 1) }
+}
+
+#[doc("Every field of the record in declared order: its override, or a copy read from `src`.")]
+pub(pkg) fn update_fields(
+  fds: [FieldDecl],
+  groups: [UpdateField],
+  src: Expr,
+  line: Int,
+  col: Int,
+  slot: Int
+) : [FieldInit] = match fds {
+  [] -> []
+  [fd, ...rest] -> {
+    let name = update_field_name(fd)
+    let val = match find(groups, g => g.name == name) {
+      Some(g) -> update_value(g, src, slot, line, col)
+      None -> update_read(src, name, slot, line, col)
+    }
+    [FI(name, val), ...update_fields(rest, groups, src, line, col, slot + 1)]
+  }
+}
