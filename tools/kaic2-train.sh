@@ -9,6 +9,7 @@ work="$(mktemp -d)"
 ld="$ROOT/stage2/ld"
 mkdir -p "$ld"
 ln -sf ../kaic2 "$ld/ld.lld"
+export KAI_LLD_FULL_EXIT=1
 cleanup() {
   rm -f "$ld/ld.lld"
   rmdir "$ld"

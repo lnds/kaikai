@@ -55,6 +55,8 @@ extern "C" int __wrap_main(int argc, char **argv) {
                                  {{lld::Gnu, &lld::elf::link}});
     llvm::outs().flush();
     llvm::errs().flush();
+    // A profiling run needs the exit that runs the handlers writing the profile.
+    if (std::getenv("KAI_LLD_FULL_EXIT")) std::exit(r.retCode);
     leave_teardown();
     _exit(r.retCode);
 }
