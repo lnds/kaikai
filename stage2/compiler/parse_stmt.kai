@@ -439,6 +439,7 @@ fn parse_stmt(p: Parser) : PStmt / Console {
   match t.kind {
     TkLet -> parse_let(p, t)
     TkVar -> parse_var(p, t)
+    TkFn -> parse_local_fn(p, t)
     TkCase -> fail_s(
       p,
       "case-block must contain only `case` arms; mix with stmt-block by extracting a helper or using `= match { ... }`"
@@ -446,6 +447,91 @@ fn parse_stmt(p: Parser) : PStmt / Console {
     TkAssert -> parse_assert(p)
     TkUse -> parse_use_stmt(p, t)
     _ -> parse_expr_stmt(p, t)
+  }
+}
+
+# `fn name(params) [: Ret [/ Row]] = body`, or with a block body: a `let` of `name`
+# whose value is the marked lambda.
+fn parse_local_fn(p: Parser, t: Token) : PStmt / Console {
+  let p1 = p_advance(p)
+  let id = p_peek(p1)
+  if not tk_is(id.kind, TkIdent) {
+    fail_s(p1, "expected the name of a local function after `fn`")
+  } else {
+    let p2 = p_advance(p1)
+    if p_at(p2, TkLbracket) {
+      fail_s(p2, "a local function takes no type parameters; declare it at the top level")
+    } else if not p_at(p2, TkLparen) {
+      fail_s(p2, "expected `(` after the name of a local function")
+    } else {
+      local_fn_sig(parse_fn_params(p_advance_nl(p2), []), tok_source(p1.src, id), t)
+    }
+  }
+}
+
+fn local_fn_sig(ps: PParams, name: String, t: Token) : PStmt / Console = match ps.r {
+  None -> err_s(ps.p)
+  Some(params) -> if any(params, pm => pm.pborrow) {
+    fail_s(ps.p, "`^` borrows a parameter of a top-level `fn` only")
+  } else {
+    let ret = parse_optional_type(ps.p)
+    let row = parse_row_suffix(ret.p)
+    match (ret.r, row.r) {
+      (None, RClosed(_)) -> fail_s(
+        row.p,
+        "a local function writes its return type before its effect row: `: Ret / Row`"
+      )
+      (None, ROpen(_, _)) -> fail_s(
+        row.p,
+        "a local function writes its return type before its effect row: `: Ret / Row`"
+      )
+      _ -> local_fn_body(
+        p_skip_newlines(row.p),
+        name,
+        params,
+        local_fn_ann(params, ret.r, row.r, t),
+        t
+      )
+    }
+  }
+}
+
+# The signature as a function type; without a return type the typer infers it.
+# Every parameter of a `fn` is annotated, so the fallback is never taken.
+fn local_fn_ann(
+  params: [Param],
+  ret: Option[TypeExpr],
+  row: RowExpr,
+  t: Token
+) : Option[TypeExpr] =
+  map(ret, r => mk_ty(TyFn(map(params, pm => pm.ptype ?? r), r, row), t.line, t.col))
+
+fn local_fn_body(
+  p: Parser,
+  name: String,
+  params: [Param],
+  ann: Option[TypeExpr],
+  t: Token
+) : PStmt / Console {
+  match p_peek(p).kind {
+    TkEq -> local_fn_done(p_expr(p_advance_nl(p)), name, params, ann, t)
+    TkLbrace -> local_fn_done(parse_block(p, p_peek(p)), name, params, ann, t)
+    _ -> fail_s(p, "expected `=` or `{` to start the body of a local function")
+  }
+}
+
+fn local_fn_done(
+  body: PExpr,
+  name: String,
+  params: [Param],
+  ann: Option[TypeExpr],
+  t: Token
+) : PStmt = match body.r {
+  None -> err_s(body.p)
+  Some(b) -> {
+    let lam = expr_at(ELambda(params, b), t)
+    let rhs = expr_at(ECall(expr_at(EMark(MkLocalFn), t), [lam]), t)
+    ok_s(body.p, SLet(pat_at(PBind(binder_written(name)), t), ann, rhs))
   }
 }
 

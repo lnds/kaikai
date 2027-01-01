@@ -1,0 +1,185 @@
+#[doc("""
+Types a local `fn`: a lambda that sees its own name.
+
+Inside its body the function has the signature it writes; an unwritten return
+type is a variable the body settles. An unwritten effect row is the body's own,
+so a call of itself adds nothing to it.
+""")]
+
+import compiler.diag
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.expr_positions
+import compiler.util
+import compiler.infer_state
+import compiler.infer_call_labels
+import compiler.infer_arms_vec
+import compiler.infer_instantiate
+import compiler.infer_forms
+import compiler.infer_patterns
+
+type Sig = { st: InferState, ty: Ty, ret: Option[Ty], result: Ty, row_written: Bool }
+
+#[doc("The statement `fn name(..)` typed: `pat` bound to the type of the lambda `rhs` marks.")]
+pub(pkg) fn synth_local_fn(
+  st: InferState,
+  pat: Pattern,
+  ann: Option[TypeExpr],
+  rhs: Expr
+) : OneStmt / Console + File + Mutable =
+  match rhs.kind {
+    ECall(mark, [lam]) -> match lam.kind {
+      ELambda(ps, body) -> typed_local_fn(st, pat, ann, mark, lam, ps, body)
+      _ -> panic("infer: a local fn marks a lambda")
+    }
+    _ -> panic("infer: a local fn marks a lambda")
+  }
+
+fn local_sig(st: InferState, ps: [Param], ann: Option[TypeExpr]) : Sig {
+  let doms = map(ps, p => param_ty(st, p))
+  match ann {
+    Some(te) -> match st_annot_ty(st, te) {
+      TyFnT(_, ret, row) -> Sig {
+        st: st,
+        ty: TyFnT(doms, ret, row),
+        ret: Some(ret),
+        result: ret,
+        row_written: row_written(te)
+      }
+      _ -> panic("infer: a local fn annotates a function type")
+    }
+    None -> {
+      let v = st_fresh_ty(st)
+      let pure = Row { labels: [], tail: None, display_alias: None }
+      Sig { st: v.st, ty: TyFnT(doms, v.ty, pure), ret: None, result: v.ty, row_written: false }
+    }
+  }
+}
+
+fn param_ty(st: InferState, p: Param) : Ty = match p.ptype {
+  Some(te) -> st_annot_ty(st, te)
+  None -> TyAny
+}
+
+fn row_written(te: TypeExpr) : Bool = match te.tkind {
+  TyFn(_, _, REmpty) -> false
+  TyFn(_, _, _) -> true
+  _ -> false
+}
+
+fn typed_local_fn(
+  st: InferState,
+  pat: Pattern,
+  ann: Option[TypeExpr],
+  mark: Expr,
+  lam: Expr,
+  ps: [Param],
+  body: Expr
+) : OneStmt / Console + File + Mutable {
+  let sig = local_sig(st, ps, ann)
+  let self = check_pattern_stamped(sig.st, pat, sig.ty)
+  let r = synth_local_lambda(self.st, ps, body, sig.ret, lam.line, lam.col)
+  let outer = st_restore_entries(sig.st, r.st)
+  let settled = match r.ty {
+    TyFnT(_, res, _) ->
+      st_unify_flow(outer, sig.result, res, "local function result", lam.line, lam.col)
+    _ -> outer
+  }
+  let checked = if sig.row_written {
+    st_unify_flow(settled, sig.ty, r.ty, "local function signature", lam.line, lam.col)
+  } else {
+    check_self_value(settled, pat, r.ty, r.expr)
+  }
+  bind_local_fn(checked, pat, ann, mark, lam, r.expr, r.ty)
+}
+
+# A handler alias is no value a lifted function could be passed: the function
+# that reads one stays the closure it was typed as, which cannot call itself.
+fn bind_local_fn(
+  st: InferState,
+  pat: Pattern,
+  ann: Option[TypeExpr],
+  mark: Expr,
+  lam: Expr,
+  typed: Expr,
+  ty: Ty
+) : OneStmt / Console + File + Mutable {
+  let held = reads_alias(typed, map(st.aliases, alias_binder))
+  let st1 = if held and self_named(pat, typed) { alias_refused(st, pat) } else { st }
+  let after = check_pattern_stamped(st1, pat, let_binder_ty(ty, typed))
+  let marked = with_ty(mk_expr(ECall(mark, [typed]), lam.line, lam.col), ty)
+  OneStmt { st: after.st, stmt: SLet(after.pat, ann, if held { typed } else { marked }) }
+}
+
+fn alias_binder(a: AliasBinding) : LocalId = match a {
+  AB(id, _, _) -> id
+}
+
+fn reads_alias(e: Expr, aliases: [LocalId]) : Bool =
+  if list_is_empty(aliases) {
+    false
+  } else {
+    match e.kind {
+      ELocal(l) -> any(aliases, a => local_eq(a, l))
+      EOp(r) -> match r.via {
+        ViaAlias(x) -> any(aliases, a => local_eq(a, x))
+        ViaRecv(x) -> any(aliases, a => local_eq(a, x))
+        _ -> false
+      }
+      _ -> any(xp_children(e), c => reads_alias(c, aliases))
+    }
+  }
+
+fn self_named(pat: Pattern, e: Expr) : Bool = match pat.pkind {
+  PBind(b) -> reads(e, b.id)
+  _ -> false
+}
+
+fn reads(e: Expr, id: LocalId) : Bool = match e.kind {
+  ELocal(l) -> local_eq(l, id)
+  _ -> any(xp_children(e), x => reads(x, id))
+}
+
+fn alias_refused(st: InferState, pat: Pattern) : InferState / Mutable {
+  let d = mk_diag(
+    SevError,
+    st.file,
+    pat.line,
+    pat.col,
+    "a local function that calls itself cannot reach a handler alias declared outside it",
+    []
+  )
+  st_help(st_bump_err(st_push_diag(st, d)), "declare it at the top level and pass what it needs")
+}
+
+# A function passed as a value inside its own body has no effects there yet,
+# so one that performs any must write its row.
+fn check_self_value(st: InferState, pat: Pattern, ty: Ty, lam: Expr) : InferState / Mutable =
+  match (pat.pkind, ty) {
+    (PBind(b), TyFnT(_, _, row)) ->
+      if row.labels == [] or (not used_as_value(lam, b.id)) {
+        st
+      } else {
+        let d = mk_diag(
+          SevError,
+          st.file,
+          pat.line,
+          pat.col,
+          "a local function with effects is passed as a value inside its own body",
+          []
+        )
+        st_help(st_bump_err(st_push_diag(st, d)), "write its signature, `: Ret / Row`")
+      }
+    _ -> st
+  }
+
+# A read of `id` anywhere but as the function of a call.
+fn used_as_value(e: Expr, id: LocalId) : Bool = match e.kind {
+  ELocal(l) -> local_eq(l, id)
+  ECall(f, xs) -> match f.kind {
+    ELocal(_) -> any(xs, x => used_as_value(x, id))
+    _ -> used_as_value(f, id) or any(xs, x => used_as_value(x, id))
+  }
+  _ -> any(xp_children(e), x => used_as_value(x, id))
+}

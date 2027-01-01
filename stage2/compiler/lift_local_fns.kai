@@ -1,0 +1,439 @@
+#[doc("""
+Lifts every local `fn` to a function of its own, after typing and before the
+ownership passes.
+
+The captured locals become its leading parameters, so a call of it is a direct
+call and a call of itself in tail position is a loop. Read as a value, a
+function that captures nothing is its own name, and one that captures is a
+lambda closing over the captures.
+""")]
+
+import compiler.util
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.written
+import compiler.symtab
+import compiler.spec_names
+import compiler.local_names
+import compiler.expr_positions
+import compiler.emit_shared_fv
+import compiler.monomorph_polys
+
+#[doc("The declarations with no local `fn` left, the table rows of the functions they became, and the emitted names of the ones lifted out of a specialisation.")]
+pub(pkg) type Lifted = { decls: [Decl], rows: [NEnt], specs: [SpecName] }
+
+# The declaration being lifted out of: its identity, the spelling its lifted
+# functions extend, its module and the names of its binders.
+type Host = { fid: FnId, name: String, mo: Option[String], body: Expr, ns: LocalNames }
+
+# A local `fn` as the typed body holds it.
+type Found = { binder: Binder, lam: Expr, params: [Param], body: Expr }
+
+# What one needs: the locals it captures and the local `fn`s it names.
+type Needs = { f: Found, caps: [LocalId], refs: [LocalId], bound: LocalNames }
+
+type Cap = { param: Param, ty: Ty }
+
+# A lifted function: the local it replaces, its declaration's identity and row,
+# what it captures and the types of its parameters.
+type Target = {
+  id: LocalId,
+  fid: FnId,
+  row: NEnt,
+  spec: [SpecName],
+  caps: [Cap],
+  doms: [Ty],
+  ret: Ty,
+  fx: Row,
+  f: Found
+}
+
+#[doc("`decls` with each local `fn` lifted; `root` homes the root file's.")]
+pub(pkg) fn lift_local_fns(
+  decls: [Decl],
+  tab: SymTab,
+  specs: SpecNames,
+  root: String
+) : Lifted / Console =
+  lift_loop(decls, tab, specs, root, Lifted { decls: [], rows: [], specs: [] })
+
+fn lift_loop(
+  ds: [Decl],
+  tab: SymTab,
+  specs: SpecNames,
+  root: String,
+  acc: Lifted
+) : Lifted / Console = match ds {
+  [] -> Lifted { ...acc, decls: list_reverse(acc.decls) }
+  [d, ...rest] -> lift_loop(rest, tab, specs, root, lift_decl(d, tab, specs, root, acc))
+}
+
+# `acc.decls` is held last first.
+fn lift_decl(
+  d: Decl,
+  tab: SymTab,
+  specs: SpecNames,
+  root: String,
+  acc: Lifted
+) : Lifted / Console = match d {
+  DFn(p, fid, tps, ps, ret, row, body, l, c, nl, nc, mo) -> {
+    let found = find_local_fns(body, [])
+    if list_is_empty(found) {
+      Lifted { ...acc, decls: [d, ...acc.decls] }
+    } else {
+      let host = Host {
+        fid: fid,
+        name: host_name(tab, specs, fid),
+        mo: mo,
+        body: body,
+        ns: ln_of_decl(d)
+      }
+      let ts = targets(host, needs_fixed(map(found, f => needs_of(f, found))), root, 0)
+      let kept = DFn(p, fid, tps, ps, ret, row, lift_expr(body, ts), l, c, nl, nc, mo)
+      Lifted {
+        decls: list_append(
+          list_reverse(map(ts, t => lifted_decl(t, mo, ts))),
+          [kept, ...acc.decls]
+        ),
+        rows: list_append(map(ts, .row), acc.rows),
+        specs: list_append(flat_map(ts, .spec), acc.specs)
+      }
+    }
+  }
+  DTest(desc, body, l, c, mo) -> {
+    let (out, body1) = lift_block(body, "test", mo, l, tab, specs, root, acc)
+    Lifted { ...out, decls: [DTest(desc, body1, l, c, mo), ...out.decls] }
+  }
+  DBench(desc, body, l, c, mo) -> {
+    let (out, body1) = lift_block(body, "bench", mo, l, tab, specs, root, acc)
+    Lifted { ...out, decls: [DBench(desc, body1, l, c, mo), ...out.decls] }
+  }
+  DCheck(desc, params, body, l, c, mo) -> {
+    let (out, body1) = lift_block(body, "check", mo, l, tab, specs, root, acc)
+    Lifted { ...out, decls: [DCheck(desc, params, body1, l, c, mo), ...out.decls] }
+  }
+  _ -> Lifted { ...acc, decls: [d, ...acc.decls] }
+}
+
+# A `test`, `bench` or `check` body, whose locals are lifted under its line.
+fn lift_block(
+  body: Expr,
+  kind: String,
+  mo: Option[String],
+  line: Int,
+  tab: SymTab,
+  specs: SpecNames,
+  root: String,
+  acc: Lifted
+) : (Lifted, Expr) / Console {
+  let found = find_local_fns(body, [])
+  if list_is_empty(found) {
+    (acc, body)
+  } else {
+    let host = Host {
+      fid: fnid_none(),
+      name: concat_all([kind, int_to_string(line)]),
+      mo: mo,
+      body: body,
+      ns: ln_with_expr(ln_empty(), body)
+    }
+    let ts = targets(host, needs_fixed(map(found, f => needs_of(f, found))), root, 0)
+    let out = Lifted {
+      decls: list_append(list_reverse(map(ts, t => lifted_decl(t, mo, ts))), acc.decls),
+      rows: list_append(map(ts, .row), acc.rows),
+      specs: acc.specs
+    }
+    (out, lift_expr(body, ts))
+  }
+}
+
+# The text a symbol is spelled from.
+fn spelled(w: Written) : String = written_text(w)
+
+fn host_name(tab: SymTab, specs: SpecNames, fid: FnId) : String =
+  if fnid_inst(fid) == spec_none() {
+    concat_all(
+      [rt_name(tab, fnid_sym(fid)), "_", int_to_string(sym_raw(fnid_sym(fid)))]
+    )
+  } else {
+    spelled(spec_text(specs, fid))
+  }
+
+# --- what is there -------------------------------------------------------
+
+# Every local `fn` under `e`, an outer one before those its body holds.
+fn find_local_fns(e: Expr, acc: [Found]) : [Found] {
+  let here = match e.kind {
+    EBlock(stmts, _) -> foldl(stmts, acc, (a, s) => found_in(a, s))
+    _ -> acc
+  }
+  foldl(xp_children(e), here, (a, x) => find_local_fns(x, a))
+}
+
+fn found_in(acc: [Found], s: Stmt) : [Found] = match s {
+  SLet(pat, _, rhs) -> match (pat.pkind, local_lambda(rhs)) {
+    (PBind(b), Some(lam)) -> match lam.kind {
+      ELambda(ps, body) ->
+        [Found { binder: b, lam: lam, params: ps, body: body }, ...acc]
+      _ -> acc
+    }
+    _ -> acc
+  }
+  _ -> acc
+}
+
+fn local_lambda(rhs: Expr) : Option[Expr] = match rhs.kind {
+  ECall(_, [lam]) -> if is_local_fn(rhs) { Some(lam) } else { None }
+  _ -> None
+}
+
+fn needs_of(f: Found, all: [Found]) : Needs / Console {
+  let read = capture_locals(fv_expr(f.body, params_binders(f.params), fv_outer_empty(), []))
+  let refs = filter(read, l => any(all, g => local_eq(g.binder.id, l)))
+  Needs {
+    f: f,
+    caps: filter(read, l => not any(all, g => local_eq(g.binder.id, l))),
+    refs: refs,
+    bound: ln_with_expr(ln_with_params(ln_empty(), f.params), f.body)
+  }
+}
+
+# A function that calls another passes it its captures, so it needs them too.
+fn needs_fixed(ns: [Needs]) : [Needs] {
+  let next = map(ns, n => needs_step(n, ns))
+  if needs_size(next) == needs_size(ns) { ns } else { needs_fixed(next) }
+}
+
+fn needs_size(ns: [Needs]) : Int = sum(map(ns, n => list_length(n.caps)))
+
+fn needs_step(n: Needs, all: [Needs]) : Needs {
+  let inherited = flat_map(
+    filter(all, m => locals_have(n.refs, m.f.binder.id)),
+    m => filter(m.caps, l => not ln_declares(n.bound, l))
+  )
+  Needs {
+    ...n,
+    caps: foldl(
+      inherited,
+      n.caps,
+      (acc, l) => if locals_have(acc, l) { acc } else { list_append(acc, [l]) }
+    )
+  }
+}
+
+# --- the functions they become ---------------------------------------------
+
+fn targets(host: Host, ns: [Needs], root: String, i: Int) : [Target] {
+  match list_reverse(ns) {
+    [] -> []
+    ordered -> targets_loop(host, ordered, root, i)
+  }
+}
+
+fn targets_loop(host: Host, ns: [Needs], root: String, i: Int) : [Target] = match ns {
+  [] -> []
+  [n, ...rest] -> [target(host, n, root, i), ...targets_loop(host, rest, root, i + 1)]
+}
+
+fn target(host: Host, n: Needs, root: String, i: Int) : Target {
+  let suffix = concat_all(["__", spelled(n.f.binder.name), "_", int_to_string(i)])
+  let inst = fnid_inst(host.fid)
+  # A copy's function shares its name across the copies of one function and
+  # differs by instance, as the copies themselves do.
+  let base = if inst == spec_none() {
+    host.name
+  } else {
+    concat_all(["copy", int_to_string(sym_raw(fnid_sym(host.fid)))])
+  }
+  let row = NEnt(
+    NCFn,
+    concat_all(["__kai_local_", base, suffix]),
+    host.mo ?? root,
+    false,
+    NmHelper
+  )
+  let fid = FnId(nent_sym(row), inst)
+  let spec = if inst == spec_none() {
+    []
+  } else {
+    [SpecName(fid, written(concat_all([host.name, suffix])))]
+  }
+  let (doms, ret, fx) = match n.f.lam.ty {
+    Some(TyFnT(ps, r, w)) -> (ps, r, w)
+    _ -> panic("local fn: its lambda has no function type")
+  }
+  Target {
+    id: n.f.binder.id,
+    fid: fid,
+    row: row,
+    spec: spec,
+    caps: map(n.caps, l => cap_of(host, l, n.f.lam)),
+    doms: doms,
+    ret: ret,
+    fx: fx,
+    f: n.f
+  }
+}
+
+fn cap_of(host: Host, l: LocalId, at: Expr) : Cap {
+  let ty = read_ty(host.body, l) ?? TyAny
+  let param = Param {
+    binder: Binder { id: l, name: ln_text(host.ns, l) },
+    ptype: Some(ty_to_typeexpr(ty)),
+    pline: at.line,
+    pcol: at.col,
+    pborrow: false
+  }
+  Cap { param: param, ty: ty }
+}
+
+# The type some read of `l` under `e` carries.
+fn read_ty(e: Expr, l: LocalId) : Option[Ty] = match e.kind {
+  ELocal(x) -> if local_eq(x, l) { e.ty } else { None }
+  _ -> first_ty(xp_children(e), l)
+}
+
+fn first_ty(es: [Expr], l: LocalId) : Option[Ty] = match es {
+  [] -> None
+  [e, ...rest] -> match read_ty(e, l) {
+    Some(t) -> Some(t)
+    None -> first_ty(rest, l)
+  }
+}
+
+fn lifted_decl(t: Target, mo: Option[String], ts: [Target]) : Decl {
+  let at = t.f.lam
+  let own = zip(t.f.params, t.doms)
+    |> map(
+      pd => Param { ...pd.fst, ptype: Some(ty_to_typeexpr(pd.snd)) }
+    )
+  let params = list_append(map(t.caps, .param), own)
+  DFn(
+    false,
+    t.fid,
+    [],
+    params,
+    Some(ty_to_typeexpr(t.ret)),
+    row_expr(t.fx, params, at.line, at.col),
+    lift_expr(t.f.body, ts),
+    at.line,
+    at.col,
+    at.line,
+    at.col,
+    mo
+  )
+}
+
+# The passes below read the row to tell what can unwind through the function.
+fn row_expr(fx: Row, params: [Param], line: Int, col: Int) : RowExpr {
+  let labels = map(fx.labels, l => RL(DrSym(l.sym), map(l.ty_args, ty_to_typeexpr)))
+  if any(params, p => takes_fn(p)) {
+    ROpen(TpHole(None, line, col), labels)
+  } else if list_is_empty(labels) {
+    REmpty
+  } else {
+    RClosed(labels)
+  }
+}
+
+fn takes_fn(p: Param) : Bool = match p.ptype {
+  Some(te) -> match te.tkind {
+    TyFn(_, _, _) -> true
+    _ -> false
+  }
+  None -> false
+}
+
+# --- the bodies that name them ----------------------------------------------
+
+fn lift_expr(e: Expr, ts: [Target]) : Expr = match e.kind {
+  EBlock(stmts, tail) -> {
+    let rest = filter(stmts, s => not declares_local_fn(s))
+    rebuilt(e, prc_map_expr_kind(EBlock(rest, tail), x => lift_expr(x, ts)))
+  }
+  ELocal(l) -> match target_of(ts, l) {
+    Some(t) -> value_of(t, e)
+    None -> e
+  }
+  ECall(f, xs) -> match callee_target(f, ts) {
+    Some(t) -> rebuilt(
+      e,
+      ECall(
+        named(t, f),
+        list_append(cap_reads(t, f), map(xs, x => lift_expr(x, ts)))
+      )
+    )
+    None -> rebuilt(e, prc_map_expr_kind(e.kind, x => lift_expr(x, ts)))
+  }
+  _ -> rebuilt(e, prc_map_expr_kind(e.kind, x => lift_expr(x, ts)))
+}
+
+fn rebuilt(e: Expr, k: ExprKind) : Expr =
+  Expr { kind: k, line: e.line, col: e.col, ty: e.ty, mode: e.mode, site: e.site }
+
+fn declares_local_fn(s: Stmt) : Bool = match s {
+  SLet(_, _, rhs) -> is_local_fn(rhs)
+  _ -> false
+}
+
+fn callee_target(f: Expr, ts: [Target]) : Option[Target] = match f.kind {
+  ELocal(l) -> target_of(ts, l)
+  _ -> None
+}
+
+fn target_of(ts: [Target], l: LocalId) : Option[Target] = find(ts, t => local_eq(t.id, l))
+
+# The function itself, typed with its captures ahead of its parameters.
+fn named(t: Target, at: Expr) : Expr {
+  let doms = list_append(map(t.caps, .ty), t.doms)
+  rebuilt(
+    with_ty(at, TyFnT(doms, t.ret, t.fx)),
+    ESym(fnid_sym(t.fid), fnid_inst(t.fid))
+  )
+}
+
+fn cap_reads(t: Target, at: Expr) : [Expr] =
+  map(t.caps, c => with_ty(mk_local(c.param.binder.id, at.line, at.col), c.ty))
+
+fn value_of(t: Target, at: Expr) : Expr =
+  if list_is_empty(t.caps) {
+    named(t, at)
+  } else {
+    let params = eta_params(t, at, t.doms, 0)
+    let reads =
+      map(zip(params, t.doms), pd => with_ty(mk_local(pd.fst.binder.id, at.line, at.col), pd.snd))
+    let call = rebuilt(
+      with_ty(at, t.ret),
+      ECall(named(t, at), list_append(cap_reads(t, at), reads))
+    )
+    rebuilt(at, ELambda(params, call))
+  }
+
+fn eta_params(t: Target, at: Expr, doms: [Ty], i: Int) : [Param] = match doms {
+  [] -> []
+  [d, ...rest] -> {
+    let key = concat_all(
+      [
+        "__lf",
+        int_to_string(i),
+        "_",
+        int_to_string(at.line),
+        "_",
+        int_to_string(at.col),
+        "_",
+        int_to_string(local_raw(t.id))
+      ]
+    )
+    let p = Param {
+      binder: binder_minted(key),
+      ptype: Some(ty_to_typeexpr(d)),
+      pline: at.line,
+      pcol: at.col,
+      pborrow: false
+    }
+    [p, ...eta_params(t, at, rest, i + 1)]
+  }
+}
