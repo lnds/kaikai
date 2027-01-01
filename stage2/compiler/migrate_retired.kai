@@ -29,14 +29,17 @@ pub(pkg) fn respell_retired(path: String, src: String) : Respelled / Console {
   match parsed.decls {
     None -> Respelled { src: src, count: 0, manual: [] }
     Some(ds) -> {
+      let toks = tokenize(src)
       let cx = Cx {
         src: src,
         bound: bound_names(ds, st_of_entries(parsed.names)),
         quals: from_list_qualifiers(ds),
         sites: sites_of(parsed.p.warns, ds),
+        vec_ok: false,
         nested: false
       }
-      let acc = walk(cx, [], tokenize(src), empty_acc())
+      let cx = Cx { ...cx, vec_ok: imports_vec(ds) or (not bare_vec_name(cx, [], toks)) }
+      let acc = walk(cx, [], toks, empty_acc())
       let acc2 = if acc.vec { with_vec_import(cx, ds, acc) } else { acc }
       Respelled {
         src: apply(src, list.sort_by(list.reverse(acc2.edits), edit_order)),
@@ -54,10 +57,13 @@ fn module_name(path: String) : String =
 
 fn bound_names(ds: [Decl], tab: SymTab) : [String] {
   let facts = ds |> list.flat_map(d => decl_facts(d, tab))
-  let binders = facts |> list.flat_map(f => match f {
-    FBind(_, n, _, _) -> [n]
-    _ -> []
-  })
+  let binders = facts
+    |> list.flat_map(
+      f => match f {
+        FBind(_, n, _, _) -> [n]
+        _ -> []
+      }
+    )
   binders ++ list.flat_map(ds, declared_names)
 }
 
@@ -72,11 +78,14 @@ fn declared_names(d: Decl) : [String] = match d {
 }
 
 fn from_list_qualifiers(ds: [Decl]) : [String] =
-  ds |> list.flat_map(d => match d {
-    DImport(IkPath(p), _, _) -> qualifier(p, list.last(string.split(p, ".")) ?? p)
-    DImport(IkAlias(p, a), _, _) -> qualifier(p, a)
-    _ -> []
-  })
+  ds
+    |> list.flat_map(
+      d => match d {
+        DImport(IkPath(p), _, _) -> qualifier(p, list.last(string.split(p, ".")) ?? p)
+        DImport(IkAlias(p, a), _, _) -> qualifier(p, a)
+        _ -> []
+      }
+    )
 
 fn qualifier(path: String, written: String) : [String] =
   if list.contains(
@@ -90,9 +99,12 @@ fn qualifier(path: String, written: String) : [String] =
 
 fn sites_of(warns: [Diagnostic], ds: [Decl]) : [Site] {
   let blocks = list.flat_map(ds, case_bodies)
-  warns |> list.map(w => match w {
-    D(_, _, l, c, _, _, _) -> site_at(blocks, l, c)
-  })
+  warns
+    |> list.map(
+      w => match w {
+        D(_, _, l, c, _, _, _) -> site_at(blocks, l, c)
+      }
+    )
 }
 
 # A block's warning sits on its first `case`, just before the pattern it is keyed by.
@@ -117,6 +129,59 @@ fn case_body(body: Expr, ps: [Param]) : [(Int, Int, [String])] = match body.kind
   ESurface(SfCaseBlock([MMArm([p, ..._], _, _), ..._])) ->
     [(p.line, p.col, list.map(ps, pm => written_text(pm.binder.name)))]
   _ -> []
+}
+
+# ---- whether `collections.vec` can be imported ----
+
+fn imports_vec(ds: [Decl]) : Bool = list.any(imports_of(ds), i => i.fst == "collections.vec")
+
+fn imports_of(ds: [Decl]) : [(String, Int)] =
+  ds
+    |> list.flat_map(
+      d => match d {
+        DImport(IkPath(p), l, _) -> [(p, l)]
+        DImport(IkAlias(p, _), l, _) -> [(p, l)]
+        DImport(IkSelective(p, _), l, _) -> [(p, l)]
+        _ -> []
+      }
+    )
+
+fn vec_exports() : [String] =
+  [
+    "make", "empty", "from", "reserve", "length", "is_empty", "get", "slice", "set", "push",
+    "map", "flat_map", "filter", "foldl", "each", "to_list"
+  ]
+
+# The import would offer these names to a bare use, which then no longer resolves as it did.
+fn bare_vec_name(cx: Cx, prev: [Token], rest: [Token]) : Bool =
+  match rest {
+    [] -> false
+    [t, ...more] -> {
+      let s = text_of(cx, t)
+      let head = before(cx, prev)
+      let bare =
+        if string.starts_with(s, "\"") {
+          bare_vec_in_literal(cx, s)
+        } else {
+          head != "."
+            and head != "fn"
+            and list.contains(vec_exports(), s)
+            and (not list.contains(cx.bound, s))
+        }
+      bare or bare_vec_name(cx, [t, ...prev], more)
+    }
+  }
+
+fn bare_vec_in_literal(cx: Cx, lit: String) : Bool {
+  let triple = string.starts_with(lit, "\"\"\"")
+  span_interpolates(lit, triple)
+    and list.any(
+      interp_parts(lit, triple),
+      p => match p {
+        IpExp(body) -> bare_vec_name(Cx { ...cx, src: body }, [], tokenize(body))
+        _ -> false
+      }
+    )
 }
 
 # ---- the walk over the tokens ----
@@ -228,7 +293,7 @@ fn member(cx: Cx, prev: [Token], t: Token, acc: Acc) : Acc =
   match prev {
     [_, q, ..._] -> if text_of(cx, t) == "from_list"
       and list.contains(cx.quals, text_of(cx, q))
-      and not list.contains(cx.bound, text_of(cx, q)) {
+      and (not list.contains(cx.bound, text_of(cx, q))) {
       edited(acc, [Edit(t.start, t.length, "from")], 1)
     } else {
       acc
@@ -290,7 +355,13 @@ fn named(cx: Cx, prev: [Token], t: Token, more: [Token], name: String, acc: Acc)
   }
 
 fn renamed(cx: Cx, t: Token, m: String, f: String, acc: Acc) : Acc =
-  if list.contains(cx.bound, m) {
+  if m == "vec" and (not cx.vec_ok) {
+    by_hand(
+      acc,
+      t,
+      "`vec.#{f}` needs `import collections.vec`, which would take over bare names this file uses"
+    )
+  } else if list.contains(cx.bound, m) {
     by_hand(acc, t, "`#{m}` names a binding here, so `#{m}.#{f}` cannot be written")
   } else {
     let next = edited(acc, [Edit(t.start, t.length, "#{m}.#{f}")], 1)
@@ -342,6 +413,7 @@ fn bodies(cx: Cx, at_tok: Token, parts: [IPart], from: Int, acc: Acc) : Bodies /
           manual: list.map(r.manual, m => at_literal(m, at_tok)) ++ acc.manual,
           vec: acc.vec or r.vec
         }
+
         let done = bodies(cx, at_tok, rest, at + string.length(body), next)
         if list.is_empty(r.edits) {
           done
@@ -361,12 +433,7 @@ fn at_literal(m: MigrateManual, t: Token) : MigrateManual = match m {
 # ---- `import collections.vec` ----
 
 fn with_vec_import(cx: Cx, ds: [Decl], acc: Acc) : Acc {
-  let imports = ds |> list.flat_map(d => match d {
-    DImport(IkPath(p), l, _) -> [(p, l)]
-    DImport(IkAlias(p, _), l, _) -> [(p, l)]
-    DImport(IkSelective(p, _), l, _) -> [(p, l)]
-    _ -> []
-  })
+  let imports = imports_of(ds)
   if list.any(imports, i => i.fst == "collections.vec") {
     acc
   } else {
