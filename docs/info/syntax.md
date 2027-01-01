@@ -892,6 +892,23 @@ A range walks `Int` or `Char`, and every element it names has that one
 type: `['a'..'e']` is `[Char]`, by code point, and `['a', 'c'..'k']`
 steps by two. `['a'..5]` is a type error.
 
+`[a..<b]` stops before `b`: it runs from `a` up to `b - 1` and is empty
+when `b <= a`. It is written wherever `[a..b]` is, with a step
+(`[0, 2..<8]` is 0, 2, 4, 6; `[10, 8..<0]` stops above 0), after
+`lazy`, in a slice `v[a..<b]` and as a pattern (`0..<10`). An exclusive
+range needs its end.
+
+```kaikai
+fn digit(n: Int) : Bool = match n {
+  0..<10 -> true
+  _ -> false
+}
+
+fn main() : Unit / Stdout = {
+  [0..<3] |! println("#{.}: #{digit(.)}")
+}
+```
+
 A stepped range shows its first two elements: `[first, second..last]`
 steps by `second - first` and stops at the last element that does not
 pass `last` (`[1, 3..10]` is 1, 3, 5, 7, 9). The sign of the step gives
@@ -1116,6 +1133,24 @@ then unifies as usual: `f(5)` where `fn f[a](x: a)` sends `5` in as
 `Int`. There is no "any numeric type" obligation that travels — to reach
 another type at such a call, annotate or use a suffix (`f(5u8)`).
 
+The other operand of a binary operator is a context too. With
+`x: Int128`, the `1` in `x + 1`, `1 + x` or `x < 0` is an `Int128`, and
+a literal that does not fit is a compile error. Two literals keep the
+defaults, and a literal beside an `Int` keeps the type its shape gives
+it (`n + 0.5` with `n: Int` is a type error). An operator declared over
+mixed types still receives the literal at its default type.
+
+```kaikai
+import decimal
+
+fn next(x: Int128) : Int128 = x + 1
+
+fn main() : Unit / Stdout = {
+  let d : Decimal = 2.5
+  println("#{next(41)} #{next(0) == 1} #{d * 2 == 5}")
+}
+```
+
 ### Arbitrary-precision integers (`BigInt`)
 
 `BigInt` (`stdlib/math/bigint.kai`) is an arbitrary-precision signed
@@ -1204,6 +1239,10 @@ delimiter discriminates with no ambiguity, so `%{}` and `%[]` are the
 distinct empties. `...` spreads the immutable sibling — a single spread,
 first; later entries override (last write wins). `m[k]` reads a `Map`
 and returns `Option[v]`.
+
+The literals need no import. Naming the `Map` or `Set` type, or calling
+a `map.` or `set.` function, imports `collections.map` or
+`collections.set` as usual.
 
 ```kaikai
 import collections.map
@@ -1323,7 +1362,10 @@ type prefix too (`Point { x: 0, y } ->`).
 ## N-tuples
 
 `(a, b)`, `(a, b, c)`, `(a, b, c, d)` desugar to `Pair`, `Triple`,
-`Quad` records. Field access via `.fst`, `.snd`, `.trd`, `.frt`.
+`Quad` records, and the type prints as `(a, b)`. `.0`, `.1`, `.2` and
+`.3` read the elements in order; `.fst`, `.snd`, `.trd` and `.frt` name
+the same four. `t.0.1` is two projections, and `| .0` is a point-free
+section.
 
 ```kaikai
 fn make_pair() : (Int, Int) = (10, 20)
@@ -1333,7 +1375,7 @@ fn main() : Unit / Stdout = {
   let pr = make_pair()
   let tr = make_triple()
   Stdout.print("pair=#{pr.fst},#{pr.snd}")
-  Stdout.print("triple=#{tr.fst},#{tr.snd},#{tr.trd}")
+  Stdout.print("triple=#{tr.0},#{tr.1},#{tr.2}")
 }
 ```
 
@@ -1537,7 +1579,8 @@ fn main() : Int / Stdout = {
 ```
 
 `:=` is the single mark of mutability: `var x := init` declares the
-cell, `x := v` writes it, and a bare `x` reads it. A naked cell read
+cell, `x := v` writes it, and a bare `x` reads it. On a `var` holding a
+`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`. A naked cell read
 flows through string interpolation (`"#{tally}"`) like any other name.
 
 Array indexing — `a[i]` reads, `a[i] := v` writes:
@@ -1648,6 +1691,23 @@ fn main() : Int = (\x -> x + 1)(5)            # Haskell lambda
 
 ```kaikai-neg
 fn main() : [Int] = [1..10..2]                # no trailing step: [1, 3..10]
+```
+
+```kaikai-neg
+fn main() : [Int] = [1..<]                    # an exclusive range has an end
+```
+
+```kaikai-neg
+fn main() : Int = (1, 2, 3, 4, 5).4           # tuples stop at four: .0 to .3
+```
+
+```kaikai-neg
+import collections.vec
+
+fn main() : Unit = {
+  let v = vec.make(1, 0)
+  v[0] := 1                                   # `v` is not a `var`
+}
 ```
 
 ```kaikai-neg
