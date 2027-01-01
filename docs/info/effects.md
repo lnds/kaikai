@@ -84,11 +84,82 @@ fn main() : Int / Stdout = {
 
 - `return(x) -> ...` is optional. Default is identity. It runs only when
   the body completes.
+- `op(args) = value` is the short form of a clause that only resumes
+  (see *Answer clauses*).
 - Every op clause evaluates to the handle's type — what `return` yields,
   or the body's type when there is no `return`.
 - Calling `resume(v)` continues the body with `v`; its value is the
   handle's result, so code after it runs once the body is done.
 - Outside the `with { ... }`, `Greeter` is no longer in the row.
+
+## Answer clauses — `op(args) = value`
+
+A clause written with `=` resumes the body once with the value, in tail
+position: `op(args) = v` means exactly `op(args, resume) -> resume(v)`.
+It takes the op's parameters only, and the value may be a block. Use
+`->` with an explicit `resume` when the clause controls the
+continuation: not resuming, doing work after the body, keeping `resume`,
+or writing new handler state. Both forms mix in one handler.
+
+```kaikai
+effect Config {
+  port() : Int
+  note(msg: String) : Unit
+  abort() : Nothing
+}
+
+fn serve() : Int / Config = {
+  Config.note("starting")
+  Config.port()
+}
+
+fn main() : Unit / Stdout = {
+  let p = handle { serve() } with Config {
+    port()    = 8080
+    note(msg) = {
+      Stdout.print(msg)
+    }
+    abort(_resume) -> 0
+  }
+  Stdout.print("#{p}")
+}
+```
+
+In a stateful handler an answer clause leaves the state as it is
+(`get() = state`), as `resume(v)` does; a clause that changes it writes
+`resume(v, next)`. Answer clauses work in a `default { }` block too.
+`return` has no `=` form, and an op returning `Nothing` has no value to
+answer with.
+
+## Chaining handlers
+
+`handle { body } with A { ... } with B { ... }` is the nested form
+`handle { handle { body } with A { ... } } with B { ... }`: the first
+`with` is the innermost handler. So `A`'s clauses may perform `B`'s
+operations, not the other way round. Each level keeps its own `[T]`,
+`(init)`, `as name`, `var` / `let` prelude, `initially` / `finally` and
+`return`; the `return` clauses apply inside out. An `as` name is visible
+in the body and in the clauses of the handlers inside its own.
+
+```kaikai
+effect Ask { ask() : Int }
+effect Log { say(s: String) : Unit }
+
+fn main() : Unit / Stdout = {
+  let r = handle {
+    Ask.ask() + 1
+  } with Ask {
+    ask() = {
+      Log.say("asked")                    # handled by the next `with`
+      41
+    }
+    return(n) -> "got #{n}"
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print(r)                         # asked, got 42
+}
+```
 
 ## Cleanup — `initially` / `finally`
 

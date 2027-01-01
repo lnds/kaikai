@@ -527,6 +527,10 @@ The parser picks the correct desugar from the LHS shape: a
 plain identifier is a capability write (§2); an `IndexLhs`
 followed by `[...]` is an array write.
 
+When the indexed name holds a `Vec` and is a `var`, `v[i] := e` rebinds
+it: `v := vec.set(v, i, e)`. A `Vec` that is not held by a `var` cannot
+be written this way.
+
 ### Map dispatch
 
 When `e1 : Map[k, v]`, the same `e1[e2]` postfix lowers instead
@@ -686,7 +690,8 @@ let (a, b) = pair     ≡  let Pair { fst: a, snd: b } = pair
 let (a, b, c) = trip
 let (a, b, c, d) = q
 
-# Field access stays nominal — same as Pair today.
+# Elements by position, `.0` to `.3`, or by field name.
+pair.0    pair.1
 pair.fst  pair.snd
 trip.fst  trip.snd  trip.trd
 quad.fst  quad.snd  quad.trd  quad.frt
@@ -1034,6 +1039,11 @@ every untouched field.
 
 ### Restrictions in v1
 
+- `{ ...src, x: v }`, with no type name, takes the record from the type
+  of `src`; that type has to be known where the update is written.
+- An override may name a path, `a.b.c: v`, which updates the field of
+  the field; paths sharing a prefix are one update of it. A field cannot
+  be overridden both whole and by path.
 - The spread MUST be the first item. `T { x: 10, ...p }` is rejected
   with `\`...\` must be the first item in a record literal — found a
   field before the spread`. Keeps the rule "spread first, overrides
@@ -1053,7 +1063,11 @@ every untouched field.
 
 ### Desugar shape
 
-The parser tags the spread's source with the `__spread__` field-name
+The update with no type name, and one with a path, are lowered by the
+typer, once the source has a type, to the same literal: every field in
+declared order, each one its override or a read of the source.
+
+For `T { ...src }` with plain field names, the parser tags the spread's source with the `__spread__` field-name
 sentinel, leaving the rest of the named overrides untouched. A
 pre-typer pass (`dpr_record_spread` inside
 `desugar_pos_records_with`) detects the sentinel, looks up `T`'s
@@ -1437,7 +1451,38 @@ above each top-level declaration, so no token and no lookahead is added.
 `kai fmt` prints a run as the comment it is, and
 `kai fmt --doc-comments` rewrites `#[doc]` attributes into runs.
 
-## 15. Pattern forms — `|`, `let ... else`, `is`, `..`
+## 15. Answer clauses and chained handlers
+
+Two shorthands on `handle`, both resolved by the parser.
+
+| Written | Means |
+|---|---|
+| `op(a, b) = e` | `op(a, b, resume) -> resume(e)` |
+| `handle { b } with A { .. } with B { .. }` | `handle { handle { b } with A { .. } } with B { .. }` |
+
+```kaikai
+effect Ask { ask() : Int }
+effect Log { say(s: String) : Unit }
+
+fn main() : Unit / Stdout = {
+  let n = handle {
+    Log.say("asking")
+    Ask.ask()
+  } with Ask {
+    ask() = 41
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print("#{n}")
+}
+```
+
+An answer clause is a tail resume, so it runs in place: no continuation
+is captured. The continuation it binds has no name in the source, and
+`resume` inside the value is not that clause's. Handler semantics are in
+`docs/effects.md` §*Handling*.
+
+## 16. Pattern forms — `|`, `let ... else`, `is`, `..`
 
 All four are dissolved before name resolution; no later stage knows them.
 

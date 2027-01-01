@@ -1,0 +1,115 @@
+#[doc("""
+A numeric literal beside an operator is read at the type of the other
+operand: `x + 1` with `x: Int128` mints an `Int128`. Two literals, and a
+literal beside an `Int`, keep the default of their shape, and an operator
+impl declared between the two types keeps the literal it takes.
+""")]
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.diag
+import compiler.operators
+import compiler.infer_apply
+import compiler.lit_mint
+import compiler.infer_state
+import compiler.infer_clause_holes
+import compiler.infer_call_labels
+import compiler.infer_tparam_escape
+
+#[doc("The two operands of `l <op> r`, typed.")]
+pub type Operands = { left: Inferred, right: Inferred }
+
+#[doc("Types the operands of `l <op> r`; the one that is a literal is typed after the other, whose type it may take.")]
+pub fn synth_operands(
+  st: InferState,
+  op: BinOp,
+  l: Expr,
+  r: Expr,
+  line: Int,
+  col: Int
+) : Operands / Console + File + Mutable = match (is_numeric_literal(l), is_numeric_literal(r)) {
+  (true, false) -> {
+    let right = w_synth(st, r)
+    let left = operand_beside(right.st, op, l, right.ty, false, line, col)
+    Operands { left: left, right: mk_inferred(left.st, right.ty, right.expr) }
+  }
+  (false, true) -> {
+    let left = w_synth(st, l)
+    let right = operand_beside(left.st, op, r, left.ty, true, line, col)
+    Operands { left: left, right: right }
+  }
+  _ -> {
+    let left = w_synth(st, l)
+    Operands { left: left, right: w_synth(left.st, r) }
+  }
+}
+
+fn is_numeric_literal(e: Expr) : Bool = match e.kind {
+  EInt(_, _) -> true
+  EIntLit(_) -> true
+  EReal(_, _) -> true
+  EUnop(UoNeg, inner) -> is_numeric_literal(inner)
+  _ -> false
+}
+
+# The literal `lit` beside an operand of type `other`; `on_right` says which side it stands on.
+fn operand_beside(
+  st: InferState,
+  op: BinOp,
+  lit: Expr,
+  other: Ty,
+  on_right: Bool,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable = match operand_target(st, op, apply_ty(st.sub, other)) {
+  None -> w_synth(st, lit)
+  Some(target) -> match mint_literal(lit, target, mint_bigint_home(st.env)) {
+    MintNone -> w_synth(st, lit)
+    MintOk(minted) ->
+      if has_mixed_impl(st, op, target, lit, on_right) {
+        w_synth(st, lit)
+      } else {
+        mk_inferred(st, target, minted)
+      }
+    MintErr(msg) ->
+      if has_mixed_impl(st, op, target, lit, on_right) {
+        w_synth(st, lit)
+      } else {
+        let perr = mk_diag(SevError, st.file, lit.line, lit.col, msg, [])
+        mk_inferred(st_bump_err(st_push_diag(st, perr)), target, lit_rejected(lit, target))
+      }
+  }
+}
+
+# The type a literal operand takes from `other`, or `None` when it keeps its own.
+fn operand_target(st: InferState, op: BinOp, other: Ty) : Option[Ty] =
+  if binop_is_logical(op) or binop_eq(op, BoConcat) or binop_eq(op, BoPow) {
+    None
+  } else {
+    let bare = unwrap_refines(other)
+    let scales = binop_eq(op, BoMul) or binop_eq(op, BoDiv)
+    let target = if scales { ty_split_dim(bare, st.sub).base } else { bare }
+    match target {
+      TyInt -> None
+      _ -> Some(target)
+    }
+  }
+
+# An impl between `target` and the literal's own type already gives the operator a meaning.
+fn has_mixed_impl(st: InferState, op: BinOp, target: Ty, lit: Expr, on_right: Bool) : Bool =
+  if binop_is_equality(op) or binop_is_ordering(op) {
+    false
+  } else {
+    let own = if is_point_literal(lit) { TyReal } else { TyInt }
+    if on_right {
+      binop_dispatch_proto_heterogeneous(st, op, target, own)
+    } else {
+      binop_dispatch_proto_heterogeneous(st, op, own, target)
+    }
+  }
+
+fn is_point_literal(e: Expr) : Bool = match e.kind {
+  EReal(_, _) -> true
+  EUnop(UoNeg, inner) -> is_point_literal(inner)
+  _ -> false
+}

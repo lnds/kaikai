@@ -4,6 +4,7 @@
 # They recurse into one another and into compiler/fmt_form.kai (types, rows,
 # parameters, patterns); the two modules are one declared import cycle.
 
+import compiler.range_until
 import compiler.util
 import compiler.ast
 import compiler.tree_children
@@ -18,20 +19,21 @@ import compiler.fmt_shape
 import compiler.fmt_layout
 import compiler.fmt_form
 
-# `handle { body } with Eff[tyargs](init) as alias { clauses }`.
-# Each of `[tyargs]`, `(init)`, `as alias` is optional; the parser
-# accepts them in that order. Renders block-style with the body and
-# clause list each on their own indented lines.
-fn fmt_handle(
-  body: Expr,
-  eff: DeclRef,
-  eff_tyargs: [TypeExpr],
-  init_opt: Option[Expr],
-  alias_opt: Option[Binder],
-  clauses: [HClause],
-  ret_opt: Option[HReturn],
-  s: FmtSt
-) : FmtSt {
+# The handle a chained `with` wraps, and the `var` / `let` that opened its clause block.
+type HandleLink = HandleLink([Stmt], Expr)
+
+fn fmt_chain_link(e: Expr, body: Expr) : Option[HandleLink] =
+  if not is_chained_handle(e) {
+    None
+  } else {
+    match body.kind {
+      EBlock(stmts, Some(inner)) -> Some(HandleLink(stmts, inner))
+      _ -> Some(HandleLink([], body))
+    }
+  }
+
+# The handler body in braces, up to the `}` its `with` follows.
+fn fmt_handle_body(body: Expr, s: FmtSt) : FmtSt {
   let s1 = fmt_emit(s, "handle {")
   let s2 = fmt_newline(s1)
   let s3 = fmt_indent_in(s2)
@@ -45,7 +47,36 @@ fn fmt_handle(
   }
   let s5 = fmt_ensure_newline(s4)
   let s6 = fmt_indent_out(s5)
-  let s7 = fmt_emit(s6, "} with ")
+  fmt_emit(s6, "}")
+}
+
+# A chain prints as its innermost handle followed by one `with` per level.
+fn fmt_handle_head(e: Expr, body: Expr, s: FmtSt) : FmtSt = match fmt_chain_link(e, body) {
+  None -> fmt_handle_body(body, s)
+  Some(HandleLink(prelude, inner)) -> match inner.kind {
+    EHandle(b, eff, tys, init, alias, clauses, ret) ->
+      fmt_handle(inner, prelude, b, eff, tys, init, alias, clauses, ret, s)
+    _ -> fmt_handle_body(body, s)
+  }
+}
+
+# `handle { body } with Eff[tyargs](init) as alias { clauses }`.
+# Each of `[tyargs]`, `(init)`, `as alias` is optional; the parser
+# accepts them in that order. Renders block-style with the body and
+# clause list each on their own indented lines.
+fn fmt_handle(
+  e: Expr,
+  prelude: [Stmt],
+  body: Expr,
+  eff: DeclRef,
+  eff_tyargs: [TypeExpr],
+  init_opt: Option[Expr],
+  alias_opt: Option[Binder],
+  clauses: [HClause],
+  ret_opt: Option[HReturn],
+  s: FmtSt
+) : FmtSt {
+  let s7 = fmt_handle_with(e, fmt_handle_head(e, body, s))
   let s8 = fmt_emit(s7, fmt_ref_text(s7, eff))
   let s9 = fmt_type_arg_list(eff_tyargs, fmt_first_type_line(eff_tyargs), s8)
   # The handler state has two spellings that share this slot: `(init)`
@@ -56,7 +87,7 @@ fn fmt_handle(
   let s11 = fmt_handle_alias(alias_opt, s10)
   let s12 = fmt_emit(s11, " {")
   let s13 = fmt_newline(s12)
-  let s14 = fmt_handle_initially(init_clause, fmt_indent_in(s13))
+  let s14 = fmt_handle_initially(init_clause, fmt_clause_prelude(prelude, fmt_indent_in(s13)))
   let s15 = fmt_hclauses(clauses, s14)
   let s16 = match ret_opt {
     None -> s15
@@ -64,6 +95,19 @@ fn fmt_handle(
   }
   let s17 = fmt_indent_out(s16)
   fmt_emit(s17, "}")
+}
+
+# A comment written before a chained `with` stays above it.
+fn fmt_handle_with(e: Expr, s: FmtSt) : FmtSt =
+  if is_chained_handle(e) and fmt_comment_pending_before(s, e.line) {
+    fmt_emit(fmt_drain_before(fmt_newline(s), e.line), "with ")
+  } else {
+    fmt_emit(s, " with ")
+  }
+
+fn fmt_clause_prelude(stmts: [Stmt], s: FmtSt) : FmtSt = match stmts {
+  [] -> s
+  _ -> fmt_ensure_newline(fmt_stmts(stmts, s, 0))
 }
 
 # `(init)`, printed only when the author used that spelling.
@@ -110,8 +154,15 @@ pub(pkg) fn fmt_hclauses(cs: [HClause], s: FmtSt) : FmtSt = match cs {
 # A lifecycle clause (`finally { ... }`, param-less) prints in its own
 # brace form: printing it as `finally() -> ...` would not reparse.
 fn fmt_hclause(c: HClause, s: FmtSt) : FmtSt = match c {
-  HC(head, params, body, line, _) ->
-    if fmt_is_lifecycle_clause(head) {
+  HC(head, params, body, line, _) -> match fmt_answer_value(params, body) {
+    Some(v) ->
+      fmt_param_seq(
+        take(params, list_length(params) - 1),
+        line,
+        fmt_emit(s, clause_head_word(head)),
+        t => fmt_arrow_body(v, fmt_emit(t, " ="))
+      )
+    None -> if fmt_is_lifecycle_clause(head) {
       let s1 = fmt_emit(s, clause_head_word(head))
       let s2 = fmt_emit(s1, " ")
       fmt_expr(body, s2)
@@ -123,7 +174,19 @@ fn fmt_hclause(c: HClause, s: FmtSt) : FmtSt = match c {
         t => fmt_arrow_body(body, fmt_emit(t, " ->"))
       )
     }
+  }
 }
+
+# The `v` of an `op(args) = v` clause.
+fn fmt_answer_value(params: [Param], body: Expr) : Option[Expr] =
+  if not any(params, is_answer_param) {
+    None
+  } else {
+    match body.kind {
+      ECall(_, [v]) -> Some(v)
+      _ -> None
+    }
+  }
 
 # `-> body` and `= body` share one shape: the body hangs off the arrow.
 # A comment between the arrow and the body forces the hang, so the
@@ -311,7 +374,7 @@ fn fmt_expr_plain(e: Expr, s0: FmtSt) : FmtSt {
       fmt_emit(s3, ">")
     }
     EHandle(body, eff, eff_tyargs, init_opt, alias_opt, clauses, ret_opt) ->
-      fmt_handle(body, eff, eff_tyargs, init_opt, alias_opt, clauses, ret_opt, s0)
+      fmt_handle(e, [], body, eff, eff_tyargs, init_opt, alias_opt, clauses, ret_opt, s0)
     # `variants[T]()` — utility expanding to a list of every
     # constructor of the union T. The second slot is a stage-internal
     # name list filled by the resolver; surface form re-renders only
@@ -850,7 +913,7 @@ fn fmt_lambda_param(p: Param, s: FmtSt) : FmtSt {
 
 fn fmt_record_lit(name: String, fields: [FieldInit], open_line: Int, s: FmtSt) : FmtSt {
   let style =
-    SeqStyle { open: string_concat(name, " {"), close: "}", pad: true, fill: false, hug: false }
+    SeqStyle { open: fmt_record_open(name), close: "}", pad: true, fill: false, hug: false }
   let items = map(
     fields,
     f => match f {
@@ -859,6 +922,9 @@ fn fmt_record_lit(name: String, fields: [FieldInit], open_line: Int, s: FmtSt) :
   )
   fmt_seq(s, style, open_line, items, t => t)
 }
+
+# A record update carries no head.
+fn fmt_record_open(name: String) : String = if name == "" { "{" } else { "#{name} {" }
 
 # Four spellings share the field slot: `...base`, a positional value, a
 # pun (`x`), and the written-out `name: value`. A mark on the value
@@ -897,8 +963,7 @@ fn fmt_range(lo: Expr, hi: Expr, step: Option[Expr], s: FmtSt) : FmtSt {
   # accepted everywhere a list literal is, so we canonicalise to it.
   let s0 = fmt_emit(s, "[")
   let s1 = fmt_expr_atom(lo, s0)
-  let s2 = fmt_emit(s1, "..")
-  let s3 = fmt_expr_atom(hi, s2)
+  let s3 = fmt_range_end(hi, s1)
   let s4 = match step {
     None -> s3
     Some(st) -> {
@@ -909,10 +974,15 @@ fn fmt_range(lo: Expr, hi: Expr, step: Option[Expr], s: FmtSt) : FmtSt {
   fmt_emit(s4, "]")
 }
 
+fn fmt_range_end(hi: Expr, s: FmtSt) : FmtSt = match until_written(hi) {
+  Some(end) -> fmt_expr_atom(end, fmt_emit(s, "..<"))
+  None -> fmt_expr_atom(hi, fmt_emit(s, ".."))
+}
+
 fn fmt_stepped_range(first: Expr, second: Expr, last: Expr, s: FmtSt) : FmtSt {
   let s1 = fmt_emit(fmt_expr(first, fmt_emit(s, "[")), ", ")
-  let s2 = fmt_emit(fmt_expr_atom(second, s1), "..")
-  fmt_emit(fmt_expr_atom(last, s2), "]")
+  let s2 = fmt_expr_atom(second, s1)
+  fmt_emit(fmt_range_end(last, s2), "]")
 }
 
 fn fmt_endless_range(first: Expr, second: Option[Expr], s: FmtSt) : FmtSt = match second {

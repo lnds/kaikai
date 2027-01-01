@@ -198,6 +198,35 @@ is how a union names two homonymous imported types, since a bare `Cfg`
 cannot mean either one. A qualified member always reads as a reference
 to a declared type, never as a constructor, so it takes no payload.
 
+## Variants by type: `Type.Variant`
+
+Two sums of one module may declare a variant of the same name.
+`Type.Variant` names one of them, in expressions and in patterns, and
+`module.Type.Variant` names an imported type's. A bare name two types
+declare is read from the expected type (an annotation, a parameter, a
+return type, a scrutinee); where there is none it is an error that lists
+the candidates.
+
+```kaikai
+type Severity = Low | Critical
+type Priority = Low | Urgent
+
+fn rank(s: Severity) : Int = match s {
+  Low -> 1                       # the scrutinee says which `Low`
+  Severity.Critical -> 2
+}
+
+fn main() : Unit / Stdout = {
+  let p = Priority.Low           # nothing else says which `Low`
+  let s : Severity = Low
+  Stdout.print("#{rank(s)}")
+}
+```
+
+A variant spelled like a built-in type (`Int`, `String`, …) is that type,
+so two unions of a module cannot both list it. Used in a type position
+(`x : Low`), a name two sums declare means the first one's.
+
 `extern "C" fn` with a body (`= expr` or `{ }`) exports a top-level kaikai
 function under the C ABI instead of importing one; see *Exporting kaikai
 functions to C* in `kai info ffi`.
@@ -832,6 +861,28 @@ unifies with the caller's row); `/ ?e` is a row hole (`kai info
 holes`); and a composed row can sit in type-arg position
 (`Stream[Int, Stdout + Random]`).
 
+A clause that only resumes is written `op(args) = value`, which means
+`op(args, resume) -> resume(value)`; `->` stays for clauses that control
+`resume`, and both mix in one handler. A further `with` wraps the handle
+before it, so the first is the innermost:
+
+```kaikai
+effect Ask { ask() : Int }
+effect Log { say(s: String) : Unit }
+
+fn main() : Unit / Stdout = {
+  let n = handle {
+    Log.say("asking")
+    Ask.ask()
+  } with Ask {
+    ask() = 41
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print("#{n}")
+}
+```
+
 More handler surface (all in `kai info effects`): `with E as name`
 rebinds the capability as a first-class value (ops go through the
 rebound name — the way to nest two handlers of one effect);
@@ -903,6 +954,23 @@ literals (`[1, 2, 3,]`).
 A range walks `Int` or `Char`, and every element it names has that one
 type: `['a'..'e']` is `[Char]`, by code point, and `['a', 'c'..'k']`
 steps by two. `['a'..5]` is a type error.
+
+`[a..<b]` stops before `b`: it runs from `a` up to `b - 1` and is empty
+when `b <= a`. It is written wherever `[a..b]` is, with a step
+(`[0, 2..<8]` is 0, 2, 4, 6; `[10, 8..<0]` stops above 0), after
+`lazy`, in a slice `v[a..<b]` and as a pattern (`0..<10`). An exclusive
+range needs its end.
+
+```kaikai
+fn digit(n: Int) : Bool = match n {
+  0..<10 -> true
+  _ -> false
+}
+
+fn main() : Unit / Stdout = {
+  [0..<3] |! println("#{.}: #{digit(.)}")
+}
+```
 
 A stepped range shows its first two elements: `[first, second..last]`
 steps by `second - first` and stops at the last element that does not
@@ -1128,6 +1196,24 @@ then unifies as usual: `f(5)` where `fn f[a](x: a)` sends `5` in as
 `Int`. There is no "any numeric type" obligation that travels — to reach
 another type at such a call, annotate or use a suffix (`f(5u8)`).
 
+The other operand of a binary operator is a context too. With
+`x: Int128`, the `1` in `x + 1`, `1 + x` or `x < 0` is an `Int128`, and
+a literal that does not fit is a compile error. Two literals keep the
+defaults, and a literal beside an `Int` keeps the type its shape gives
+it (`n + 0.5` with `n: Int` is a type error). An operator declared over
+mixed types still receives the literal at its default type.
+
+```kaikai
+import decimal
+
+fn next(x: Int128) : Int128 = x + 1
+
+fn main() : Unit / Stdout = {
+  let d : Decimal = 2.5
+  println("#{next(41)} #{next(0) == 1} #{d * 2 == 5}")
+}
+```
+
 ### Arbitrary-precision integers (`BigInt`)
 
 `BigInt` (`stdlib/math/bigint.kai`) is an arbitrary-precision signed
@@ -1216,6 +1302,10 @@ delimiter discriminates with no ambiguity, so `%{}` and `%[]` are the
 distinct empties. `...` spreads the immutable sibling — a single spread,
 first; later entries override (last write wins). `m[k]` reads a `Map`
 and returns `Option[v]`.
+
+The literals need no import. Naming the `Map` or `Set` type, or calling
+a `map.` or `set.` function, imports `collections.map` or
+`collections.set` as usual.
 
 ```kaikai
 import collections.map
@@ -1318,7 +1408,8 @@ fn main() : Int / Stdout = {
                                                              #   declaration order
   let r = Point { ...p, x: 10 }                              # spread: one, first;
                                                              #   named overrides win
-  Stdout.print("p.x=#{p.x} q.y=#{q.y} r.x=#{r.x}")
+  let s = { ...p, y: 7 }                                     # update: `p` says the type
+  Stdout.print("p.x=#{p.x} q.y=#{q.y} r.x=#{r.x} s.y=#{s.y}")
   area_at_origin(p)
 }
 ```
@@ -1328,6 +1419,27 @@ A braced literal is positional when its first entry is not a bare name
 a field of another slot is an error, because it reads as a pun but is not
 one: `Point { y + 0, x }` is rejected; write `Point { x: ..., y: ... }`.
 
+`{ ...p, x: v }` is a copy of `p` with the named fields replaced. An
+override may name a field of a field, to any depth, and paths may share
+a prefix; `T { ...p, a.b: v }` takes paths too.
+
+```kaikai
+type Address = { city: String, zip: Int }
+type User = { name: String, address: Address }
+
+fn move_to(u: User, city: String, zip: Int) : User =
+  { ...u, address.city: city, address.zip: zip }
+
+fn main() : Unit / Stdout = {
+  let u = User { name: "ann", address: Address { city: "Paris", zip: 1 } }
+  Stdout.print(move_to(u, "Lima", 2).address.city)
+}
+```
+
+The record is the type of the spread value, so that type has to be known
+there. Where braces open a block (a function body without `=`, an `if`
+branch) they stay a block: write `fn f(p: P) : P = { ...p, x: 1 }`.
+
 A record literal may qualify the type through a module alias
 (`geo.Point { x: 1, y: 2 }`), and a record pattern may carry the
 type prefix too (`Point { x: 0, y } ->`).
@@ -1335,7 +1447,10 @@ type prefix too (`Point { x: 0, y } ->`).
 ## N-tuples
 
 `(a, b)`, `(a, b, c)`, `(a, b, c, d)` desugar to `Pair`, `Triple`,
-`Quad` records. Field access via `.fst`, `.snd`, `.trd`, `.frt`.
+`Quad` records, and the type prints as `(a, b)`. `.0`, `.1`, `.2` and
+`.3` read the elements in order; `.fst`, `.snd`, `.trd` and `.frt` name
+the same four. `t.0.1` is two projections, and `| .0` is a point-free
+section.
 
 ```kaikai
 fn make_pair() : (Int, Int) = (10, 20)
@@ -1345,7 +1460,7 @@ fn main() : Unit / Stdout = {
   let pr = make_pair()
   let tr = make_triple()
   Stdout.print("pair=#{pr.fst},#{pr.snd}")
-  Stdout.print("triple=#{tr.fst},#{tr.snd},#{tr.trd}")
+  Stdout.print("triple=#{tr.0},#{tr.1},#{tr.2}")
 }
 ```
 
@@ -1568,7 +1683,8 @@ fn main() : Int / Stdout = {
 ```
 
 `:=` is the single mark of mutability: `var x := init` declares the
-cell, `x := v` writes it, and a bare `x` reads it. A naked cell read
+cell, `x := v` writes it, and a bare `x` reads it. On a `var` holding a
+`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`. A naked cell read
 flows through string interpolation (`"#{tally}"`) like any other name.
 
 Array indexing — `a[i]` reads, `a[i] := v` writes:
@@ -1674,11 +1790,47 @@ the benchmark in `docs/benchmarks/region-120-2026-05-31.md`.
 These look plausible but DO NOT EXIST. Do not write them.
 
 ```kaikai-neg
+effect Ask { ask() : Int }
+
+fn main() : Int =
+  handle { Ask.ask() } with Ask {
+    ask() = resume(1)            # a `=` clause has no `resume`: write `ask() = 1`
+  }
+```
+
+```kaikai-neg
 fn main() : Int = (\x -> x + 1)(5)            # Haskell lambda
 ```
 
 ```kaikai-neg
+type P = { x: Int }
+fn f(p: P) : P = { p with x: 1 }               # write { ...p, x: 1 }
+```
+
+```kaikai-neg
+type S = Red | Green
+fn f() : S = S::Red                            # write S.Red
+```
+
+```kaikai-neg
 fn main() : [Int] = [1..10..2]                # no trailing step: [1, 3..10]
+```
+
+```kaikai-neg
+fn main() : [Int] = [1..<]                    # an exclusive range has an end
+```
+
+```kaikai-neg
+fn main() : Int = (1, 2, 3, 4, 5).4           # tuples stop at four: .0 to .3
+```
+
+```kaikai-neg
+import collections.vec
+
+fn main() : Unit = {
+  let v = vec.make(1, 0)
+  v[0] := 1                                   # `v` is not a `var`
+}
 ```
 
 ```kaikai-neg

@@ -1,5 +1,6 @@
 #[doc("Atomic expressions, collection literals and record or variant aggregates.")]
 
+import compiler.range_until
 import compiler.util
 import compiler.lex
 import compiler.ast
@@ -302,6 +303,8 @@ fn list_elem(p: Parser, acc: [ListElem], t: Token) : PExpr / Console {
       let p1 = p_skip_newlines(r.p)
       if list_is_empty(acc) and (not spread) and p_at(p1, TkDotDot) {
         range_end(p, p1, e, t)
+      } else if list_is_empty(acc) and (not spread) and p_at(p1, TkDotDotLt) {
+        until_open(p_advance_nl(p1), e, t)
       } else {
         list_rest(r.p, [if spread { ElSpread(e) } else { ElPlain(e) }, ...acc], t)
       }
@@ -313,7 +316,7 @@ fn list_rest(p: Parser, acc: [ListElem], t: Token) : PExpr / Console {
   let p0 = p_skip_newlines(p)
   if p_at(p0, TkRbracket) {
     list_done(p_advance(p0), acc, t)
-  } else if p_at(p0, TkDotDot) {
+  } else if p_at(p0, TkDotDot) or p_at(p0, TkDotDotLt) {
     stepped_range(p0, acc, t)
   } else if p_at(p0, TkComma) {
     list_after_comma(p_advance_nl(p0), acc, t)
@@ -392,6 +395,27 @@ fn range_last(p0: Parser, p1: Parser, first: Expr, r: PExpr, t: Token) : PExpr /
     }
   }
 
+fn until_open(p: Parser, first: Expr, t: Token) : PExpr / Console =
+  if p_at(p, TkRbracket) {
+    fail_e(p, "an exclusive range stops before its end, so it needs one — write `[a..<b]`")
+  } else {
+    until_rest(p_expr(p), first, t)
+  }
+
+# `[first..<last]`: the end is required, and no step follows it.
+fn until_rest(r: PExpr, first: Expr, t: Token) : PExpr / Console =
+  match r.r {
+    None -> r
+    Some(last) -> {
+      let p = p_skip_newlines(r.p)
+      if p_at(p, TkRbracket) {
+        ok_e(p_advance(p), expr_at(ERange(first, until_end(last), None), t))
+      } else {
+        fail_e(p, "expected `]` at end of range — a stepped one is `[first, second..<last]`")
+      }
+    }
+  }
+
 # `[from..to..step]` is not a form: the error spells the stepped range the author meant.
 fn reject_trailing_step(p0: Parser, p1: Parser, p2: Parser, first: Expr) : Parser / Console {
   let r = p_expr(p_advance_nl(p2))
@@ -430,10 +454,11 @@ fn trailing_step_msg(
 fn stepped_range(p: Parser, acc: [ListElem], t: Token) : PExpr / Console = match acc {
   [ElPlain(second), ElPlain(first)] -> {
     let pe = p_advance_nl(p)
-    if p_at(pe, TkRbracket) {
+    let until = p_at(p, TkDotDotLt)
+    if p_at(pe, TkRbracket) and (not until) {
       stepped_range_at(pe, first, second, None, t)
     } else {
-      stepped_last(p_expr(pe), first, second, t)
+      stepped_last(p_expr(pe), until, first, second, t)
     }
   }
   _ -> fail_e(
@@ -442,13 +467,19 @@ fn stepped_range(p: Parser, acc: [ListElem], t: Token) : PExpr / Console = match
   )
 }
 
-fn stepped_last(r: PExpr, first: Expr, second: Expr, t: Token) : PExpr / Console =
+fn stepped_last(
+  r: PExpr,
+  until: Bool,
+  first: Expr,
+  second: Expr,
+  t: Token
+) : PExpr / Console =
   match r.r {
     None -> r
     Some(last) -> {
       let p1 = p_skip_newlines(r.p)
       if p_at(p1, TkRbracket) {
-        stepped_range_at(p1, first, second, Some(last), t)
+        stepped_range_at(p1, first, second, Some(if until { until_end(last) } else { last }), t)
       } else {
         fail_e(p1, "expected `]` at end of range")
       }
@@ -484,8 +515,23 @@ fn stepped_range_at(
 #[doc("Parses the rest of an index after its first expression, allowing a range.")]
 pub fn parse_index_range(p: Parser, first: Expr) : PExpr / Console {
   let p1 = p_skip_newlines(p)
-  if p_at(p1, TkDotDot) { index_to(p_expr(p_advance_nl(p1)), first) } else { ok_e(p, first) }
+  if p_at(p1, TkDotDot) {
+    index_to(p_expr(p_advance_nl(p1)), first)
+  } else if p_at(p1, TkDotDotLt) {
+    index_until(p_expr(p_advance_nl(p1)), first)
+  } else {
+    ok_e(p, first)
+  }
 }
+
+fn index_until(r: PExpr, first: Expr) : PExpr =
+  match r.r {
+    None -> r
+    Some(to) -> ok_e(
+      p_skip_newlines(r.p),
+      mk_expr(ERange(first, until_end(to), None), first.line, first.col)
+    )
+  }
 
 fn index_to(r: PExpr, first: Expr) : PExpr / Console =
   match r.r {
@@ -662,8 +708,17 @@ fn rec_spread_loop(p: Parser, acc: [FieldInit], rc: RecLit) : PExpr / Console {
   }
 }
 
+#[doc("Parses `{ ...src, x: v }` at the `{`: a copy of `src`, whose type names the record.")]
+pub fn parse_record_update(p: Parser, t: Token) : PExpr / Console =
+  rec_spread_first(p_advance_nl(p_advance_nl(p)), RecLit { ty: ref_written(""), tok: t })
+
+# `a.b.c: v` names a field of a field; the whole path is the init's name.
 fn rec_override(p1: Parser, fname: String, acc: [FieldInit], rc: RecLit) : PExpr / Console =
-  if p_at(p1, TkColon) {
+  if p_at(p1, TkDot) and tk_is(p_peek1(p1).kind, TkIdent) {
+    let tk = p_peek(p_advance(p1))
+    let seg = tok_source(p1.src, tk)
+    rec_override(p_advance(p_advance(p1)), "#{fname}.#{seg}", acc, rc)
+  } else if p_at(p1, TkColon) {
     rec_field_value(p1, fname, acc, RmSpread, rc)
   } else {
     fail_e(
@@ -735,9 +790,9 @@ type Coll = CollMap | CollSet
 pub fn parse_collection_lit(p: Parser, t: Token) : PExpr / Console {
   let after = p_peek1(p).kind
   if tk_is(after, TkLbrace) {
-    coll_start(CollMap, p_advance(p_advance(p)), t)
+    coll_start(CollMap, p_mark_map_lit(p_advance(p_advance(p))), t)
   } else if tk_is(after, TkLbracket) {
-    coll_start(CollSet, p_advance(p_advance(p)), t)
+    coll_start(CollSet, p_mark_set_lit(p_advance(p_advance(p))), t)
   } else {
     fail_e(p, "expected expression")
   }

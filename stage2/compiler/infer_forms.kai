@@ -30,6 +30,7 @@ import compiler.infer_instance_pick
 import compiler.infer_handle_walk.{row_root}
 import compiler.infer_refine_coerce
 import compiler.infer_patterns
+import compiler.infer_update
 
 pub(pkg) fn synth_lit_unit(
   st: InferState,
@@ -335,6 +336,151 @@ fn synth_list_elems(
 }
 
 pub(pkg) fn synth_record_lit(
+  st: InferState,
+  rh: DeclRef,
+  fis: [FieldInit],
+  expected: Ty,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable = match fis {
+  [FI(_, v), ...overrides] if field_is_spread(v) ->
+    synth_update(st, rh, field_written(v), overrides, expected, line, col)
+  _ -> synth_record_fields(st, rh, fis, expected, line, col)
+}
+
+# `{ ...src, x: v }` and `T { ...src, a.b: v }` as the block that binds what has
+# to be bound and builds the record. The source is typed once, ahead of it all.
+fn synth_update(
+  st: InferState,
+  rh: DeclRef,
+  src: Expr,
+  overrides: [FieldInit],
+  expected: Ty,
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable {
+  let r = w_synth(st, src)
+  let named = match rh {
+    DrWritten(None, n) if written_text(n) == "" -> UpdateNamed { st: r.st, ty: r.ty }
+    _ -> update_against_head(r.st, rh, r.ty, expected, line, col)
+  }
+  let found = update_record(named.st, named.ty, src.line, src.col)
+  match found.rec {
+    None -> mk_inferred(found.st, TyAny, with_ty(src, TyAny))
+    Some(RI(rsym, _, fds, _)) -> {
+      let g = update_group(found.st, rsym, fds, overrides, line, col)
+      let bound = update_bind_src(g.st, r.expr, src, line, col)
+      let ready = update_bind_first(bound, g.groups, fds, line, col)
+      let fields = update_fields(fds, ready.groups, bound.src, line, col, 0)
+      let lit = synth_record_fields(ready.st, DrSym(rsym), fields, expected, line, col)
+      let stmts = list_append(bound.stmts, ready.stmts)
+      let root = match stmts {
+        [] -> lit.expr
+        _ -> with_ty(mk_expr(EBlock(stmts, Some(lit.expr)), line, col), lit.ty)
+      }
+      mk_inferred(st_restore_entries(st, lit.st), lit.ty, root)
+    }
+  }
+}
+
+type UpdateNamed = { st: InferState, ty: Ty }
+
+# A head the update names constrains the source to that record.
+fn update_against_head(
+  st: InferState,
+  rh: DeclRef,
+  src_ty: Ty,
+  expected: Ty,
+  line: Int,
+  col: Int
+) : UpdateNamed / Console + File + Mutable {
+  let head = record_head_sym(st, rh, expected, line, col)
+  match head_record(st.recs, head.sym) {
+    None -> UpdateNamed { st: head.st, ty: src_ty }
+    Some(ri) -> {
+      let inst = rec_instantiate(head.st, ri)
+      let st1 = st_unify_flow(inst.st, inst.result_ty, src_ty, "record update", line, col)
+      UpdateNamed { st: st1, ty: inst.result_ty }
+    }
+  }
+}
+
+type UpdateSrc = { st: InferState, src: Expr, stmts: [Stmt] }
+
+# A source that is no reference is bound, so the copies read one value.
+fn update_bind_src(
+  st: InferState,
+  typed: Expr,
+  src: Expr,
+  line: Int,
+  col: Int
+) : UpdateSrc / Console + File + Mutable {
+  if update_src_is_ref(src) {
+    UpdateSrc { st: st, src: src, stmts: [] }
+  } else {
+    let b = update_binder(src.line, src.col, 0 - 1)
+    let pat = mk_pat(PBind(b), line, col)
+    let after = check_pattern_stamped(st, pat, let_binder_ty(typed_ty_or(typed, TyAny), typed))
+    UpdateSrc {
+      st: after.st,
+      src: mk_local(b.id, src.line, src.col),
+      stmts: [SLet(after.pat, None, typed)]
+    }
+  }
+}
+
+type UpdateReady = { st: InferState, groups: [UpdateField], stmts: [Stmt] }
+
+# An override that reads the source is evaluated before the copies, so the
+# copies are its last reads in position as they are in execution.
+fn update_bind_first(
+  bound: UpdateSrc,
+  groups: [UpdateField],
+  fds: [FieldDecl],
+  line: Int,
+  col: Int
+) : UpdateReady / Console + File + Mutable {
+  let none = UpdateReady { st: bound.st, groups: [], stmts: [] }
+  if update_reads_src(groups, bound.src) {
+    update_bind_each(none, groups, fds, bound.src, line, col)
+  } else {
+    UpdateReady { ...none, groups: groups }
+  }
+}
+
+# `done` holds the groups and statements so far, newest first.
+fn update_bind_each(
+  done: UpdateReady,
+  groups: [UpdateField],
+  fds: [FieldDecl],
+  src: Expr,
+  line: Int,
+  col: Int
+) : UpdateReady / Console + File + Mutable = match groups {
+  [] -> UpdateReady {
+    ...done,
+    groups: list_reverse(done.groups),
+    stmts: list_reverse(done.stmts)
+  }
+  [g, ...rest] -> {
+    let slot = update_field_slot(fds, g.name, 0)
+    let r = w_synth(done.st, update_value(g, src, slot, line, col))
+    let b = update_binder(line, col, slot)
+    let pat = mk_pat(PBind(b), line, col)
+    let after = check_pattern_stamped(r.st, pat, let_binder_ty(typed_ty_or(r.expr, TyAny), r.expr))
+    let next = UpdateReady {
+      st: after.st,
+      groups: [
+        UpdateField { ...g, whole: Some(mk_local(b.id, line, col)), paths: [] },
+        ...done.groups
+      ],
+      stmts: [SLet(after.pat, None, r.expr), ...done.stmts]
+    }
+    update_bind_each(next, rest, fds, src, line, col)
+  }
+}
+
+fn synth_record_fields(
   st: InferState,
   rh: DeclRef,
   fis: [FieldInit],

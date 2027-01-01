@@ -19,6 +19,7 @@ import compiler.symtab
 import compiler.util
 import compiler.written
 import compiler.ast_build
+import compiler.ctor_repeat
 import compiler.type_text
 
 # Rejects a second `fn`, `effect`, `const` or `axiom` of one name in one
@@ -711,8 +712,11 @@ fn add_claim(claims: Claims, c: VariantClaim) : Claims =
     VC(v, _, _, _) -> idx_prepend_sym(claims, v, c)
   }
 
-#[doc("The error for every union variant a second union of the same home claims implicitly, in source order.")]
-pub(pkg) fn validate_union_collisions_decls(ds: [Decl], tab: SymTab, df: DiagFiles) : [Diagnostic] {
+#[doc("What the walk over the unions finds: the variants a second sum of their module declares, and an error for each one spelled like a built-in type, in source order.")]
+pub(pkg) type UnionClaims = { diags: [Diagnostic], repeats: [Repeat] }
+
+#[doc("The variants declared by more than one sum of a module.")]
+pub(pkg) fn validate_union_collisions_decls(ds: [Decl], tab: SymTab, df: DiagFiles) : UnionClaims {
   let top_names = collect_top_type_names_loop(ds, tab, idx_empty())
   # D2 only governs root-file unions. `target_mod` is the root file's
   # stamped module_origin (`tag_target_decls_module_origin`); a DType
@@ -720,9 +724,16 @@ pub(pkg) fn validate_union_collisions_decls(ds: [Decl], tab: SymTab, df: DiagFil
   # not participate — a user union reusing a core type's variant name
   # is ctor overloading resolved at use sites, not a collision.
   let target_mod = root_module_name(df_root(df))
-  finalize_diags(
-    validate_union_collisions_loop(ds, tab, top_names, df, target_mod, [], idx_empty())
+  let found = validate_union_collisions_loop(
+    ds,
+    tab,
+    top_names,
+    df,
+    target_mod,
+    UnionClaims { diags: [], repeats: [] },
+    idx_empty()
   )
+  UnionClaims { ...found, diags: finalize_diags(found.diags) }
 }
 
 # The name of every type the stream declares, a record, an alias and an
@@ -763,12 +774,12 @@ fn validate_union_collisions_loop(
   top_names: NameIndex[Bool],
   df: DiagFiles,
   target_mod: String,
-  acc: [Diagnostic],
+  acc: UnionClaims,
   claims: Claims
-) : [Diagnostic] {
+) : UnionClaims {
   match remaining {
     [] -> acc
-    [d, ...rest] -> match d {
+    [d, ...rest] -> match decl_unwrap(d) {
       # Claims are scoped to the declaring home, so an imported module's
       # union participates without colliding with the root's: two homes
       # claiming one variant name is ctor overloading resolved at the
@@ -788,7 +799,7 @@ fn validate_union_collisions_loop(
             decl_file,
             acc
           )
-          validate_union_collisions_loop(rest, tab, top_names, df, target_mod, r.diags, r.claims)
+          validate_union_collisions_loop(rest, tab, top_names, df, target_mod, r.found, r.claims)
         }
         _ -> validate_union_collisions_loop(rest, tab, top_names, df, target_mod, acc, claims)
       }
@@ -798,13 +809,14 @@ fn validate_union_collisions_loop(
 }
 
 # `diags` is the running accumulator, newest first.
-type CollisionResult = { diags: [Diagnostic], claims: Claims }
+type CollisionResult = { found: UnionClaims, claims: Claims }
 
 # One variant against the claims seen so far. A pre-declared name and a
 # root variant spelled like a core constructor are references, not
 # implicit declarations, so neither reports.
 fn variant_collision_step(
   v: SymId,
+  nullary: Bool,
   tab: SymTab,
   is_root: Bool,
   parent: SymId,
@@ -813,20 +825,32 @@ fn variant_collision_step(
   top_names: NameIndex[Bool],
   claims: Claims,
   decl_file: String,
-  acc: [Diagnostic]
+  acc: UnionClaims
 ) : CollisionResult {
   let vname = written_text(decl_name(tab, v))
-  if (not list_is_empty(idx_chain(top_names, vname))) or (is_root and names_core_ctor(tab, vname)) {
-    CollisionResult { diags: acc, claims: claims }
+  # Only a variant without a payload can refer to a declared type.
+  if (nullary and (not list_is_empty(idx_chain(top_names, vname))))
+    or (is_root and names_core_ctor(tab, vname)) {
+    CollisionResult { found: acc, claims: claims }
   } else {
     match find_other_claim(idx_chain_sym(claims, v), parent) {
       None -> CollisionResult {
-        diags: acc,
+        found: acc,
         claims: add_claim(claims, VC(v, parent, line, col))
       }
       Some(prev) ->
         CollisionResult {
-          diags: [d2_collision_diag(tab, decl_file, vname, parent, line, col, prev), ...acc],
+          found: if list_has(reserved_builtin_type_names(), vname) {
+            UnionClaims {
+              ...acc,
+              diags: [
+                d2_collision_diag(tab, decl_file, vname, parent, line, col, prev),
+                ...acc.diags
+              ]
+            }
+          } else {
+            UnionClaims { ...acc, repeats: [Repeat { ctor: v, sum: parent }, ...acc.repeats] }
+          },
           claims: claims
         }
     }
@@ -843,14 +867,15 @@ fn check_variants_for_collision(
   top_names: NameIndex[Bool],
   claims: Claims,
   decl_file: String,
-  acc: [Diagnostic]
+  acc: UnionClaims
 ) : CollisionResult {
   match vs {
-    [] -> CollisionResult { diags: acc, claims: claims }
+    [] -> CollisionResult { found: acc, claims: claims }
     [v, ...rest] -> match v {
-      Var(c, _, _, _) -> {
+      Var(c, tys, _, _) -> {
         let step = variant_collision_step(
           c,
+          list_is_empty(tys),
           tab,
           is_root,
           parent,
@@ -871,7 +896,7 @@ fn check_variants_for_collision(
           top_names,
           step.claims,
           decl_file,
-          step.diags
+          step.found
         )
       }
     }
@@ -924,8 +949,8 @@ fn d2_collision_diag(
             line,
             col,
             concat_all([
-              "pre-declare 'type ", vname,
-              " = ...' once and reference it from both unions"
+              "'", vname,
+              "' is a built-in type's name, so rename one of the two variants"
             ])
           )
         ]

@@ -271,33 +271,44 @@ error type is a component of `u` — `query_balance` in the first
 example above propagates both an `IdentityError` and an `AuthError`
 into `QueryBalanceErr` without `map_err`.
 
-## D2 — name-collision diagnostic
+## D2 — one name in two unions
 
-An implicit-declaration component (rule 2 / 3 above) can only be
-introduced once. Two unions both implicitly declaring the same
-name is rejected:
+Two unions of a module may list the same undeclared name. Each
+declares a variant of its own, and `Type.Variant` names either:
 
-```kaikai-neg
+```kaikai
 type A = Foo | Bar
 type B = Foo | Baz
-# error: type 'Foo' is declared by both 'type A = ...' and 'type B = ...'
-# help:  pre-declare 'type Foo = ...' once and reference it from both unions
 
-fn main() : Int = 0
+fn pick(a: A) : Int = match a {
+  Foo -> 1
+  Bar -> 2
+}
+
+fn main() : Int = pick(A.Foo)
 ```
 
-The fix is to lift the shared name into its own declaration:
+To *share* one component between two unions, declare it: a union refers
+to a declared type of that name.
 
 ```kaikai
 type Foo = | MkFoo
 type A = Foo | Bar
-type B = Foo | Baz       # OK — both unions reference the pre-existing Foo.
+type B = Foo | Baz       # both unions reference the declared Foo
 
 fn main() : Int = 0
 ```
 
-This is a *deliberate* explicitness: silent shadowing was the
-footgun the unified model set out to remove.
+A built-in type's name is always that type, so it cannot be a variant
+of two unions:
+
+```kaikai-neg
+type A = Int | Bar
+type B = Int | Baz
+# error: type 'Int' is declared by both 'type A = ...' and 'type B = ...'
+
+fn main() : Int = 0
+```
 
 ## Limits
 
