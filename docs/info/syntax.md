@@ -198,6 +198,35 @@ is how a union names two homonymous imported types, since a bare `Cfg`
 cannot mean either one. A qualified member always reads as a reference
 to a declared type, never as a constructor, so it takes no payload.
 
+## Variants by type: `Type.Variant`
+
+Two sums of one module may declare a variant of the same name.
+`Type.Variant` names one of them, in expressions and in patterns, and
+`module.Type.Variant` names an imported type's. A bare name two types
+declare is read from the expected type (an annotation, a parameter, a
+return type, a scrutinee); where there is none it is an error that lists
+the candidates.
+
+```kaikai
+type Severity = Low | Critical
+type Priority = Low | Urgent
+
+fn rank(s: Severity) : Int = match s {
+  Low -> 1                       # the scrutinee says which `Low`
+  Severity.Critical -> 2
+}
+
+fn main() : Unit / Stdout = {
+  let p = Priority.Low           # nothing else says which `Low`
+  let s : Severity = Low
+  Stdout.print("#{rank(s)}")
+}
+```
+
+A variant spelled like a built-in type (`Int`, `String`, …) is that type,
+so two unions of a module cannot both list it. Used in a type position
+(`x : Low`), a name two sums declare means the first one's.
+
 `extern "C" fn` with a body (`= expr` or `{ }`) exports a top-level kaikai
 function under the C ABI instead of importing one; see *Exporting kaikai
 functions to C* in `kai info ffi`.
@@ -1306,7 +1335,8 @@ fn main() : Int / Stdout = {
                                                              #   declaration order
   let r = Point { ...p, x: 10 }                              # spread: one, first;
                                                              #   named overrides win
-  Stdout.print("p.x=#{p.x} q.y=#{q.y} r.x=#{r.x}")
+  let s = { ...p, y: 7 }                                     # update: `p` says the type
+  Stdout.print("p.x=#{p.x} q.y=#{q.y} r.x=#{r.x} s.y=#{s.y}")
   area_at_origin(p)
 }
 ```
@@ -1315,6 +1345,27 @@ A braced literal is positional when its first entry is not a bare name
 (`Point { a + 1, b }`). In a positional literal, a bare name spelled like
 a field of another slot is an error, because it reads as a pun but is not
 one: `Point { y + 0, x }` is rejected; write `Point { x: ..., y: ... }`.
+
+`{ ...p, x: v }` is a copy of `p` with the named fields replaced. An
+override may name a field of a field, to any depth, and paths may share
+a prefix; `T { ...p, a.b: v }` takes paths too.
+
+```kaikai
+type Address = { city: String, zip: Int }
+type User = { name: String, address: Address }
+
+fn move_to(u: User, city: String, zip: Int) : User =
+  { ...u, address.city: city, address.zip: zip }
+
+fn main() : Unit / Stdout = {
+  let u = User { name: "ann", address: Address { city: "Paris", zip: 1 } }
+  Stdout.print(move_to(u, "Lima", 2).address.city)
+}
+```
+
+The record is the type of the spread value, so that type has to be known
+there. Where braces open a block (a function body without `=`, an `if`
+branch) they stay a block: write `fn f(p: P) : P = { ...p, x: 1 }`.
 
 A record literal may qualify the type through a module alias
 (`geo.Point { x: 1, y: 2 }`), and a record pattern may carry the
@@ -1644,6 +1695,16 @@ These look plausible but DO NOT EXIST. Do not write them.
 
 ```kaikai-neg
 fn main() : Int = (\x -> x + 1)(5)            # Haskell lambda
+```
+
+```kaikai-neg
+type P = { x: Int }
+fn f(p: P) : P = { p with x: 1 }               # write { ...p, x: 1 }
+```
+
+```kaikai-neg
+type S = Red | Green
+fn f() : S = S::Red                            # write S.Red
 ```
 
 ```kaikai-neg

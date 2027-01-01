@@ -1034,6 +1034,11 @@ every untouched field.
 
 ### Restrictions in v1
 
+- `{ ...src, x: v }`, with no type name, takes the record from the type
+  of `src`; that type has to be known where the update is written.
+- An override may name a path, `a.b.c: v`, which updates the field of
+  the field; paths sharing a prefix are one update of it. A field cannot
+  be overridden both whole and by path.
 - The spread MUST be the first item. `T { x: 10, ...p }` is rejected
   with `\`...\` must be the first item in a record literal — found a
   field before the spread`. Keeps the rule "spread first, overrides
@@ -1053,7 +1058,11 @@ every untouched field.
 
 ### Desugar shape
 
-The parser tags the spread's source with the `__spread__` field-name
+The update with no type name, and one with a path, are lowered by the
+typer, once the source has a type, to the same literal: every field in
+declared order, each one its override or a read of the source.
+
+For `T { ...src }` with plain field names, the parser tags the spread's source with the `__spread__` field-name
 sentinel, leaving the rest of the named overrides untouched. A
 pre-typer pass (`dpr_record_spread` inside
 `desugar_pos_records_with`) detects the sentinel, looks up `T`'s

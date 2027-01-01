@@ -44,6 +44,7 @@ x: Int                                    # bind + union-variant narrow
 Some(x)   None                            # Option
 Ok(v)     Err(e)                          # Result
 Red       Green       Blue                # nullary variants
+Color.Red                                 # a variant named by its type
 MAX       m.MAX       Some(m.MAX)         # constants: equal to the
                                           # value; a qualifier picks
                                           # the module's constant
