@@ -13,8 +13,10 @@
 LLD_HAS_DRIVER(elf)
 
 // Read by a linked jemalloc, ignored otherwise: a build ends before small pages
-// pay for themselves.
-extern "C" const char *malloc_conf = "thp:always,metadata_thp:always";
+// pay for themselves, or before a large block handed back to the kernel at once
+// is worth faulting in again.
+extern "C" const char *malloc_conf =
+    "thp:always,metadata_thp:always,oversize_threshold:0";
 
 // The runtime's trim request, where a linked jemalloc owns the heap.
 extern "C" int __wrap_malloc_trim(size_t) { return 0; }
