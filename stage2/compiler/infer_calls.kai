@@ -36,7 +36,10 @@ import compiler.infer_union_dispatch
 import compiler.infer_call_args
 import compiler.infer_op_calls
 import compiler.desugar_rename
+import compiler.arg_labels
 import compiler.core_types
+import compiler.util
+import compiler.infer_labels
 
 # type-check `resume(v)` in a STATELESS clause against `resume`'s env scheme
 # (`bind_resume_param_typed` bound it to `(answer) -> ?fresh`). Done here
@@ -503,6 +506,66 @@ pub fn synth_call_expecting(
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable =
+  match al_labels(args_) {
+    None -> synth_call_positional(st, callee, args_, exp, line, col)
+    Some(labels) -> synth_call_labelled(st, callee, args_, labels, exp, line, col)
+  }
+
+fn synth_call_labelled(
+  st: InferState,
+  callee: Expr,
+  args_: [Expr],
+  labels: [ArgLabel],
+  exp: Option[Ty],
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
+  match position_labelled(st, callee, args_, labels, line, col) {
+    PoDone(inf) -> inf
+    PoCall(st1, e, reach) -> match e.kind {
+      ECall(c, xs) ->
+        reach_checked(synth_call_positional(st1, c, xs, exp, line, col), reach, line, col)
+      EBlock(_, _) -> reach_checked(w_synth(st1, e), reach, line, col)
+      _ -> w_synth(st1, e)
+    }
+  }
+
+# A name several modules declare was positioned for the declarations that
+# take these labels; dispatch must have picked one of them.
+fn reach_checked(r: Inferred, reach: [SymId], line: Int, col: Int) : Inferred =
+  match reach {
+    [] -> r
+    [_] -> r
+    _ -> match called_sym(r.expr) {
+      Some(s) ->
+        if any(reach, x => sym_same(x, s)) {
+          r
+        } else {
+          let what = written_text(decl_name(r.st.env.tab, s))
+          let msg = "the labels do not name the parameters of the `#{what}` this call reaches"
+          Inferred { ...r, st: report_all(r.st, [msg], line, col) }
+        }
+      None -> r
+    }
+  }
+
+fn called_sym(e: Expr) : Option[SymId] = match e.kind {
+  ECall(c, _) -> match c.kind {
+    ESym(s, _) -> Some(s)
+    _ -> None
+  }
+  EBlock(_, Some(tail)) -> called_sym(tail)
+  _ -> None
+}
+
+fn synth_call_positional(
+  st: InferState,
+  callee: Expr,
+  args_: [Expr],
+  exp: Option[Ty],
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
   match callee.kind {
     ESym(s, _) -> if is_default_wrapper(st.env.tab, s) {
       let r = synth_call_try_resume(
@@ -580,8 +643,11 @@ fn synth_call_record(
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable =
-  match try_record_type_call(st, callee, args_, line, col) {
-    Some(inf) -> inf
+  match record_callee(st, callee) {
+    Some(ri) -> match construct_record(st, ri, args_, [], line, col) {
+      PoDone(inf) -> inf
+      PoCall(st1, literal, _) -> w_synth(st1, literal)
+    }
     None -> synth_call_narrow(st, callee, args_, exp, line, col)
   }
 
@@ -606,8 +672,10 @@ fn synth_call_plain(
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
-  let rc = nullary_op_noted(synth_callee(st, callee), args_, line, col)
-  let callee_ty = apply_ty(rc.st.sub, rc.ty)
+  let rc0 = synth_callee(st, callee)
+  let callee_ty = apply_ty(rc0.st.sub, rc0.ty)
+  let args_ = unit_payload_filled(rc0, callee_ty, args_, line, col)
+  let rc = nullary_op_noted(rc0, args_, line, col)
   match cont_parts(callee_ty) {
     Some(cp) -> synth_cont_call(rc, cp, args_, line, col)
     None -> union_dispatched(
@@ -620,6 +688,34 @@ fn synth_call_plain(
     )
   }
 }
+
+# `C()` on a variant with one payload passes `()`, which the payload has to accept.
+fn unit_payload_filled(
+  rc: Inferred,
+  callee_ty: Ty,
+  args_: [Expr],
+  line: Int,
+  col: Int
+) : [Expr] / Console + File + Mutable =
+  if not list_is_empty(args_) {
+    args_
+  } else {
+    match callee_ty {
+      TyFnT([_], _, _) ->
+        if names_ctor(rc.st, rc.expr) { [mk_expr(EUnit, line, col)] } else { args_ }
+      _ -> args_
+    }
+  }
+
+fn names_ctor(st: InferState, callee: Expr) : Bool / Console + File + Mutable =
+  match callee.kind {
+    ESym(s, _) -> is_some(ctor_entry(st.env, s))
+    EModCall(m, n) -> match settle_name(st, Some(m), n, TyAny, [NCCtor]) {
+      SetOne(s) -> is_some(ctor_entry(st.env, s))
+      _ -> false
+    }
+    _ -> false
+  }
 
 # The type a callee node was given, before the call's unification pinned its variables.
 fn unapplied(c: Expr) : Ty = unwrap_or(c.ty, TyAny)

@@ -821,6 +821,9 @@ after lexing.
 
 ## 8. Positional record construction — `T { v1, v2 }`
 
+`T(v1, v2)` and `T(x: v1, y: v2)` build the same record without braces; see
+`kai info syntax`, *Labelled arguments*.
+
 **Issue #266**, shipped 2026-05-05. Parser-only desugar to the
 existing named-field record literal — no new AST node, no typer
 change.

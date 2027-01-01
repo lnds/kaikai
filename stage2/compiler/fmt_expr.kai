@@ -18,6 +18,7 @@ import compiler.fmt_writer
 import compiler.fmt_shape
 import compiler.fmt_layout
 import compiler.fmt_form
+import compiler.arg_labels
 
 # The handle a chained `with` wraps, and the `var` / `let` that opened its clause block.
 type HandleLink = HandleLink([Stmt], Expr)
@@ -213,6 +214,24 @@ fn fmt_bool_text(b: Bool) : String = if b { "true" } else { "false" }
 # desugar and the literal desugars (`3i`, `~r/../`) reach the writer as
 # calls and must print back as what the author wrote.
 fn fmt_call_form(
+  e: Expr,
+  callee: Expr,
+  call_args: [Expr],
+  s: FmtSt,
+  tail: (FmtSt) -> FmtSt
+) : FmtSt =
+  match al_wrapped(e) {
+    Some((label, value)) -> tail(fmt_labelled(label, value, s))
+    None -> fmt_plain_call_form(e, callee, call_args, s, tail)
+  }
+
+fn fmt_labelled(label: ArgLabel, value: Expr, s: FmtSt) : FmtSt = match label {
+  AlNamed(name) -> fmt_expr(value, fmt_emit(s, "#{name}: "))
+  AlPun(name) -> fmt_emit(s, "#{name}:")
+  _ -> fmt_expr(value, s)
+}
+
+fn fmt_plain_call_form(
   e: Expr,
   callee: Expr,
   call_args: [Expr],
@@ -428,6 +447,7 @@ fn fmt_surface(sf: SurfaceForm, e: Expr, s: FmtSt) : FmtSt = match sf {
   SfTuple(elems) -> fmt_expr_seq("(", ")", false, elems, e.line, s, t => t)
   SfHandleInit(_) -> panic("kai fmt: initially clause outside a handler")
   SfBigIntLit(digits) -> fmt_emit(s, string_concat(digits, "n"))
+  SfLabels(_) -> s
   SfRefMake(inner) -> fmt_expr_atom(inner, fmt_emit(s, "&"))
   SfDeref(target) -> fmt_expr(target, fmt_emit(s, "@"))
   SfMultiMatch(scruts, arms) -> {
@@ -687,7 +707,38 @@ fn fmt_expr_atom(e: Expr, s: FmtSt) : FmtSt {
 # `callee(args) { trailing blocks }`; the argument list breaks one per
 # line when it does not fit, a block-like last argument hugging the
 # parenthesis instead. `open_line` is the source line of the `(`.
-fn fmt_call(callee: Expr, call_args: [Expr], open_line: Int, s: FmtSt) : FmtSt {
+fn fmt_call(callee: Expr, call_args: [Expr], open_line: Int, s: FmtSt) : FmtSt =
+  match al_labels(call_args) {
+    None -> fmt_call_args(callee, call_args, open_line, s)
+    Some(labels) -> {
+      let values = al_args(call_args)
+      let extra = list_length(values) - list_length(labels)
+      fmt_call_args(callee, fmt_relabel(values, labels, extra), open_line, s)
+    }
+  }
+
+# The labels align with the arguments from the right.
+fn fmt_relabel(values: [Expr], labels: [ArgLabel], skip: Int) : [Expr] = match values {
+  [] -> []
+  [v, ...rest] ->
+    if skip > 0 {
+      [v, ...fmt_relabel(rest, labels, skip - 1)]
+    } else {
+      match labels {
+        [] -> values
+        [l, ...more] -> {
+          let shown = match l {
+            AlNamed(_) -> al_wrap(l, v)
+            AlPun(_) -> al_wrap(l, v)
+            _ -> v
+          }
+          [shown, ...fmt_relabel(rest, more, 0)]
+        }
+      }
+    }
+}
+
+fn fmt_call_args(callee: Expr, call_args: [Expr], open_line: Int, s: FmtSt) : FmtSt {
   let n_trail = fmt_count_trailing(call_args, 0)
   let n_lead = list_length(call_args) - n_trail
   let blocks = fmt_args_drop(call_args, n_lead)

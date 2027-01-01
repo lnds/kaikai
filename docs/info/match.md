@@ -65,6 +65,12 @@ MAX       m.MAX       Some(m.MAX)         # constants: equal to the
 { x: 0, .. }                              # `..` says the other fields
                                           # are ignored; it comes last
 
+Point(a, _)                               # a record by position: every field
+Point(x: 1, y:)                           # a record or a variant with named
+Rect(w: w, ..)                            # payloads, by label: `x:` binds
+                                          # `x`, `..` drops the rest
+Ok()                                      # the `Unit` payload: `Ok(())`
+
 name @ pattern                            # as-pattern: bind whole
                                           # to `name`, also destructure
 

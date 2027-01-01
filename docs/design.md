@@ -193,6 +193,7 @@ arguments:
 
 - **Scope**: full redesign. The current syntax and semantics are input, not constraint.
 - **Backend**: LLVM directly.
+- **Data construction**: a record or variant is applied like a function, `T(a, b)`, by position or by label (`T(x: a)`). Variant payloads are named all together or not at all; names serve construction and patterns, and add no field access. Labels resolve to positions in the typer, so they cost nothing at run time.
 - **Concurrency**: subsumed under effects. Fibers and actors are not separate primitives — both ride on top of the effect system.
   - `spawn` / `await` / `select` / `cancel` are operations of the **`Spawn`** effect; `nursery { n -> ... }` installs the handler that scopes them. See `docs/structured-concurrency.md`.
   - `send` / `receive` / `self` are operations of the parameterised **`Actor[msg]`** effect; `spawn_actor`, `spawn_actor_default`, and `with_mailbox` install the handler with a typed mailbox. See `docs/actors.md`.
