@@ -1487,7 +1487,7 @@ fn main() : Int =
 
 A variant names all of its payloads or none; one that names none takes no
 labels. Names do not add field access: read a payload with a pattern. A
-function *value* declares no parameter names, so it takes no labels.
+function *value* (a local `fn` included) takes no labels.
 Arguments are evaluated in the order written.
 
 A variant (or function) whose single argument is `Unit` may be called
