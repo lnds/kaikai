@@ -8,7 +8,14 @@ import compiler.ast
 import compiler.ast_decl
 import compiler.symtab
 import compiler.cache
+import compiler.cache_key
 import compiler.unit_strip
+
+# The checksum of the bodies lies ahead of them, as a string: its length and
+# then its hex digits.
+const SUM_LEN : Int = 16
+
+const SUM_FIELD : Int = 20
 
 #[doc("A stored module that has passed its checks: its table rows, and where in the blob its declarations and its bodies lie.")]
 pub(pkg) type IfaceFile = {
@@ -22,11 +29,17 @@ pub(pkg) type IfaceFile = {
 pub(pkg) fn iface_encode(decls: [Decl], rows: [NEnt], sha: String) : Array[Byte] {
   let head = counted(map(strip_parsed(decls), d => to_bytes(d)))
   let bodies = counted(map(parsed_bodies(decls), e => to_bytes(e)))
-  cache_blob(
+  cache_front_blob(
     sha,
     region_of(
-      [bin_list_to_bytes(rows, r => to_bytes(r)), len4(array_length(head)), head, bodies]
-    )
+      [
+        bin_list_to_bytes(rows, r => to_bytes(r)),
+        len4(array_length(head)),
+        head,
+        to_bytes(ck_sum_hex(bodies, 0))
+      ]
+    ),
+    bodies
   )
 }
 
@@ -55,7 +68,7 @@ fn pair_up(chunks: [Array[Byte]], acc: [Array[Byte]]) : [Array[Byte]] = match ch
 
 #[doc("Check a stored module and read its table rows; `None` on any header, key, checksum or payload mismatch, which the caller treats as a miss.")]
 pub(pkg) fn iface_open(buf: Array[Byte], sha: String) : Option[IfaceFile] =
-  cache_read_header(buf, sha)
+  cache_read_front(buf, sha)
     || (hdr => match hdr {
       CHdr(_, pos) -> match bin_list_from_bytes(buf, pos, nent_from_bytes) {
         Ok(r) -> bin_get_uint_le(buf, r.pos, 4)
@@ -64,7 +77,7 @@ pub(pkg) fn iface_open(buf: Array[Byte], sha: String) : Option[IfaceFile] =
               rows: r.value,
               buf: buf,
               decls_at: r.pos + 4,
-              bodies_at: r.pos + 4 + n
+              bodies_at: r.pos + 4 + n + SUM_FIELD
             }
           )
         Err(_) -> None
@@ -78,10 +91,17 @@ pub(pkg) fn iface_lean(f: IfaceFile) : Option[[Decl]] =
     Err(_) -> None
   }
 
-#[doc("Every declaration as the parser produced it, in program order; `None` when one does not decode.")]
+#[doc("Every declaration as the parser produced it, in program order; `None` when one does not decode or the bodies are damaged.")]
 pub(pkg) fn iface_all(f: IfaceFile) : Option[[Decl]] =
-  iface_lean(f)
-    || (ds => match bin_list_from_bytes(f.buf, f.bodies_at, expr_from_bytes) {
-      Ok(bodies) -> Some(unstrip_parsed(ds, bodies.value))
+  iface_bodies(f.buf, f.bodies_at)
+    || (bodies => (iface_lean(f) |> map(ds => unstrip_parsed(ds, bodies))))
+
+fn iface_bodies(buf: Array[Byte], at: Int) : Option[[Expr]] =
+  if bytes_get_string(buf, at - SUM_LEN, SUM_LEN) != ck_sum_hex(buf, at) {
+    None
+  } else {
+    match bin_list_from_bytes(buf, at, expr_from_bytes) {
+      Ok(bodies) -> Some(bodies.value)
       Err(_) -> None
-    })
+    }
+  }
