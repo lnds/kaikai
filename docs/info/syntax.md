@@ -1218,6 +1218,11 @@ fn main() : Int / Stdout = {
 }
 ```
 
+A braced literal is positional when its first entry is not a bare name
+(`Point { a + 1, b }`). In a positional literal, a bare name spelled like
+a field of another slot is an error, because it reads as a pun but is not
+one: `Point { y + 0, x }` is rejected; write `Point { x: ..., y: ... }`.
+
 A record literal may qualify the type through a module alias
 (`geo.Point { x: 1, y: 2 }`), and a record pattern may carry the
 type prefix too (`Point { x: 0, y } ->`).
