@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,13 +88,17 @@ def outcome(kaic2, owner, work, name, is_test, policy):
     return None if linked.returncode else (tuple(units), stem)
 
 
+# A benchmark prints how long it took, which no two runs repeat.
+ELAPSED = re.compile(rb"elapsed: [0-9.]+s")
+
+
 def behaviour(binary):
     try:
         ran = subprocess.run([binary], capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
                              cwd=f"{ROOT}/stage2", env={**os.environ, "KAI_THREADS": "1"})
     except subprocess.TimeoutExpired:
         return "timeout", b""
-    return ran.returncode, ran.stdout
+    return ran.returncode, ELAPSED.sub(b"elapsed: <t>", ran.stdout)
 
 
 def check(kaic2, owner, work, name, is_test):
