@@ -1,0 +1,75 @@
+#[doc("The warning for a name that resolves to a deprecated declaration or a retired builtin spelling.")]
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.core_builtins
+import compiler.diag
+import compiler.diag_file
+import compiler.resolve_env
+import compiler.resolve_names
+import compiler.resolve_state
+import compiler.symtab
+
+#[doc("Warn at `x` when it resolved, as `kind`, to a deprecated symbol written `name`. The standard library keeps using what it deprecates.")]
+pub(pkg) fn warn_deprecated(e: Env, x: Expr, kind: ExprKind, name: String) : Env =
+  match kind {
+    ESym(s, _) -> match deprecation_of(e.rs, s, name) {
+      Some(why) -> report(e, x, "`#{name}` is deprecated: #{why}")
+      None -> e
+    }
+    _ -> e
+  }
+
+#[doc("`warn_deprecated` for `m.f`, naming the module as it is written at a call.")]
+pub(pkg) fn warn_deprecated_member(e: Env, x: Expr, kind: ExprKind, m: String, f: String) : Env =
+  warn_deprecated(e, x, kind, "#{list.last(string.split(m, "__")) ?? m}.#{f}")
+
+fn deprecation_of(rs: ResState, s: SymId, name: String) : Option[String] =
+  match rs_deprecation(rs, s) {
+    Some(why) -> Some(why)
+    None -> match retired_builtin(name) {
+      Some(why) if sym_same(s, builtin_sym(name)) -> Some(why)
+      _ -> None
+    }
+  }
+
+# The builtins of the compiler's own table have no declaration to carry an attribute.
+fn retired_builtin(name: String) : Option[String] = match name {
+  "vec_from_list" -> Some(use_vec("from", "xs"))
+  "vec_length" -> Some(use_vec("length", "v"))
+  "vec_get" -> Some(use_vec("get", "v, i"))
+  "vec_set" -> Some(use_vec("set", "v, i, x"))
+  "vec_push" -> Some(use_vec("push", "v, x"))
+  "vec_slice" -> Some(use_vec("slice", "v, from, to"))
+  "vec_make" -> Some(use_vec("make", "n, x"))
+  "vec_empty" -> Some(use_vec("empty", ""))
+  "vec_reserve" -> Some(use_vec("reserve", "n"))
+  _ -> None
+}
+
+fn use_vec(f: String, args: String) : String = "use `vec.#{f}(#{args})` (`import collections.vec`)"
+
+fn report(e: Env, x: Expr, msg: String) : Env =
+  if rs_in_core(e.rs) or env_reported(e.diags, e.file, x.line, x.col, msg) {
+    e
+  } else {
+    env_push_diag(e, mk_diag_rule(SevWarning, e.file, x.line, x.col, msg, [], deprecated_rule()))
+  }
+
+#[doc("The diagnostics of a walk with the deprecation warnings written in the standard library dropped: it keeps using what it deprecates. The rest are printed here.")]
+pub(pkg) fn settle_deprecations(
+  df: DiagFiles,
+  diags: [Diagnostic]
+) : [Diagnostic] / Console + File {
+  let kept = diags |? (d => not (is_deprecation(d) and df_in_stdlib(df, diag_file_of(d))))
+  if not df_quiet(df) { kept |? is_deprecation |! render_diag(.) }
+  kept
+}
+
+fn is_deprecation(d: Diagnostic) : Bool = match d {
+  D(_, _, _, _, _, _, rule) -> rule == deprecated_rule()
+}
+
+fn diag_file_of(d: Diagnostic) : String = match d {
+  D(_, file, _, _, _, _, _) -> file
+}
