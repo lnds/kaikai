@@ -1415,7 +1415,29 @@ Three types defer work, one intent each:
   enclosing row, a captured `Ref`, a spread before the end, patterns
   one read cannot decide.
 
-## 14. Pattern forms — `|`, `let ... else`, `is`, `..`
+## 14. Doc comments — `##`
+
+```kaikai
+## Doubles `n`.
+##
+## The second paragraph.
+pub fn twice(n: Int) : Int = n * 2
+
+fn main() : Int = twice(21)
+```
+
+is `#[doc("""Doubles `n`.\n\nThe second paragraph.""")]` above the same
+declaration: the parser builds the same node from the run, so every
+reader of docs sees one form. The text of a line is what follows `## `.
+At the top of a file, followed by a blank line, the run is the module
+doc. A declaration with both spellings is an error.
+
+The lexer still reads `##` as a comment. The parser looks at the lines
+above each top-level declaration, so no token and no lookahead is added.
+`kai fmt` prints a run as the comment it is, and
+`kai fmt --doc-comments` rewrites `#[doc]` attributes into runs.
+
+## 15. Pattern forms — `|`, `let ... else`, `is`, `..`
 
 All four are dissolved before name resolution; no later stage knows them.
 

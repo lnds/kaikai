@@ -13,13 +13,21 @@ import cli_toolchain
 import cli_tool_help
 import fs.file as fio
 
-type FmtOpts = { specs: [String], check_only: Bool, stdin: Bool, width: String, help: Bool }
+type FmtOpts = {
+  specs: [String],
+  check_only: Bool,
+  stdin: Bool,
+  width: String,
+  help: Bool,
+  docs: Bool
+}
 
 fn parse(args: [String], o: FmtOpts) : Result[FmtOpts, Int] / Stderr =
   match args {
     [] -> Ok(o)
     [a, ..._] if a == "-h" or a == "--help" -> Ok(FmtOpts { ...o, help: true })
     ["--check", ...rest] -> parse(rest, FmtOpts { ...o, check_only: true })
+    ["--doc-comments", ...rest] -> parse(rest, FmtOpts { ...o, docs: true })
     ["--stdin", ...rest] -> parse(rest, FmtOpts { ...o, stdin: true })
     ["--width"] -> cli_err.die("--width requires a column count")
     ["--width", w, ...rest] -> parse(rest, FmtOpts { ...o, width: w })
@@ -42,8 +50,18 @@ fn width_for(dir: String, flag: String) : String / File + Ffi =
     }
   }
 
-fn kaic2(t: Toolchain, width: String, mode: String, file: String) : [String] =
-  [t.layout.kaic2, "--fmt-width", width, mode, file]
+# The compiler flag for `mode`, `--fmt` or `--fmt-check`, under the options of the run.
+fn kaic2(t: Toolchain, o: FmtOpts, width: String, mode: String, file: String) : [String] {
+  let flag =
+    if not o.docs {
+      mode
+    } else if mode == "--fmt" {
+      "--fmt-docs"
+    } else {
+      "--fmt-docs-check"
+    }
+  [t.layout.kaic2, "--fmt-width", width, flag, file]
+}
 
 # `$(…)` drops trailing newlines: output made only of them reads as empty.
 fn printed(s: String) : Bool = string.replace(s, "\n", "") != ""
@@ -51,13 +69,14 @@ fn printed(s: String) : Bool = string.replace(s, "\n", "") != ""
 # Rewrite `file` with its formatted text, touching it only when the text changes.
 fn rewrite(
   t: Toolchain,
+  o: FmtOpts,
   file: String,
   width: String,
   tmp: String
 ) : Bool / Stderr + File + Ffi {
   let out = "#{tmp}/out.kai"
   let sp = cli_proc.Spawn { ...cli_proc.inherit(), out: out }
-  if cli_proc.run(kaic2(t, width, "--fmt", file), sp) != 0 {
+  if cli_proc.run(kaic2(t, o, width, "--fmt", file), sp) != 0 {
     cli_sys.copy_to_stderr(out)
     false
   } else {
@@ -67,9 +86,15 @@ fn rewrite(
 }
 
 # Check mode, gofmt -l style: the name of a file that would change, never its reformatted text.
-fn unformatted(t: Toolchain, file: String, width: String, tmp: String) : Option[Bool] / File + Ffi {
+fn unformatted(
+  t: Toolchain,
+  o: FmtOpts,
+  file: String,
+  width: String,
+  tmp: String
+) : Option[Bool] / File + Ffi {
   let sp = cli_proc.inherit()
-  let r = cli_proc.capture(kaic2(t, width, "--fmt-check", file), sp, "#{tmp}/check.out")
+  let r = cli_proc.capture(kaic2(t, o, width, "--fmt-check", file), sp, "#{tmp}/check.out")
   if r.fst == 0 { None } else { Some(printed(r.snd)) }
 }
 
@@ -77,15 +102,15 @@ fn package_file(
   t: Toolchain,
   root: String,
   width: String,
-  listing: Bool,
+  o: FmtOpts,
   tmp: String,
   label: String,
   rel: String,
   status: Int
 ) : Result[Int, Int] / Stdout + Stderr + File + Ffi {
   let file = "#{root}/#{rel}"
-  if listing {
-    match unformatted(t, file, width, tmp) {
+  if o.check_only {
+    match unformatted(t, o, file, width, tmp) {
       None -> Ok(status)
       Some(named) -> {
         if named { Stdout.print("#{label}#{rel}") }
@@ -94,7 +119,7 @@ fn package_file(
     }
   } else {
     Stderr.eprint("kai: fmt #{label}#{rel}")
-    Ok(if rewrite(t, file, width, tmp) { status } else { 1 })
+    Ok(if rewrite(t, o, file, width, tmp) { status } else { 1 })
   }
 }
 
@@ -112,7 +137,7 @@ fn package(
   cli_blocks.fold_files(
     files,
     0,
-    (rel, st) => package_file(t, root, width, o.check_only, tmp, label, rel, st)
+    (rel, st) => package_file(t, root, width, o, tmp, label, rel, st)
   )
 }
 
@@ -138,9 +163,9 @@ fn one_file(
   } else {
     let width = width_for(cli_fs.dir_of(spec) ?? "", o.width)
     if not o.check_only {
-      Ok(if rewrite(t, spec, width, tmp) { 0 } else { 1 })
+      Ok(if rewrite(t, o, spec, width, tmp) { 0 } else { 1 })
     } else {
-      match unformatted(t, spec, width, tmp) {
+      match unformatted(t, o, spec, width, tmp) {
         None -> Ok(0)
         Some(named) -> {
           if named { Stdout.print(spec) }
@@ -159,9 +184,9 @@ fn from_stdin(t: Toolchain, o: FmtOpts, tmp: String) : Result[Int, Int] / Stderr
     let _ = cli_io.stdin_to(src)
     let width = width_for(cli_sys.cwd(), o.width)
     if o.check_only {
-      Ok(if unformatted(t, src, width, tmp) |> is_none() { 0 } else { 1 })
+      Ok(if unformatted(t, o, src, width, tmp) |> is_none() { 0 } else { 1 })
     } else {
-      Ok(cli_proc.run(kaic2(t, width, "--fmt", src), cli_proc.inherit()))
+      Ok(cli_proc.run(kaic2(t, o, width, "--fmt", src), cli_proc.inherit()))
     }
   }
 
@@ -200,13 +225,20 @@ fn format(t: Toolchain, o: FmtOpts, tmp: String) : Result[Int, Int] / Stdout + S
 
 fn digits(s: String) : Bool = string.chars(s) |> list.all(c => char.is_digit(c))
 
-#[doc("`kai fmt [--width N] [--check | --stdin] [<path>...]`: 1 when a checked file is unformatted or a rewrite fails.")]
+#[doc("`kai fmt [--width N] [--doc-comments] [--check | --stdin] [<path>...]`: 1 when a checked file is unformatted or a rewrite fails.")]
 pub fn fmt_verb(
   t: Toolchain,
   args: [String]
 ) : Result[Int, Int] / Stdout + Stderr + Env + File + Ffi {
   let o =
-    parse(args, FmtOpts { specs: [], check_only: false, stdin: false, width: "", help: false })!
+    parse(args, FmtOpts {
+      specs: [],
+      check_only: false,
+      stdin: false,
+      width: "",
+      help: false,
+      docs: false
+    })!
   if o.help {
     Stdout.print(cli_tool_help.fmt_text())
     Ok(0)

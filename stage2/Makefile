@@ -602,8 +602,8 @@ test-modules: $(TARGET) build
 # `record_projection` is the no-op smoke test — no imports, so
 # rqc has an empty module table and every EField stays a
 # record-field projection.
-QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns op_two_protocols_shared
-QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg
+QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns op_two_protocols_shared constructor_qualified
+QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg constructor_unmarked type_as_value
 
 test-modules-qualified: $(TARGET) build
 	@set -e; \
@@ -2807,7 +2807,7 @@ test-monitor-ref-asan: $(TARGET) build
 
 # Perceus fixtures whose bug is a use-after-free or double free that the
 # cell pool hides: run under ASAN with the pool off.
-PERCEUS_ASAN_FIXTURES := cspec_heap_int_copies bang_exit_releases_owed raw_read_releases_box handle_return_binder_paid tcrec_borrow_slot_read raw_border_lambda_result trmc_reuse_step_nested arm_top_unbound_slots match_raw_binder_border tail_arg_slot_release mutual_tail_binder_release borrow_yielded_arg_drop borrow_arg_eval_order borrowed_tail_arg_release owned_into_borrowed_tail_slot pub_borrowed_tail_slot
+PERCEUS_ASAN_FIXTURES := cspec_heap_int_copies bang_exit_releases_owed raw_read_releases_box handle_return_binder_paid tcrec_borrow_slot_read raw_border_lambda_result trmc_reuse_step_nested arm_top_unbound_slots match_raw_binder_border tail_arg_slot_release mutual_tail_binder_release borrow_yielded_arg_drop borrow_arg_eval_order borrowed_tail_arg_release owned_into_borrowed_tail_slot pub_borrowed_tail_slot field_read_pair_cancel
 
 test-perceus-asan: $(TARGET) build
 	@set -e; \
@@ -10302,8 +10302,8 @@ test-attributes: $(TARGET) build
 # examples/negative/doc/ under tools/test-negative.sh.
 test-doc-attr: $(TARGET) build
 	@set -e; \
-	for f in doc_json_basic doc_json_contract; do \
-	  $(KAIC2) $(TEST_CORE_CACHE) --doc-json ../examples/doc/$$f.kai > build/$$f.out; \
+	for f in doc_json_basic doc_json_contract doc_comments; do \
+	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib --doc-json ../examples/doc/$$f.kai > build/$$f.out; \
 	  diff ../examples/doc/$$f.doc.expected build/$$f.out > /dev/null \
 	    && echo "doc-attr OK $$f golden" \
 	    || { echo "doc-attr DIFF $$f golden"; \

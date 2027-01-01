@@ -154,6 +154,29 @@ The array *write*-path RC (`array_set` re-threading, ~4 ops/element measured
 post-#1120) is a sibling concern tracked separately; it is a prim/runtime
 matter, not part of this surface.
 
+## What inference reaches
+
+Boxed parameters of the compiler compiling itself (39,469; lambda parameters
+not counted), by the first line that applies:
+
+| why the parameter is owned | share |
+|---|--:|
+| `pub`: the signature fixes the convention | 30% |
+| private, some use consumes it (stored, returned, captured, matched to be consumed, record update, projected value consumed) | 29% |
+| private, passed on to a `pub` function | 18% |
+| private, passed on to a private function that consumes it | 16% |
+| private, passed on to a callee whose convention is not in the program (closure, effect operation, extern) | 3% |
+| borrowed today | 1% |
+| private, reachable by a fixed point over the call graph plus borrowing a projection that is only read | 3% |
+
+The last row is all that a wider private inference could add without changing
+a public convention: removing at most about 2% of the increments executed.
+Borrowing a parameter whose projected field is then consumed would also lose
+in-place update, since the field would be shared where it is moved today. The
+cost of reading a field of a value that stays alive does not need a borrowed
+parameter: the dup/drop pair around the read cancels
+(`compiler/kir_rc_pairs.kai`).
+
 ## References
 
 - `docs/perceus-honesty-targets.md` — RC discipline tiers this extends.

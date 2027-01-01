@@ -426,12 +426,12 @@ fn main() : Int / Stdout = {
 
 To map over `xs`, write `xs | (x => ...)`, not a `while` that indexes.
 
-## #[doc] on every pub symbol
+## A doc on every pub symbol
 
-Public API documentation is the `#[doc("...")]` attribute above the
-declaration, with a one-sentence first line. It is required on `pub`
-symbols and is extracted into `kai info builtins --json` and
-typed-hole reports.
+Public API documentation is the `##` run above the declaration (or the
+`#[doc("...")]` attribute, which says the same), with a one-sentence
+first line. It is required on `pub` symbols and is extracted into
+`kai info builtins --json` and typed-hole reports.
 
 ```kaikai
 #[doc("Returns the smaller of two integers.")]
@@ -440,8 +440,7 @@ pub fn imin(a: Int, b: Int) : Int = if a < b { a } else { b }
 fn main() : Unit / Stdout = Stdout.print("#{imin(3, 8)}")
 ```
 
-Rust-style `///` / `//!` doc comments do not exist — `#[doc]` is the
-only form.
+Rust-style `///` / `//!` doc comments do not exist.
 
 ## Map over HashMap when the result is compared
 

@@ -67,7 +67,7 @@ scope_elided    int            reachable bindings not listed
 candidates      array          [{expr, kind}, ...] fillers that fit
 candidates_needing_effects
                 array          fillers that fit once the row grows
-doc             string|null    the #[doc] of the enclosing item
+doc             string|null    the doc of the enclosing item
 ```
 
 `kai build --holes-json-scope` lists every reachable binding in

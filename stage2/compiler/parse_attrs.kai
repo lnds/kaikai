@@ -5,6 +5,7 @@ import compiler.ast_decl
 import compiler.ast_ids
 import compiler.symtab
 import compiler.doc_attr
+import compiler.doc_comment
 import compiler.parse_state
 import compiler.parse_control
 import compiler.parse_type_decls
@@ -30,6 +31,73 @@ pub fn parse_attributed(
   decl: (Parser, Bool) -> PDecl / Console
 ) : PDecl / Console =
   parse_attribute(p, hash_tok, Run { opens: true, unstable: false, decl: decl })
+
+#[doc("The declaration `d` parsed at `p`, wrapped in the `##` run above it when it has one and is a kind that takes a doc. `prev` starts at or before the token ahead of it and `above` holds the declarations already parsed, last first.")]
+pub fn attach_doc_comment(p: Parser, d: PDecl, above: [Decl], prev: [Token]) : PDecl / Console {
+  let t = p_peek(p)
+  match d.r {
+    None -> d
+    Some(decl) ->
+      if not doc_run_candidate(p.src, t.start) {
+        d
+      } else {
+        let floor = end_before(prev, t.start, 0)
+        match doc_run_above(p.src, t.start, t.line, floor) {
+          None -> d
+          Some(run) -> wrap_doc_run(d, decl, run, attr_module_doc_above(p.src, above, floor, run))
+        }
+      }
+  }
+}
+
+# The end of the last token before offset `at` that is not a newline.
+fn end_before(toks: [Token], at: Int, end: Int) : Int = match toks {
+  [t, ...rest] if t.start < at ->
+    end_before(rest, at, if tk_is(t.kind, TkNewline) { end } else { t.start + t.length })
+  _ -> end
+}
+
+# A `#[doc]` on the line above the run read as the module's, as it was followed by a comment.
+fn attr_module_doc_above(
+  src: String,
+  above: [Decl],
+  floor: Int,
+  run: DocRun
+) : Option[(Int, Int)] = match above {
+  [DModuleDoc(raw, _, l, c), ..._] if (not is_doc_run(raw))
+    and one_newline(src, floor, run.start) -> Some((l, c))
+  _ -> None
+}
+
+fn one_newline(src: String, from: Int, to: Int) : Bool =
+  list_length(string_split(string_slice(src, from, to - from), "\n")) == 2
+
+fn wrap_doc_run(
+  d: PDecl,
+  decl: Decl,
+  run: DocRun,
+  module_doc: Option[(Int, Int)]
+) : PDecl / Console {
+  if is_none(doc_item_of(decl, None)) {
+    d
+  } else {
+    let other = match doc_position(decl) {
+      Some(at) -> Some(at)
+      None -> module_doc
+    }
+    match other {
+      Some((l, c)) -> err_d(
+        p_fail_at(
+          d.p,
+          l,
+          c,
+          "a declaration takes a `##` doc comment or `#[doc(...)]`, not both"
+        )
+      )
+      None -> ok_d_wrap(d, DDoc(run.raw, run.text, decl, run.line, run.col))
+    }
+  }
+}
 
 # `p` is past `#[`; known attributes take their own body, any other is kept by its span.
 fn parse_attribute(p: Parser, hash_tok: Token, run: Run) : PDecl / Console {
