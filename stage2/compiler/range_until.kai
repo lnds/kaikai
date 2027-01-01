@@ -1,0 +1,133 @@
+#[doc("""
+The excluded end of `[a..<b]`.
+
+The parser keeps the end as the author wrote it inside a `MkUntil` mark,
+which the formatter reads back. The typer gives it its meaning: a list
+range is guarded so that it is empty when nothing lies before the end,
+and anywhere else the mark reads as the last value before the end.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+
+#[doc("The end `hi` of an exclusive range.")]
+pub fn until_end(hi: Expr) : Expr = until_node([hi], hi.line, hi.col)
+
+#[doc("The written end of an exclusive range's end, or `None` for an inclusive one.")]
+pub fn until_written(e: Expr) : Option[Expr] = match e.kind {
+  ECall(f, [hi, ..._]) -> match f.kind {
+    EMark(MkUntil) -> Some(hi)
+    _ -> None
+  }
+  _ -> None
+}
+
+#[doc("`e` without the mark, for a reader that asks what the end is.")]
+pub fn until_bare(e: Expr) : Expr = match until_written(e) {
+  Some(hi) -> hi
+  None -> e
+}
+
+#[doc("A range end as the author wrote it, a `lazy` part around it included: what the typer checks.")]
+pub fn until_plain(e: Expr) : Expr = match e.kind {
+  ECall(f, [x]) -> match f.kind {
+    EMark(MkLazy(_)) -> Expr { ...e, kind: ECall(f, [until_bare(x)]) }
+    _ -> until_bare(e)
+  }
+  _ -> until_bare(e)
+}
+
+#[doc("`hi` with the step of its range attached when it is exclusive, so the typer knows which way the range walks.")]
+pub fn until_stepping(hi: Expr, step: Expr) : Expr = match until_written(hi) {
+  Some(end) -> until_node([end, step], hi.line, hi.col)
+  None -> hi
+}
+
+fn until_node(args_: [Expr], line: Int, col: Int) : Expr =
+  mk_expr(ECall(mk_expr(EMark(MkUntil), line, col), args_), line, col)
+
+#[doc("The last value before the end: one below it, or one above for a step that descends.")]
+pub fn until_last(args_: [Expr], line: Int, col: Int) : Expr = match args_ {
+  [hi, step] -> {
+    let end = until_binder("end", line, col)
+    let read = mk_local(end.id, line, col)
+    let descends = binop(BoLt, step, int_at(0, line, col), line, col)
+    block(
+      [bind(end, hi, line, col)],
+      if_else(
+        descends,
+        binop(BoAdd, read, int_at(1, line, col), line, col),
+        binop(BoSub, read, int_at(1, line, col), line, col),
+        line,
+        col
+      ),
+      line,
+      col
+    )
+  }
+  [hi, ..._] -> binop(BoSub, hi, int_at(1, line, col), line, col)
+  [] -> int_at(0, line, col)
+}
+
+#[doc("The list `[lo..<hi]` over `Int`s, stepping by `step`: empty unless `hi` lies ahead of `lo`.")]
+pub fn until_list(lo: Expr, hi: Expr, step: Option[Expr], line: Int, col: Int) : Expr {
+  let from = until_binder("from", line, col)
+  let to = until_binder("to", line, col)
+  let by = until_binder("by", line, col)
+  let a = mk_local(from.id, line, col)
+  let b = mk_local(to.id, line, col)
+  let empty = mk_expr(EList([]), line, col)
+  let up = binop(BoGt, b, a, line, col)
+  match step {
+    None -> {
+      let last = binop(BoSub, b, int_at(1, line, col), line, col)
+      let walk = mk_expr(ERange(a, last, None), line, col)
+      block(
+        [bind(from, lo, line, col), bind(to, hi, line, col)],
+        if_else(up, walk, empty, line, col),
+        line,
+        col
+      )
+    }
+    Some(s) -> {
+      let k = mk_local(by.id, line, col)
+      let zero = int_at(0, line, col)
+      let one = int_at(1, line, col)
+      let rising = binop(BoAnd, up, binop(BoGt, k, zero, line, col), line, col)
+      let falling = binop(
+        BoAnd,
+        binop(BoLt, b, a, line, col),
+        binop(BoLt, k, zero, line, col),
+        line,
+        col
+      )
+      let above = mk_expr(ERange(a, binop(BoSub, b, one, line, col), Some(k)), line, col)
+      let below = mk_expr(ERange(a, binop(BoAdd, b, one, line, col), Some(k)), line, col)
+      let down = if_else(falling, below, empty, line, col)
+      block(
+        [bind(from, lo, line, col), bind(by, s, line, col), bind(to, hi, line, col)],
+        if_else(rising, above, down, line, col),
+        line,
+        col
+      )
+    }
+  }
+}
+
+fn until_binder(role: String, line: Int, col: Int) : Binder =
+  binder_minted("__until_#{role}_#{int_to_string(line)}_#{int_to_string(col)}")
+
+fn int_at(v: Int, line: Int, col: Int) : Expr = mk_expr(mk_int_synth(v), line, col)
+
+fn binop(op: BinOp, l: Expr, r: Expr, line: Int, col: Int) : Expr =
+  mk_expr(EBinop(op, l, r), line, col)
+
+fn bind(b: Binder, rhs: Expr, line: Int, col: Int) : Stmt =
+  SLet(mk_pat(PBind(b), line, col), None, rhs)
+
+fn block(stmts: [Stmt], tail: Expr, line: Int, col: Int) : Expr =
+  mk_expr(EBlock(stmts, Some(tail)), line, col)
+
+fn if_else(c: Expr, t: Expr, e: Expr, line: Int, col: Int) : Expr =
+  mk_expr(EIf(c, t, Some(e)), line, col)

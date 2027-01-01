@@ -1,5 +1,7 @@
 #[doc("Typing of operators, pipes and element access: binary and unary operators with their protocol dispatch, pipelines and their fusion, ranges, field reads and indexing.")]
 
+import compiler.infer_handle_walk
+import compiler.range_until
 import compiler.infer_call_args
 import compiler.util
 import compiler.diag
@@ -37,6 +39,7 @@ import compiler.char_range
 import compiler.infer_unit_tables
 import compiler.infer_arms_vec
 import compiler.infer_match
+import compiler.infer_lit_operand
 
 # Infer a pipe / combinator function argument. A lambda stage takes the
 # stage's element type before its body is walked, so a body that pipes or
@@ -619,7 +622,7 @@ pub(pkg) fn synth_field(
               st.file,
               line,
               col,
-              "no field '#{fnm}' on #{decl_name(st.env.tab, tsym)}#{field_hint(inst.fields, fnm)}",
+              no_field_msg(st.env.tab, tsym, inst.fields, fnm),
               []
             )
             mk_inferred(
@@ -815,9 +818,8 @@ pub(pkg) fn synth_binop(
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
-  let rl = w_synth(st, l)
-  let rr = w_synth(rl.st, r)
-  synth_binop_typed(op, rl, rr, line, col)
+  let both = synth_operands(st, op, l, r, line, col)
+  synth_binop_typed(op, both.left, both.right, line, col)
 }
 
 fn synth_binop_typed(
@@ -1093,23 +1095,45 @@ pub(pkg) fn synth_range(
     synth_char_range(st, rl, lo, hi, stp, line, col)
   } else {
     let s1 = st_unify_flow(rl.st, TyInt, rl.ty, "range start", line, col)
-    let rh = w_synth(s1, hi)
+    let rh = w_synth(s1, until_bare(hi))
     let s2 = st_unify_flow(rh.st, TyInt, rh.ty, "range end", line, col)
-    match stp {
-      None -> {
-        let root = with_ty(mk_expr(ERange(rl.expr, rh.expr, None), line, col), TyListT(TyInt))
-        mk_inferred(s2, TyListT(TyInt), root)
-      }
-      Some(se) -> {
-        let rs_ = w_synth(s2, se)
-        let s3 = st_unify_flow(rs_.st, TyInt, rs_.ty, "range step", line, col)
-        let root =
-          with_ty(mk_expr(ERange(rl.expr, rh.expr, Some(rs_.expr)), line, col), TyListT(TyInt))
-        mk_inferred(s3, TyListT(TyInt), root)
+    match until_written(hi) {
+      Some(end) -> synth_until(st, s2, lo, end, stp, line, col)
+      None -> match stp {
+        None -> {
+          let root = with_ty(mk_expr(ERange(rl.expr, rh.expr, None), line, col), TyListT(TyInt))
+          mk_inferred(s2, TyListT(TyInt), root)
+        }
+        Some(se) -> {
+          let rs_ = w_synth(s2, se)
+          let s3 = st_unify_flow(rs_.st, TyInt, rs_.ty, "range step", line, col)
+          let root =
+            with_ty(mk_expr(ERange(rl.expr, rh.expr, Some(rs_.expr)), line, col), TyListT(TyInt))
+          mk_inferred(s3, TyListT(TyInt), root)
+        }
       }
     }
   }
 }
+
+# An exclusive range whose bounds `checked` already holds to `Int`.
+fn synth_until(
+  st: InferState,
+  checked: InferState,
+  lo: Expr,
+  end: Expr,
+  stp: Option[Expr],
+  line: Int,
+  col: Int
+) : Inferred / Console + File + Mutable =
+  if checked.errs > st.errs {
+    inferred_leaf(checked, TyListT(TyInt), mk_expr(EList([]), line, col))
+  } else {
+    w_synth(
+      st_restore_deferred_fields(checked, st.deferred_fields, st.deferred_homs),
+      until_list(lo, end, stp, line, col)
+    )
+  }
 
 # A range of Chars is the range of their code points, each mapped back:
 # `map([code(lo)..code(hi)], int_to_char)`. The three elements are held to
@@ -1125,7 +1149,7 @@ fn synth_char_range(
   col: Int
 ) : Inferred / Console + File + Mutable {
   let s1 = st_unify_flow(peek.st, TyChar, peek.ty, "range start", line, col)
-  let rh = w_synth(s1, hi)
+  let rh = w_synth(s1, until_bare(hi))
   let s2 = st_unify_flow(rh.st, TyChar, rh.ty, "range end", line, col)
   let s3 = char_range_second(s2, stp, line, col)
   if s3.errs > st.errs {
