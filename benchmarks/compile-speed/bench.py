@@ -3,13 +3,15 @@
 
 Builds the program generate.py writes with every toolchain and prints a markdown
 table. "Scratch" means toolchain and standard library warm, nothing of the
-project built. Every binary is run and all toolchains must print the same.
+project built. "First leaf edit" is the edit made right after a build from
+scratch, which pays whatever that build left unread; "leaf edit" is the later ones
+of one module. Every binary is run and all toolchains must print the same.
 Wall times are of the toolchain alone; on macOS kaikai's instructions retired
 come from a second, counted pass, which is not timed."""
 import argparse, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASES = ["scratch", "no change", "leaf edit", "base edit"]
+CASES = ["scratch", "no change", "first leaf edit", "leaf edit", "base edit"]
 LANGS = {"kaikai": ".kai", "rust": ".rs", "go": ".go"}
 
 # name: (language, command; {out} is the binary, {cache} the toolchain's cache)
@@ -139,14 +141,21 @@ def measure(tool, src, work, primed, kai, runs, seen, counted=False):
             fail("%s printed %s at %s, %s printed %s" % (tool, got, state, want[1], want[0]))
 
     lang = TOOLS[tool][0]
+    incremental = TOOLS[tool][1][0] != "rustc"  # else every build is the scratch one
+    leaf, base = edit_targets(src, lang)
     samples = {c: [] for c in CASES}
     for _ in range(runs):
         p = Project(tool, src, work, primed, kai, counted)
         samples["scratch"].append(p.build())
-    check(p, "scratch")
-    if TOOLS[tool][1][0] == "rustc":  # no incremental state: every build is the scratch one
+        check(p, "scratch")
+        if incremental:
+            # Nobody edits within the seconds a build takes to trust what it just wrote.
+            time.sleep(3)
+            p.edit(leaf, 0)
+            samples["first leaf edit"].append(p.build())
+            check(p, "first leaf edit")
+    if not incremental:
         return summary(samples)
-    leaf, base = edit_targets(src, lang)
     samples["no change"] = [p.build() for _ in range(runs)]
     for case, where in (("leaf edit", leaf), ("base edit", base)):
         if where is None:
