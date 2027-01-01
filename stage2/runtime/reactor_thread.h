@@ -558,6 +558,12 @@ static void kai_nursery_propagate_failure(KaiFiber *self);
 #  define MADV_GUARD_INSTALL 102
 #endif
 
+/* Mappings of other sizes than a fiber's are kept for reuse: mapping and
+ * unmapping one per spawn flushes the TLB of every thread. A kept stack holds
+ * at most the top KAI_STACK_KEEP_BYTES of what it touched. Linux only. */
+#define KAI_STACK_KEPT 32
+#define KAI_STACK_KEEP_BYTES ((size_t) 256 * 1024)
+
 typedef struct KaiStackPool {
     pthread_mutex_t mu;
     void  **free_slots;
@@ -565,6 +571,8 @@ typedef struct KaiStackPool {
     size_t  vmas_used, vma_budget;
     int     inited;
     int     madv_guard;
+    struct { void *base; size_t size; } kept[KAI_STACK_KEPT];
+    int     n_kept;
 } KaiStackPool;
 
 #if defined(KAI_SEPARATE_COMPILATION)
@@ -665,6 +673,37 @@ static void kai_stack_pool_init(KaiStackPool *pl) {
     }
 }
 
+/* A kept mapping of that size, or NULL. The lock is held. */
+static void *kai_stack_take_kept(KaiStackPool *pl, size_t stack_size) {
+    for (int i = pl->n_kept; i-- > 0;) {
+        if (pl->kept[i].size != stack_size) continue;
+        void *base = pl->kept[i].base;
+        pl->kept[i] = pl->kept[--pl->n_kept];
+        return base;
+    }
+    return NULL;
+}
+
+/* Keeps the mapping if there is room; the caller unmaps it otherwise. */
+static int kai_stack_keep(KaiStackPool *pl, void *base, size_t stack_size) {
+#if defined(__linux__)
+    if (stack_size > KAI_STACK_KEEP_BYTES) {
+        madvise((char *) base + kai_page_size(), stack_size - KAI_STACK_KEEP_BYTES, MADV_DONTNEED);
+    }
+    pthread_mutex_lock(&pl->mu);
+    int room = pl->n_kept < KAI_STACK_KEPT;
+    if (room) {
+        pl->kept[pl->n_kept].base = base;
+        pl->kept[pl->n_kept++].size = stack_size;
+    }
+    pthread_mutex_unlock(&pl->mu);
+    return room;
+#else
+    (void) pl; (void) base; (void) stack_size;
+    return 0;
+#endif
+}
+
 static void *kai_stack_map(size_t stack_size) {
     size_t page = kai_page_size();
     size_t total = stack_size + page;
@@ -672,6 +711,11 @@ static void *kai_stack_map(size_t stack_size) {
     pthread_mutex_lock(&pl->mu);
     kai_stack_pool_init(pl);
     if (stack_size != kai_fiber_stack_size()) {
+        void *kept = kai_stack_take_kept(pl, stack_size);
+        if (kept) {
+            pthread_mutex_unlock(&pl->mu);
+            return kept;
+        }
         if (pl->vma_budget - pl->vmas_used < 2) kai_stack_vma_exhausted(pl->vma_budget);
         pl->vmas_used += 2;
         pthread_mutex_unlock(&pl->mu);
@@ -694,6 +738,7 @@ static void kai_stack_unmap(void *base, size_t stack_size) {
     size_t page = kai_page_size();
     KaiStackPool *pl = &kai_stack_pool;
     if (stack_size != kai_fiber_stack_size()) {
+        if (kai_stack_keep(pl, base, stack_size)) return;
         munmap(base, stack_size + page);
         pthread_mutex_lock(&pl->mu);
         pl->vmas_used -= 2;
