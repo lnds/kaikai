@@ -30,7 +30,8 @@ for b in $backends; do
   for part in lto units; do
     [ -d "$work/cache-$b-1/kai/$part" ] || [ -d "$work/cache-$b-2/kai/$part" ] || continue
     compared=$((compared + 1))
-    if ! diff -rq "$work/cache-$b-1/kai/$part" "$work/cache-$b-2/kai/$part" > "$work/diff"; then
+    # An object's .sum holds the time it was written.
+    if ! diff -rq -x '*.sum' "$work/cache-$b-1/kai/$part" "$work/cache-$b-2/kai/$part" > "$work/diff"; then
       f="$(sed -n 's|^Files \(.*\) and .* differ$|\1|p;s|^Binary files \(.*\) and .* differ$|\1|p' "$work/diff" | head -1)"
       if [ -n "$f" ]; then
         g="$work/cache-$b-2/${f#"$work/cache-$b-1/"}"
