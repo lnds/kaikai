@@ -1,8 +1,9 @@
 #!/bin/sh
 # tools/kaic2-pgo.sh <llvm-config> — relink stage2/kaic2 with the clang of that
-# libLLVM, optimised from a profile of it building the tools in this tree; on
+# libLLVM, optimised from two profiles of it building the tools in this tree.
+# The second is context-sensitive: counted after the first has inlined. On
 # x86_64, where llvm-bolt is installed, BOLT then lays the binary out from a
-# second run. Needs stage2/build/stage2.c, bin/kai, taskset and clang's profile
+# third run. Needs stage2/build/stage2.c, bin/kai, taskset and clang's profile
 # runtime.
 set -eu
 
@@ -37,18 +38,26 @@ relink() {
   make -C "$ROOT/stage2" KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" CC="$CC" CFLAGS="$FLAGS $1" kaic2
 }
 
+train() { "$ROOT/tools/kaic2-train.sh"; }
+
 relink "-fprofile-generate=$work/raw"
 rm -rf "$work/raw"
-"$ROOT/tools/kaic2-train.sh"
+train
 "$PROFDATA" merge -o "$work/kaic2.profdata" "$work"/raw/*.profraw
-relink "-fprofile-use=$work/kaic2.profdata $LAYOUT"
+
+# A second, context-sensitive profile, counted after the first has inlined.
+relink "-fprofile-use=$work/kaic2.profdata -fcs-profile-generate=$work/cs"
+rm -rf "$work/cs"
+train
+"$PROFDATA" merge -o "$work/kaic2-cs.profdata" "$work/kaic2.profdata" "$work"/cs/*.profraw
+relink "-fprofile-use=$work/kaic2-cs.profdata $LAYOUT"
 
 [ -n "$BOLT" ] || exit 0
 mv "$BIN" "$work/kaic2.linked"
 mkdir "$work/fdata"
 "$BOLT" "$work/kaic2.linked" -instrument -instrumentation-file="$work/fdata/kaic2" \
   -instrumentation-file-append-pid -o "$BIN"
-"$ROOT/tools/kaic2-train.sh"
+train
 "$MERGE_FDATA" "$work"/fdata/* > "$work/kaic2.fdata"
 "$BOLT" "$work/kaic2.linked" -data="$work/kaic2.fdata" -o "$work/kaic2.bolt" \
   -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
