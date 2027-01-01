@@ -764,8 +764,14 @@ static void *kai_emit_worker(void *arg) {
     }
 }
 
+/* A failing exit may come from one fiber thread while others still run LLVM,
+ * whose statics exit() destroys under them: once the queue is drained, such an
+ * exit leaves through _exit. */
 static void kai_emit_pool_drain(int code) {
-    if (!kai_emit_started) return;
+    static pthread_mutex_t leaving = PTHREAD_MUTEX_INITIALIZER;
+    int leave = code != 0 && kai_rc_mt;
+    if (!kai_emit_started && !leave) return;
+    if (leave) pthread_mutex_lock(&leaving); /* the first exit keeps its status */
     pthread_mutex_lock(&kai_emit_mu);
     while (code != 0 && kai_emit_head) {
         KaiEmitJob *job = kai_emit_head;
@@ -784,6 +790,7 @@ static void kai_emit_pool_drain(int code) {
     pthread_mutex_unlock(&kai_emit_mu);
     for (int i = 0; i < started; i++) pthread_join(kai_emit_threads[i], NULL);
     if (failed && code == 0) { fflush(NULL); _exit(1); }
+    if (leave) { fflush(NULL); _exit(code); }
 }
 
 /* Workers block SIGCHLD so the reactor's wake signal stays on the scheduler. */
@@ -819,6 +826,9 @@ static int kai_emit_seen(const char *out) {
 
 static int64_t kai_emit_pool_submit(LLVMModuleRef m, const char *out) {
     pthread_mutex_lock(&kai_emit_mu);
+    /* The process is exiting: a job queued now would start a worker the drain
+     * does not wait for. */
+    while (kai_emit_stop) pthread_cond_wait(&kai_emit_work_cv, &kai_emit_mu);
     if (kai_emit_seen(out)) { pthread_mutex_unlock(&kai_emit_mu); return 0; }
     KaiEmitJob *job = (KaiEmitJob *) malloc(sizeof(KaiEmitJob));
     job->m = m;
