@@ -527,7 +527,7 @@ A run that no declaration follows (a blank line, a `test`, an `import`,
 a line inside a body, or between an attribute and its `fn` / `type`) is
 an ordinary comment, and `kai lint` reports it as
 `dangling_doc_comment`. `###` opens an ordinary comment.
-`kai fmt --doc-comments` rewrites `#[doc]` attributes as `##` runs.
+`kai fmt` rewrites `#[doc]` attributes as `##` runs.
 
 ## Reserved words
 
