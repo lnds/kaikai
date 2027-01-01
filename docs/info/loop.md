@@ -28,7 +28,7 @@ predicate becomes false (`while` / `until`) or the input is exhausted
 ```kaikai
 import loop
 
-fn count_up(n: Int) : Int / Stdout = {
+fn count_up(n: Int): Int / Stdout {
   var i := 0
   while { i < n } {                             # naked cell read
     Stdout.print("#{i}")
@@ -37,12 +37,12 @@ fn count_up(n: Int) : Int / Stdout = {
   i
 }
 
-fn sum_loop(xs: [Int], acc: Int) : Int = match xs {
+fn sum_loop(xs: [Int], acc: Int): Int = match xs {
   []           -> acc
   [x, ...rest] -> sum_loop(rest, acc + x)
 }
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let _ = count_up(3)
 
   # iterating a range for side effects:
@@ -66,9 +66,9 @@ package — `import loop` at the top of the file.
 ```kaikai
 import loop
 
-fn maybe_done() : Bool = false                 # placeholder predicate
+fn maybe_done(): Bool = false                  # placeholder predicate
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   repeat(3) {                                  # `body` runs n times
     Stdout.print("hi")
   }
@@ -104,7 +104,7 @@ End the pipeline with `|!`: it runs the stage for each element and
 returns `Unit`, so it closes a `Unit` body.
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   [1..5] |? (. % 2 == 1) |! Stdout.print("odd #{.}")
 }
 ```

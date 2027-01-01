@@ -22,7 +22,7 @@ An `if` whose body is `Unit` is a *statement*: no `else` is needed.
 Use it for side effects.
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = 7
   if n > 5 {
     Stdout.print("big")
@@ -33,7 +33,7 @@ fn main() : Unit / Stdout = {
 The redundant `else { () }` still compiles, but it is noise — drop it:
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = 7
   if n > 5 {
     Stdout.print("big")
@@ -47,9 +47,9 @@ An `if` used as a *value* is an expression: both branches are
 mandatory and must share a type.
 
 ```kaikai
-fn label(n: Int) : String = if n > 0 { "pos" } else { "non-pos" }
+fn label(n: Int): String = if n > 0 { "pos" } else { "non-pos" }
 
-fn main() : Unit / Stdout = Stdout.print(label(3))
+fn main(): Unit / Stdout = Stdout.print(label(3))
 ```
 
 Dropping the `else` from a value-position `if` is a type error — the
@@ -57,7 +57,7 @@ missing branch is `Unit`, which does not match the other branch's
 type. This does NOT compile:
 
 ```kaikai-neg
-fn label(n: Int) : String = if n > 0 { "pos" }   # missing else
+fn label(n: Int): String = if n > 0 { "pos" }    # missing else
 ```
 
 ## Pipes over nested calls and intermediate lets
@@ -67,10 +67,10 @@ each — see `kai info pipes`) read top-to-bottom in data-flow order.
 Reach for a pipeline before a stack of `let`s or nested calls.
 
 ```kaikai
-fn even(x: Int) : Bool = x % 2 == 0
-fn dbl(x: Int) : Int = x * 2
+fn even(x: Int): Bool = x % 2 == 0
+fn dbl(x: Int): Int = x * 2
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let total = [1..10] |? even | dbl |> sum
   Stdout.print("total=#{total}")
 }
@@ -81,10 +81,10 @@ calls compiles, but inverts the reading order and names three
 throwaway values:
 
 ```kaikai
-fn even(x: Int) : Bool = x % 2 == 0
-fn dbl(x: Int) : Int = x * 2
+fn even(x: Int): Bool = x % 2 == 0
+fn dbl(x: Int): Int = x * 2
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let evens = filter([1..10], even)
   let doubled = map(evens, dbl)
   let total = sum(doubled)
@@ -102,9 +102,9 @@ end the pipeline with `|!`. It returns `Unit`, so it closes a `Unit`
 body, and it calls the head type's own `each`.
 
 ```kaikai
-fn is_leap(y: Int) : Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+fn is_leap(y: Int): Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   [1900, 1994, 1996, 2000, 2024, 2026] |! println("#{.}: #{is_leap(.)}")
 }
 ```
@@ -127,12 +127,12 @@ value is not wanted, say so: close the expression with `|> ignore`, or bind it t
 `_`.
 
 ```kaikai
-fn log(msg: String) : Int / Stdout = {
+fn log(msg: String): Int / Stdout {
   println(msg)
   msg |> length()
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   log("starting") |> ignore
   let _ = log("again")
 }
@@ -152,9 +152,9 @@ cell when it is read, and never the ones nobody reads.
 ```kaikai
 import seq as sq
 
-fn is_leap(y: Int) : Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+fn is_leap(y: Int): Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   lazy [2025..] |? is_leap(.) |> sq.take(3) |! println("#{.}")
 }
 ```
@@ -178,10 +178,10 @@ projection itself, with no bound name to invent.
 type Person = { name: String, addr: Addr }
 type Addr = { city: String }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let people = [Person { name: "ana", addr: Addr { city: "Hanga Roa" } }]
-  let names  = people | .name                    # not (c) => c.name
-  let cities = people | .addr.city               # not (c) => c.addr.city
+  let names  = people | .name                    # not c => c.name
+  let cities = people | .addr.city               # not c => c.addr.city
   let lens   = names | length(.)                 # a stage owns the `.`
   Stdout.print("ok")
 }
@@ -202,9 +202,9 @@ unit) before they run. See `kai info units`.
 unit m
 unit s
 
-fn speed(d: Real<m>, t: Real<s>) : Real<m/s> = d / t
+fn speed(d: Real<m>, t: Real<s>): Real<m/s> = d / t
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let v = speed(100.0<m>, 9.58<s>)
   Stdout.print("ok")
 }
@@ -223,12 +223,12 @@ a user effect must expose that effect as `pub` too.
 
 ```kaikai
 pub effect Audit {
-  record(s: String) : Unit
+  record(s: String): Unit
 }
 
-pub fn process(name: String) : Unit / Audit = Audit.record("did #{name}")
+pub fn process(name: String): Unit / Audit = Audit.record("did #{name}")
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   handle {
     process("alpha")
     0
@@ -259,9 +259,9 @@ Two forms, each with a clear use:
 ```kaikai
 type Point = { x: Int, y: Int }
 
-fn minmax(xs: [Int]) : (Int, Int) = (1, 9)
+fn minmax(xs: [Int]): (Int, Int) = (1, 9)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let mm = minmax([3, 1, 9])
   let p = Point { x: 2, y: 5 }
   Stdout.print("lo=#{mm.fst} hi=#{mm.snd} px=#{p.x}")
@@ -278,9 +278,9 @@ its type name.
 instead of projecting fields one at a time.
 
 ```kaikai
-fn bounds() : (Int, Int) = (2, 8)
+fn bounds(): (Int, Int) = (2, 8)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let (lo, hi) = bounds()
   Stdout.print("lo=#{lo} hi=#{hi}")
 }
@@ -295,13 +295,13 @@ scrutinee is the non-idiomatic reach.
 ```kaikai
 type Light = Red | Yellow | Green
 
-fn act(l: Light) : String = match l {
+fn act(l: Light): String = match l {
   Red    -> "stop"
   Yellow -> "slow"
   Green  -> "go"
 }
 
-fn main() : Unit / Stdout = Stdout.print(act(Green))
+fn main(): Unit / Stdout = Stdout.print(act(Green))
 ```
 
 `match` is also exhaustiveness-checked: a missing variant is a
@@ -317,24 +317,24 @@ together; a computed value is matched the same way.
 ```kaikai
 type Shape = Circle(Int) | Square(Int)
 
-fn area(s: Shape) : Int = match s {
+fn area(s: Shape): Int = match s {
   Circle(r) -> 3 * r * r
   Square(w) -> w * w
 }
 
-fn parity(n: Int) : String = match n % 2 {
+fn parity(n: Int): String = match n % 2 {
   0 -> "even"
   _ -> "odd"
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{area(Circle(2))} #{parity(7)}")
+fn main(): Unit / Stdout = Stdout.print("#{area(Circle(2))} #{parity(7)}")
 ```
 
 A signature takes no literal pattern or guard:
 
 ```kaikai-neg
-fn fib(0) : Int = 0                             # no literal-in-signature
-fn fib(n: Int) : Int = fib(n - 1)               #   multi-clause head
+fn fib(0): Int = 0                              # no literal-in-signature
+fn fib(n: Int): Int = fib(n - 1)                #   multi-clause head
 ```
 
 ## Option over a sentinel
@@ -344,12 +344,12 @@ or null (kaikai has no null). Return `None`; the caller `match`es or
 propagates with postfix `!`.
 
 ```kaikai
-fn find_pos(xs: [Int], target: Int) : Option[Int] = match xs {
+fn find_pos(xs: [Int], target: Int): Option[Int] = match xs {
   []        -> None
   [h, ...t] -> if h == target { Some(h) } else { find_pos(t, target) }
 }
 
-fn main() : Unit / Stdout = match find_pos([3, 7, 9], 7) {
+fn main(): Unit / Stdout = match find_pos([3, 7, 9], 7) {
   Some(v) -> Stdout.print("found #{v}")
   None    -> Stdout.print("absent")
 }
@@ -371,14 +371,14 @@ that dispatches straight on the parameters is `= match x { … }`. Pick
 the one that reads cleaner, not a third invented one.
 
 ```kaikai
-fn square(x: Int) : Int = x * x
+fn square(x: Int): Int = x * x
 
-fn describe(x: Int) : String = {
+fn describe(x: Int): String {
   let s = square(x)
   "#{x}^2 = #{s}"
 }
 
-fn main() : Unit / Stdout = Stdout.print(describe(4))
+fn main(): Unit / Stdout = Stdout.print(describe(4))
 ```
 
 ## while/until vs recursion vs a pipe
@@ -391,7 +391,7 @@ manual loop and hand-rolled recursion. There is no `for x in xs`.
 ```kaikai
 import loop
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   var i := 0
   while { i < 3 } {
     Stdout.print("tick #{i}")
@@ -412,9 +412,9 @@ first line. It is required on `pub` symbols and is extracted into
 
 ```kaikai
 #[doc("Returns the smaller of two integers.")]
-pub fn imin(a: Int, b: Int) : Int = if a < b { a } else { b }
+pub fn imin(a: Int, b: Int): Int = if a < b { a } else { b }
 
-fn main() : Unit / Stdout = Stdout.print("#{imin(3, 8)}")
+fn main(): Unit / Stdout = Stdout.print("#{imin(3, 8)}")
 ```
 
 Rust-style `///` / `//!` doc comments do not exist.
@@ -440,7 +440,7 @@ what escapes.
 ```kaikai
 import collections.map
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = %{ "one": 1, "fish": 4, "two": 1 }
   let b = %{ "two": 1, "fish": 4, "one": 1 }
   Stdout.print("#{a == b}")           # true — insertion order does not matter
@@ -458,13 +458,13 @@ Both build the same list, so this is not a correctness rule — it is
 that one of them allocates and the other does not:
 
 ```kaikai
-fn prepend(h: Int, t: [Int]) : [Int] =
+fn prepend(h: Int, t: [Int]): [Int] =
   [h, ...t]            # prefer: emits the cons directly
 
-fn prepend_concat(h: Int, t: [Int]) : [Int] =
+fn prepend_concat(h: Int, t: [Int]): [Int] =
   [h] ++ t             # builds a one-element list, then concatenates
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print("#{prepend(1, [2, 3]) == prepend_concat(1, [2, 3])}")
 }
 ```
@@ -487,8 +487,8 @@ LEFT form does NOT exist in kaikai; write the RIGHT form. The
 authoritative list is the NOT-IN-KAIKAI section of `kai info syntax`.
 
 - `fn f(0) = ...` / `fn f(n) when c = ...` (Elixir multi-clause head)
-  → `fn f(n: Int) : T = match n { 0 -> ...; _ -> ... }`
-- `\x -> body` (Haskell) / `fn x -> body` (ML) → `(x) => body`
+  → `fn f(n: Int): T = match n { 0 -> ...; _ -> ... }`
+- `\x -> body` (Haskell) / `fn x -> body` (ML) → `x => body`
 - `(+ 1)` operator section → `(x => x + 1)`
 - `[x * 2 for x in xs]` list comprehension → `xs | (x => x * 2)`
 - `do { ... }` (Haskell) → a `{ }` block body; the row type carries

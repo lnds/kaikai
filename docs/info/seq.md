@@ -23,7 +23,7 @@ all serve. Without the import the literal is an error naming it.
 ```kaikai
 import seq
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let none : Seq[Int] = lazy []                # no elements
   let abc = lazy [1, 2, 3]                     # one cell per element
   let more = lazy [0, ...abc]                  # a spread is the rest
@@ -80,7 +80,7 @@ are allowed — they are not effects.
 ```kaikai-neg
 import seq
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let s = lazy [1, { Stdout.print("read"); 2 }]   # error: everything
   Stdout.print(show(to_list(s)))                  #   inside is pure
 }
@@ -105,14 +105,14 @@ reads one cell. Exhaustiveness is checked as for a list: `[]` and
 ```kaikai
 import seq
 
-fn sieve(xs: Seq[Int]) : Seq[Int] = match xs {
+fn sieve(xs: Seq[Int]): Seq[Int] = match xs {
   []           -> lazy []
-  [p, ...rest] -> lazy [p, ...sieve(rest |? (x) => x % p != 0)]
+  [p, ...rest] -> lazy [p, ...sieve(rest |? x => x % p != 0)]
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let primes = sieve(lazy [2..])
-  primes |> take_while((p) => p <= 30) |! Stdout.print("#{.}")
+  primes |> take_while(p => p <= 30) |! Stdout.print("#{.}")
   Stdout.print("#{primes |> nth(99)}")
 }
 ```
@@ -123,7 +123,7 @@ rest. To read further, match `rest` in the arm's body:
 ```kaikai
 import seq
 
-fn first_two(s: Seq[Int]) : Int = match s {
+fn first_two(s: Seq[Int]): Int = match s {
   []           -> 0
   [a, ...rest] -> match rest {
     []        -> a
@@ -131,7 +131,7 @@ fn first_two(s: Seq[Int]) : Int = match s {
   }
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{first_two(lazy [3, 4, 5])}")
+fn main(): Unit / Stdout = Stdout.print("#{first_two(lazy [3, 4, 5])}")
 ```
 
 ## Pipes and functions
@@ -169,7 +169,7 @@ in terms of itself.
 ```kaikai
 import seq
 
-fn sum2(a: Seq[Int], b: Seq[Int]) : Seq[Int] = match a {
+fn sum2(a: Seq[Int], b: Seq[Int]): Seq[Int] = match a {
   []         -> lazy []
   [x, ...xs] -> match b {
     []         -> lazy []
@@ -177,9 +177,9 @@ fn sum2(a: Seq[Int], b: Seq[Int]) : Seq[Int] = match a {
   }
 }
 
-const FIBS : Seq[Int] = lazy [0, 1, ...sum2(FIBS, drop(FIBS, 1))]
+const FIBS: Seq[Int] = lazy [0, 1, ...sum2(FIBS, drop(FIBS, 1))]
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print(show(to_list(take(FIBS, 10))))   # [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
   Stdout.print(show(nth(FIBS, 80)))             # 23416728348467685
 }

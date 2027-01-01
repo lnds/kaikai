@@ -790,6 +790,7 @@ fn fmt_binop(op: BinOp, l: Expr, r: Expr, e: Expr, s: FmtSt, tail: (FmtSt) -> Fm
 fn fmt_operand(x: Expr, parent_op: BinOp, is_right: Bool, s: FmtSt) : FmtSt = match x.kind {
   ESurface(SfIs(_, _)) if not binop_operand_needs_parens(parent_op, BoEq, is_right) ->
     fmt_expr(x, s)
+  EUnop(UoNeg, _) if s.tight and is_negative_literal(x, parent_op) -> fmt_expr(x, s)
   EBinop(child_op, _, _) ->
     if binop_operand_needs_parens(parent_op, child_op, is_right) {
       fmt_paren(x, s)
@@ -797,6 +798,21 @@ fn fmt_operand(x: Expr, parent_op: BinOp, is_right: Bool, s: FmtSt) : FmtSt = ma
       fmt_expr(x, s)
     }
   _ -> fmt_expr_atom(x, s)
+}
+
+# `-1` needs no parentheses beside an operator, except `^`, which binds tighter.
+fn is_negative_literal(x: Expr, parent_op: BinOp) : Bool = match x.kind {
+  EUnop(UoNeg, inner) -> match inner.kind {
+    EInt(_, _) -> not is_pow(parent_op)
+    EReal(_, _) -> not is_pow(parent_op)
+    _ -> false
+  }
+  _ -> false
+}
+
+fn is_pow(op: BinOp) : Bool = match op {
+  BoPow -> true
+  _ -> false
 }
 
 fn fmt_paren(x: Expr, s: FmtSt) : FmtSt = fmt_emit(fmt_expr(x, fmt_emit(s, "(")), ")")
@@ -965,13 +981,34 @@ fn fmt_lambda_param(p: Param, s: FmtSt) : FmtSt {
 fn fmt_record_lit(name: String, fields: [FieldInit], open_line: Int, s: FmtSt) : FmtSt {
   let style =
     SeqStyle { open: fmt_record_open(name), close: "}", pad: true, fill: false, hug: false }
-  let items = map(
-    fields,
-    f => match f {
-      FI(name, x) -> SeqItem(fmt_leftmost(field_written(x)).line, t => fmt_field_init(name, x, t))
+  fmt_seq(s, style, open_line, fmt_field_items(fields), t => t)
+}
+
+fn fmt_field_items(fields: [FieldInit]) : [SeqItem] = match fields {
+  [] -> []
+  [first, ...rest] -> [fmt_field_item(first, true), ...map(rest, f => fmt_field_item(f, false))]
+}
+
+fn fmt_field_item(f: FieldInit, first: Bool) : SeqItem = match f {
+  FI(name, x) -> {
+    let line = fmt_leftmost(field_written(x)).line
+    if first and opens_named(x) {
+      SeqItem(line, t => fmt_paren(field_written(x), t))
+    } else {
+      SeqItem(line, t => fmt_field_init(name, x, t))
     }
-  )
-  fmt_seq(s, style, open_line, items, t => t)
+  }
+}
+
+# A positional value that is a bare name would read as a pun when it comes first.
+fn opens_named(x: Expr) : Bool = match field_pos_value(x) {
+  Some(v) -> match v.kind {
+    EName(_) -> true
+    ESym(_, _) -> true
+    ELocal(_) -> true
+    _ -> false
+  }
+  None -> false
 }
 
 # A record update carries no head.
@@ -1215,13 +1252,16 @@ fn local_fn_lambda(rhs: Expr) : Option[([Param], Expr)] = match rhs.kind {
 }
 
 fn fmt_local_ret(ann: Option[TypeExpr], s: FmtSt) : FmtSt = match ann | .tkind {
-  Some(TyFn(_, ret, row)) -> fmt_type_row(ret, row, fmt_emit(s, " : "))
+  Some(TyFn(_, ret, row)) -> fmt_type_row(ret, row, fmt_emit(s, fmt_colon(s)))
   _ -> s
 }
 
 fn fmt_stmt(st: Stmt, s: FmtSt) : FmtSt {
   match st {
     SLet(pat, _, e) if is_local_fn(e) -> fmt_local_fn(pat, st, s)
+    # A `let _` the rewrites made out of `|> ignore` stands where its value did, which keeps the
+    # value on the `let`'s line.
+    SLet(pat, None, e) if is_made_discard(pat, e) -> fmt_expr(e, fmt_emit(s, "let _ = "))
     SLet(pat, ty_opt, e) -> {
       let s1 = fmt_emit(s, "let ")
       let s2 = fmt_pat(pat, s1)
@@ -1273,6 +1313,11 @@ fn fmt_stmt(st: Stmt, s: FmtSt) : FmtSt {
     # `use Effect` at block scope.
     SUse(eff_name, _, _) -> fmt_emit(s, "use " ++ eff_name)
   }
+}
+
+fn is_made_discard(pat: Pattern, e: Expr) : Bool = match pat.pkind {
+  PWild -> pat.line == e.line and pat.col == e.col
+  _ -> false
 }
 
 # A statement cannot open with `-`, so a discarded negation keeps its parentheses.

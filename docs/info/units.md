@@ -19,10 +19,10 @@ unit m
 unit s
 unit kg
 
-fn distance(speed: Real<m/s>, time: Real<s>) : Real<m> = speed * time
-fn area(w: Real<m>, h: Real<m>) : Real<m^2> = w * h
+fn distance(speed: Real<m/s>, time: Real<s>): Real<m> = speed * time
+fn area(w: Real<m>, h: Real<m>): Real<m^2> = w * h
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let g = 9.81<m/s^2>                           # literal with unit
   let t = 2.0<s>
   let v = g * t                                 # inferred Real<m/s>
@@ -38,9 +38,9 @@ fn main() : Unit / Stdout = {
 unit m
 unit s
 
-fn area_of[u: Measure](w: Real<u>, h: Real<u>) : Real<u^2> = w * h
+fn area_of[u: Measure](w: Real<u>, h: Real<u>): Real<u^2> = w * h
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a1 = area_of(3.0<m>, 4.0<m>)              # Real<m^2>
   let a2 = area_of(3.0<s>, 4.0<s>)              # Real<s^2>
   Stdout.print("ok")
@@ -60,7 +60,7 @@ import math.real
 unit m
 unit s
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let v: Real<m/s> = 100.0<m> / 9.58<s>
   Stdout.print("#{real.round_to(v, 2)}")       # 10.44 m/s
 }
@@ -79,9 +79,9 @@ metric m
 metric s
 imperial ft
 
-fn area_of[u: Metric](w: Real<u>, h: Real<u>) : Real<u^2> = w * h
+fn area_of[u: Metric](w: Real<u>, h: Real<u>): Real<u^2> = w * h
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let ok = 3.0<m> + 2.0<m>           # same kind → Real<m>
   Stdout.print("ok")
 }
@@ -97,9 +97,9 @@ kind Imperial : AbelianGroup with imperial
 metric m
 imperial ft
 
-fn bad(a: Real<m>, b: Real<ft>) : Real<m> = a + b   # Metric vs Imperial
+fn bad(a: Real<m>, b: Real<ft>): Real<m> = a + b    # Metric vs Imperial
 
-fn main() : Unit / Stdout = { Stdout.print("unreachable") }
+fn main(): Unit / Stdout { Stdout.print("unreachable") }
 ```
 
 A symbol may live in more than one kind (`unit pt` *and* `fiat pt` from
@@ -126,7 +126,7 @@ unit pt                                     # pt in Measure
 fiat pt                                     # pt also in Fiat
 use kind Fiat
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a : Real<Fiat.pt> = 10.0<Fiat.pt>     # qualified → Fiat
   let b : Real<pt>      = 10.0<pt>          # bare → Fiat (used)
   Stdout.print("ok")
@@ -153,7 +153,7 @@ carrier `t` (`Decimal`, `BigInt`, `Int`, ...) tagged with currency
 import money
 import decimal as dec
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a: Money[dec.Decimal]<USD> = 10.50<USD>
   let b: Money[dec.Decimal]<USD> = 4.50<USD>
   let total = a + b                  # same currency → Money[Decimal]<USD>
@@ -193,9 +193,9 @@ kind Access : Semilattice with grant
 grant get
 grant post
 
-fn handle_get(r: Int<get>) : Int = 1
+fn handle_get(r: Int<get>): Int = 1
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let req = 3<get + post>
   Stdout.print("#{handle_get(req)}")   # <get + post> ⊇ <get>
 }
@@ -220,7 +220,7 @@ fn main() : Unit / Stdout = {
 ## NOT IN KAIKAI
 
 - Unit conversions as language built-ins. Write a conversion fn:
-  `fn ft_to_m(x: Real<ft>) : Real<m> = x * 0.3048<m/ft>`.
+  `fn ft_to_m(x: Real<ft>): Real<m> = x * 0.3048<m/ft>`.
 - F#-style unit suffixes without angle brackets — `9.81<...>` is
   required; `9.81m_s_2` is not a thing.
 

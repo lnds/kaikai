@@ -33,8 +33,8 @@ are excluded: `-` (unary minus) and `%` (opens `%{ }` / `%[ ]`
 literals) — those must stay at the end of the previous line:
 
 ```kaikai
-fn dbl(x: Int) : Int = x * 2
-fn main() : Unit / Stdout = {
+fn dbl(x: Int): Int = x * 2
+fn main(): Unit / Stdout {
   let a = 1 +                                  # trailing op continues
     2
   let b = 5
@@ -55,7 +55,7 @@ on the line of the expression they follow. A form that ends in a block
 at its `}`, so the next line starts a new statement or match arm:
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   if true { Stdout.print("a") }                # complete at `}`
   [3, 4] |! Stdout.print("#{.}")               # a list, not an index
 }
@@ -65,7 +65,7 @@ Inside parens a leading `-` / `%` is rejected with a diagnostic
 pointing at the newline that ended the expression:
 
 ```kaikai-neg
-fn main() : Int = {
+fn main(): Int {
   let r = (1
     - 2)                                       # error: expression ends at
   r                                            #   this newline
@@ -77,7 +77,7 @@ expression of its block is a compile error: its value would be dropped,
 and the line above would not be subtracted from.
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let x = 1
     - 2                                        # error: a line starting with
   Stdout.print("x=#{x}")                       #   `-` does not continue
@@ -90,13 +90,13 @@ a leading `-` is legal. A statement-level line starting with `% ` is a
 parse error, since `%` only opens `%{ }` / `%[ ]` there.
 
 ```kaikai
-fn neg(x: Int) : Int = {
+fn neg(x: Int): Int {
   let y = x -                                  # trailing `-` continues
     1
   -y                                           # the block's value
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{neg(3)}")
+fn main(): Unit / Stdout = Stdout.print("#{neg(3)}")
 ```
 
 `;` is always a valid statement terminator; use it only to put several
@@ -124,24 +124,24 @@ type Web = Stdout + Mutable                    # effect alias (row)
 type Ids = List[Int]                           # `List[t]` is `[t]`: one type
 
 effect Logger {                                # effect declaration
-  log(s: String) : Unit
+  log(s: String): Unit
 }
 effect Store {                                 # effect ops (and protocol
-  get[t](k: String) : Option[t]                #   ops) may take type
+  get[t](k: String): Option[t]                 #   ops) may take type
 }                                              #   params; so may effects
 
 unit m                                         # unit of measure
 unit s
 
-fn add(a: Int, b: Int) : Int = a + b           # short body
-fn add3(a, b, c: Int) : Int = a + b + c        # grouped: a, b, c all Int
-fn double(n: Int) : Int { n * 2 }              # block body
-fn greet(name: String) : Unit / Logger {       # with effect row
+fn add(a: Int, b: Int): Int = a + b            # short body
+fn add3(a, b, c: Int): Int = a + b + c         # grouped: a, b, c all Int
+fn double(n: Int): Int { n * 2 }               # block body
+fn greet(name: String): Unit / Logger {        # with effect row
   Logger.log("hi #{name}")
 }
-pub fn area(w: Int, h: Int) : Int = w * h      # exported
+pub fn area(w: Int, h: Int): Int = w * h       # exported
 fn log_line(s: String) = print(s)              # private, no row: inferred `/ Stdout`
-pub fn twice(^f: (Int) -> Int, x: Int) : Int   # `^` borrows a param: the
+pub fn twice(^f: (Int) -> Int, x: Int): Int    # `^` borrows a param: the
   = f(f(x))                                    #   callee reads it, the caller
                                                #   skips the dup. Per-name
                                                #   (`^a, b` borrows a alone),
@@ -149,31 +149,31 @@ pub fn twice(^f: (Int) -> Int, x: Int) : Int   # `^` borrows a param: the
                                                #   not on lambdas, not in fn
                                                #   types. `pub` states it (ABI).
 
-fn fib(n: Int) : Int = match n {               # a function by cases is a
+fn fib(n: Int): Int = match n {               # a function by cases is a
   0 -> 0                                       #   `match` body
   1 -> 1
   _ -> fib(n - 1) + fib(n - 2)
 }
-fn classify(a: Int, b: Int) : Int = match a, b {
+fn classify(a: Int, b: Int): Int = match a, b {
   0, y          -> y                           # several parameters are
   x, y if x < 0 -> y                           #   matched together
   x, y          -> x + y
 }
 
-const MAX : Int = 100                          # module constant
+const MAX: Int = 100                           # module constant
 
 protocol Named {                               # single-dispatch protocol
-  name(self: Int) : String
+  name(self: Int): String
 }
 impl Named for Int {                           # protocol implementation
-  fn name(self: Int) : String = "int"          #   `fn` REQUIRED on methods
+  fn name(self: Int): String = "int"           #   `fn` REQUIRED on methods
 }
 
-axiom unchecked(x: Int) : Int                  # body-less audited escape
+axiom unchecked(x: Int): Int                   # body-less audited escape
 
-extern "C" fn cos(x: Real) : Real / Ffi        # FFI — Ffi in row REQUIRED
+extern "C" fn cos(x: Real): Real / Ffi         # FFI — Ffi in row REQUIRED
 
-fn main() : Int = fib(10) + classify(0, 5) + MAX
+fn main(): Int = fib(10) + classify(0, 5) + MAX
 ```
 
 A sum with a single member takes a leading `|`:
@@ -183,7 +183,7 @@ type Evidence = | SameBytecode    # one member — sum, ctor exists
 type Color = Red | Green          # two or more — no leading bar
 type Meters = Int                 # no bar, one name — type ALIAS
 
-fn main() : Int = match SameBytecode { SameBytecode -> 0 }
+fn main(): Int = match SameBytecode { SameBytecode -> 0 }
 ```
 
 The bar is what separates the two readings: without it, `type E = X` is
@@ -211,12 +211,12 @@ the candidates.
 type Severity = Low | Critical
 type Priority = Low | Urgent
 
-fn rank(s: Severity) : Int = match s {
+fn rank(s: Severity): Int = match s {
   Low -> 1                       # the scrutinee says which `Low`
   Severity.Critical -> 2
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let p = Priority.Low           # nothing else says which `Low`
   let s : Severity = Low
   Stdout.print("#{rank(s)}")
@@ -269,9 +269,9 @@ checks a value at runtime, yielding `Option[t]`. Full treatment:
 ```kaikai
 type NonNeg = Int where self >= 0
 
-fn bump(n: Int) : Int requires n > 0 ensures result > 1 = n + 1
+fn bump(n: Int): Int requires n > 0 ensures result > 1 = n + 1
 
-fn main() : Unit / Stdout = match ensure(5) where >= 0 {
+fn main(): Unit / Stdout = match ensure(5) where >= 0 {
   Some(v) -> Stdout.print("v=#{v + bump(1)}")
   None    -> Stdout.print("no")
 }
@@ -288,16 +288,16 @@ Protocol methods may type the receiver as `Self`.
 
 ```kaikai
 protocol Tagged {
-  tag(self: Self) : String
+  tag(self: Self): String
 }
 impl Tagged for Int {
-  fn tag(self: Int) : String = "int"
+  fn tag(self: Int): String = "int"
 }
 
-fn describe[t : Tagged + Eq](x: t, y: t) : String =
+fn describe[t : Tagged + Eq](x: t, y: t): String =
   if x == y { "same #{x |> tag()}" } else { "diff" }
 
-fn main() : Unit / Stdout = Stdout.print(describe(1, 1))
+fn main(): Unit / Stdout = Stdout.print(describe(1, 1))
 ```
 
 Kind-side declarations — `theory T = { assoc, ... }`, `kind K :
@@ -318,13 +318,13 @@ import loop as lp                               # aliased
 import loop.{while}                             # selective
 
 effect Clock {
-  now() : Int
+  now(): Int
 }
 use Clock                                        # open ops for bare names
 
-fn read() : Int / Clock = now()                  # `now`, not `Clock.now`
+fn read(): Int / Clock = now()                   # `now`, not `Clock.now`
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 `import` brings in a module for the file that writes it: `import loop`
@@ -354,9 +354,9 @@ binding of another arity, with a warning when that binding is one you
 wrote:
 
 ```kaikai
-fn min(xs: [Int]) : Int = 100
+fn min(xs: [Int]): Int = 100
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = min([1])            # your `min`: 100
   let b = min(1, 2)           # Ord.min: 1 (warns: skips your min/1)
   let c = [1] |> min          # your `min`, called with one argument
@@ -377,13 +377,13 @@ import protocols
 
 type Box = { n: Int }
 
-impl protocols.Show for Box { fn show(x: Box) : String = "boxed" }
-#    ^ protocol in an `impl` head
+impl protocols.Show for Box { fn show(x: Box): String = "boxed" }
+#   ^ protocol in an `impl` head
 
-fn emit() : Unit / trace.Trace = trace.Trace.log("hi")
-#               ^ effect in a row  ^ effect operation
+fn emit(): Unit / trace.Trace = trace.Trace.log("hi")
+#              ^ effect in a row  ^ effect operation
 
-fn main() : Unit / Stdout =
+fn main(): Unit / Stdout =
   handle { emit() } with trace.Trace {
 #                          ^ effect in a handler head
     log(msg, resume) -> resume(Stdout.print(msg))
@@ -411,7 +411,7 @@ test "addition" {                               # builtin test block
   assert 1 + 1 == 2                             # run by `kai test`
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 `test "..." { }`, `bench "..." { }`, and `check "..." with p: T { }`
@@ -442,26 +442,26 @@ comment line.
 
 ```kaikai
 #[doc("Adds one to its argument.")]            # item doc, single line
-pub fn addone(x: Int) : Int = x + 1
+pub fn addone(x: Int): Int = x + 1
 
 #[doc("""
 Multi-line doc. The body is CommonMark.
 """)]
-pub fn double(x: Int) : Int = x * 2
+pub fn double(x: Int): Int = x * 2
 
 #[derive(Eq, Show)]                            # structural impls
 pub type Color = Red | Green | Blue
 
 #[unstable]                                    # outside edition stability
-pub fn experimental() : Int = 0
+pub fn experimental(): Int = 0
 
 pub type Wallet = { owner: String, pin: Int }
 #[constructor]                                 # enables Wallet("ana") —
-pub fn wallet(owner: String) : Wallet          #   call syntax on the
+pub fn wallet(owner: String): Wallet           #   call syntax on the
   = Wallet { owner: owner, pin: 0 }            #   TYPE name; importers may
                                                #   qualify it: mod.Wallet("ana")
 
-fn main() : Int = addone(double(20)) + experimental() + Wallet("ana").pin
+fn main(): Int = addone(double(20)) + experimental() + Wallet("ana").pin
 ```
 
 `#[must_use]` / `#[must_use("message")]` goes on a `type` declaration.
@@ -474,9 +474,9 @@ make it the block's result:
 #[must_use("the fault is lost unless it is checked")]
 type Checked = Checked(Int)
 
-fn tag(n: Int) : Checked = Checked(n)
+fn tag(n: Int): Checked = Checked(n)
 
-fn main() : Unit / Stdout {
+fn main(): Unit / Stdout {
   tag(1) |> ignore
   let _ = tag(2)
   Stdout.print("ok")
@@ -508,9 +508,9 @@ with newlines. `kai doc`, editor hover and `--holes-json` read either.
 ##
 ## ## Notes
 ## Indentation after `## ` is kept, and `#{x}` is plain text.
-pub fn addone(x: Int) : Int = x + 1
+pub fn addone(x: Int): Int = x + 1
 
-fn main() : Int = addone(41)
+fn main(): Int = addone(41)
 ```
 
 A declaration takes `##` or `#[doc]`, never both:
@@ -518,9 +518,9 @@ A declaration takes `##` or `#[doc]`, never both:
 ```kaikai-neg
 ## Said once.
 #[doc("Said twice.")]
-fn f() : Int = 1
+fn f(): Int = 1
 
-fn main() : Int = f()
+fn main(): Int = f()
 ```
 
 A run that no declaration follows (a blank line, a `test`, an `import`,
@@ -541,7 +541,7 @@ and as assert axiom bench case check const effect else ensures extern false fn f
 ## Bindings
 
 ```kaikai
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let x = 42                                   # immutable
   let y: Int = 100                             # with annotation
 
@@ -569,12 +569,12 @@ A `let` pattern must match every value, unless an `else` says what the
 block is worth when it does not (`kai info match`):
 
 ```kaikai
-fn double(text: String) : Int {
+fn double(text: String): Int {
   let Some(n) = string.to_int(text) else 0      # `n` from here on
   n * 2
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{double("4")} #{double("x")}")
+fn main(): Unit / Stdout = Stdout.print("#{double("4")} #{double("x")}")
 ```
 
 ## Local functions
@@ -584,21 +584,21 @@ block. It sees its own name, so it may recurse, and it reads the
 variables in scope where it is declared. Both body forms work.
 
 ```kaikai
-fn sum_to(n: Int) : Int = {
-  fn go(i: Int, acc: Int) : Int =              # recursive, captures n
+fn sum_to(n: Int): Int {
+  fn go(i: Int, acc: Int): Int =               # recursive, captures n
     if i > n { acc } else { go(i + 1, acc + i) }
   go(1, 0)
 }
 
-fn report(prefix: String) : Unit / Stdout = {
-  fn line(k: Int) : Unit / Stdout {            # block body
+fn report(prefix: String): Unit / Stdout {
+  fn line(k: Int): Unit / Stdout {             # block body
     Stdout.print("#{prefix}#{k}")
   }
   line(1)
   line(2)
 }
 
-fn main() : Unit / Stdout = report("sum=#{sum_to(3)} ")
+fn main(): Unit / Stdout = report("sum=#{sum_to(3)} ")
 ```
 
 - Parameters are annotated. The return type and effect row are
@@ -620,10 +620,10 @@ fn main() : Unit / Stdout = report("sum=#{sum_to(3)} ")
 ## Lambdas
 
 ```kaikai
-fn run_with(f: (Int) -> Int, x: Int) : Int = f(x)
+fn run_with(f: (Int) -> Int, x: Int): Int = f(x)
 
-fn main() : Int = {
-  let f1 = (x) => x + 1                        # unary arrow
+fn main(): Int {
+  let f1 = x => x + 1                          # unary arrow
   let f2 = (a, b) => a * b                     # multi-arg arrow
   let r1 = run_with(. + 10, 5)                 # placeholder `.`: in a
                                                # call argument or a pipe stage
@@ -632,15 +632,24 @@ fn main() : Int = {
 }
 ```
 
+`(a, b) => ...` takes two arguments. To take one tuple apart, use the
+block form, `{ (a, b) -> ... }` (§Trailing lambdas):
+
+```kaikai
+fn sums(ps: [(Int, Int)]): [Int] = ps | { (a, b) -> a + b }
+
+fn main(): Int = 0
+```
+
 ## Trailing lambdas
 
 ```kaikai
-fn each_of[a, e](xs: [a], f: (a) -> Unit / e) : Unit / e = match xs {
+fn each_of[a, e](xs: [a], f: (a) -> Unit / e): Unit / e = match xs {
   []         -> ()
   [h, ...t]  -> { f(h); each_of(t, f) }
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   each_of([1, 2, 3]) { x ->                    # block lambda
     Stdout.print("got #{x}")
   }
@@ -651,7 +660,7 @@ A block lambda's parameter may be a tuple pattern, destructuring a
 `Pair`/tuple argument inline instead of an explicit `let`:
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let rows = ["a", "b", "c"]
   foreach(rows |> enumerate()) { (row, line) ->   # binds row, line from the Pair
     Stdout.print("#{row}: #{line}")
@@ -674,7 +683,7 @@ argument: `f { body }` is `f(() => body)` — the form `region { }` and
 ```kaikai
 import loop
 
-fn classify(n: Int) : String = {
+fn classify(n: Int): String {
   if n == 0 {
     "zero"
   } else {
@@ -685,7 +694,7 @@ fn classify(n: Int) : String = {
   }
 }
 
-fn count_to(n: Int) : Int / Stdout = {
+fn count_to(n: Int): Int / Stdout {
   var i := 0
   while { i < n } {
     Stdout.print("#{i}")
@@ -694,7 +703,7 @@ fn count_to(n: Int) : Int / Stdout = {
   i
 }
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   Stdout.print(classify(0))
   Stdout.print(classify(5))
   let _ = count_to(3)
@@ -711,10 +720,10 @@ and returns `Unit`, so it closes a `Unit` body. The map-pipe `|` builds
 a new collection instead; dropping that value is a lint warning.
 
 ```kaikai
-fn shout(xs: [String]) : Unit / Stdout =
+fn shout(xs: [String]): Unit / Stdout =
   xs |! println("#{.}!")
 
-fn main() : Unit / Stdout = shout(["a", "b"])
+fn main(): Unit / Stdout = shout(["a", "b"])
 ```
 
 ## Pipes
@@ -723,12 +732,12 @@ Five pipes, each with one intent. See `kai info pipes` for the full
 treatment.
 
 ```kaikai
-fn double(x: Int) : Int = x * 2
-fn gt1(x: Int) : Bool = x > 1
-fn single(x: Int) : [Int] = [x, x]
-fn sub(a: Int, b: Int) : Int = a - b
+fn double(x: Int): Int = x * 2
+fn gt1(x: Int): Bool = x > 1
+fn single(x: Int): [Int] = [x, x]
+fn sub(a: Int, b: Int): Int = a - b
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = 5 |> double                          # |> apply
   let b = [1, 2, 3] | double                   # | map (head-type)
   let c = [1, 2] || single                     # || flat-map
@@ -753,10 +762,10 @@ to the closing `)` or `,`: `xs | (o => o |> unwrap_or(0))` (see
 `kai info pipes`).
 
 ```kaikai
-fn is_leap(y: Int) : Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
-fn add(a: Int, b: Int) : Int = a + b
+fn is_leap(y: Int): Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+fn add(a: Int, b: Int): Int = a + b
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   [1900, 2000, 2024] |! println("#{.}: #{is_leap(.)}")
   let ys = [1, 2, 3] | add(., 10)              # [11, 12, 13]
   let big = [1, 5, 9] |? . > 3                 # [5, 9]
@@ -767,16 +776,16 @@ fn main() : Unit / Stdout = {
 The closest stage owns a `.`. An explicit lambda or a handler is a
 barrier: a `.` inside it belongs to a stage inside it, never to one
 around it. `|>` is not a stage; it keeps `_`. Two nested stages that
-both use `.` are an error — name one element with `(x) => ...`:
+both use `.` are an error — name one element with `x => ...`:
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let _ = [[1, 2], [3]] | (. | . + 1)           # error: both use `.`
 }
 ```
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let _ = [[1, 2], [3]] | (row: [Int]) => (row | . + 1)
 }
 ```
@@ -797,10 +806,10 @@ element is a stage that writes the `.` as an argument.
 type Addr = { city: String }
 type Person = { name: String, addr: Addr }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let people = [Person { name: "ana", addr: Addr { city: "Hanga Roa" } }]
-  let names  = people | .name                    # (p) => p.name
-  let cities = people | .addr.city               # (p) => p.addr.city
+  let names  = people | .name                    # p => p.name
+  let cities = people | .addr.city               # p => p.addr.city
   let lens   = (people | .name) | length(.)      # the stage owns the `.`
   let init   = people | .name |? starts_with(., "a")
   let upper  = Some("hi") | length(.)
@@ -820,7 +829,7 @@ above. Left as a statement whose value is dropped it is a compile
 error:
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = 3
   .to_string()                                 # error: a section whose
   Stdout.print("#{n}")                         #   value is discarded
@@ -831,12 +840,12 @@ fn main() : Unit / Stdout = {
 
 ```kaikai
 effect Greeter {
-  greet(s: String) : Unit
+  greet(s: String): Unit
 }
 
-fn say(name: String) : Unit / Greeter = Greeter.greet(name)
+fn say(name: String): Unit / Greeter = Greeter.greet(name)
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let result = handle {
     say("world")
     42
@@ -850,8 +859,8 @@ fn main() : Int / Stdout = {
 
 In a function type, the row appears after `/`: `: T / E1 + E2`.
 Empty row means pure. A row after an arrow type binds to that arrow:
-`fn f() : (Int) -> Int / Log` is pure and returns a closure that
-performs `Log`, while `fn f() : ((Int) -> Int) / Log` performs `Log`
+`fn f(): (Int) -> Int / Log` is pure and returns a closure that
+performs `Log`, while `fn f(): ((Int) -> Int) / Log` performs `Log`
 and returns a pure closure. A row label takes type args (`/ State[Int] +
 Reader[String]`); a lowercase name is a row VARIABLE (`fn each[a, e](
 xs: [a], f: (a) -> Unit / e) : Unit / e` — the tail stays open and
@@ -865,10 +874,10 @@ A clause that only resumes is written `op(args) = value`, which means
 before it, so the first is the innermost:
 
 ```kaikai
-effect Ask { ask() : Int }
-effect Log { say(s: String) : Unit }
+effect Ask { ask(): Int }
+effect Log { say(s: String): Unit }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = handle {
     Log.say("asking")
     Ask.ask()
@@ -898,9 +907,9 @@ value becomes the handler state, read as `state`) and `finally { }`
 fill the same slot, so a handler uses one or the other.
 
 ```kaikai
-effect Guard { step() : Unit }
+effect Guard { step(): Unit }
 
-fn main() : Int / Stdout = handle {
+fn main(): Int / Stdout = handle {
   Guard.step()
   0
 } with Guard {
@@ -916,7 +925,7 @@ fn main() : Int / Stdout = handle {
 ```kaikai
 type Color = Red | Green | Blue
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = 42 + 0xFF + 0b1010                   # numbers (also 0XFF, 0B1010)
   let sep = 1_000_000 + 0xDEAD_BEEF            # `_` digit separator, any base
   let r = 3.14 + 2.5e-2                        # reals
@@ -960,12 +969,12 @@ when `b <= a`. It is written wherever `[a..b]` is, with a step
 range needs its end.
 
 ```kaikai
-fn digit(n: Int) : Bool = match n {
+fn digit(n: Int): Bool = match n {
   0..<10 -> true
   _ -> false
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   [0..<3] |! println("#{.}: #{digit(.)}")
 }
 ```
@@ -985,7 +994,7 @@ module, which the file imports; `kai info seq` has the full treatment.
 ```kaikai
 import seq
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let abc = lazy [1, 2, 3]                     # a Seq of three cells
   let more = lazy [0, ...abc]                  # spread: the rest, last
   let nat = lazy [0..]                         # endless: 0, 1, 2, …
@@ -1000,7 +1009,7 @@ fn main() : Unit / Stdout = {
 A range with no end is legal only after `lazy`:
 
 ```kaikai-neg
-fn main() : Int = {
+fn main(): Int {
   let nat = [0..]                              # error: a list has an end;
   0                                            #   write `lazy [0..]`
 }
@@ -1075,11 +1084,11 @@ separators are not specs.
 only inside `#[doc]`). Embedded `"` and `""` need no escaping.
 
 ```kaikai
-fn help_text(version: Int) : String = """usage: mark v#{version}
+fn help_text(version: Int): String = """usage: mark v#{version}
 
   mark <file.md>"""
 
-fn main() : Unit / Stdout = Stdout.print(help_text(2))
+fn main(): Unit / Stdout = Stdout.print(help_text(2))
 ```
 
 The literal is byte-exact: the newline after the opening `"""` is
@@ -1100,7 +1109,7 @@ and its size limits are in the `regexp` module doc.
 ```kaikai
 import regexp
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let re = ~r/^[a-z]+$/
   let lbl = if regexp.matches("abc", re) { "yes" } else { "no" }
   Stdout.print(lbl)
@@ -1204,9 +1213,9 @@ mixed types still receives the literal at its default type.
 ```kaikai
 import decimal
 
-fn next(x: Int128) : Int128 = x + 1
+fn next(x: Int128): Int128 = x + 1
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let d : Decimal = 2.5
   println("#{next(41)} #{next(0) == 1} #{d * 2 == 5}")
 }
@@ -1227,7 +1236,7 @@ compile-time error that points you here.)
 ```kaikai
 import math.bigint
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = 1000000007n                          # `n` suffix → BigInt
   let sq = bigint.mul(a, a)                    # exact, even past 2^64
   Stdout.print(show(sq))                       # Show renders decimal
@@ -1254,7 +1263,7 @@ are total, `div` takes an explicit truncating target scale.
 ```kaikai
 import decimal_big as db
 
-fn main() : Unit / Stdout =
+fn main(): Unit / Stdout =
   match db.parse("123456789012345678901234567890.123456789") {
     Some(d) -> Stdout.print(show(db.mul(d, db.from_int(2))))   # exact
     None    -> Stdout.print("parse error")
@@ -1274,7 +1283,7 @@ and `recip` stay exact and reduced.
 import rational as rat
 import math.bigint
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let half  = rat.make(bigint.from_int(1), bigint.from_int(2))
   let third = rat.make(bigint.from_int(1), bigint.from_int(3))
   Stdout.print(show(rat.add(half, third)))                    # 5/6
@@ -1310,7 +1319,7 @@ import collections.map
 import collections.set
 import core.io
 
-fn main() : Unit / Stdout {
+fn main(): Unit / Stdout {
   let m = %{ "a": 1, "b": 2 }                  # Map  (immutable, pure)
   let s = %[ 1, 2, 3 ]                          # Set  (immutable, pure)
   let em : Map[String, Int] = %{}              # empty Map
@@ -1337,7 +1346,7 @@ import collections.map
 import collections.set
 import core.io
 
-fn main() : Unit / Stdout + Mutable {
+fn main(): Unit / Stdout + Mutable {
   let m = map.from([Pair { fst: "a", snd: 1 }, Pair { fst: "b", snd: 2 }])
   let s = set.from([10, 20, 30])
   let a = array.from([1, 2, 3])                 # element slot inferred
@@ -1361,7 +1370,7 @@ import collections.hashset
 import collections.convert
 import core.io
 
-fn main() : Unit / Stdout + Mutable {
+fn main(): Unit / Stdout + Mutable {
   let m = %{ "a": 1, "b": 2 }
   let h = m |> to_hashmap()                        # Map -> HashMap (mutable)
   hashmap.put(h, "c", 3)                        # mutate the open handle
@@ -1392,14 +1401,14 @@ annotations already use.
 ```kaikai
 type Point = { x: Int, y: Int }
 
-fn make_point(x: Int, y: Int) : Point = Point { x, y }       # punning
+fn make_point(x: Int, y: Int): Point = Point { x, y }        # punning
 
-fn area_at_origin(p: Point) : Int = match p {
+fn area_at_origin(p: Point): Int = match p {
   { x: 0, y: 0 } -> 0                                        # match values
   { x, y }       -> x * y                                    # pattern punning
 }
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let p = Point { x: 3, y: 4 }                               # type prefix REQUIRED
                                                              # in expression position
   let q = Point { 3, 4 }                                     # positional: fields in
@@ -1425,10 +1434,10 @@ a prefix; `T { ...p, a.b: v }` takes paths too.
 type Address = { city: String, zip: Int }
 type User = { name: String, address: Address }
 
-fn move_to(u: User, city: String, zip: Int) : User =
+fn move_to(u: User, city: String, zip: Int): User =
   { ...u, address.city: city, address.zip: zip }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let u = User { name: "ann", address: Address { city: "Paris", zip: 1 } }
   Stdout.print(move_to(u, "Lima", 2).address.city)
 }
@@ -1436,7 +1445,7 @@ fn main() : Unit / Stdout = {
 
 The record is the type of the spread value, so that type has to be known
 there. Where braces open a block (a function body without `=`, an `if`
-branch) they stay a block: write `fn f(p: P) : P = { ...p, x: 1 }`.
+branch) they stay a block: write `fn f(p: P): P = { ...p, x: 1 }`.
 
 A record literal may qualify the type through a module alias
 (`geo.Point { x: 1, y: 2 }`), and a record pattern may carry the
@@ -1447,7 +1456,7 @@ A record is also built with parentheses, by position or by label:
 ```kaikai
 type Point = { x: Int, y: Int }
 
-fn main() : Int {
+fn main(): Int {
   let x = 1
   let y = 2
   let a = Point(1, 2)                    # fields in declaration order
@@ -1474,12 +1483,12 @@ every parameter is still given once.
 ```kaikai
 type Shape = Circle(r: Int) | Rect(w: Int, h: Int)    # named payloads
 
-fn area(s: Shape, scale: Int) : Int = match s {
+fn area(s: Shape, scale: Int): Int = match s {
   Circle(r:) -> 3 * r * r * scale        # pun in a pattern
   Rect(w: w, ..) -> w * scale            # without `..`, name every payload
 }
 
-fn main() : Int =
+fn main(): Int =
   area(scale: 2, s: Rect(h: 3, w: 4)) + (Circle(1) |> area(scale: 1))
 ```
 
@@ -1500,10 +1509,10 @@ the same four. `t.0.1` is two projections, and `| .0` is a point-free
 section.
 
 ```kaikai
-fn make_pair() : (Int, Int) = (10, 20)
-fn make_triple() : (Int, Int, Int) = (1, 2, 3)
+fn make_pair(): (Int, Int) = (10, 20)
+fn make_triple(): (Int, Int, Int) = (1, 2, 3)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let pr = make_pair()
   let tr = make_triple()
   Stdout.print("pair=#{pr.fst},#{pr.snd}")
@@ -1519,28 +1528,28 @@ stops at 4 — a 5-tuple is an error; reach for a record.
 ```kaikai
 type Point = { x: Int, y: Int }
 
-fn first(xs: [Int]) : Option[Int] = match xs {
+fn first(xs: [Int]): Option[Int] = match xs {
   []             -> None                        # empty list
   [x, ..._]      -> Some(x)                     # head + ignored rest
 }
 
-fn sign(n: Int) : String = match n {
+fn sign(n: Int): String = match n {
   0  -> "zero"                                  # int literal
   -1 -> "minus-one"                             # negative literal
   k if k > 0 -> "pos"                           # `if` guard (plain match)
   _  -> "neg"
 }
 
-fn origin(p: Point) : Bool = match p {
+fn origin(p: Point): Bool = match p {
   { x: 0, y: 0 } -> true                        # record pattern w/ values
   _              -> false
 }
 
-fn swap(pr: (Int, Int)) : (Int, Int) = match pr {
+fn swap(pr: (Int, Int)): (Int, Int) = match pr {
   (a, b) -> (b, a)                              # tuple pattern
 }
 
-fn list_info(xs: [Int]) : String = match xs {
+fn list_info(xs: [Int]): String = match xs {
   whole as [_, ...]  -> "non-empty len=#{whole |> length()}"
                                                 # `as` binds the entire
                                                 # scrutinee; bare `...`
@@ -1549,19 +1558,19 @@ fn list_info(xs: [Int]) : String = match xs {
   []                 -> "empty"
 }
 
-fn size_class(n: Int) : String = match n {
+fn size_class(n: Int): String = match n {
   1..9    -> "small"                            # range pattern (Int or
   -9..0   -> "neg"                              #   Char literals, incl.
   _       -> "big"                              #   negative bounds)
 }
 
-fn addboth(a: Int, b: Int) : Int = match a, b { # multi-scrutinee match:
+fn addboth(a: Int, b: Int): Int = match a, b { # multi-scrutinee match:
   0, y          -> y                            #   up to 4 scrutinees, one
   x, y if x < 0 -> y                            #   pattern list per arm
   x, y          -> x + y                        #   (plain-match `if` guard)
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   match first([1, 2, 3]) {
     Some(n) -> Stdout.print("first=#{n}")
     None    -> Stdout.print("empty")
@@ -1585,14 +1594,14 @@ type Point = { x: Int, y: Int }
 
 type Color = Red | Blue | Green
 
-fn warm(c: Color) : Bool = match c {
+fn warm(c: Color): Bool = match c {
   Red          -> true
   Blue | Green -> false                         # or-pattern, any depth
 }
 
-fn on_axis(p: Point) : Bool = p is { x: 0, .. } | { y: 0, .. }
+fn on_axis(p: Point): Bool = p is { x: 0, .. } | { y: 0, .. }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print("#{warm(Red)} #{on_axis(Point { x: 0, y: 3 })}")
 }
 ```
@@ -1612,16 +1621,16 @@ too (`kai info holes`, `kai info match`).
 ## Postfix `!` — Option/Result propagation
 
 ```kaikai
-fn lookup_a() : Option[Int] = Some(3)
-fn lookup_b() : Option[Int] = Some(4)
+fn lookup_a(): Option[Int] = Some(3)
+fn lookup_b(): Option[Int] = Some(4)
 
-fn add_them() : Option[Int] = {
+fn add_them(): Option[Int] {
   let a = lookup_a()!                          # unwrap or early-return None
   let b = lookup_b()!
   Some(a + b)
 }
 
-fn main() : Unit / Stdout = match add_them() {
+fn main(): Unit / Stdout = match add_them() {
   Some(n) -> Stdout.print("sum=#{n}")
   None    -> Stdout.print("none")
 }
@@ -1642,9 +1651,9 @@ effects join the enclosing row, and `o ?? f()!` propagates from the
 enclosing function.
 
 ```kaikai
-fn parse(s: String) : Option[Int] = string.to_int(s)
+fn parse(s: String): Option[Int] = string.to_int(s)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let none: Option[Int] = None
   Stdout.print(show(parse("12") ?? 0))         # 12
   Stdout.print(show(none ?? 7))                # 7
@@ -1659,7 +1668,7 @@ fn main() : Unit / Stdout = {
 side takes everything tighter: `n ?? 0 + 1` is `n ?? (0 + 1)` and
 `s ?? "" ++ "!"` is `s ?? ("" ++ "!")`. `a ?? false or c` is
 `(a ?? false) or c`. A `??` at the start of the next line continues the
-expression. In a lambda, `(x) => x ?? 0` keeps `??` in the body.
+expression. In a lambda, `x => x ?? 0` keeps `??` in the body.
 
 Errors with their own message: a `Result` or other non-Option on the
 left, a right side that is not the inner type, `o! ?? d` (the `!` has
@@ -1672,10 +1681,10 @@ already unwrapped), and `x |> f() ?? d`, where `??` would become the
 unit m
 unit s
 
-fn area(w: Real<m>, h: Real<m>) : Real<m^2> = w * h
-fn area_of[u: Measure](w: Real<u>, h: Real<u>) : Real<u^2> = w * h
+fn area(w: Real<m>, h: Real<m>): Real<m^2> = w * h
+fn area_of[u: Measure](w: Real<u>, h: Real<u>): Real<u^2> = w * h
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let g = 9.81<m/s^2>                          # literal with unit
   let t = 2.0<s>
   let v = g * t                                # inferred Real<m/s>
@@ -1717,7 +1726,7 @@ exponent there is a unit-level integer literal — see `kai info units`.
 Capability read / write — naked read and `cap := v`:
 
 ```kaikai
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   var tally := 0
   tally := tally + 1                           # `:=` writes
   tally := tally + 1                           # `tally` reads naked
@@ -1735,7 +1744,7 @@ flows through string interpolation (`"#{tally}"`) like any other name.
 Array indexing — `a[i]` reads, `a[i] := v` writes:
 
 ```kaikai
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let arr = array_make(3, 0)                   # local array
   arr[0] := 42                                 # array index write
   let n = arr[0]                               # array index read
@@ -1753,7 +1762,7 @@ traffic rides the `Mutable` effect:
 ```kaikai
 type Cfg = { counter: Ref[Int] }
 
-fn main() : Unit / Stdout + Mutable = {
+fn main(): Unit / Stdout + Mutable {
   let r = &10                                  # make a Ref[Int]
   r := @r + 32                                 # deref-and-write
   let cfg = Cfg { counter: &0 }
@@ -1765,18 +1774,18 @@ fn main() : Unit / Stdout + Mutable = {
 ## Typed holes
 
 ```kaikai
-fn maybe(s: String) : Int = {
+fn maybe(s: String): Int {
   let n = ?                                    # anonymous hole
   let m = ?fallback                            # named hole
   n + m
 }
 
-fn later(x: Int) : Int = todo!("write me")     # compiles at any type;
+fn later(x: Int): Int = todo!("write me")      # compiles at any type;
                                                #   panics if reached.
                                                #   Plain string only —
                                                #   no interpolation
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The checker reports each hole with expected type and bindings in
@@ -1795,12 +1804,12 @@ compiler never infers it. A named form `region { r -> ... }` binds the
 region itself for APIs that take one.
 
 ```kaikai
-fn sum_list(xs: [Int]) : Int = match xs {
+fn sum_list(xs: [Int]): Int = match xs {
   []        -> 0
   [h, ...t] -> h + sum_list(t)
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let total = region {                          # bump-arena scope
     let a = [1, 2, 3, 4, 5]                      # built in the arena
     let b = [10, 20, 30]                         # built in the arena
@@ -1835,117 +1844,117 @@ the benchmark in `docs/benchmarks/region-120-2026-05-31.md`.
 These look plausible but DO NOT EXIST. Do not write them.
 
 ```kaikai-neg
-effect Ask { ask() : Int }
+effect Ask { ask(): Int }
 
-fn main() : Int =
+fn main(): Int =
   handle { Ask.ask() } with Ask {
     ask() = resume(1)            # a `=` clause has no `resume`: write `ask() = 1`
   }
 ```
 
 ```kaikai-neg
-fn pad(s: String, n: Int = 2) : String = s     # no default arguments
+fn pad(s: String, n: Int = 2): String = s      # no default arguments
 ```
 
 ```kaikai-neg
-fn sub(a: Int, b: Int) : Int = a - b
-fn main() : Int = sub(a: 1, 2)                 # no positional after a label
+fn sub(a: Int, b: Int): Int = a - b
+fn main(): Int = sub(a: 1, 2)                  # no positional after a label
 ```
 
 ```kaikai-neg
-fn sub(a: Int, b: Int) : Int = a - b
-fn main() : Int = sub(a = 1, b = 2)            # a label is `a: 1`
+fn sub(a: Int, b: Int): Int = a - b
+fn main(): Int = sub(a = 1, b = 2)             # a label is `a: 1`
 ```
 
 ```kaikai-neg
-fn main() : Int = (\x -> x + 1)(5)            # Haskell lambda
+fn main(): Int = (\x -> x + 1)(5)             # Haskell lambda
 ```
 
 ```kaikai-neg
 type P = { x: Int }
-fn f(p: P) : P = { p with x: 1 }               # write { ...p, x: 1 }
+fn f(p: P): P = { p with x: 1 }                # write { ...p, x: 1 }
 ```
 
 ```kaikai-neg
 type S = Red | Green
-fn f() : S = S::Red                            # write S.Red
+fn f(): S = S::Red                             # write S.Red
 ```
 
 ```kaikai-neg
-fn main() : [Int] = [1..10..2]                # no trailing step: [1, 3..10]
+fn main(): [Int] = [1..10..2]                 # no trailing step: [1, 3..10]
 ```
 
 ```kaikai-neg
-fn main() : [Int] = [1..<]                    # an exclusive range has an end
+fn main(): [Int] = [1..<]                     # an exclusive range has an end
 ```
 
 ```kaikai-neg
-fn main() : Int = (1, 2, 3, 4, 5).4           # tuples stop at four: .0 to .3
+fn main(): Int = (1, 2, 3, 4, 5).4            # tuples stop at four: .0 to .3
 ```
 
 ```kaikai-neg
 import collections.vec
 
-fn main() : Unit = {
+fn main(): Unit {
   let v = vec.make(1, 0)
   v[0] := 1                                   # `v` is not a `var`
 }
 ```
 
 ```kaikai-neg
-fn main() : String = "\101"                   # no octal escapes
+fn main(): String = "\101"                    # no octal escapes
 ```
 
 ```kaikai-neg
-fn main() : String = "\a\b\f\v\?"             # no \a \b \f \v \?
+fn main(): String = "\a\b\f\v\?"              # no \a \b \f \v \?
                                               # (write \x07 \x08 …)
 ```
 
 ```kaikai-neg
-fn main() : String = "\x4"                    # \x is EXACTLY 2 digits
+fn main(): String = "\x4"                     # \x is EXACTLY 2 digits
 ```
 
 ```kaikai-neg
-fn main() : String = "\u1b"                   # \u needs braces: \u{1b}
+fn main(): String = "\u1b"                    # \u needs braces: \u{1b}
 ```
 
 ```kaikai-neg
-fn main() : Int = (fn x -> x + 1)(5)          # ML lambda
+fn main(): Int = (fn x -> x + 1)(5)           # ML lambda
 ```
 
 ```kaikai-neg
-fn main() : Int = {
-  fn id[a](x: a) : a = x                       # no generic local function
+fn main(): Int {
+  fn id[a](x: a): a = x                        # no generic local function
   id(1)
 }
 ```
 
 ```kaikai-neg
-fn main() : Bool = {
-  fn even(n: Int) : Bool = n == 0 or odd(n - 1)   # no mutual recursion
-  fn odd(n: Int) : Bool = n != 0 and even(n - 1)  #   between local functions
+fn main(): Bool {
+  fn even(n: Int): Bool = n == 0 or odd(n - 1)    # no mutual recursion
+  fn odd(n: Int): Bool = n != 0 and even(n - 1)   #   between local functions
   even(4)
 }
 ```
 
 ```kaikai-neg
-fn main() : [Int] = [1, 2, 3] | (+ 1)         # operator section
+fn main(): [Int] = [1, 2, 3] | (+ 1)          # operator section
 ```
 
 ```kaikai-neg
-fn main() : [Int] = [x * 2 for x in [1, 2, 3]]  # Python list comp
+fn main(): [Int] = [x * 2 for x in [1, 2, 3]]   # Python list comp
 ```
 
 ```kaikai-neg
-fn main() : Int = [1, 2, 3].length()          # no methods: `xs |> length()`
+fn main(): Int = [1, 2, 3].length()           # no methods: `xs |> length()`
 ```
 
 ```kaikai-neg
-fn main() : Int = do { let x = 1; let y = 2; x + y }  # Haskell do
+fn main(): Int = do { let x = 1; let y = 2; x + y }   # Haskell do
 ```
 
 ```kaikai-neg
-fn main() : Int = x + y where { let x = 1; let y = 2 }  # Haskell where
+fn main(): Int = x + y where { let x = 1; let y = 2 }   # Haskell where
 ```
 
 ```kaikai-neg
@@ -1955,12 +1964,12 @@ type Foo<T> = T                                # angle generics
 
 ```kaikai-neg
 /// Rust-style doc comment                     # no /// or //! docs
-pub fn documented() : Int = 1                  # (use `##` lines)
+pub fn documented(): Int = 1                   # (use `##` lines)
 ```
 
 ```kaikai-neg
-fn fib(0) : Int = 0                            # no literal-in-signature
-fn fib(n: Int) : Int = fib(n - 1)              #   multi-clause; use a
+fn fib(0): Int = 0                            # no literal-in-signature
+fn fib(n: Int): Int = fib(n - 1)              #   multi-clause; use a
                                                #   `match` body
 ```
 
@@ -1977,38 +1986,38 @@ type Evidence = SameBytecode()                 # no empty payload parens
 ```
 
 ```kaikai-neg
-fn pick() : Int = null                         # no null
+fn pick(): Int = null                          # no null
 ```
 
 ```kaikai-neg
-fn risky() : Int = throw "boom"                # no throw
+fn risky(): Int = throw "boom"                 # no throw
 ```
 
 ```kaikai-neg
-fn main() : Int = {
+fn main(): Int {
   for x in [1, 2, 3] { print(x) }              # no for-in
   0
 }
 ```
 
 ```kaikai-neg
-fn main() : Int = {
+fn main(): Int {
   return 42                                    # no return statement
 }
 ```
 
 ```kaikai-neg
-fn main() : Int = {
+fn main(): Int {
   if let Some(n) = Some(1) { n } else { 0 }    # no if-let
 }
 ```
 
 Use instead:
 
-- `fn f(0) = ...` / `fn f(n) when ... = ...` (Elixir multi-clause head) → `fn f(n: Int) : T = match n { 0 -> ...; _ -> ... }`
+- `fn f(0) = ...` / `fn f(n) when ... = ...` (Elixir multi-clause head) → `fn f(n: Int): T = match n { 0 -> ...; _ -> ... }`
 - `n when cond ->` (match guard) → `n if cond ->`
 - `whole @ pattern` → `whole as pattern`
-- `\x -> body` / `fn x -> body` → `(x) => body`
+- `\x -> body` / `fn x -> body` → `x => body`
 - `(+ 1)` → `(x => x + 1)`
 - `[x*2 for x in xs]` → `xs | (x => x * 2)`
 - `do { ... }` → block body

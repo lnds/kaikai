@@ -141,7 +141,7 @@ suppress the site without re-reading the source. For this `greet.kai`:
 
 ```kaikai
 # Saludo: ñandú, café, 🎉 — multibyte text before every site.
-fn label(n: Int) : String = if "ñ" != "é" and n >= 2 { "muchos 🎉" } else { "uno ñ" }
+fn label(n: Int): String = if "ñ" != "é" and n >= 2 { "muchos 🎉" } else { "uno ñ" }
 
 fn main() = print(label(2))
 ```

@@ -12,7 +12,7 @@ The dispatching parameter has type `Self` (capitalized). It is
 conventionally named `x` (matching `stdlib/protocols.kai`), though
 `self` or any other identifier is legal — there is no implicit
 receiver. Op declarations inside `protocol { ... }` omit `fn`;
-`impl` bodies use the full `fn name(...) : R = ...` form.
+`impl` bodies use the full `fn name(...): R = ...` form.
 
 ## Stdlib protocols
 
@@ -41,19 +41,19 @@ not need more than they say:
 
 ```kaikai
 pub protocol Sink {
-  put[a: Show](sink: Self, x: a) : String
+  put[a: Show](sink: Self, x: a): String
 }
 
 type Log = { name: String }
 
 impl Sink for Log {
-  fn put[a](sink: Log, x: a) : String = "#{sink.name}: #{x}"
+  fn put[a](sink: Log, x: a): String = "#{sink.name}: #{x}"
 }
 
-pub fn put_twice[s: Sink, a: Show](sink: s, x: a) : String =
+pub fn put_twice[s: Sink, a: Show](sink: s, x: a): String =
   put(sink, x) ++ put(sink, x)
 
-fn main() : Unit / Stdout = Stdout.print(put(Log { name: "log" }, 1))
+fn main(): Unit / Stdout = Stdout.print(put(Log { name: "log" }, 1))
 ```
 
 ## Generic functions and their copies
@@ -71,12 +71,12 @@ the copy it did not get and the budget there was. `#[specialize]` before the
 
 ```kaikai
 #[specialize]
-fn largest[t: Ord](xs: [t], best: t) : t = match xs {
+fn largest[t: Ord](xs: [t], best: t): t = match xs {
   [] -> best
   [x, ...rest] -> largest(rest, if best < x { x } else { best })
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{largest([3, 9, 4], 0)}")
+fn main(): Unit / Stdout = Stdout.print("#{largest([3, 9, 4], 0)}")
 ```
 
 A recursion that calls itself at an ever larger type (`f[t]` calling
@@ -96,7 +96,7 @@ protocol for one by wrapping it in a type of your own.
 type Color = Red | Green | Blue
 
 impl Show for Color {
-  fn show(c: Color) : String = match c {
+  fn show(c: Color): String = match c {
     Red   -> "red"
     Green -> "green"
     Blue  -> "blue"
@@ -104,7 +104,7 @@ impl Show for Color {
 }
 
 impl Eq for Color {
-  fn eq(a: Color, b: Color) : Bool = match (a, b) {
+  fn eq(a: Color, b: Color): Bool = match (a, b) {
     (Red, Red)     -> true
     (Green, Green) -> true
     (Blue, Blue)   -> true
@@ -112,7 +112,7 @@ impl Eq for Color {
   }
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print(show(Red))
   Stdout.print(show(Blue))
   Stdout.print(if eq(Red, Red) { "eq" } else { "neq" })
@@ -149,7 +149,7 @@ Some protocols can be derived. The annotation is `#[derive(...)]`
 #[derive(Show, Eq)]
 type Point = { x: Int, y: Int }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let p = Point { x: 3, y: 4 }
   Stdout.print(show(p))
 }
@@ -177,7 +177,7 @@ any protocol that declares it. Any other protocol has no generator, and
 deriving it is an error.
 
 `#[derive(Json)]` binds a record to the JSON DOM: it generates
-`to_json(self) : JsonValue` and a `<lower(T)>_of_json(v, path) :
+`to_json(self): JsonValue` and a `<lower(T)>_of_json(v, path) :
 Result[t, JsonError]` entry point. The DOM and the readers the derived
 code calls live in `encoding.json_bind`, which the deriving file imports.
 
@@ -188,7 +188,7 @@ import encoding.json_bind
 #[derive(Json)]
 type Person = { name: String, age: Int, nick: Option[String] }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let p = Person { name: "ana", age: 30, nick: None }
   Stdout.print(json_encode(to_json(p)))
   match json_decode("{\"name\":\"bo\",\"age\":7}") {

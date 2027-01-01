@@ -52,7 +52,7 @@ the modules it imports from its own directory.
 ## Tests
 
 ```kaikai
-fn double(n: Int) : Int = n * 2
+fn double(n: Int): Int = n * 2
 
 test "double doubles" {
   assert double(0) == 0
@@ -60,7 +60,7 @@ test "double doubles" {
   assert double(0 - 3) == 0 - 6
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 ### Effects in test bodies
@@ -87,13 +87,13 @@ instrument.
 ## Property checks
 
 ```kaikai
-fn double(n: Int) : Int = n * 2
+fn double(n: Int): Int = n * 2
 
 check "double of double is times 4" with n: Int {
   double(double(n)) == n * 4
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 A `check` body is a **Bool expression**, not a statement block:
@@ -110,13 +110,13 @@ counterexample.
 ## Benchmarks
 
 ```kaikai
-fn fib(n: Int) : Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+fn fib(n: Int): Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 
 bench "fib 10" {
   fib(10)
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The driver runs N iterations (default 1000, override `--iters` or
@@ -205,7 +205,7 @@ kai test .             # runs main.kai's blocks + tests/*.kai
 
 Files inside `tests/` follow the same rules as a top-level test
 file: at least one `test "..." { ... }` block plus an
-`fn main() : Int = 0` placeholder (a test build starts the test
+`fn main(): Int = 0` placeholder (a test build starts the test
 runner, not `main`, which a block may still call). Non-`*.kai` files
 (fixtures, golden files) under `tests/` are ignored by the runner.
 

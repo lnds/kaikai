@@ -100,6 +100,23 @@ for input in "$ROOT"/examples/fmt/doc_rewrite/*.input.kai; do
   fi
 done
 
+# The rewrites `--fmt-rewrite` adds: output pinned and a fixed point.
+for input in "$ROOT"/examples/fmt/rewrite/*.input.kai; do
+  name=$(basename "$input" .input.kai)
+  expected="${input%.input.kai}.expected.kai"
+  if "$KAIC2" $EDITION_FLAG --fmt-rewrite "$input" > "$tmp/rw.kai" 2> "$tmp/err" \
+     && diff -u "$expected" "$tmp/rw.kai" >> "$tmp/err" \
+     && "$KAIC2" $EDITION_FLAG --fmt-rewrite "$expected" > "$tmp/rw2.kai" 2>> "$tmp/err" \
+     && diff -u "$expected" "$tmp/rw2.kai" >> "$tmp/err"; then
+    echo "  OK   $name (rewrite)"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL $name — rewrite:"
+    sed 's/^/      /' "$tmp/err"
+    fail=$((fail + 1))
+  fi
+done
+
 # Layout search must stay linear in nesting depth: a match nested 255
 # deep in its arms, written on one line, formats inside the budget and
 # is a fixed point. A search that re-renders each level per probe never

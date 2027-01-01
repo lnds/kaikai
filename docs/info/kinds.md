@@ -94,9 +94,9 @@ same closure applies to `Nominal` and `ConstructorApp`.
 unit m
 unit s
 
-fn speed(d: Real<m>, t: Real<s>) : Real<m/s> = d / t
+fn speed(d: Real<m>, t: Real<s>): Real<m/s> = d / t
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let v = speed(100.0<m>, 9.5<s>)      # Real<m/s>
   Stdout.print("ok")
 }
@@ -117,7 +117,7 @@ type Header = {
   flags: U16<le>,        # little-endian
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let h = Header { magic: 0<be>, port: 0<be>, flags: 0<le> }
   Stdout.print("ok")
 }
@@ -133,7 +133,7 @@ for kaikai's own structural format.)
 #[derive(Layout)]
 type Packet = { magic: U32<be>, port: U16<be> }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let bytes = Packet { magic: 0<be>, port: 0<be> } |> to_bytes()
   match packet_from_bytes(bytes, 0) {
     Ok(c)  -> Stdout.print("port #{c.value.port}")
@@ -146,9 +146,9 @@ A big-endian value cannot be passed where little-endian is expected —
 the habitant rides the type and the typer keeps them apart:
 
 ```kaikai-neg
-fn take_be(x: U32<be>) : U32<be> = x
+fn take_be(x: U32<be>): U32<be> = x
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let le_val : U32<le> = 5<le>
   let bad = take_be(le_val)            # U32<le> ≠ U32<be>
   Stdout.print("no")
@@ -159,8 +159,8 @@ A `Composition` habitant stands alone: it has no product or power, so
 a composed annotation is rejected at the spot that writes it:
 
 ```kaikai-neg
-fn bad(x: U32<be^2>) : Int = 0        # be^2 does not exist
-fn main() : Unit / Stdout = Stdout.print("no")
+fn bad(x: U32<be^2>): Int = 0         # be^2 does not exist
+fn main(): Unit / Stdout = Stdout.print("no")
 ```
 
 ## Perm — the `Semilattice` kind
@@ -171,10 +171,10 @@ them: `open_read` returns `FileHandle<read>`, `open_write` returns
 Subsumption lets the joined handle flow into both:
 
 ```kaikai
-fn first_chunk(h: FileHandle<read>) : String / File =
+fn first_chunk(h: FileHandle<read>): String / File =
   match File.read_chunk(h, 64) { Ok(s) -> s Err(e) -> e }
 
-fn main() : Unit / Stdout + File = {
+fn main(): Unit / Stdout + File {
   match File.open_write("/tmp/kai_info_perm.txt") {
     Ok(h) -> {
       let _ = File.write_chunk(h, "hi")   # <read + write> ⊇ <write>
@@ -191,7 +191,7 @@ Writing through a read-only handle is a compile-time mismatch —
 `<read>` does not subsume into `<write>`:
 
 ```kaikai-neg
-fn main() : Unit / Stdout + File = {
+fn main(): Unit / Stdout + File {
   match File.open_read("/tmp/nope.txt") {
     Ok(h)  -> { let _ = File.write_chunk(h, "x"); Stdout.print("no") }
     Err(e) -> Stdout.print(e)
@@ -218,9 +218,9 @@ must have exactly `n` elements; a `[n: Dim]` type parameter threads
 the index through calls:
 
 ```kaikai
-fn head_of[n: Dim](v: Vec[Real]<n>) : Real = v[0]
+fn head_of[n: Dim](v: Vec[Real]<n>): Real = v[0]
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a : Vec[Real]<3> = [1.0, 2.0, 3.0]
   Stdout.print("#{head_of(a)}")
 }
@@ -229,13 +229,13 @@ fn main() : Unit / Stdout = {
 `Matrix[t]<m, n>` (in `stdlib/math/linalg.kai`) carries **two**
 positional habitants — the `<>` slot is a comma-separated list that
 unifies point to point, so shape rules live in operation signatures:
-`matmul(a: Matrix[Real]<m,n>, b: Matrix[Real]<n,p>) : Matrix[Real]<m,p>`
+`matmul(a: Matrix[Real]<m,n>, b: Matrix[Real]<n,p>): Matrix[Real]<m,p>`
 cancels the inner index by value equality.
 
 ```kaikai
 import math.linalg
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a : linalg.Matrix[Real]<2, 3> = linalg.of([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
   let b : linalg.Matrix[Real]<3, 2> = linalg.of([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
   let c : linalg.Matrix[Real]<2, 2> = linalg.matmul(a, b)
@@ -247,7 +247,7 @@ A wrong-length literal, a mismatched inner index, or a habitant of
 another kind in an index slot are all compile errors:
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a : Vec[Real]<3> = [1.0, 2.0]     # 2 elements cannot inhabit <3>
   Stdout.print("no")
 }
@@ -274,25 +274,25 @@ gives, without HKT's cost. `s[a] ~ List[Int]` unifies first-order
 
 ```kaikai
 protocol Container[s: Shape] {
-  first(xs: s[Int]) : Int
+  first(xs: s[Int]): Int
 }
 
 type Box[a] = Box(a)
 
 impl Container for Box {
-  fn first(xs: Box[Int]) : Int = match xs {
+  fn first(xs: Box[Int]): Int = match xs {
     Box(v) -> v
   }
 }
 
 impl Container for List {
-  fn first(xs: [Int]) : Int = match xs {
+  fn first(xs: [Int]): Int = match xs {
     []          -> 0
     [h, ..._t]  -> h
   }
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print("#{first(Box(7))}")
   Stdout.print("#{first([3, 4, 5])}")
 }
@@ -304,8 +304,8 @@ is rejected at formation — the cases that would reintroduce
 higher-order unification:
 
 ```kaikai-neg
-fn bad[s: Shape, t: Shape](xs: s[t[Int]]) : Int = 0   # composition
-fn main() : Unit / Stdout = Stdout.print("no")
+fn bad[s: Shape, t: Shape](xs: s[t[Int]]): Int = 0    # composition
+fn main(): Unit / Stdout = Stdout.print("no")
 ```
 
 A Shape protocol may declare a **law set** in its header to state which
@@ -321,24 +321,24 @@ lawful container fuses to a single traversal. An impl asserts
 
 ```kaikai
 protocol Sequence[s: Shape] : Functorial {
-  map(xs: s[Int], f: (Int) -> Int) : s[Int]
-  foldl(xs: s[Int], init: Int, f: (Int, Int) -> Int) : Int
+  map(xs: s[Int], f: (Int) -> Int): s[Int]
+  foldl(xs: s[Int], init: Int, f: (Int, Int) -> Int): Int
 }
 
 type Chain[a] = Empty | Link(a, Chain[a])
 
 impl Sequence for Chain {
-  fn map(xs: Chain[Int], f: (Int) -> Int) : Chain[Int] = match xs {
+  fn map(xs: Chain[Int], f: (Int) -> Int): Chain[Int] = match xs {
     Empty      -> Empty
     Link(h, t) -> Link(f(h), map(t, f))
   }
-  fn foldl(xs: Chain[Int], init: Int, f: (Int, Int) -> Int) : Int = match xs {
+  fn foldl(xs: Chain[Int], init: Int, f: (Int, Int) -> Int): Int = match xs {
     Empty      -> init
     Link(h, t) -> foldl(t, f(init, h), f)
   }
 }
 
-fn main() : Unit / Stdout = Stdout.print("ok")
+fn main(): Unit / Stdout = Stdout.print("ok")
 ```
 
 ## User-declared kinds
@@ -355,9 +355,9 @@ kind Imperial : AbelianGroup with imperial
 metric m
 imperial ft
 
-fn area[u: Metric](w: Real<u>, h: Real<u>) : Real<u^2> = w * h
+fn area[u: Metric](w: Real<u>, h: Real<u>): Real<u^2> = w * h
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = area(3.0<m>, 4.0<m>)         # Real<m^2>, Metric kind
   Stdout.print("ok")
 }
@@ -372,7 +372,7 @@ kind Frame : Composition with frame
 frame hdr
 frame body
 
-fn main() : Unit / Stdout = Stdout.print("ok")
+fn main(): Unit / Stdout = Stdout.print("ok")
 ```
 
 ## Habitant forms — one `with`, four shapes
@@ -405,9 +405,9 @@ A form-(b) kind in action — the value domain checks the habitant:
 ```kaikai
 kind Slot : AbelianGroup with Int
 
-fn hold(x: Real<3>) : Real<3> = x
+fn hold(x: Real<3>): Real<3> = x
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a : Real<3> = 5.0<3>
   let _ = hold(a)
   Stdout.print("ok")
@@ -417,9 +417,9 @@ fn main() : Unit / Stdout = {
 ```kaikai-neg
 kind Slot : AbelianGroup with Int
 
-fn bad(x: Real<Slot.USD>) : Int = 0     # `Int` values only, `<3>`-style
+fn bad(x: Real<Slot.USD>): Int = 0      # `Int` values only, `<3>`-style
 
-fn main() : Unit / Stdout = Stdout.print("no")
+fn main(): Unit / Stdout = Stdout.print("no")
 ```
 
 A closed set may name only engine-known atoms, and admits no habitant
@@ -428,13 +428,13 @@ declarations:
 ```kaikai-neg
 kind Frame : Composition over Int with fr { be le xyz }   # xyz unknown
 
-fn main() : Unit / Stdout = Stdout.print("no")
+fn main(): Unit / Stdout = Stdout.print("no")
 ```
 
 ```kaikai-neg
 layout xyz          # Layout is closed: be, le are fixed
 
-fn main() : Unit / Stdout = Stdout.print("no")
+fn main(): Unit / Stdout = Stdout.print("no")
 ```
 
 ## Worked example — a `Waterfall` kind (form c)
@@ -451,7 +451,7 @@ pct senior = 70
 pct mezz   = 20
 pct equity = 10
 
-fn main() : Unit / Stdout = Stdout.print("ok")
+fn main(): Unit / Stdout = Stdout.print("ok")
 ```
 
 The compiler parses, registers, and validates each measure; it does

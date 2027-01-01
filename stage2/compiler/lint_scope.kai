@@ -1,0 +1,532 @@
+#[doc("Lints that depend on what a file can name: a qualified call the pipe form reaches, and a plain import a selective one makes redundant.")]
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag_file
+import compiler.expr_positions
+import compiler.home_dup
+import compiler.infer_index
+import compiler.lex
+import compiler.lint_idiom
+import compiler.parse_state
+import compiler.resolve_names
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+# ---- the declarations of the unit --------------------------------------
+
+# A public function by its name, as the pipe would reach it: the module
+# declaring it, its arity and the head of its first parameter, `None` when
+# that parameter takes any type.
+pub(pkg) type Fun = { name: String, sym: SymId, mod: String, arity: Int, head: Option[HomHead] }
+
+# A call whose callee the typer settled, with the head of its first argument.
+type Fact = { key: String, target: SymId, head: HomHead, nargs: Int }
+
+#[doc("What the unit declares, as the two rules of this module read it.")]
+pub(pkg) type ScopeFacts = { funs: NameIndex[Fun], ops: NameIndex[String] }
+
+#[doc("Index the public functions and protocol operations of the whole unit.")]
+pub(pkg) fn scope_facts(all_decls: [Decl], tab: SymTab, root: String) : ScopeFacts =
+  foldl(
+    all_decls,
+    ScopeFacts { funs: idx_empty(), ops: idx_empty() },
+    (acc, d) => index_decl(acc, d, tab, root)
+  )
+
+fn index_decl(acc: ScopeFacts, d: Decl, tab: SymTab, root: String) : ScopeFacts =
+  match unwrap_decl(d) {
+    DFn(true, fid, _, params, _, _, _, _, _, _, _, mo) -> {
+      let sym = fnid_sym(fid)
+      let name = written_text(sym_name(tab, sym))
+      let fun = Fun {
+        name: name,
+        sym: sym,
+        mod: mo ?? root,
+        arity: length(params),
+        head: first_head(params, tab)
+      }
+      ScopeFacts { ...acc, funs: idx_prepend(acc.funs, name, fun) }
+    }
+    DProtocol(_, _, _, ops, _, _, _, _, _) -> ScopeFacts {
+      ...acc,
+      ops: foldl(
+        ops,
+        acc.ops,
+        (ix, o) => match o {
+          POp(name, _, _, _, _, _) -> idx_prepend(ix, name, name)
+        }
+      )
+    }
+    _ -> acc
+  }
+
+fn unwrap_decl(d: Decl) : Decl = match decl_transparent_inner(d) {
+  Some(inner) -> unwrap_decl(inner)
+  None -> d
+}
+
+fn first_head(params: [Param], tab: SymTab) : Option[HomHead] = match params {
+  [] -> None
+  [p, ..._] -> p.ptype || (t => type_head(t, tab))
+}
+
+# A type parameter has no head: it takes any value.
+fn type_head(t: TypeExpr, tab: SymTab) : Option[HomHead] = match t.tkind {
+  TyList(_) -> Some(HhBuiltin("[]"))
+  TyName(r, _) -> named_head(r, tab)
+  TyRefine(base, _, _) -> type_head(base, tab)
+  _ -> None
+}
+
+fn named_head(r: DeclRef, tab: SymTab) : Option[HomHead] = match r {
+  DrWritten(_, n) -> Some(HhBuiltin(written_text(n)))
+  DrSym(s) -> {
+    let name = written_text(sym_name(tab, s))
+    if is_builtin_name(name) { Some(HhBuiltin(name)) } else { Some(HhDecl(s)) }
+  }
+}
+
+fn is_builtin_name(name: String) : Bool =
+  any(
+    [
+      "Int",
+      "Real",
+      "Bool",
+      "String",
+      "Char",
+      "Unit",
+      "Byte",
+      "Int32",
+      "UInt32",
+      "UInt64",
+      "Int128"
+    ],
+    n => n == name
+  )
+
+fn same_head(a: HomHead, b: HomHead) : Bool = match a {
+  HhBuiltin(x) -> match b {
+    HhBuiltin(y) -> x == y
+    HhDecl(_) -> false
+  }
+  HhDecl(x) -> match b {
+    HhDecl(y) -> sym_same(x, y)
+    HhBuiltin(_) -> false
+  }
+}
+
+# A module origin spells the path an import writes with `__` between segments,
+# or only its last segment.
+fn same_module(path: String, mod: String) : Bool =
+  mod == path or mod == string_join(string_split(path, "."), "__") or mod == last_segment(path)
+
+fn option_list[t](o: Option[t]) : [t] = match o {
+  Some(x) -> [x]
+  None -> []
+}
+
+# ---- one file -----------------------------------------------------------
+
+#[doc("The qualified_call_pipe and redundant_plain_import findings of one file. `typed` and `written` are the file's declarations after typing and as the source spells them.")]
+pub(pkg) fn scope_findings(
+  facts: ScopeFacts,
+  all_decls: [Decl],
+  typed: [Decl],
+  written: [Decl],
+  src: String,
+  tab: SymTab
+) : [LintFinding] {
+  let toks = tokenize(src)
+  let uses = name_uses(toks, src, false, false, idx_empty())
+  let imports = file_imports(toks, src, Imports { plain: [], picks: [] })
+  list_append(
+    redundant_imports(imports, all_decls, uses, tab),
+    pipe_findings(facts, typed, written, imports, uses, tab)
+  )
+}
+
+# ---- the names a file gives a use ----------------------------------------
+
+# Whether an occurrence of a name is bare or only a member (`m.f`, `x |> f`).
+type Use = { name: String, member_only: Bool }
+
+# Identifiers outside import lines; those inside a string's `#{}` count as bare.
+fn name_uses(
+  toks: [Token],
+  src: String,
+  after_dot: Bool,
+  in_import: Bool,
+  acc: NameIndex[Use]
+) : NameIndex[Use] = match toks {
+  [] -> acc
+  [t, ...rest] -> match t.kind {
+    TkImport -> name_uses(rest, src, false, true, acc)
+    TkNewline -> name_uses(rest, src, after_dot, false, acc)
+    TkDot -> name_uses(rest, src, true, in_import, acc)
+    TkPipeApply -> name_uses(rest, src, true, in_import, acc)
+    TkString -> name_uses(
+      rest,
+      src,
+      false,
+      in_import,
+      string_names(tok_source(src, t), acc)
+    )
+    TkIdent -> if in_import {
+      name_uses(rest, src, false, true, acc)
+    } else {
+      name_uses(rest, src, false, false, add_use(acc, tok_source(src, t), after_dot))
+    }
+    _ -> name_uses(rest, src, false, in_import, acc)
+  }
+}
+
+fn string_names(span: String, acc: NameIndex[Use]) : NameIndex[Use] =
+  if string_contains(span, string_concat("#", "{")) {
+    foldl(
+      tokenize(string_slice(span, 1, string_length(span) - 2)),
+      acc,
+      (ix, t) => match t.kind {
+        TkIdent -> add_use(ix, tok_source(string_slice(span, 1, string_length(span) - 2), t), false)
+        _ -> ix
+      }
+    )
+  } else {
+    acc
+  }
+
+fn add_use(ix: NameIndex[Use], name: String, member: Bool) : NameIndex[Use] =
+  if member { ix } else { idx_prepend(ix, name, Use { name: name, member_only: false }) }
+
+fn used_bare(uses: NameIndex[Use], name: String) : Bool =
+  any(idx_chain(uses, name), u => u.name == name)
+
+# ---- imports ------------------------------------------------------------
+
+type Imports = { plain: [(String, Int, Int)], picks: [(String, [String])] }
+
+# Read from the tokens: the loader consumes the import declarations.
+fn file_imports(toks: [Token], src: String, acc: Imports) : Imports = match toks {
+  [] -> acc
+  [t, ...rest] -> match t.kind {
+    TkImport -> import_line(rest, src, t, "", acc)
+    _ -> file_imports(rest, src, acc)
+  }
+}
+
+fn import_line(toks: [Token], src: String, at: Token, path: String, acc: Imports) : Imports =
+  match toks {
+    [t, ...rest] -> match t.kind {
+      TkIdent -> import_line(rest, src, at, "#{path}#{tok_source(src, t)}", acc)
+      TkDot -> match rest {
+        [u, ...after] -> match u.kind {
+          TkLbrace -> pick_line(after, src, path, [], acc)
+          _ -> import_line(rest, src, at, "#{path}.", acc)
+        }
+        [] -> acc
+      }
+      TkNewline -> file_imports(rest, src, add_plain(acc, path, at))
+      _ -> file_imports(rest, src, acc)
+    }
+    [] -> add_plain(acc, path, at)
+  }
+
+fn add_plain(acc: Imports, path: String, at: Token) : Imports =
+  Imports { ...acc, plain: [(path, at.line, at.col), ...acc.plain] }
+
+fn pick_line(
+  toks: [Token],
+  src: String,
+  path: String,
+  names: [String],
+  acc: Imports
+) : Imports = match toks {
+  [t, ...rest] -> match t.kind {
+    TkRbrace -> file_imports(rest, src, Imports { ...acc, picks: [(path, names), ...acc.picks] })
+    TkIdent -> pick_line(rest, src, path, [tok_source(src, t), ...names], acc)
+    _ -> pick_line(rest, src, path, names, acc)
+  }
+  [] -> acc
+}
+
+# Whether the file opens `mod`'s `name` bare.
+fn opens(imports: Imports, mod: String, name: String) : Bool =
+  any(
+    imports.plain,
+    p => {
+      let (path, _, _) = p
+      same_module(path, mod)
+    }
+  )
+    or any(
+      imports.picks,
+      p => {
+        let (path, names) = p
+        same_module(path, mod) and any(names, n => n == name)
+      }
+    )
+
+fn redundant_imports(
+  imports: Imports,
+  all_decls: [Decl],
+  uses: NameIndex[Use],
+  tab: SymTab
+) : [LintFinding] =
+  flat_map(
+    imports.plain,
+    p => {
+      let (path, line, col) = p
+      let picked = flat_map(
+        imports.picks,
+        q => {
+          let (other, names) = q
+          if other == path { names } else { [] }
+        }
+      )
+      if list_is_empty(picked) {
+        []
+      } else {
+        # A name any selective import picks already outranks every plain one.
+        let chosen = flat_map(
+          imports.picks,
+          q => {
+            let (_, names) = q
+            names
+          }
+        )
+        let needed = any(
+          all_decls,
+          d => any(
+            exported_names(d, path, tab),
+            n => used_bare(uses, n) and (not any(chosen, x => x == n))
+          )
+        )
+        if needed {
+          []
+        } else {
+          [
+            LF(
+              "redundant_plain_import",
+              line,
+              col,
+              "`import #{path}` opens no name the file uses beyond its `import #{path}.{...}`; drop it"
+            )
+          ]
+        }
+      }
+    }
+  )
+
+fn exported_names(d: Decl, path: String, tab: SymTab) : [String] =
+  if not any(option_list(decl_home_module(d)), m => same_module(path, m)) {
+    []
+  } else {
+    match unwrap_decl(d) {
+      DFn(true, fid, _, _, _, _, _, _, _, _, _, _) -> [spelled(tab, fnid_sym(fid))]
+      DType(_, sym, _, body, _, _, _, _, _, _) -> [spelled(tab, sym), ...ctor_names(body, tab)]
+      DEffect(_, sym, _, _, _, _, _, _, _, _) -> [spelled(tab, sym)]
+      DProtocol(_, sym, _, ops, _, _, _, _, _) ->
+        [
+          spelled(tab, sym),
+          ...map(
+            ops,
+            o => match o {
+              POp(name, _, _, _, _, _) -> name
+            }
+          )
+        ]
+      DConst(_, sym, _, _, _, _, _, _, _) -> [spelled(tab, sym)]
+      _ -> []
+    }
+  }
+
+fn spelled(tab: SymTab, s: SymId) : String = written_text(sym_name(tab, s))
+
+fn ctor_names(body: TypeBody, tab: SymTab) : [String] = match body {
+  TBSum(vs) -> map(
+    vs,
+    v => match v {
+      Var(s, _, _, _, _) -> spelled(tab, s)
+    }
+  )
+  _ -> []
+}
+
+# ---- qualified_call_pipe ------------------------------------------------
+
+# A written `m.f(x, ...)` whose first argument the pipe can take.
+type Site = { name: String, line: Int, col: Int, nargs: Int }
+
+fn pipe_findings(
+  facts: ScopeFacts,
+  typed: [Decl],
+  written: [Decl],
+  imports: Imports,
+  uses: NameIndex[Use],
+  tab: SymTab
+) : [LintFinding] {
+  let calls = foldl(
+    typed,
+    idx_empty(),
+    (ix, d) => foldl(decl_exprs(d), ix, (acc, e) => index_calls(e, tab, acc))
+  )
+  let sites = flat_map(written, d => flat_map(decl_exprs(d), e => sites_in(e, false)))
+  flat_map(sites, s => site_finding(s, facts, calls, imports, uses, tab))
+}
+
+fn position_key(line: Int, col: Int) : String = "#{line}:#{col}"
+
+fn index_calls(e: Expr, tab: SymTab, acc: NameIndex[Fact]) : NameIndex[Fact] {
+  let acc1 = match e.kind {
+    ECall(callee, [first, ...rest]) -> match callee.kind {
+      ESym(s, _) -> match first.ty || hom_head {
+        Some(head) -> {
+          let key = position_key(e.line, e.col)
+          let fact = Fact { key: key, target: s, head: head, nargs: length(rest) + 1 }
+          idx_prepend(acc, key, fact)
+        }
+        None -> acc
+      }
+      _ -> acc
+    }
+    _ -> acc
+  }
+  foldl(
+    xp_positions(e),
+    acc1,
+    (ix, p) => match p {
+      XP(_, x) -> index_calls(x, tab, ix)
+    }
+  )
+}
+
+# A pipe's right side is not a site: its first argument is not the piped value.
+fn sites_in(e: Expr, stage: Bool) : [Site] = match e.kind {
+  EPipe(l, r) -> list_append(sites_in(l, false), sites_in(r, true))
+  EDispatchPipe(_, l, r) -> list_append(sites_in(l, false), sites_in(r, true))
+  _ -> {
+    let below = flat_map(
+      xp_positions(e),
+      p => match p {
+        XP(_, x) -> sites_in(x, false)
+      }
+    )
+    if stage { below } else { list_append(site_here(e), below) }
+  }
+}
+
+fn site_here(e: Expr) : [Site] = match e.kind {
+  ECall(callee, [first, ...rest]) -> match qualified_name(callee) {
+    Some(name) ->
+      if is_plain(first) and (not any([first, ...rest], is_under)) {
+        [Site { name: name, line: e.line, col: e.col, nargs: length(rest) + 1 }]
+      } else {
+        []
+      }
+    None -> []
+  }
+  _ -> []
+}
+
+fn qualified_name(callee: Expr) : Option[String] = match callee.kind {
+  EField(base, name) -> match base.kind {
+    EName(_) -> Some(name)
+    _ -> None
+  }
+  EModCall(_, name) -> Some(written_text(name))
+  _ -> None
+}
+
+fn is_plain(e: Expr) : Bool = match e.kind {
+  EName(_) -> true
+  EField(base, _) -> is_plain(base)
+  ECall(_, _) -> true
+  EList(_) -> true
+  EStr(_, _) -> true
+  _ -> false
+}
+
+fn is_under(e: Expr) : Bool = match e.kind {
+  EUnder -> true
+  EPlaceholder -> true
+  _ -> false
+}
+
+fn site_finding(
+  s: Site,
+  facts: ScopeFacts,
+  calls: NameIndex[Fact],
+  imports: Imports,
+  uses: NameIndex[Use],
+  tab: SymTab
+) : [LintFinding] {
+  let key = position_key(s.line, s.col)
+  let found = filter(idx_chain(calls, key), f => f.key == key and f.nargs == s.nargs)
+  match found {
+    [fact, ..._] ->
+      if spelled(tab, fact.target) == s.name and pipe_reaches(s, fact, facts, imports, uses, tab) {
+        let rest_args = if s.nargs > 1 { "(...)" } else { "" }
+        [
+          LF(
+            "qualified_call_pipe",
+            s.line,
+            s.col,
+            "qualified call of `#{s.name}` reads as a pipe: `x |> #{s.name}#{rest_args}`"
+          )
+        ]
+      } else {
+        []
+      }
+    [] -> []
+  }
+}
+
+# Whether the bare `x |> f` settles on the function the qualified call names:
+# the file gives `f` no other meaning, opens its module, and no other
+# function of that name and arity can take the piped value.
+fn pipe_reaches(
+  s: Site,
+  fact: Fact,
+  facts: ScopeFacts,
+  imports: Imports,
+  uses: NameIndex[Use],
+  tab: SymTab
+) : Bool {
+  let named = filter(idx_chain(facts.funs, s.name), f => f.name == s.name)
+  let (own, others) = (
+    filter(named, f => sym_same(f.sym, fact.target)),
+    filter(named, f => not sym_same(f.sym, fact.target))
+  )
+  match own {
+    [target, ..._] -> {
+      let core = sym_in_core(tab, fact.target)
+      (not used_bare(uses, s.name))
+        and (not any(idx_chain(facts.ops, s.name), n => n == s.name))
+        and (core or opens(imports, target.mod, s.name))
+        and all(others, f => no_rival(f, s, fact, core, imports, tab))
+    }
+    [] -> false
+  }
+}
+
+# An opened module outranks the core; among core functions the piped value's type picks.
+fn no_rival(
+  f: Fun,
+  s: Site,
+  fact: Fact,
+  core: Bool,
+  imports: Imports,
+  tab: SymTab
+) : Bool =
+  if not sym_in_core(tab, f.sym) {
+    not opens(imports, f.mod, s.name)
+  } else if (not core) or f.arity != s.nargs {
+    true
+  } else {
+    match f.head {
+      Some(h) -> not same_head(h, fact.head)
+      None -> false
+    }
+  }

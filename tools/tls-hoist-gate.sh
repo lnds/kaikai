@@ -160,7 +160,7 @@ owner_gate() {
     echo "tls-hoist-gate: WARNING — no clang found; the runtime owner is NOT gated for thread-locals." >&2
     return 0
   fi
-  opt="$(sed -n 's/^pub const OWNER_OPT : String = "\(.*\)"$/\1/p' "$ROOT/tools/kai/cli_plan.kai")"
+  opt="$(sed -n 's/^pub const OWNER_OPT *: String = "\(.*\)"$/\1/p' "$ROOT/tools/kai/cli_plan.kai")"
   [ -n "$opt" ] || { echo "tls-hoist-gate: OWNER_OPT not found in tools/kai/cli_plan.kai" >&2; return 2; }
   local common=(-std=c99 -w "$opt" -S -emit-llvm -DKAI_SEPARATE_COMPILATION=1 -DKAI_RUNTIME_OWNER=1
                 -I "$ROOT/stage2" -I "$ROOT/stage0")

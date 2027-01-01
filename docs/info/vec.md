@@ -37,16 +37,16 @@ like a value.
 
 A list literal in a `Vec`-typed position builds the vec directly —
 one pre-sized buffer, no cons list. The annotation, the argument
-position and a declared return type (`fn f() : Vec[t] = [...]`, or a
+position and a declared return type (`fn f(): Vec[t] = [...]`, or a
 block's tail) mint, at any depth under them: a record field, a tuple
 component, a constructor argument, an `if` branch, a lambda body; a BARE `[1, 2, 3]` still denotes the cons list.
 
 ```kaikai
 import collections.vec
 
-fn total(v: Vec[Int]) : Int = vec.get(v, 0) + vec.get(v, 1)
+fn total(v: Vec[Int]): Int = vec.get(v, 0) + vec.get(v, 1)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a: Vec[Int] = [10, 20, 30]        # annotation mints
   Stdout.print("#{total([1, 2])}")   # argument position mints
   Stdout.print("#{vec.length(a)}")
@@ -62,7 +62,7 @@ end.
 ```kaikai
 import collections.vec
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let squares: Vec[Int] = [1..1000] | (k => k * k)   # one allocation
   Stdout.print("#{vec.get(squares, 999)}")
 }
@@ -76,7 +76,7 @@ with the same in-place update when no other reference is alive:
 ```kaikai
 import collections.vec
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   var v := vec.make(3, 0)
   let before = v
   v[1] := 5
@@ -93,13 +93,13 @@ form, so a head/tail descent walks N elements with a constant number
 of allocations.
 
 ```kaikai
-fn suma(v: Vec[Int], acc: Int) : Int =
+fn suma(v: Vec[Int], acc: Int): Int =
   match v {
     []        -> acc
     [h, ...t] -> suma(t, acc + h)      # t: O(1) view, re-sliced in place
   }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let v: Vec[Int] = [1, 2, 3, 4]
   Stdout.print("#{suma(v[1..3], 0)}")   # 9
 }
@@ -118,7 +118,7 @@ and a catch-all. Guards and nested element patterns are not supported
 on Vec arms — bind the element and match it in the arm body:
 
 ```kaikai-neg
-fn f(v: Vec[Int]) : Int =
+fn f(v: Vec[Int]): Int =
   match v {
     [0, ...t] -> vec_length(t)   # error: literal head on a Vec arm
     _         -> 0
@@ -132,13 +132,13 @@ Construction is by function (`import collections.vec`):
 ```kaikai
 import collections.vec
 
-fn demo() : Int = {
+fn demo(): Int {
   let v = vec.make(3, 0)              # [0, 0, 0]
   let w = vec.push(vec.set(v, 0, 10), 7)   # [10, 0, 0, 7]
   vec.get(w, 3) + vec.length(w)       # 7 + 4
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print("#{demo()}")
 }
 ```
@@ -148,9 +148,9 @@ Transforms and conversion:
 ```kaikai
 import collections.vec
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let v = vec.from([1, 2, 3])
-  let doubled = vec.map(v, (x) => x * 2)
+  let doubled = vec.map(v, x => x * 2)
   let total = vec.foldl(doubled, 0, (acc, x) => acc + x)   # 12
   Stdout.print("#{total}")
   Stdout.print("#{list.length(vec.to_list(doubled))}")
@@ -159,21 +159,21 @@ fn main() : Unit / Stdout = {
 
 | op                     | type                                  | cost |
 |------------------------|---------------------------------------|------|
-| `vec.make(n, init)`    | `(Int, a) : Vec[a]`                   | O(n) |
-| `vec.empty()`          | `() : Vec[a]`                         | O(1) |
-| `vec.reserve(n)`       | `(Int) : Vec[a]`                      | O(1) |
-| `vec.from_list(xs)`    | `([a]) : Vec[a]`                      | O(n) |
-| `vec.length(v)`        | `(Vec[a]) : Int`                      | O(1) |
-| `vec.is_empty(v)`      | `(Vec[a]) : Bool`                     | O(1) |
-| `vec.get(v, i)`        | `(Vec[a], Int) : a`                   | O(1) |
-| `vec.slice(v, i, n)`   | `(Vec[a], Int, Int) : Vec[a]`         | O(1) view |
-| `vec.set(v, i, x)`     | `(Vec[a], Int, a) : Vec[a]`           | O(1) unique / O(n) shared |
-| `vec.push(v, x)`       | `(Vec[a], a) : Vec[a]`                | amortised O(1) unique / O(n) shared |
-| `vec.map(v, f)`        | `(Vec[a], (a) -> b / e) : Vec[b] / e` | O(n) |
-| `vec.flat_map(v, f)`   | `(Vec[a], (a) -> Vec[b] / e) : Vec[b] / e` | O(n + output) |
-| `vec.filter(v, p)`     | `(Vec[a], (a) -> Bool / e) : Vec[a] / e` | O(n) |
-| `vec.foldl(v, z, f)`   | `(Vec[a], r, (r, a) -> r / e) : r / e`| O(n) |
-| `vec.to_list(v)`       | `(Vec[a]) : [a]`                      | O(n) |
+| `vec.make(n, init)`    | `(Int, a): Vec[a]`                   | O(n) |
+| `vec.empty()`          | `(): Vec[a]`                         | O(1) |
+| `vec.reserve(n)`       | `(Int): Vec[a]`                      | O(1) |
+| `vec.from_list(xs)`    | `([a]): Vec[a]`                      | O(n) |
+| `vec.length(v)`        | `(Vec[a]): Int`                      | O(1) |
+| `vec.is_empty(v)`      | `(Vec[a]): Bool`                     | O(1) |
+| `vec.get(v, i)`        | `(Vec[a], Int): a`                   | O(1) |
+| `vec.slice(v, i, n)`   | `(Vec[a], Int, Int): Vec[a]`         | O(1) view |
+| `vec.set(v, i, x)`     | `(Vec[a], Int, a): Vec[a]`           | O(1) unique / O(n) shared |
+| `vec.push(v, x)`       | `(Vec[a], a): Vec[a]`                | amortised O(1) unique / O(n) shared |
+| `vec.map(v, f)`        | `(Vec[a], (a) -> b / e): Vec[b] / e` | O(n) |
+| `vec.flat_map(v, f)`   | `(Vec[a], (a) -> Vec[b] / e): Vec[b] / e` | O(n + output) |
+| `vec.filter(v, p)`     | `(Vec[a], (a) -> Bool / e): Vec[a] / e` | O(n) |
+| `vec.foldl(v, z, f)`   | `(Vec[a], r, (r, a) -> r / e): r / e`| O(n) |
+| `vec.to_list(v)`       | `(Vec[a]): [a]`                      | O(n) |
 
 `get`, `set` and `slice` trap on an out-of-range index, like `Array`.
 

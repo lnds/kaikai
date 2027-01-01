@@ -35,7 +35,7 @@ import actor
 
 type Msg = Inc | Dec | Stop
 
-fn loop_body() : Unit / Actor[Msg] + Stdout = {
+fn loop_body(): Unit / Actor[Msg] + Stdout {
   let m = Actor.receive()
   match m {
     Inc  -> { Stdout.print("inc");  loop_body() }
@@ -44,7 +44,7 @@ fn loop_body() : Unit / Actor[Msg] + Stdout = {
   }
 }
 
-fn main() : Int / Spawn + Stdout = with_mailbox {
+fn main(): Int / Spawn + Stdout = with_mailbox {
   Actor.send(Actor.self(), Inc)
   Actor.send(Actor.self(), Dec)
   Actor.send(Actor.self(), Stop)
@@ -91,14 +91,14 @@ import time
 
 type Msg = Tick(Int) | Done
 
-fn gather(seen: [String]) : [String] / Actor[Msg] =
+fn gather(seen: [String]): [String] / Actor[Msg] =
   match receive_timeout(seconds(5)) {
     None          -> seen ++ ["timeout"]
     Some(Tick(n)) -> gather(seen ++ ["tick #{n}"])
     Some(Done)    -> seen ++ ["done"]
   }
 
-fn replay(script: [Option[Msg]]) : [String] =
+fn replay(script: [Option[Msg]]): [String] =
   handle {
     gather([])
   } with Actor[Msg](script) {
@@ -117,7 +117,7 @@ test "a deadline expires with no time passing" {
   assert replay([Some(Tick(7))]) == ["tick 7", "done"]
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The handler needs a clause for each of the four ops, even the ones

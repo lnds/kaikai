@@ -51,23 +51,23 @@ is a forgotten use — whether or not the call that produced it performs
 an effect:
 
 ```kaikai
-fn area(w: Int, h: Int) : Int = w * h
+fn area(w: Int, h: Int): Int = w * h
 
-fn parse(s: String) : Option[Int] / Stdout = {
+fn parse(s: String): Option[Int] / Stdout {
   println(s)
   Some(s |> length())
 }
 
-fn show(n: Int) : Unit / Stdout = println("#{n}")
+fn show(n: Int): Unit / Stdout = println("#{n}")
 
-fn run() : Unit / Stdout = {
+fn run(): Unit / Stdout {
   area(3, 4)        # discard_pure_value: the Int is dropped
   parse("42")       # discard_pure_value: the Option is dropped
   [1, 2] | show     # discard_pure_value: the [Unit] is dropped
   println("done")
 }
 
-fn main() : Unit / Stdout = run()
+fn main(): Unit / Stdout = run()
 ```
 
 A value of a `#[must_use]` type (`Result`, `Stream`) is not reported
@@ -75,18 +75,18 @@ here: the compiler itself warns on it (`rule: must_use_discard`, see
 `kai info syntax` §Attributes), so the lint stays silent to avoid a
 second report.
 
-To drop a value on purpose, say so: close it with `|> ignore` (a core
-function) or bind it with `let _ =`. Neither is flagged:
+To drop a value on purpose, say so with `let _ =`; `|> ignore` (a core
+function) means the same. Neither is flagged:
 
 ```kaikai
-fn parse(s: String) : Result[Int, String] / Stdout = {
+fn parse(s: String): Result[Int, String] / Stdout {
   println(s)
   Ok(s |> length())
 }
 
-fn show(n: Int) : Unit / Stdout = println("#{n}")
+fn show(n: Int): Unit / Stdout = println("#{n}")
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let _ = parse("42")
   parse("7") |> ignore
   [1, 2] | show |> ignore
@@ -112,30 +112,30 @@ point-free sections for fields and field chains (`kai info syntax`
 ```kaikai
 type Person = { name: String }
 
-fn names(ps: [Person]) : [String] = ps | (c) => c.name
-#                                            ^^^^^^^^^^^^^ point_free_nudge: use .name
+fn names(ps: [Person]): [String] = ps | c => c.name
+#                                         ^^^^^^^^^^^^^ point_free_nudge: use .name
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The nudge fires only when the section is **equivalent**: the chain is
 rooted exactly at the parameter. A lambda whose body computes anything
-more than the access — `(c) => c.age * 2`, or `(x) => f(x, x)` — is left
+more than the access — `c => c.age * 2`, or `x => f(x, x)` — is left
 alone, because no point-free section expresses it. A lambda the parser
 already synthesised from a `.field`
 section is never re-nudged.
 
 ### and_then_to_map_nudge
 
-`o || (x) => Some(expr)` is `o | (x) => expr` when the function
+`o || x => Some(expr)` is `o | x => expr` when the function
 **always** wraps its result in `Some` — the bind is doing nothing a map
 would not:
 
 ```kaikai
-fn inc(o: Option[Int]) : Option[Int] = o || (x) => Some(x + 1)
-#                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ and_then_to_map_nudge: use map
+fn inc(o: Option[Int]): Option[Int] = o || x => Some(x + 1)
+#                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ and_then_to_map_nudge: use map
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 Every tail position of the function must construct `Some` — a direct
@@ -146,10 +146,10 @@ call is left alone:
 
 ```kaikai
 # not flagged: the else branch is None, so this is a real bind
-fn keep_positive(o: Option[Int]) : Option[Int] =
-  o || (x) => if x > 0 { Some(x) } else { None }
+fn keep_positive(o: Option[Int]): Option[Int] =
+  o || x => if x > 0 { Some(x) } else { None }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 Both nudges recognise the combinator call whether it is still written as
@@ -162,18 +162,18 @@ expresses exactly is ceremony around `map` / `and_then` / `unwrap_or`.
 Each rewrite is value-for-value identical, including evaluation order:
 
 ```kaikai
-fn bumped(o: Option[Int]) : Option[Int] = match o {
+fn bumped(o: Option[Int]): Option[Int] = match o {
   Some(x) -> Some(x + 1)   # match_option_to_combinator: use map
   None    -> None
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The arm shapes pick the combinator:
 
-- `Some(x) -> Some(expr)` + `None -> None` is `o | (x) => expr`.
-- `Some(x) -> opt` + `None -> None` is `o || (x) => opt`.
+- `Some(x) -> Some(expr)` + `None -> None` is `o | x => expr`.
+- `Some(x) -> opt` + `None -> None` is `o || x => opt`.
 - `Some(x) -> x` + `None -> dflt` is `o ?? dflt`, and only when
   `dflt` is **trivial** (a literal, a variable, a nullary constructor).
   A computed default is `unwrap_or_else` territory — `unwrap_or` would
@@ -189,10 +189,10 @@ An `if`/`else` whose both branches are nothing but the boolean literals
 `true` / `false` is the condition itself, or its negation:
 
 ```kaikai
-fn is_pos(n: Int) : Bool = if n > 0 { true } else { false }
-#                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ redundant_if_bool: use the condition itself
+fn is_pos(n: Int): Bool = if n > 0 { true } else { false }
+#                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ redundant_if_bool: use the condition itself
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 `if c { true } else { false }` is `c`; the inverse is `not c`. The lint
@@ -207,11 +207,11 @@ A `match` with a single unguarded arm whose pattern is `_` or a bare
 binding never destructures — it is a direct expression or a `let`:
 
 ```kaikai
-fn answer(n: Int) : Int = match n {
+fn answer(n: Int): Int = match n {
   _ -> 42                  # redundant_match_catchall: use the expression directly
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 `match e { _ -> body }` is `body`; `match e { x -> body }` is
@@ -227,10 +227,10 @@ A list literal on the left of `++` builds an intermediate list and then
 concatenates it; the spread form emits the cons directly:
 
 ```kaikai
-fn cons_front(t: [Int]) : [Int] = [1] ++ t
-#                                 ^^^^^^^^ list_concat_literal_to_spread: write [1, ...t]
+fn cons_front(t: [Int]): [Int] = [1] ++ t
+#                                ^^^^^^^^ list_concat_literal_to_spread: write [1, ...t]
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 `[h] ++ t` is `[h, ...t]` and `[a, b] ++ t` is `[a, b, ...t]` — the same
@@ -255,13 +255,13 @@ A tuple type spelled by its record name — `Pair`, `Triple`, `Quad` — has
 a positional form, in expressions and in patterns:
 
 ```kaikai
-fn bounds() : (Int, Int) = Pair { fst: 1, snd: 2 }   # tuple_record_literal: write (a, b)
+fn bounds(): (Int, Int) = Pair { fst: 1, snd: 2 }    # tuple_record_literal: write (a, b)
 
-fn low(b: (Int, Int)) : Int = match b {
+fn low(b: (Int, Int)): Int = match b {
   Pair { fst } -> fst                                # tuple_record_literal: write (a, _)
 }
 
-fn main() : Int = low(bounds())
+fn main(): Int = low(bounds())
 ```
 
 Named and positional literals (`Pair { 1, 2 }`) are both reported, and so
@@ -278,9 +278,9 @@ The same names written as a type, with their arguments, are the tuple
 types `(a, b)`, `(a, b, c)` and `(a, b, c, d)`:
 
 ```kaikai
-fn swap(p: Pair[Int, Int]) : (Int, Int) = (p.snd, p.fst)   # tuple_record_type: write (a, b)
+fn swap(p: Pair[Int, Int]): (Int, Int) = (p.snd, p.fst)    # tuple_record_type: write (a, b)
 
-fn main() : Int = swap((1, 2)).fst
+fn main(): Int = swap((1, 2)).fst
 ```
 
 ### nested_tuple_access
@@ -289,9 +289,9 @@ Positional access on a tuple held in a tuple says nothing about what is
 being read:
 
 ```kaikai
-fn width(box: ((Int, Int), String)) : Int = box.fst.snd   # nested_tuple_access
+fn width(box: ((Int, Int), String)): Int = box.fst.snd    # nested_tuple_access
 
-fn main() : Int = width(((1, 2), "a"))
+fn main(): Int = width(((1, 2), "a"))
 ```
 
 Destructure with a pattern that names the parts, or declare a record whose
@@ -306,13 +306,13 @@ frame per element. A fiber's stack is small, so a few thousand elements
 overflow it:
 
 ```kaikai
-pub fn join_loop(xs: [String], sep: String) : [String] = match xs {
+pub fn join_loop(xs: [String], sep: String): [String] = match xs {
   []           -> []
   [x, ...rest] -> [sep, x, ...join_loop(rest, sep)]
 #                               ^^^^^^^^^ non_tail_list_recursion
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The call is flagged when its argument is a rest binder (`...rest`) of a
@@ -322,12 +322,12 @@ last thing the arm does: an operand (`x + f(rest)`), a pipe stage
 parameter, reversing once at the end if order matters:
 
 ```kaikai
-pub fn join_acc(xs: [String], sep: String, acc: [String]) : [String] = match xs {
+pub fn join_acc(xs: [String], sep: String, acc: [String]): [String] = match xs {
   []           -> list.reverse(acc)
   [x, ...rest] -> join_acc(rest, sep, [x, sep, ...acc])
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 A cons with one head (`[h, ...f(t)]`) or a constructor whose only
@@ -350,11 +350,11 @@ dead code. The compiler warns about neither it, so the linter owns the
 check:
 
 ```kaikai
-fn unused_helper(n: Int) : Int = n * 2   # dead_code_unused_priv
+fn unused_helper(n: Int): Int = n * 2    # dead_code_unused_priv
 
-pub fn api(n: Int) : Int = n + 1
+pub fn api(n: Int): Int = n + 1
 
-fn main() : Int = api(5)
+fn main(): Int = api(5)
 ```
 
 The scan is intentionally **non-transitive**: a name mentioned anywhere
@@ -373,7 +373,7 @@ synthesised, nor export it — so they are exempt:
 #[derive(Eq, Show)]
 pub type Color = Red | Green | Blue    # not flagged: derive writes the impls
 
-fn main() : Int = if Red == Red { 0 } else { 1 }
+fn main(): Int = if Red == Red { 0 } else { 1 }
 ```
 
 The exemption is about **provenance, not spelling**: a private function
@@ -386,11 +386,11 @@ A `pub` signature whose declared effect row carries a label its own body
 never demands over-declares it:
 
 ```kaikai
-pub effect Logger { log(s: String) : Unit }
+pub effect Logger { log(s: String): Unit }
 
-pub fn pure_one() : Int / Logger = 1   # effect_over_declared: body never uses Logger
+pub fn pure_one(): Int / Logger = 1    # effect_over_declared: body never uses Logger
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The check is per-function and reuses what the typer already resolved: an
@@ -407,9 +407,9 @@ declares `/ Ffi` but whose body calls no extern function. It carries its
 own lint id and message so it can be allowed / denied on its own:
 
 ```kaikai
-pub fn fake_ffi(n: Int) : Int / Ffi = n + 1   # effect_ffi_without_extern
+pub fn fake_ffi(n: Int): Int / Ffi = n + 1    # effect_ffi_without_extern
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 A body that calls an extern function (the call's row carries `Ffi`), and
@@ -424,9 +424,9 @@ it, so it reads as a doc and is an ordinary comment.
 ```kaikai
 ## A blank line follows, so this documents nothing.
 
-fn one() : Int = 1
+fn one(): Int = 1
 
-fn main() : Int = one()
+fn main(): Int = one()
 ```
 
 Move it directly above a declaration, or write `#`.
@@ -439,6 +439,81 @@ compiler reports it in every mode, not only under `kai lint`; the
 message names the replacement, and `kai migrate --write` rewrites what
 is mechanical.
 
+### tuple_lambda_destructure
+
+A lambda over one tuple that reads it only by position has a form that
+names the parts:
+
+```kaikai
+fn sums(ps: [(Int, Int)]): [Int] = ps | p => p.fst + p.snd    # tuple_lambda_destructure
+
+fn named(ps: [(Int, Int)]): [Int] = ps | { (a, b) -> a + b }
+
+fn main(): Int = 0
+```
+
+A lambda that also uses the tuple whole, or that is only a field chain
+(the `point_free_nudge` case), is left alone.
+
+### qualified_call_pipe
+
+A qualified call whose first argument the pipe can take, where the bare
+name in the pipe settles on the same function:
+
+```kaikai
+fn size(xs: [Int]): Int = list.length(xs)    # qualified_call_pipe: `x |> length`
+
+fn main(): Int = size([1, 2])
+```
+
+The lint stays silent unless it can tell the two forms mean the same: the
+file must not use the bare name for anything else, the function must be a
+core one or come from a module the file imports, and no other function of
+that name and arity may take the piped value.
+
+### redundant_plain_import
+
+A plain `import m` beside `import m.{...}` that the file takes nothing
+from: every bare name it uses from `m` is already picked, and `m.f` works
+under the selective import alone.
+
+```text
+import geometry           # redundant_plain_import: drop it
+import geometry.{area}
+```
+
+### default_return_clause
+
+`return(x) -> x` in a handler is what a handler does without a `return`
+clause.
+
+### identity_arm
+
+A two-arm `match` over a `Result` whose `Err` arm only passes the error
+on is `|` (the `Ok` arm wraps with `Ok`), `!` (the match is the
+function's value) or `||`. `Ok(x) -> x` beside `Err(_) -> literal` is
+`ok(r) ?? literal`. Only those plain shapes are reported.
+
+```kaikai
+fn bump(r: Result[Int, String]): Result[Int, String] = match r {
+  Ok(x)  -> Ok(x + 1)    # identity_arm: map the value with `|`
+  Err(e) -> Err(e)
+}
+
+fn main(): Int = 0
+```
+
+### concat_to_interpolation
+
+A `string_concat`, `concat_all` or `string_concat_all` chain that mixes
+literal text with values is one literal with `#{...}`:
+
+```kaikai
+fn label(n: Int): String = string_concat("n=", int_to_string(n))    # concat_to_interpolation
+
+fn main(): Int = 0
+```
+
 ## Output
 
 The JSON form mirrors `--diags-json` / `--holes-json`: a single array,
@@ -447,7 +522,7 @@ one object per finding, stable schema.
 ```text
 [{"file": "src/main.kai", "line": 4, "col": 3,
   "rule": "discard_pure_value", "severity": "warning",
-  "message": "value of type Int discarded; close it with `|> ignore` or bind it with `let _ =`"}]
+  "message": "value of type Int discarded; drop it on purpose with `let _ =`"}]
 ```
 
 ## A growing catalog
@@ -464,5 +539,7 @@ Today's rules: `discard_pure_value`, `point_free_nudge`,
 `non_tail_list_recursion`, `dead_code_unused_priv`, `dangling_doc_comment`,
 `effect_over_declared`,
 `effect_ffi_without_extern`, `tuple_record_literal`, `tuple_record_type`,
-`nested_tuple_access`. More land over time as new equivalences
+`nested_tuple_access`, `tuple_lambda_destructure`, `qualified_call_pipe`,
+`redundant_plain_import`, `default_return_clause`, `identity_arm`,
+`concat_to_interpolation`. More land over time as new equivalences
 earn their place.

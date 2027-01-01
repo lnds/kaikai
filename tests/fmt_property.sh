@@ -9,7 +9,7 @@
 # that emits an internal binder name, passes both nets and still
 # corrupts the user's file — silently, in place.
 #
-# For every source in the corpus this gate asserts six properties:
+# For every source in the corpus this gate asserts seven properties:
 #
 #   (a) exit 0        — fmt does not refuse the file
 #   (b) re-parse      — fmt's output is still valid kaikai
@@ -510,6 +510,28 @@ check_one() {
   if in_list "$rel" "$KNOWN_DROP"; then
     echo "  STALE $rel — listed in KNOWN_DROP but (f) now passes; remove the entry" >> "$failures"
     printf 'S' >> "$results"
+    rm -f "$p1" "$p2"
+    return 0
+  fi
+
+  # (g) the rewrites `--fmt-rewrite` adds on top of the printer keep the program
+  # and settle in one pass.
+  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-rewrite "$abs" > "$p1" 2> "$b.err" ||
+     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$abs" > "$b.ast0" 2> "$b.err" ||
+     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$p1" > "$b.ast1" 2> "$b.err" ||
+     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-rewrite "$p1" > "$p2" 2> "$b.err"; then
+    { echo "  FAIL $rel — (g) the canonical output does not format or re-parse:"
+      sed 's/^/      /' "$b.err"; } >> "$failures"
+    printf 'F' >> "$results"
+    rm -f "$p1" "$p2"
+    return 0
+  fi
+  strip_pos "$b.ast0" > "$b.n0"
+  strip_pos "$b.ast1" > "$b.n1"
+  if ! diff -u "$b.n0" "$b.n1" > "$b.astdiff" || ! diff -u "$p1" "$p2" >> "$b.astdiff"; then
+    { echo "  FAIL $rel — (g) --fmt-rewrite changed the program or is not idempotent:"
+      head -40 "$b.astdiff" | sed 's/^/      /'; } >> "$failures"
+    printf 'F' >> "$results"
     rm -f "$p1" "$p2"
     return 0
   fi
