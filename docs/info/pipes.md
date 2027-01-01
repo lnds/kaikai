@@ -41,9 +41,9 @@ pipeline: any pipe after it is an error.
 ```kaikai
 import stream
 
-fn is_leap(y: Int) : Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+fn is_leap(y: Int): Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   stream.from_list([1, 2, 3]) |! println("#{.}")     # a lazy stream runs
   [1900, 1994, 2000, 2024] |! println("#{.}: #{is_leap(.)}")
 }
@@ -56,20 +56,20 @@ stream` in scope it reaches `stream.each` even for a list; `|!` picks
 `each` by the head type.
 
 ```kaikai-neg
-fn double(x: Int) : Int = x * 2
+fn double(x: Int): Int = x * 2
 
-fn main() : Unit = [1, 2, 3] |! double         # error: stage returns `Int`
+fn main(): Unit = [1, 2, 3] |! double          # error: stage returns `Int`
 ```
 
 ## Examples
 
 ```kaikai
-fn double(x: Int) : Int = x * 2
-fn gt1(x: Int) : Bool = x > 1
-fn single(x: Int) : [Int] = [x, x]
-fn sub(a: Int, b: Int) : Int = a - b
+fn double(x: Int): Int = x * 2
+fn gt1(x: Int): Bool = x > 1
+fn single(x: Int): [Int] = [x, x]
+fn sub(a: Int, b: Int): Int = a - b
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let a = 5 |> double                          # |> apply
   let b = [1, 2, 3] | double                   # | map
   let c = [1, 2] || single                     # || flat-map
@@ -105,9 +105,9 @@ body. All of them are the same element.
 ```kaikai
 type Person = { name: String, age: Int }
 
-fn add(a: Int, b: Int) : Int = a + b
+fn add(a: Int, b: Int): Int = a + b
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let people = [Person { name: "ana", age: 30 }, Person { name: "bo", age: 41 }]
   people |! println("#{.name} is #{.age}")
   let next = people | add(.age, 1)             # [31, 42]
@@ -123,11 +123,11 @@ fn main() : Unit / Stdout = {
   innermost-argument lambda, so `xs |> each(println(.))` hands
   `println` the identity function. Write `xs |! println(.)`.
 - Two nested stages that both use `.` are an error. Name one element
-  with `(x) => ...`.
+  with `x => ...`.
 - Outside any stage, `.` inside `#{...}` is an error.
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let n = 3
   println("n=#{n} #{.}")                       # error: no stage
 }
@@ -164,12 +164,12 @@ only on `Some`. `None` passes through untouched. `Result` rides `|`,
 `Result` is an error: a rejected `Ok` has no error to carry.
 
 ```kaikai
-fn inc(x: Int) : Int = x + 1
-fn half(x: Int) : Option[Int] = if x % 2 == 0 { Some(x / 2) } else { None }
-fn big(x: Int) : Bool = x > 5
-fn show_it(x: Int) : Unit / Stdout = Stdout.print("got #{x}")
+fn inc(x: Int): Int = x + 1
+fn half(x: Int): Option[Int] = if x % 2 == 0 { Some(x / 2) } else { None }
+fn big(x: Int): Bool = x > 5
+fn show_it(x: Int): Unit / Stdout = Stdout.print("got #{x}")
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print(show(Some(4) | inc))            # Some(5)
   Stdout.print(show(Some(3) || half))          # None
   Stdout.print(show(Some(9) |? big))           # Some(9)
@@ -199,17 +199,17 @@ decides scope: a lambda stage does NOT open a scope for the stages
 that follow it, so the next lambda is its SIBLING, not its body.
 
 ```kaikai-neg
-fn grid() : [[Int]] = [0..2] | (r) => [0..2] | (c) => r * 10 + c
-#                                                     ^ cannot find `r`
+fn grid(): [[Int]] = [0..2] | r => [0..2] | c => r * 10 + c
+#                                                ^ cannot find `r`
 ```
 
-`(c) => …` is a stage of the OUTER pipe, so `r` was never in scope.
+`c => …` is a stage of the OUTER pipe, so `r` was never in scope.
 The error's help says so: it names the lambda the pipe ended and shows
 the parenthesised body. Parenthesise to nest the inner pipe inside the
 outer lambda:
 
 ```kaikai-snippet
-[0..2] | (r) => ([0..2] | (c) => r * 10 + c)
+[0..2] | r => ([0..2] | c => r * 10 + c)
 # [[0, 1, 2], [10, 11, 12], [20, 21, 22]]
 ```
 

@@ -22,7 +22,7 @@ single-variant type, nested in any way. A pattern some value would miss
 is a compile error naming that case; use `match` instead.
 
 ```kaikai-neg
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let Some(n) = [1] |> head                  # error: missing None
   Stdout.print("#{n}")
 }
@@ -89,31 +89,31 @@ pattern (`Pair(k, "v#{k}")`).
 ## Examples
 
 ```kaikai
-fn classify(n: Int) : String = match n {
+fn classify(n: Int): String = match n {
   0                -> "zero"
   k if k < 0       -> "negative"
   k if k % 2 == 0  -> "even positive"
   _                -> "odd positive"
 }
 
-fn first(xs: [Int]) : Option[Int] = match xs {
+fn first(xs: [Int]): Option[Int] = match xs {
   []             -> None
   [x, ..._]      -> Some(x)
 }
 
 type Point = { x: Int, y: Int }
 
-fn area_at_origin(p: Point) : Int = match p {
+fn area_at_origin(p: Point): Int = match p {
   { x: 0, y: 0 } -> 0
   { x, y }       -> x * y
 }
 
-fn list_info(xs: [Int]) : String = match xs {
+fn list_info(xs: [Int]): String = match xs {
   whole @ [_, ..._] -> "non-empty len=#{whole |> length()}"
   []                -> "empty"
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print(classify(0))
   Stdout.print(classify(0 - 7))
   Stdout.print(classify(8))
@@ -142,28 +142,28 @@ type Card = Ace | Jack | Queen | King | Num(Int)
 
 type Token = Word(String) | Digits(String) | Space
 
-fn value(c: Card) : Int = match c {
+fn value(c: Card): Int = match c {
   Ace                 -> 11
   Jack | Queen | King -> 10
   Num(n)              -> n
 }
 
-fn text(t: Token) : String = match t {
+fn text(t: Token): String = match t {
   Word(s) | Digits(s) -> s
   Space               -> " "
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{value(Queen)} #{text(Word("a"))}")
+fn main(): Unit / Stdout = Stdout.print("#{value(Queen)} #{text(Word("a"))}")
 ```
 
 ```kaikai-neg
 type S = A(Int) | B(Int)
 
-fn f(s: S) : Int = match s {
+fn f(s: S): Int = match s {
   A(x) | B(_) -> x                           # error: `x` is not bound by B
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{f(A(1))}")
+fn main(): Unit / Stdout = Stdout.print("#{f(A(1))}")
 ```
 
 ## `let ... else`
@@ -181,13 +181,13 @@ match value {
 ```
 
 ```kaikai
-fn total(a: String, b: String) : Result[Int, String] {
+fn total(a: String, b: String): Result[Int, String] {
   let Some(x) = string_to_int(a) else Err("not a number: #{a}")
   let Some(y) = string_to_int(b) else Err("not a number: #{b}")
   Ok(x + y)
 }
 
-fn main() : Unit / Stdout = match total("1", "2") {
+fn main(): Unit / Stdout = match total("1", "2") {
   Ok(n)  -> Stdout.print("#{n}")
   Err(e) -> Stdout.print(e)
 }
@@ -207,7 +207,7 @@ the test only after an expression, on the same line.
 ```kaikai
 type Shape = Circle(Int) | Square(Int) | Dot
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let s = Circle(2)
   if s is Circle(_) {
     Stdout.print("round")
@@ -232,20 +232,20 @@ depth of a pattern (`Some(1..9)`, `(0..1, y)`, `{ x: 0..2, y }`); its
 check runs before the arm's own guard.
 
 ```kaikai
-fn classify(n: Int) : String = match n {
+fn classify(n: Int): String = match n {
   0      -> "zero"
   1..9   -> "small"
   10..99 -> "medium"
   _      -> "large"
 }
 
-fn grade(c: Char) : String {
+fn grade(c: Char): String {
   case 'a'..'z' -> "lower"
   case '0'..'9' -> "digit"
   case _        -> "other"
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   Stdout.print(classify(5))
   Stdout.print(grade('k'))
 }
@@ -254,23 +254,23 @@ fn main() : Unit / Stdout = {
 Both bounds must be literals — a variable bound is rejected:
 
 ```kaikai-neg
-fn f(n: Int, hi: Int) : String = match n {
+fn f(n: Int, hi: Int): String = match n {
   1..hi -> "in"
   _     -> "out"
 }
 
-fn main() : Unit / Stdout = Stdout.print(f(5, 9))
+fn main(): Unit / Stdout = Stdout.print(f(5, 9))
 ```
 
 The scrutinee must be numeric — a range over a String is a type error:
 
 ```kaikai-neg
-fn f(s: String) : String = match s {
+fn f(s: String): String = match s {
   1..9 -> "in"
   _    -> "out"
 }
 
-fn main() : Unit / Stdout = Stdout.print(f("hi"))
+fn main(): Unit / Stdout = Stdout.print(f("hi"))
 ```
 
 ## Exhaustiveness
@@ -288,13 +288,13 @@ Only `true` and `false` exhaust a literal type: a match over `Int`,
 `Char`, `String` or `Real` literals needs a catch-all.
 
 ```kaikai
-fn sign(o: Option[Int]) : Int = match o {
+fn sign(o: Option[Int]): Int = match o {
   Some(x) if x > 0 -> 1
   Some(_)          -> 0
   None             -> 0 - 1
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{sign(Some(4))}")
+fn main(): Unit / Stdout = Stdout.print("#{sign(Some(4))}")
 ```
 
 ## `case`-led fn body
@@ -305,13 +305,13 @@ guard keyword inside `case` arms is `when`, not `if`. Multi-arg form
 matches a tuple of up to 4 parameters per arm.
 
 ```kaikai
-fn classify(n: Int) : String {
+fn classify(n: Int): String {
   case 0            -> "zero"
   case n when n < 0 -> "neg"
   case _            -> "pos"
 }
 
-fn main() : Unit / Stdout = Stdout.print(classify(-3))
+fn main(): Unit / Stdout = Stdout.print(classify(-3))
 ```
 
 Useful when the function exists to dispatch on its parameters and an

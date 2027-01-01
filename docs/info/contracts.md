@@ -19,14 +19,14 @@ diagnostic on violation. Code with no contracts pays nothing.
 ## Function contracts
 
 ```kaikai
-fn divide(a: Int, b: Int) : Int
+fn divide(a: Int, b: Int): Int
   requires b != 0
   ensures result * b == a
 {
   a / b
 }
 
-fn main() : Unit / Stdout {
+fn main(): Unit / Stdout {
   Stdout.print("q=#{divide(10, 2)}")
 }
 ```
@@ -53,9 +53,9 @@ A type alias may carry a predicate over `self`:
 type NonNeg = Int where self >= 0
 type Percent = Real where 0.0 <= self and self <= 1.0
 
-fn clamp_low(n: NonNeg) : NonNeg = n
+fn clamp_low(n: NonNeg): NonNeg = n
 
-fn main() : Int = clamp_low(3)
+fn main(): Int = clamp_low(3)
 ```
 
 A predicate's names are read where the refinement is written. An

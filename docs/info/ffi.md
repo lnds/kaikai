@@ -11,8 +11,8 @@ in its effect row. C reaches kaikai through an `extern "C" fn` with a body
 binds is the kaikai identifier, or an explicit override.
 
 ```kaikai-fragment
-extern "C" fn cos(x: Real) : Real / Ffi             # binds C `cos`
-extern "C"("DrawCircleV") pub fn draw(c: Real) : Unit / Ffi   # override
+extern "C" fn cos(x: Real): Real / Ffi              # binds C `cos`
+extern "C"("DrawCircleV") pub fn draw(c: Real): Unit / Ffi    # override
 ```
 
 ## Boundary types
@@ -36,7 +36,7 @@ of the pointer forms below.
 The declaration IS the binding contract: the compiler declares each symbol
 over the C types written and binds it by name, on both backends, without
 reading any C header. A type narrower or wider than the C one is not detected,
-so bind the C-exact width — `abs(n: I32) : I32` for libc's `int`. Writes past an
+so bind the C-exact width — `abs(n: I32): I32` for libc's `int`. Writes past an
 `out` slot are the exception (*A C struct longer than the declaration*, below).
 
 No kaikai value points into C memory, an opaque handle aside: a `String`, a
@@ -55,8 +55,8 @@ range-check — exactly C's own truncation). There is no `U8 + U8` in
 kaikai-land; the wider numeric-primitive question is separate.
 
 ```kaikai-fragment
-extern "C"("SetVolume") fn set_volume(level: U8) : Unit / Ffi
-extern "C" fn strlen(s: String) : USize / Ffi
+extern "C"("SetVolume") fn set_volume(level: U8): Unit / Ffi
+extern "C" fn strlen(s: String): USize / Ffi
 ```
 
 `USize` and `ISize` are not available to `extern "js"`. A type the program
@@ -70,8 +70,8 @@ accepted in parameters, returns, `out` parameters and struct fields.
 
 ```kaikai-fragment
 extern "C" opaque Repo
-extern "C" fn getenv(name: String) : Option[String] / Ffi
-extern "C" fn repo_parent(r: Option[Repo]) : Option[Repo] / Ffi
+extern "C" fn getenv(name: String): Option[String] / Ffi
+extern "C" fn repo_parent(r: Option[Repo]): Option[Repo] / Ffi
 ```
 
 A `NULL` where the declared type is a `String` or a `CPtr[S]` traps, naming
@@ -90,10 +90,10 @@ One value is written as itself, two to four as a tuple.
 extern "C" opaque Repo
 
 # int git_repository_open(git_repository **out, const char *path);
-extern "C" fn git_repository_open(out repo: Option[Repo], path: String) : (I32, Option[Repo]) / Ffi
+extern "C" fn git_repository_open(out repo: Option[Repo], path: String): (I32, Option[Repo]) / Ffi
 
 # void version(int *major, int *minor);
-extern "C" fn version(out major: I32, out minor: I32) : (I32, I32) / Ffi
+extern "C" fn version(out major: I32, out minor: I32): (I32, I32) / Ffi
 ```
 
 - `T` is a scalar, an opaque, an `extern "C" type` struct, `String`, `CPtr[S]`,
@@ -115,8 +115,8 @@ into a new record, following nested pointers.
 
 ```kaikai-fragment
 extern "C" type Signature = { name: String, email: Option[String], time: I64 }
-extern "C" fn commit_author(id: Int) : CPtr[Signature] / Ffi
-extern "C" fn signature_check(s: CPtr[Signature]) : Int / Ffi
+extern "C" fn commit_author(id: Int): CPtr[Signature] / Ffi
+extern "C" fn signature_check(s: CPtr[Signature]): Int / Ffi
 ```
 
 Writes C makes through a parameter pointer are discarded: take the result
@@ -154,10 +154,10 @@ extern "C" pub type Color = { r: U8, g: U8, b: U8, a: U8 }
 extern "C" pub type Vector2 = { x: F32, y: F32 }
 
 extern "C"("DrawCircleV")
-pub fn draw_circle_v(center: Vector2, radius: F32, color: Color) : Unit / Ffi
+pub fn draw_circle_v(center: Vector2, radius: F32, color: Color): Unit / Ffi
 
 extern "C"("GetMousePosition")
-pub fn get_mouse_position() : Vector2 / Ffi
+pub fn get_mouse_position(): Vector2 / Ffi
 ```
 
 An extern type is a record on the kaikai side: `Vector2 { x: 1.0, y: 2.0 }`
@@ -286,9 +286,9 @@ never inspects — the database / socket-driver case (`PGconn *`,
 ```kaikai-fragment
 extern "C" opaque Conn
 
-extern "C"("PQconnectdb") fn connect(s: String) : Conn / Ffi
-extern "C"("PQexec")      fn exec(c: Conn, q: String) : Int / Ffi
-extern "C"("PQfinish")    fn finish(c: Conn) : Unit / Ffi
+extern "C"("PQconnectdb") fn connect(s: String): Conn / Ffi
+extern "C"("PQexec")      fn exec(c: Conn, q: String): Int / Ffi
+extern "C"("PQfinish")    fn finish(c: Conn): Unit / Ffi
 ```
 
 **Ownership.** kaikai's reference counting manages the handle BOX (it is
@@ -308,8 +308,8 @@ extern "C" type Oid = { id: [U8; 20] }
 extern "C" opaque Repo drop git_repository_free
 extern "C" opaque Commit drop git_commit_free
 
-extern "C" fn git_repository_open(out r: Option[Repo], path: String) : (I32, Option[Repo]) / Ffi
-extern "C" fn git_commit_lookup(out c: Option[Commit], r: Repo, id: CPtr[Oid]) : (I32, Option[Commit]) / Ffi
+extern "C" fn git_repository_open(out r: Option[Repo], path: String): (I32, Option[Repo]) / Ffi
+extern "C" fn git_commit_lookup(out c: Option[Commit], r: Repo, id: CPtr[Oid]): (I32, Option[Commit]) / Ffi
 ```
 
 - Every value of the type owns its pointer: a return, an `out` value, and
@@ -333,8 +333,8 @@ and `Conn[Cache]` apart, C never sees it, and the ABI stays `void *`.
 type Db = | MkDb
 extern "C" opaque Conn[t]
 
-extern "C"("open_db")    fn open_db() : Conn[Db] / Ffi
-extern "C"("query_db")   fn query(c: Conn[Db], q: String) : Int / Ffi
+extern "C"("open_db")    fn open_db(): Conn[Db] / Ffi
+extern "C"("query_db")   fn query(c: Conn[Db], q: String): Int / Ffi
 ```
 
 A `char *` a C function returns while borrowing from a live handle
@@ -350,10 +350,10 @@ handle, and `ffi.copy_bytes` copies it into a `Vec[Byte]`:
 ```kaikai-fragment
 import ffi
 
-extern "C" fn blob_content(id: Int) : CBuffer / Ffi
-extern "C" fn blob_size(id: Int) : USize / Ffi
+extern "C" fn blob_content(id: Int): CBuffer / Ffi
+extern "C" fn blob_size(id: Int): USize / Ffi
 
-fn content(id: Int) : Vec[Byte] / Ffi = copy_bytes(blob_content(id), blob_size(id))
+fn content(id: Int): Vec[Byte] / Ffi = copy_bytes(blob_content(id), blob_size(id))
 ```
 
 The length is trusted. A negative one, or a `NULL` buffer with a positive one,
@@ -366,9 +366,9 @@ C ABI, so C can call it or take its address (`qsort`, iterators, webview
 bindings). Without a body it imports a C function, as above.
 
 ```kaikai-fragment
-extern "C" fn on_save(id: Int, req: String) : Unit / Stdout =
+extern "C" fn on_save(id: Int, req: String): Unit / Stdout =
   Stdout.print("saving #{id}: #{req}")
-extern "C"("app_cmp") pub fn cmp(a: Int, b: Int) : Int = a - b   # symbol named
+extern "C"("app_cmp") pub fn cmp(a: Int, b: Int): Int = a - b    # symbol named
 ```
 
 The `("sym")` override names the EXPORTED symbol.
@@ -409,14 +409,14 @@ export's C entry, which stays valid after the call returns:
 
 ```kaikai-fragment
 # int64_t fold(int32_t n, int64_t (*cb)(int32_t, int64_t), int64_t k)
-extern "C" fn fold(n: I32, cb: (I32, Int) -> Int / Stdout, k: Int) : Int / Ffi
+extern "C" fn fold(n: I32, cb: (I32, Int) -> Int / Stdout, k: Int): Int / Ffi
 
-extern "C" fn scaled(i: I32, k: Int) : Int / Stdout {
+extern "C" fn scaled(i: I32, k: Int): Int / Stdout {
   Stdout.print("visiting #{i}")
   i * k
 }
 
-fn total() : Int / Ffi = fold(3, scaled, 10)
+fn total(): Int / Ffi = fold(3, scaled, 10)
 ```
 
 A context the callback needs travels as a `Userdata[t]` argument beside it,
@@ -442,12 +442,12 @@ import ffi
 
 type Msg = Tick(Int) | Done
 
-extern "C" fn on_event(ud: Userdata[Pid[Msg]], n: Int) : Unit / Ffi = {
+extern "C" fn on_event(ud: Userdata[Pid[Msg]], n: Int): Unit / Ffi {
   let pid = take_userdata(ud)
   mailbox_send(pid, if n < 0 { Done } else { Tick(n) })
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 The handle's `t` is checked at every take, so a take cannot read another type.
@@ -462,9 +462,9 @@ also after the slot is reused by a later `retain_userdata`.
 carry `/ Js`. The path is mandatory.
 
 ```kaikai-fragment
-extern "js"("console.log")     fn log(s: String) : Unit / Js
-extern "js"("document.title=") fn set_title(s: String) : Unit / Js
-extern "js"("document.title")  fn title() : String / Js
+extern "js"("console.log")     fn log(s: String): Unit / Js
+extern "js"("document.title=") fn set_title(s: String): Unit / Js
+extern "js"("document.title")  fn title(): String / Js
 ```
 
 The page host resolves a path by walking it from `globalThis` and
@@ -495,7 +495,7 @@ fixed-width types a `Number`. A `String` is copied both ways as UTF-8
 declares a handle: an index into a table the host keeps, released the
 moment the last reference dies (the same Perceus drop as any value), so
 the table never outlives the program's use. The host builtin
-`kai.handles` (declare `extern "js"("kai.handles") fn live() : Int / Js`)
+`kai.handles` (declare `extern "js"("kai.handles") fn live(): Int / Js`)
 returns the number of live handles.
 
 Rejected: a function-typed parameter or return (a callback cannot cross
@@ -533,7 +533,7 @@ stack of the thread executing it, and switch back on return:
 
 ```kaikai-fragment
 #[native_stack]
-extern "C" fn js_evaluate(script: String) : Int / Ffi
+extern "C" fn js_evaluate(script: String): Int / Ffi
 ```
 
 The attribute takes no parameters. It is an error on anything but an

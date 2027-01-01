@@ -105,12 +105,12 @@ bindings in scope. `kai info holes` is authoritative; the workflow
 is: stub → compile → read the report → fill.
 
 ```kaikai
-fn scale(xs: [Int], factor: Int) : [Int] = {
+fn scale(xs: [Int], factor: Int): [Int] {
   let result = ?
   result
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 ```text
