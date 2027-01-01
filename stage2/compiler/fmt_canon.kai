@@ -1,0 +1,270 @@
+#[doc("The meaning-preserving rewrites `kai fmt` applies to a parsed program before printing it.")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.lex
+import compiler.parse_state
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+# What the enclosing syntax allows: a `{` after a condition, scrutinee, guard
+# or predicate is not read as a trailing block, and `|> ignore` means the core
+# `ignore` only when the file gives the name no other use.
+type Cx = { trailing: Bool, ignore: Bool }
+
+#[doc("`ds` with puns, negative literals, `let _ =` and trailing blocks in place of their longer spellings. Parsing the printed result gives the same program.")]
+pub(pkg) fn canon_program(ds: [Decl], toks: [Token], src: String) : [Decl] {
+  let cx = Cx { trailing: true, ignore: ignore_is_core(toks, src, false) }
+  map(ds, d => decl_map_exprs(d, e => canon(e, cx)))
+}
+
+# Every `ignore` in the file stands right after a `|>`: none declares or rebinds it.
+fn ignore_is_core(toks: [Token], src: String, piped: Bool) : Bool = match toks {
+  [] -> true
+  [t, ...rest] -> match t.kind {
+    TkPipeApply -> ignore_is_core(rest, src, true)
+    TkNewline -> ignore_is_core(rest, src, piped)
+    TkIdent ->
+      if tok_source(src, t) == "ignore" and (not piped) {
+        false
+      } else {
+        ignore_is_core(rest, src, false)
+      }
+    _ -> ignore_is_core(rest, src, false)
+  }
+}
+
+fn canon(e: Expr, cx: Cx) : Expr = match e.kind {
+  EIf(c, t, el) ->
+    with_kind(e, EIf(canon(c, no_brace(cx)), canon(t, cx), el | (x => canon(x, cx))))
+  EMatch(scrut, arms) ->
+    with_kind(e, EMatch(canon(scrut, no_brace(cx)), map(arms, a => canon_arm(a, cx))))
+  ESurface(sf) -> with_kind(e, ESurface(canon_surface(sf, cx)))
+  EBlock(stmts, tail) ->
+    with_kind(e, EBlock(map(stmts, s => canon_stmt(s, cx)), tail | (x => canon(x, cx))))
+  _ -> canon_node(with_kind(e, prc_map_expr_kind(e.kind, x => canon(x, cx))), cx)
+}
+
+fn with_kind(e: Expr, k: ExprKind) : Expr = Expr { ...e, kind: k }
+
+fn no_brace(cx: Cx) : Cx = Cx { ...cx, trailing: false }
+
+fn canon_surface(sf: SurfaceForm, cx: Cx) : SurfaceForm = match sf {
+  SfContract(reqs, enss, body) ->
+    SfContract(
+      map(reqs, x => canon(x, no_brace(cx))),
+      map(enss, x => canon(x, no_brace(cx))),
+      canon(body, cx)
+    )
+  SfMultiMatch(scruts, arms) ->
+    SfMultiMatch(map(scruts, x => canon(x, no_brace(cx))), map(arms, a => canon_mmarm(a, cx)))
+  SfCaseBlock(arms) -> SfCaseBlock(map(arms, a => canon_mmarm(a, cx)))
+  _ -> surface_map(sf, x => canon(x, cx))
+}
+
+fn canon_arm(a: Arm, cx: Cx) : Arm = match a {
+  Arm(p, guard, body) ->
+    Arm(canon_pat(p), guard | (g => canon(g, no_brace(cx))), canon(body, cx))
+}
+
+fn canon_mmarm(a: MMArm, cx: Cx) : MMArm = match a {
+  MMArm(ps, guard, body) ->
+    MMArm(map(ps, canon_pat), guard | (g => canon(g, no_brace(cx))), canon(body, cx))
+}
+
+# `e |> ignore` as a statement is `let _ = e`.
+fn canon_stmt(s: Stmt, cx: Cx) : Stmt {
+  let mapped = prc_map_stmt_exprs(s, x => canon(x, cx))
+  match mapped {
+    SExprStmt(x) -> match ignored_value(x, cx) {
+      Some(v) -> SLet(Pattern { pkind: PWild, line: v.line, col: v.col }, None, v)
+      None -> mapped
+    }
+    SLet(p, ann, rhs) -> SLet(canon_pat(p), ann, rhs)
+    _ -> mapped
+  }
+}
+
+fn ignored_value(x: Expr, cx: Cx) : Option[Expr] = match x.kind {
+  EPipe(v, f) -> match f.kind {
+    EName(w) -> if cx.ignore and written_text(w) == "ignore" { Some(v) } else { None }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn canon_node(e: Expr, cx: Cx) : Expr = match e.kind {
+  EBinop(op, l, r) -> match op {
+    BoSub -> if is_int_zero(l) and is_int_literal(r) {
+      Expr { ...e, kind: EUnop(UoNeg, r), line: l.line, col: l.col }
+    } else {
+      e
+    }
+    _ -> e
+  }
+  ERecordLit(r, fields) -> with_kind(e, ERecordLit(r, pun_fields(fields)))
+  ECall(callee, args_) -> {
+    let punned = pun_call(args_)
+    with_kind(e, ECall(callee, if cx.trailing { trail_last(callee, punned) } else { punned }))
+  }
+  _ -> e
+}
+
+fn is_int_zero(e: Expr) : Bool = match e.kind {
+  EInt(v, _) -> v == 0
+  _ -> false
+}
+
+fn is_int_literal(e: Expr) : Bool = match e.kind {
+  EInt(_, _) -> true
+  _ -> false
+}
+
+# An update takes no pun: `{ ...p, x: x }` has only the written form.
+fn pun_fields(fields: [FieldInit]) : [FieldInit] =
+  if any(fields, is_spread_init) { fields } else { map(fields, pun_field) }
+
+fn is_spread_init(f: FieldInit) : Bool = match f {
+  FI(_, v) -> is_some(field_spread_value(v))
+}
+
+fn pun_field(f: FieldInit) : FieldInit = match f {
+  FI(name, v) -> match v.kind {
+    EName(w) -> if written_text(w) == name { mk_field_pun(name, v) } else { f }
+    _ -> f
+  }
+}
+
+# `f(a, () => b)` is `f(a) { b }`.
+fn trail_last(callee: Expr, args_: [Expr]) : [Expr] = match reverse(args_) {
+  [] -> args_
+  [last, ...before] -> match last.kind {
+    ELambda([], body) ->
+      if takes_block(callee, before) {
+        reverse([trailing_block(last, body), ...before])
+      } else {
+        args_
+      }
+    _ -> args_
+  }
+}
+
+# With no argument left in parentheses the block follows the callee itself,
+# where `Name {` opens a record literal and `f(x) {` joins the inner call.
+fn takes_block(callee: Expr, before: [Expr]) : Bool = match callee.kind {
+  EMark(_) -> false
+  EName(w) -> (not list_is_empty(before)) or starts_lower(written_text(w))
+  EField(_, name) -> (not list_is_empty(before)) or starts_lower(name)
+  EModCall(_, name) -> (not list_is_empty(before)) or starts_lower(written_text(name))
+  _ -> not list_is_empty(before)
+}
+
+fn starts_lower(name: String) : Bool = match string.chars(name) {
+  [c, ..._] -> not char.is_upper(c)
+  [] -> false
+}
+
+fn trailing_block(lam: Expr, body: Expr) : Expr {
+  let block = match body.kind {
+    EBlock(_, _) -> body
+    _ -> with_kind(body, EBlock([], Some(body)))
+  }
+  with_kind(lam, ESurface(SfLamBlock(with_kind(lam, ELambda([], block)), true)))
+}
+
+# A label naming the variable it receives is written as the pun.
+fn pun_labels(labels: [ArgLabel], names: [Option[String]]) : [ArgLabel] = match labels {
+  [] -> []
+  [l, ...rest] -> match names {
+    [] -> labels
+    [n, ...more] -> {
+      let punned = match l {
+        AlNamed(name) -> if n == Some(name) { AlPun(name) } else { l }
+        _ -> l
+      }
+      [punned, ...pun_labels(rest, more)]
+    }
+  }
+}
+
+fn pun_call(args_: [Expr]) : [Expr] = match reverse(args_) {
+  [marker, ...rest] -> match marker.kind {
+    ESurface(SfLabels(labels)) -> {
+      let values = reverse(rest)
+      let named = drop(values, list_length(values) - list_length(labels))
+      let punned = pun_labels(labels, map(named, variable_name))
+      list_append(values, [with_kind(marker, ESurface(SfLabels(punned)))])
+    }
+    _ -> args_
+  }
+  [] -> args_
+}
+
+fn variable_name(e: Expr) : Option[String] = match e.kind {
+  EName(w) -> Some(written_text(w))
+  _ -> None
+}
+
+fn pun_payload(subs: [Pattern]) : [Pattern] = match reverse(subs) {
+  [marker, ...rest] -> match marker.pkind {
+    PSurface(PsLabels(labels, open)) -> {
+      let values = reverse(rest)
+      let named = drop(values, list_length(values) - list_length(labels))
+      let punned = pun_labels(labels, map(named, binder_name))
+      list_append(values, [Pattern { ...marker, pkind: PSurface(PsLabels(punned, open)) }])
+    }
+    _ -> subs
+  }
+  [] -> subs
+}
+
+fn binder_name(p: Pattern) : Option[String] = match p.pkind {
+  PBind(b) -> Some(written_text(b.name))
+  _ -> None
+}
+
+fn canon_pat(p: Pattern) : Pattern = Pattern { ...p, pkind: canon_pkind(p.pkind) }
+
+fn canon_pkind(k: PatKind) : PatKind = match k {
+  PList(subs, rest) -> PList(map(subs, canon_pat), rest)
+  PVariant(r, subs) -> PVariant(r, pun_payload(map(subs, canon_pat)))
+  PVariantRecord(r, fields) -> PVariantRecord(r, map(fields, canon_pfield))
+  PRecord(ty, fields) -> PRecord(ty, map(fields, canon_pfield))
+  PAs(b, sub) -> PAs(b, canon_pat(sub))
+  PSurface(ps) -> PSurface(canon_psurface(ps))
+  _ -> k
+}
+
+fn canon_psurface(ps: PatSurface) : PatSurface = match ps {
+  PsTuple(pats) -> PsTuple(map(pats, canon_pat))
+  PsQualified(q, sub) -> PsQualified(q, canon_pat(sub))
+  PsAs(name, sub) -> PsAs(name, canon_pat(sub))
+  PsAnonRest(subs, wild) -> PsAnonRest(map(subs, canon_pat), wild)
+  PsRefine(_, _) -> ps
+  PsLabels(_, _) -> ps
+  PsOr(alts) -> PsOr(map(alts, canon_pat))
+  PsOpen(sub) -> PsOpen(canon_pat(sub))
+}
+
+fn canon_pfield(f: PField) : PField = match f {
+  PField(name, sub, short) -> match sub.pkind {
+    PBind(b) -> PField(name, sub, short or written_text(b.name) == name)
+    _ -> PField(name, canon_pat(sub), short)
+  }
+}
+
+#[doc("`ds` with each doc above the attributes it shares a declaration with, the order `##` lines print in. Two programs that differ only there compare equal.")]
+pub(pkg) fn docs_outermost(ds: [Decl]) : [Decl] = map(ds, doc_outermost)
+
+fn doc_outermost(d: Decl) : Decl = match d {
+  DAttr(raw, inner, l, c) -> match doc_outermost(inner) {
+    DDoc(dr, text, under, dl, dc) -> DDoc(dr, text, DAttr(raw, under, l, c), dl, dc)
+    other -> DAttr(raw, other, l, c)
+  }
+  DDoc(raw, text, inner, l, c) -> DDoc(raw, text, doc_outermost(inner), l, c)
+  _ -> d
+}

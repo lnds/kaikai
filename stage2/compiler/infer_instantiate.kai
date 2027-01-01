@@ -35,6 +35,7 @@ import compiler.infer_head_dispatch
 import compiler.scope_view
 import compiler.spawn_capture
 import compiler.core_types
+import compiler.parse_type_decls
 
 #[doc("infer: resolve a type under a tparam binding, each nominal head stamped from `hv`.")]
 pub fn resolve_ty_with_tparams(t: TypeExpr, binds: [TPBind], hv: TyHomeView) : Ty {
@@ -668,6 +669,51 @@ pub(pkg) fn dot_identity_help(
     }
   }
 
+# A function of several parameters where one tuple is expected: the pattern
+# form takes the tuple apart, which `(a, b) =>` does not.
+fn tuple_lambda_help(st: InferState, callee_ty: Ty, args_: [Expr]) : InferState =
+  match callee_ty {
+    TyFnT(params, _, _) -> match first_split_tuple(params, args_) {
+      Some(names) -> st_help(
+        st,
+        "a lambda that takes one tuple apart is written `{ (#{names}) -> ... }`"
+      )
+      None -> st
+    }
+    _ -> st
+  }
+
+fn first_split_tuple(params: [Ty], args_: [Expr]) : Option[String] = match params {
+  [] -> None
+  [p, ...prest] -> match args_ {
+    [] -> None
+    [a, ...arest] -> match split_tuple(p, a) {
+      Some(names) -> Some(names)
+      None -> first_split_tuple(prest, arest)
+    }
+  }
+}
+
+fn split_tuple(param: Ty, arg: Expr) : Option[String] = match param {
+  TyFnT([TyCon(s, _)], _, _) -> match arg.kind {
+    ELambda(ps, _) -> if is_tuple_of(s, list_length(ps)) {
+      Some(string_join(map(ps, x => written_text(x.binder.name)), ", "))
+    } else {
+      None
+    }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn is_tuple_of(s: SymId, arity: Int) : Bool =
+  match arity {
+    2 -> sym_same(s, ref_sym(tuple_type_ref("Pair")))
+    3 -> sym_same(s, ref_sym(tuple_type_ref("Triple")))
+    4 -> sym_same(s, ref_sym(tuple_type_ref("Quad")))
+    _ -> false
+  }
+
 # When the callee's resolved type is a fn with
 # a different parameter count than the call site supplied, emit a
 # canonical "wrong number of arguments" diagnostic in place of the
@@ -797,7 +843,7 @@ fn unify_widened_call(
             # Mirrors the `expected:` note `st_unify_callee` just attached, so the
             # trailing signature note can drop itself when it would repeat it.
             let expected_shown = st_ty_text_ow(st1, apply_ty(st1.sub, callee_ty))
-            st_relate_all(
+            let related = st_relate_all(
               st1,
               call_mismatch_notes(
                 st1.env,
@@ -812,6 +858,7 @@ fn unify_widened_call(
                 expected_shown
               )
             )
+            tuple_lambda_help(related, apply_ty(st.sub, callee_ty), arg_exprs)
           } else {
             st1
           }

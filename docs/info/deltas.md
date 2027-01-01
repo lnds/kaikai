@@ -19,7 +19,7 @@ Every entry is verified against the compiler; when in doubt,
   `i := i + 1` — the assignment operator is `:=`, not `=`.
 - `"a" + "b"` is a type error. Build strings with interpolation
   (`"#{expr}"`) or `++`.
-- Lambdas are `(x) => x + 1`. Not `\x -> ...`, not `fn x -> ...`,
+- Lambdas are `x => x + 1`. Not `\x -> ...`, not `fn x -> ...`,
   not `|x| ...`.
 - No `return` — the last expression of a block is the value.
 - No `null` / `nil` / `undefined` — `Option[t]` (`Some(x)` / `None`).
@@ -45,7 +45,7 @@ Every entry is verified against the compiler; when in doubt,
 - Attributes are `#[derive(Eq, Show)]` / `#[doc(...)]` — not
   `#derive(...)` — and they come BEFORE `pub`.
 - No multi-clause function heads (`fn fib(0) = 0`). Use one
-  clause-block body: `fn fib(n: Int) : Int { case 0 -> 0 ... }`.
+  clause-block body: `fn fib(n: Int): Int { case 0 -> 0 ... }`.
   Its guard keyword is `when`; a plain `match` guard is `if`.
 - No type classes, interfaces, or traits — single-dispatch
   `protocol P { ... }` + `impl P for T`.

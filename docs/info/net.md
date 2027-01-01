@@ -29,7 +29,7 @@ passes first.
 ```kaikai
 import net.unix
 
-fn serve(l: Listener) : Int / NetUnix + Process =
+fn serve(l: Listener): Int / NetUnix + Process =
   match NetUnix.accept(l) {
     Err(_) -> 1
     Ok(c)  -> {
@@ -41,7 +41,7 @@ fn serve(l: Listener) : Int / NetUnix + Process =
     }
   }
 
-fn main() : Int / NetUnix + Process = match listen("/tmp/demo.sock", OWNER_ONLY) {
+fn main(): Int / NetUnix + Process = match listen("/tmp/demo.sock", OWNER_ONLY) {
   Err(_) -> 1
   Ok(l)  -> {
     let rc = serve(l)

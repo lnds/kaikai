@@ -24,19 +24,19 @@ yield point. There is no preemption.
 ```kaikai
 import spawn
 
-fn fetch_one(url: String) : String / Stdout = {
+fn fetch_one(url: String): String / Stdout {
   Stdout.print("fetching #{url}")
   url
 }
 
-fn fetch_all(urls: [String]) : [String] / Spawn + Stdout = {
+fn fetch_all(urls: [String]): [String] / Spawn + Stdout {
   nursery { n ->
     let fibers = urls | (url => n.spawn(() => fetch_one(url)))
     fibers | (f => n.await(f))
   }
 }
 
-fn main() : Int / Spawn + Stdout = {
+fn main(): Int / Spawn + Stdout {
   let results = fetch_all(["a", "b", "c"])
   Stdout.print("got #{results |> length()}")
   0
@@ -64,9 +64,9 @@ fn main() : Int / Spawn + Stdout = {
 ```kaikai
 import spawn
 
-fn risky() : Int / Cancel = Cancel.raise()
+fn risky(): Int / Cancel = Cancel.raise()
 
-fn main() : Int / Spawn + Stdout = {
+fn main(): Int / Spawn + Stdout {
   handle {
     nursery { n ->
       let r = n.spawn(() => risky())
@@ -86,14 +86,14 @@ of fibers + a private mailbox.
 ## Cancellation
 
 `Cancel` is a separate effect, orthogonal to `Spawn`. Its single op
-is `raise() : Nothing`. The scheduler injects `Cancel.raise()` into
+is `raise(): Nothing`. The scheduler injects `Cancel.raise()` into
 a fiber whose `Spawn.cancel(f)` was called, at the next yield point.
 Handle it to run cleanup. The clause receives `resume` by convention;
 since `raise` returns `Nothing` the handler typically ignores `resume`
 and short-circuits.
 
 ```kaikai
-fn worker() : Int / Cancel + Stdout = {
+fn worker(): Int / Cancel + Stdout {
   handle {
     Stdout.print("working")
     42
@@ -102,7 +102,7 @@ fn worker() : Int / Cancel + Stdout = {
   }
 }
 
-fn main() : Int / Cancel + Stdout = worker()
+fn main(): Int / Cancel + Stdout = worker()
 ```
 
 The same handler fires whether the cancel was raised synchronously
@@ -240,10 +240,10 @@ than loudly broken:
 ```kaikai-neg
 import spawn
 
-fn bump(r: Ref[Int]) : Unit / Mutable =
+fn bump(r: Ref[Int]): Unit / Mutable =
   Mutable.ref_set(r, Mutable.ref_get(r) + 1)
 
-fn main() : Int / Spawn + Mutable = {
+fn main(): Int / Spawn + Mutable {
   let counter = Mutable.ref_make(0)
   nursery { n ->                        # error: a spawned fiber cannot
     let f = n.spawn(() => bump(counter)) #   capture `Ref[Int]`
@@ -260,14 +260,14 @@ READ before the spawn is captured as the value, not the cell.
 ```kaikai
 import spawn
 
-fn fill(buf: Array[Int]) : Int / Mutable = {
+fn fill(buf: Array[Int]): Int / Mutable {
   let _ = array_set(buf, 0, 1)
   array_get(buf, 0)
 }
 
-fn compute(x: Int) : Int = x * 2
+fn compute(x: Int): Int = x * 2
 
-fn main() : Int / Spawn + Stdout + Mutable = {
+fn main(): Int / Spawn + Stdout + Mutable {
   let counter = Mutable.ref_make(21)
   let snapshot = Mutable.ref_get(counter)   # an Int, not the cell
   nursery { n ->

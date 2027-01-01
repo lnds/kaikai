@@ -45,31 +45,31 @@ regardless.
 
 ```kaikai
 effect Logger {
-  log(s: String) : Unit
+  log(s: String): Unit
 }
 
 effect Failure {
-  fail(msg: String) : Nothing                  # Nothing = empty type
+  fail(msg: String): Nothing                   # Nothing = empty type
 }                                              # → no resume possible
 
 effect Counter {
-  get() : Int
-  set(v: Int) : Unit
+  get(): Int
+  set(v: Int): Unit
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 ## Calling and handling
 
 ```kaikai
 effect Greeter {
-  greet(s: String) : Unit
+  greet(s: String): Unit
 }
 
-fn say_hi(name: String) : Unit / Greeter = Greeter.greet(name)
+fn say_hi(name: String): Unit / Greeter = Greeter.greet(name)
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let result = handle {
     say_hi("world")
     Greeter.greet("kaikai")
@@ -103,17 +103,17 @@ or writing new handler state. Both forms mix in one handler.
 
 ```kaikai
 effect Config {
-  port() : Int
-  note(msg: String) : Unit
-  abort() : Nothing
+  port(): Int
+  note(msg: String): Unit
+  abort(): Nothing
 }
 
-fn serve() : Int / Config = {
+fn serve(): Int / Config {
   Config.note("starting")
   Config.port()
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let p = handle { serve() } with Config {
     port()    = 8080
     note(msg) = {
@@ -142,10 +142,10 @@ operations, not the other way round. Each level keeps its own `[T]`,
 in the body and in the clauses of the handlers inside its own.
 
 ```kaikai
-effect Ask { ask() : Int }
-effect Log { say(s: String) : Unit }
+effect Ask { ask(): Int }
+effect Log { say(s: String): Unit }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   let r = handle {
     Ask.ask() + 1
   } with Ask {
@@ -170,12 +170,12 @@ as `state`; `finally` runs when the scope exits, however it exits.
 
 ```kaikai
 effect Guard {
-  step() : Unit
+  step(): Unit
 }
 
-fn risky() : Int / Guard = { Guard.step(); 1 }
+fn risky(): Int / Guard { Guard.step(); 1 }
 
-fn main() : Int / File + Stdout = {
+fn main(): Int / File + Stdout {
   let r = handle {
     risky()
   } with Guard {
@@ -229,13 +229,13 @@ and uses the same clause shape as `handle`:
 
 ```kaikai
 effect MyConsole {
-  shout(msg: String) : Unit
+  shout(msg: String): Unit
   default {
     shout(msg, resume) -> $extern_handler("kai_default_stdout_print")
   }
 }
 
-fn main() : Unit / MyConsole = {
+fn main(): Unit / MyConsole {
   MyConsole.shout("hello from a user effect default\n")
 }
 ```
@@ -328,9 +328,9 @@ naturally for `State[t]`, `log` for accumulator-shaped handlers. The
 `return` clause sees them too.
 
 ```kaikai
-effect Res { acquire() : Int }
+effect Res { acquire(): Int }
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   let r = handle {
     Res.acquire()
   } with Res(6) {
@@ -361,10 +361,10 @@ rebound one).
 
 ```kaikai
 effect Logger {
-  log(s: String) : Unit
+  log(s: String): Unit
 }
 
-fn main() : Int / Stdout = {
+fn main(): Int / Stdout {
   handle {
     log.log("first")                           # via the rebound name
     log.log("second")
@@ -381,7 +381,7 @@ fn main() : Int / Stdout = {
 (`Cell`, `State[Int]`) — no `Handler[e]` wrapper. So a capability
 appears in two positions, one uniform rule:
 
-- in a row (`fn f() : t / Cell`) — *demanded*, satisfied by a handle;
+- in a row (`fn f(): t / Cell`) — *demanded*, satisfied by a handle;
 - as a parameter (`fn f(c: Cell)`) — *provided* by the caller, NOT in
   the row.
 
@@ -389,12 +389,12 @@ This lets several instances of one effect be addressed independently
 by passing them *down* into a function:
 
 ```kaikai
-effect Cell { get() : Int  set(n: Int) : Unit }
+effect Cell { get(): Int  set(n: Int): Unit }
 
-fn add(c1: Cell, c2: Cell, dst: Cell) : Unit =
+fn add(c1: Cell, c2: Cell, dst: Cell): Unit =
   dst.set(c1.get() + c2.get())            # each performs against its own instance
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 A capability is **second-class**: it may appear only as a call
@@ -420,16 +420,16 @@ instance`, never resolved by handler order.
 
 ```kaikai
 effect Box[t] {
-  peek() : t
+  peek(): t
 }
 
-fn pair() : String / Box[Int] + Box[String] = {
+fn pair(): String / Box[Int] + Box[String] {
   let n: Int = Box.peek()                  # pinned by its type: Box[Int]
   let s: String = Box.peek()               # Box[String]
   "#{s}#{n}"
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 Two instances live inside one fiber (nested `with_mailbox`). An `Actor`
@@ -444,29 +444,29 @@ that instance only. A child that only sends needs no instance in its row:
 A clause may store `resume`, return it, or call it from a lambda or a
 loop. It is then a value of type `Cont[t, s, e]`: `t` is what the op
 returns, `s` the handle's type, `e` what the body performs besides the
-handled effect, and `k(v) : s / e` resumes the body. `Cont[t, s]` is
+handled effect, and `k(v): s / e` resumes the body. `Cont[t, s]` is
 the continuation of a pure body (`e` empty). Such a handle runs its
 body on a stack segment; `kai build --explain` notes each one and why.
 A dropped continuation discontinues its body: every `finally` on it
 runs.
 
 ```kaikai
-effect Yield { yield(x: Int) : Unit }
+effect Yield { yield(x: Int): Unit }
 
 type Gen = Done | Next(Int, Cont[Unit, Gen])
 
-fn upto(n: Int, lim: Int) : Unit / Yield =
+fn upto(n: Int, lim: Int): Unit / Yield =
   if n > lim { () } else { Yield.yield(n); upto(n + 1, lim) }
 
-fn generate(lim: Int) : Gen =
+fn generate(lim: Int): Gen =
   handle { upto(1, lim); Done } with Yield { yield(x, resume) -> Next(x, resume) }
 
-fn sum_all(g: Gen, acc: Int) : Int = match g {
+fn sum_all(g: Gen, acc: Int): Int = match g {
   Done       -> acc
   Next(x, k) -> sum_all(k(()), acc + x)
 }
 
-fn main() : Unit / Stdout = Stdout.print("#{sum_all(generate(10), 0)}")   # 55
+fn main(): Unit / Stdout = Stdout.print("#{sum_all(generate(10), 0)}")    # 55
 ```
 
 The body's other effects reach the handlers around wherever `k(v)` is
@@ -475,23 +475,23 @@ Dropping the continuation runs its `finally` blocks where it is dropped,
 so a drop needs `e` handled too.
 
 ```kaikai
-effect Yield { yield(x: Int) : Unit }
-effect Log { log(s: String) : Unit }
+effect Yield { yield(x: Int): Unit }
+effect Log { log(s: String): Unit }
 
 type Gen[e] = Done | Next(Int, Cont[Unit, Gen[e], e])
 
-fn counted(n: Int) : Unit / Yield + Log =
+fn counted(n: Int): Unit / Yield + Log =
   if n == 0 { () } else { Log.log("at #{n}"); Yield.yield(n); counted(n - 1) }
 
-fn generate() : Gen[Log] / Log =
+fn generate(): Gen[Log] / Log =
   handle { counted(2); Done } with Yield { yield(x, resume) -> Next(x, resume) }
 
-fn sum_all(g: Gen[Log], acc: Int) : Int / Log = match g {
+fn sum_all(g: Gen[Log], acc: Int): Int / Log = match g {
   Done       -> acc
   Next(x, k) -> sum_all(k(()), acc + x)
 }
 
-fn main() : Unit / Stdout =
+fn main(): Unit / Stdout =
   handle { Stdout.print("#{sum_all(generate(), 0)}") }   # at 2, at 1, 3
   with Log { log(s, resume) -> { Stdout.print(s); resume(()) } }
 ```
@@ -508,25 +508,25 @@ resumes the body with `v` and the next state `s`, as `resume(v, s)`
 does. Inside the clause, `resume(v)` still means `resume(v, state)`.
 
 ```kaikai
-effect Yield { yield(x: Int) : Unit }
+effect Yield { yield(x: Int): Unit }
 
 type Sums = Total(Int) | Next(Int, Cont[(Unit, Int), Sums])
 
-fn upto(n: Int, lim: Int) : Unit / Yield =
+fn upto(n: Int, lim: Int): Unit / Yield =
   if n > lim { () } else { Yield.yield(n); upto(n + 1, lim) }
 
-fn sums(lim: Int) : Sums =
+fn sums(lim: Int): Sums =
   handle { upto(1, lim) } with Yield(0) {
     yield(x, resume) -> Next(state + x, resume)    # the running sum so far
     return(_u)       -> Total(state)
   }
 
-fn drive(g: Sums) : Unit / Stdout = match g {
+fn drive(g: Sums): Unit / Stdout = match g {
   Total(t)   -> Stdout.print("total #{t}")         # total 10
   Next(s, k) -> { Stdout.print("sum #{s}"); drive(k((), s)) }
 }
 
-fn main() : Unit / Stdout = drive(sums(4))
+fn main(): Unit / Stdout = drive(sums(4))
 ```
 
 ## Build your own generator
@@ -555,29 +555,29 @@ its producer, so the endless `fibonacci` never runs again and its
 segment is released.
 
 ```kaikai
-effect Emit { emit(v: Int) : Unit }
+effect Emit { emit(v: Int): Unit }
 
 type Stream = Done | Next(Int, Cont[Unit, Stream])
 
-fn stream(body: () -> Unit / Emit) : Stream =
+fn stream(body: () -> Unit / Emit): Stream =
   handle { body(); Done } with Emit { emit(v, resume) -> Next(v, resume) }
 
-fn naturals(from: Int, to: Int) : Unit / Emit =
+fn naturals(from: Int, to: Int): Unit / Emit =
   if from >= to { () } else { Emit.emit(from); naturals(from + 1, to) }
 
-fn fibonacci(a: Int, b: Int) : Unit / Emit = {
+fn fibonacci(a: Int, b: Int): Unit / Emit {
   Emit.emit(a)
   fibonacci(b, a + b)
 }
 
-fn emit_mapped(s: Stream, f: (Int) -> Int) : Unit / Emit = match s {
+fn emit_mapped(s: Stream, f: (Int) -> Int): Unit / Emit = match s {
   Done       -> ()
   Next(v, k) -> { Emit.emit(f(v)); emit_mapped(k(()), f) }
 }
 
-fn map(s: Stream, f: (Int) -> Int) : Stream = stream { emit_mapped(s, f) }
+fn map(s: Stream, f: (Int) -> Int): Stream = stream { emit_mapped(s, f) }
 
-fn emit_zipped(a: Stream, b: Stream, f: (Int, Int) -> Int) : Unit / Emit = match a {
+fn emit_zipped(a: Stream, b: Stream, f: (Int, Int) -> Int): Unit / Emit = match a {
   Done        -> ()
   Next(x, ka) -> match b {
     Done        -> ()
@@ -585,10 +585,10 @@ fn emit_zipped(a: Stream, b: Stream, f: (Int, Int) -> Int) : Unit / Emit = match
   }
 }
 
-fn zip_with(a: Stream, b: Stream, f: (Int, Int) -> Int) : Stream =
+fn zip_with(a: Stream, b: Stream, f: (Int, Int) -> Int): Stream =
   stream { emit_zipped(a, b, f) }
 
-fn emit_until(s: Stream, p: (Int) -> Bool) : Unit / Emit = match s {
+fn emit_until(s: Stream, p: (Int) -> Bool): Unit / Emit = match s {
   Done       -> ()
   Next(v, k) -> {
     Emit.emit(v)
@@ -596,19 +596,19 @@ fn emit_until(s: Stream, p: (Int) -> Bool) : Unit / Emit = match s {
   }
 }
 
-fn take_until(s: Stream, p: (Int) -> Bool) : Stream = stream { emit_until(s, p) }
+fn take_until(s: Stream, p: (Int) -> Bool): Stream = stream { emit_until(s, p) }
 
-fn each_from(s: Stream, i: Int, f: (Int, Int) -> Unit / Stdout) : Unit / Stdout = match s {
+fn each_from(s: Stream, i: Int, f: (Int, Int) -> Unit / Stdout): Unit / Stdout = match s {
   Done       -> ()
   Next(v, k) -> { f(i, v); each_from(k(()), i + 1, f) }
 }
 
-fn each_indexed(s: Stream, f: (Int, Int) -> Unit / Stdout) : Unit / Stdout = each_from(s, 0, f)
+fn each_indexed(s: Stream, f: (Int, Int) -> Unit / Stdout): Unit / Stdout = each_from(s, 0, f)
 
-fn main() : Unit / Stdout = {
-  let squares = map(stream { naturals(1, 100) }, (x) => x * x)
+fn main(): Unit / Stdout {
+  let squares = map(stream { naturals(1, 100) }, x => x * x)
   let fibos = stream { fibonacci(1, 1) }
-  let diffs = take_until(zip_with(squares, fibos, (s, f) => s - f), (d) => d < 0)
+  let diffs = take_until(zip_with(squares, fibos, (s, f) => s - f), d => d < 0)
   each_indexed(diffs, (i, d) => Stdout.print("#{i + 1} #{d}"))
 }
 ```
@@ -634,14 +634,14 @@ An effect you declare or import with a stdlib effect's name shadows it
 for bare uses in that file; the stdlib one stays reachable qualified:
 
 ```kaikai
-effect Log { note(n: Int) : Unit }
+effect Log { note(n: Int): Unit }
 
-fn report() : Unit / Log + effects.Log = {
+fn report(): Unit / Log + effects.Log {
   Log.note(1)                  # this file's Log
   effects.Log.info("done")     # the stdlib Log
 }
 
-fn main() : Unit / Stdout = {
+fn main(): Unit / Stdout {
   handle {
     handle { report() } with Log {
       note(n, resume) -> { println("note #{n}"); resume(()) }

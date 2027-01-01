@@ -245,10 +245,10 @@ never finishes.
 ## Visibility
 
 ```kaikai
-pub fn add(a: Int, b: Int) : Int = a + b      # exported
-fn helper() : Int = 42                         # private to file
+pub fn add(a: Int, b: Int): Int = a + b       # exported
+fn helper(): Int = 42                          # private to file
 
-fn main() : Int = add(helper(), 1)
+fn main(): Int = add(helper(), 1)
 ```
 
 `pub` marks every top-level form the same way — `fn`, `type` (which

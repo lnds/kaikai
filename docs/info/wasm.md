@@ -59,7 +59,7 @@ to queue them, and `Dom.next_event()` parks the fiber until one arrives.
 import web.dom
 import web.run
 
-fn count(label: Node, n: Int) : Unit / Dom {
+fn count(label: Node, n: Int): Unit / Dom {
   let e = Dom.next_event()
   if e.kind == "click" {
     Dom.set_text(label, "clicks: #{n + 1}")
@@ -69,7 +69,7 @@ fn count(label: Node, n: Int) : Unit / Dom {
   }
 }
 
-fn main() : Unit / Js + Ffi + Clock =
+fn main(): Unit / Js + Ffi + Clock =
   run.run(() => {
     let button = Dom.create("button")
     Dom.append(Dom.query("body") ?? button, button)

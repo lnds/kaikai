@@ -6,6 +6,9 @@ sys.dont_write_bytecode = True
 import entries
 
 directory = os.path.join(root, "tools", "baselines", "compiler-lint")
+# Spelling suggestions, not defects: the compiler predates them by the hundreds, and pinning
+# each flagged line would fail any change that edits one.
+SUGGESTIONS = {"concat_to_interpolation", "qualified_call_pipe", "tuple_lambda_destructure"}
 lines_of = {}
 
 
@@ -21,6 +24,8 @@ def source_line(path, line):
 
 counts, label = collections.Counter(), {}
 for f in json.load(sys.stdin):
+    if f["rule"] in SUGGESTIONS:
+        continue
     path = f["file"]
     if not path.startswith("/"):
         path = "stage2/" + path.removeprefix("./")

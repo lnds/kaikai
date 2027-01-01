@@ -17,17 +17,17 @@ checker tells you what would type-check there.
 ## Example
 
 ```kaikai
-fn maybe_parse(s: String) : Int = {
+fn maybe_parse(s: String): Int {
   let n = ?
   n
 }
 
-fn other() : String = {
+fn other(): String {
   let host = ?host
   host
 }
 
-fn main() : Int = 0
+fn main(): Int = 0
 ```
 
 ```text
@@ -94,7 +94,7 @@ Four positions:
 
 - **Expressions** — `?` or `?name`. The compiler reports the inferred
   type and any in-scope bindings of that type.
-- **Effect-row tails** — `fn f(x: Int) : Int / ?e = x` parses; the
+- **Effect-row tails** — `fn f(x: Int): Int / ?e = x` parses; the
   `--effect-holes-json` flag reports the inferred row variable.
 - **Patterns** — `?` and `?name` are accepted in match-arm patterns
   (they match anything, like `_`). `--holes` reports one as a pattern
@@ -105,7 +105,7 @@ Four positions:
   already imports plus `core`, `actor`, `effects`, `loop`,
   `protocols`, `reader`, `spawn` and `writer`.
 
-Type-expression holes (`fn f(x: ?) : ? = x`) do not exist.
+Type-expression holes (`fn f(x: ?): ? = x`) do not exist.
 
 ## NOT IN KAIKAI
 

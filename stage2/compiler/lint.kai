@@ -16,6 +16,8 @@ import compiler.lint_doc
 import compiler.lint_idiom
 import compiler.lint_redundant
 import compiler.lint_tuple
+import compiler.lint_forms
+import compiler.lint_scope
 import compiler.call_site_check
 import compiler.modules_paths
 import compiler.symtab
@@ -73,7 +75,11 @@ fn lint_walk_written(ds: [Decl], df: DiagFiles, acc: [FileFinding]) : [FileFindi
       lint_walk_written(
         rest,
         df,
-        prepend_tagged(list_reverse(catchall_findings(body)), decl_diag_file(d, df), acc)
+        prepend_tagged(
+          list_reverse(list_append(catchall_findings(body), written_form_findings(body))),
+          decl_diag_file(d, df),
+          acc
+        )
       )
     _ -> lint_walk_written(rest, df, acc)
   }
@@ -192,7 +198,8 @@ fn lint_expr(e: Expr, tab: SymTab, acc: [LintFinding]) : [LintFinding] {
     redundant_findings(e),
     combinator_findings(e),
     spread_findings(e),
-    tuple_access_findings(e)
+    tuple_access_findings(e),
+    tuple_lambda_findings(e)
   ])
   let a1 = prepend_all(here, acc)
   match e.kind {
@@ -249,9 +256,9 @@ fn discard_message(x: Expr, tab: SymTab) : String =
 # A dropped `|` result usually wanted the stage's effect alone.
 fn discard_advice(x: Expr, tab: SymTab) : String =
   if is_map_call(x, tab) {
-    "run the stage for its effect with `|!` instead of `|`, or close it with `|> ignore`"
+    "run the stage for its effect with `|!` instead of `|`, or drop it with `let _ =`"
   } else {
-    "close it with `|> ignore` or bind it with `let _ =`"
+    "drop it on purpose with `let _ =`"
   }
 
 fn is_map_call(x: Expr, tab: SymTab) : Bool = match x.kind {
@@ -360,9 +367,47 @@ fn lint_checked(
       let typed = lint_program(tin, owned_mods, r.decls, src, written)
       let files =
         owned_files(written, tin.df, root_module_name(file), owned_mods, [df_root(tin.df)])
-      Ok(list_append(without_must_use_discards(typed, r.diags), dangling_docs_in(files, [])))
+      let scoped = scoped_findings(tin, owned_mods, r.decls, written, files)
+      Ok(
+        concat([
+          without_must_use_discards(typed, r.diags),
+          scoped,
+          dangling_docs_in(files, [])
+        ])
+      )
     }
   }
+}
+
+# The rules that read a file's imports and the names it uses.
+fn scoped_findings(
+  tin: TyperIn,
+  owned_mods: [SymId],
+  decls: [Decl],
+  written: [Decl],
+  files: [String]
+) : [FileFinding] / File {
+  let root = root_module_name(df_root(tin.df))
+  let facts = scope_facts(decls, tin.tab, root)
+  let typed = lint_owned(decls, root, owned_mods, [])
+  let spelled = lint_owned(written, root, owned_mods, [])
+  flat_map(
+    files,
+    f => match __file_read(f) {
+      Ok(src) -> map(
+        scope_findings(
+          facts,
+          decls,
+          filter(typed, d => decl_diag_file(d, tin.df) == f),
+          filter(spelled, d => decl_diag_file(d, tin.df) == f),
+          src,
+          tin.tab
+        ),
+        x => FF(f, x)
+      )
+      Err(_) -> []
+    }
+  )
 }
 
 # The source files of the unit under lint, each once, the root first.
