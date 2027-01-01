@@ -637,9 +637,18 @@ static const char *kai_llvm_cgen_level_id(void) {
     return kai_llvm_debug_build() ? "none" : "default";
 }
 
+/* Read from the environment once: the emitter asks at every call it builds,
+ * and `getenv` scans the environment, on some systems under a lock the emit
+ * threads would queue for. */
 static LLVMCodeGenOptLevel kai_llvm_cgen_level(void) {
-    return (strcmp(kai_llvm_cgen_level_id(), "none") == 0)
-        ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault;
+    static int known; /* 0 until read, else the level plus one */
+    int seen = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (!seen) {
+        seen = 1 + (int) (strcmp(kai_llvm_cgen_level_id(), "none") == 0
+            ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
+        __atomic_store_n(&known, seen, __ATOMIC_RELAXED);
+    }
+    return (LLVMCodeGenOptLevel) (seen - 1);
 }
 /* Identity of what shapes an emitted native object besides the KIR: target
  * triple, opt level, codegen level, runtime bitcode and debug info (the host
