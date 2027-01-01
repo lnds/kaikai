@@ -42,12 +42,14 @@ block's tail) mint, at any depth under them: a record field, a tuple
 component, a constructor argument, an `if` branch, a lambda body; a BARE `[1, 2, 3]` still denotes the cons list.
 
 ```kaikai
-fn total(v: Vec[Int]) : Int = vec_get(v, 0) + vec_get(v, 1)
+import collections.vec
+
+fn total(v: Vec[Int]) : Int = vec.get(v, 0) + vec.get(v, 1)
 
 fn main() : Unit / Stdout = {
   let a: Vec[Int] = [10, 20, 30]        # annotation mints
-  Stdout.print(int_to_string(total([1, 2])))   # argument position mints
-  Stdout.print(int_to_string(vec_length(a)))
+  Stdout.print("#{total([1, 2])}")   # argument position mints
+  Stdout.print("#{vec.length(a)}")
 }
 ```
 
@@ -58,9 +60,11 @@ impure stage) keeps the ordinary pipeline and converts once at the
 end.
 
 ```kaikai
+import collections.vec
+
 fn main() : Unit / Stdout = {
   let squares: Vec[Int] = [1..1000] | (k => k * k)   # one allocation
-  Stdout.print(int_to_string(vec_get(squares, 999)))
+  Stdout.print("#{vec.get(squares, 999)}")
 }
 ```
 
@@ -97,7 +101,7 @@ fn suma(v: Vec[Int], acc: Int) : Int =
 
 fn main() : Unit / Stdout = {
   let v: Vec[Int] = [1, 2, 3, 4]
-  Stdout.print(int_to_string(suma(v[1..3], 0)))   # 9
+  Stdout.print("#{suma(v[1..3], 0)}")   # 9
 }
 ```
 
@@ -135,7 +139,7 @@ fn demo() : Int = {
 }
 
 fn main() : Unit / Stdout = {
-  Stdout.print(int_to_string(demo()))
+  Stdout.print("#{demo()}")
 }
 ```
 
@@ -145,11 +149,11 @@ Transforms and conversion:
 import collections.vec
 
 fn main() : Unit / Stdout = {
-  let v = vec.from_list([1, 2, 3])
+  let v = vec.from([1, 2, 3])
   let doubled = vec.map(v, (x) => x * 2)
   let total = vec.foldl(doubled, 0, (acc, x) => acc + x)   # 12
-  Stdout.print(int_to_string(total))
-  Stdout.print(int_to_string(list_length(vec.to_list(doubled))))
+  Stdout.print("#{total}")
+  Stdout.print("#{list.length(vec.to_list(doubled))}")
 }
 ```
 

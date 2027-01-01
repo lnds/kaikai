@@ -88,7 +88,7 @@ fn main() : Int / Stdout = {
     c1.set(1)
     c2.set(2)
     add(c1, c2, target)
-    Stdout.print(int_to_string(target.get()))
+    Stdout.print("#{target.get()}")
     0
   } with Cell(0) as target {
       get(resume) -> resume(state)

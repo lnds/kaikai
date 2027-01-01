@@ -44,7 +44,7 @@ import stream
 fn is_leap(y: Int) : Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
 
 fn main() : Unit / Stdout = {
-  stream.from_list([1, 2, 3]) |! println("#{.}")     # a lazy stream runs
+  stream.from([1, 2, 3]) |! println("#{.}")     # a lazy stream runs
   [1900, 1994, 2000, 2024] |! println("#{.}: #{is_leap(.)}")
 }
 ```

@@ -197,7 +197,7 @@ fn handle_get(r: Int<get>) : Int = 1
 
 fn main() : Unit / Stdout = {
   let req = 3<get + post>
-  Stdout.print(int_to_string(handle_get(req)))   # <get + post> ⊇ <get>
+  Stdout.print("#{handle_get(req)}")   # <get + post> ⊇ <get>
 }
 ```
 

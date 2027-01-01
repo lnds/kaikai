@@ -299,7 +299,7 @@ annotation is the escape hatch (issue #602).
 
 ```kaikai
 #[unstable]
-pub fn parse_level(s: String) : Int = string_length(s)
+pub fn parse_level(s: String) : Int = string.length(s)
 
 #[unstable]
 pub type Window = { width: Int, height: Int }
@@ -309,7 +309,7 @@ pub const DEFAULT_BUFFER_BYTES : Int = 4096
 
 fn main() = {
   let w = Window { width: 3, height: 4 }
-  println(int_to_string(parse_level("ab") + w.width + DEFAULT_BUFFER_BYTES))
+  println(show(parse_level("ab") + w.width + DEFAULT_BUFFER_BYTES))
 }
 ```
 

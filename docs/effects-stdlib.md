@@ -1514,7 +1514,7 @@ no `with_state` or `modify` helper:
 ```kaikai
 fn count_long(words: [String]) : (Int, Int) =
   handle {
-    each(words, (w) => if string_length(w) > 3 { State.set(State.get() + 1) })
+    each(words, (w) => if string.length(w) > 3 { State.set(State.get() + 1) })
     list.length(words)
   } with State[Int](0) {
     get(resume)    -> resume(state)
@@ -1572,7 +1572,7 @@ fn with_reader[t, s](env: t, body: () -> s / Reader[t]) : s = {
 fn with_writer[w](body: () -> Unit / Writer[w]) : [w] = {
   handle { body() } with Writer[w]([]) {
     tell(w, resume) -> resume((), [w, ...log])   # `log` is the handler state
-    return(x)       -> list_reverse(log)
+    return(x)       -> list.reverse(log)
   }
 }
 

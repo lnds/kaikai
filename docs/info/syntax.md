@@ -570,7 +570,7 @@ block is worth when it does not (`kai info match`):
 
 ```kaikai
 fn double(text: String) : Int {
-  let Some(n) = string_to_int(text) else 0      # `n` from here on
+  let Some(n) = string.to_int(text) else 0      # `n` from here on
   n * 2
 }
 
@@ -905,7 +905,7 @@ fn main() : Int / Stdout = handle {
   0
 } with Guard {
   initially { 7 }
-  finally   { Stdout.print("closed #{int_to_string(state)}") }
+  finally   { Stdout.print("closed #{state}") }
   step(resume) -> resume(())
   return(x)    -> x
 }
@@ -1642,7 +1642,7 @@ effects join the enclosing row, and `o ?? f()!` propagates from the
 enclosing function.
 
 ```kaikai
-fn parse(s: String) : Option[Int] = string_to_int(s)
+fn parse(s: String) : Option[Int] = string.to_int(s)
 
 fn main() : Unit / Stdout = {
   let none: Option[Int] = None

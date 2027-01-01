@@ -89,7 +89,7 @@ The legacy as-binding spells it with `@`:
 
 ```kaikai
 fn f(xs: [Int]) : Int = match xs {
-  whole @ [first, ...rest] -> length(whole) + first + length(rest)
+  whole as [first, ...rest] -> length(whole) + first + length(rest)
   [] -> 0
 }
 

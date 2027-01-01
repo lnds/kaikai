@@ -551,7 +551,7 @@ fn sum(a: Money[Int]<USD>, v: Money[Int]<USD>) : Money[Int]<USD> = a + v
 
 fn main() : Unit / Stdout = {
   let t = sum(10<USD>, 5<USD>)
-  Stdout.print(int_to_string(money.amount(t)))
+  Stdout.print("#{money.amount(t)}")
 }
 ```
 

@@ -122,7 +122,7 @@ fn main() : Unit / Stdout = {
     Some(n) -> Stdout.print("first=#{n}")
     None    -> Stdout.print("empty")
   }
-  Stdout.print(int_to_string(area_at_origin(Point { x: 3, y: 4 })))
+  Stdout.print(show(area_at_origin(Point { x: 3, y: 4 })))
   Stdout.print(list_info([1, 2, 3]))
 }
 ```
@@ -182,8 +182,8 @@ match value {
 
 ```kaikai
 fn total(a: String, b: String) : Result[Int, String] {
-  let Some(x) = string_to_int(a) else Err("not a number: #{a}")
-  let Some(y) = string_to_int(b) else Err("not a number: #{b}")
+  let Some(x) = string.to_int(a) else Err("not a number: #{a}")
+  let Some(y) = string.to_int(b) else Err("not a number: #{b}")
   Ok(x + y)
 }
 

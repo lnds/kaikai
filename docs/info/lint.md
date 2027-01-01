@@ -323,7 +323,7 @@ parameter, reversing once at the end if order matters:
 
 ```kaikai
 pub fn join_acc(xs: [String], sep: String, acc: [String]) : [String] = match xs {
-  []           -> list_reverse(acc)
+  []           -> list.reverse(acc)
   [x, ...rest] -> join_acc(rest, sep, [x, sep, ...acc])
 }
 

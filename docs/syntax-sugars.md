@@ -1231,17 +1231,17 @@ against the implicit tuple of arguments and may carry an optional
 `when` guard.
 
 ```kaikai
-fn classify(n: Int) : String {
-  case 0            -> "zero"
-  case n when n < 0 -> "neg"
-  case _            -> "pos"
+fn classify(n: Int) : String = match n {
+  0            -> "zero"
+  n if n < 0 -> "neg"
+  _            -> "pos"
 }
 
-fn classify2(a: Int, b: Int) : String {
-  case 0, 0 -> "both-zero"
-  case 0, _ -> "first-zero"
-  case _, 0 -> "second-zero"
-  case _, _ -> "neither"
+fn classify2(a: Int, b: Int) : String = match a, b {
+  0, 0 -> "both-zero"
+  0, _ -> "first-zero"
+  _, 0 -> "second-zero"
+  _, _ -> "neither"
 }
 
 fn main() : Unit / Stdout = Stdout.print(classify(-1) ++ " " ++ classify2(0, 3))

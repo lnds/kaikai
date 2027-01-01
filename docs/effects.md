@@ -191,7 +191,7 @@ effect Fail {
 }
 
 # Concrete row
-fn parse(s: String) : Int / Stdout + Fail = match string_to_int(s) {
+fn parse(s: String) : Int / Stdout + Fail = match string.to_int(s) {
   Some(n) -> n
   None    -> { Stdout.print("bad input: #{s}"); Fail.fail(s) }
 }
@@ -533,7 +533,7 @@ effect Step {
   default {
     step(n, resume) -> {
       let r = resume(n + 1)
-      Stdout.print("after #{int_to_string(r)}")
+      Stdout.print("after #{r}")
       r
     }
   }
@@ -543,7 +543,7 @@ fn work() : Int / Step = Step.step(1) + Step.step(10)
 
 fn main() : Int / Stdout = {
   let r = handle { work() } with Step {}
-  Stdout.print("got #{int_to_string(r)}")
+  Stdout.print("got #{r}")
   0
 }
 ```
@@ -592,7 +592,7 @@ fn main() : Unit / Stdout {
   } with MyLog {
     info(msg, resume) -> resume(())
   }
-  print("result: #{int_to_string(r)}")
+  print("result: #{r}")
 }
 ```
 
@@ -753,7 +753,7 @@ effect Fail {
   fail(msg: String) : Nothing
 }
 
-fn parse_int(s: String) : Int / Fail = match string_to_int(s) {
+fn parse_int(s: String) : Int / Fail = match string.to_int(s) {
   Some(n) -> n
   None    -> Fail.fail("not a number: #{s}")
 }

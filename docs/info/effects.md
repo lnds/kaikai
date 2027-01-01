@@ -186,7 +186,7 @@ fn main() : Int / File + Stdout = {
     step(resume) -> resume(())
     return(x)    -> x
   }
-  Stdout.print("r=#{int_to_string(r)}")
+  Stdout.print("r=#{r}")
   0
 }
 ```
@@ -337,7 +337,7 @@ fn main() : Int / Stdout = {
     acquire(resume) -> resume(state)
     return(x)       -> x + log            # same slot as `state`
   }
-  Stdout.print(int_to_string(r))
+  Stdout.print("#{r}")
   0
 }
 ```

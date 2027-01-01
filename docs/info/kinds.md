@@ -222,7 +222,7 @@ fn head_of[n: Dim](v: Vec[Real]<n>) : Real = v[0]
 
 fn main() : Unit / Stdout = {
   let a : Vec[Real]<3> = [1.0, 2.0, 3.0]
-  Stdout.print(real_to_string(head_of(a)))
+  Stdout.print("#{head_of(a)}")
 }
 ```
 
@@ -239,7 +239,7 @@ fn main() : Unit / Stdout = {
   let a : linalg.Matrix[Real]<2, 3> = linalg.of([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
   let b : linalg.Matrix[Real]<3, 2> = linalg.of([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
   let c : linalg.Matrix[Real]<2, 2> = linalg.matmul(a, b)
-  Stdout.print(real_to_string(linalg.at(c, 0, 0)))
+  Stdout.print("#{linalg.at(c, 0, 0)}")
 }
 ```
 
@@ -293,8 +293,8 @@ impl Container for List {
 }
 
 fn main() : Unit / Stdout = {
-  Stdout.print(int_to_string(first(Box(7))))
-  Stdout.print(int_to_string(first([3, 4, 5])))
+  Stdout.print("#{first(Box(7))}")
+  Stdout.print("#{first([3, 4, 5])}")
 }
 ```
 
