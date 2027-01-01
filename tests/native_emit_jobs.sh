@@ -45,7 +45,8 @@ for n in 1 4; do
   fi
 done
 
-if ! diff -r "$work/units-1" "$work/units-4" > "$work/objs.diff"; then
+# An object's .sum holds the time it was written, which no two builds share.
+if ! diff -r -x '*.sum' "$work/units-1" "$work/units-4" > "$work/objs.diff"; then
   echo "native-emit-jobs FAIL: objects differ between 1 and 4 threads"
   head -6 "$work/objs.diff"
   exit 1
