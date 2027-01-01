@@ -836,8 +836,8 @@ fn main() : Int = {
 ```
 
 List-PATTERN destructuring (`[head, ...tail]`) parses where a pattern
-is expected — `match` arms, `let` LHS (`let [h, ...t] = xs`), fn
-parameters. In EXPRESSION position `...` is the list spread:
+is expected — `match` arms and fn clauses. A `let` takes only a
+pattern that every value matches, so `let [h, ...t] = xs` is rejected. In EXPRESSION position `...` is the list spread:
 `[...xs, 3, 4]` / `[0, ...xs]` build a new list splicing `xs` in
 place — multiple spreads, any position. See the
 [Patterns section](#patterns-highlights-see-kai-info-match).

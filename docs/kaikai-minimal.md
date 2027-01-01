@@ -378,7 +378,6 @@ let r3 = [10..1..-1]    # [10, 9, ..., 1]                   descending
 let zs = [0, ...xs, 99]
 
 # Destructuring
-let [h, ...t] = xs
 match xs {
   [] -> "empty"
   [only] -> "one: #{only}"
