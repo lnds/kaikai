@@ -163,7 +163,8 @@ static void kai_eputs(const char *s) {
 }
 
 /* Every runtime exit goes through kai_exit: exit() tears down LLVM's lazily
- * built statics, so the native emit pool is drained first. */
+ * built statics, so the native emit pool is drained first, and the drain does
+ * not return from a failing exit of a multi-threaded process. */
 #ifdef KAI_LLVM
 static void kai_emit_pool_drain(int code);
 #endif
