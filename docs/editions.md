@@ -237,7 +237,7 @@ assembled from one list rather than reconstructed from git.
   | `string_length`, `string_join`, `string_split`, `string_contains`, `string_to_int`, `string_to_real`, `string_reverse` | `string.length`, `string.join`, `string.split`, `string.contains`, `string.to_int`, `string.to_real`, `string.reverse` |
   | `string_concat_all(xs)` | `string.join(xs, "")` |
   | `int_to_string(n)`, `real_to_string(x)` | `"#{n}"`, or `show` |
-  | `vec_from_list`, `vec_get`, `vec_set`, `vec_push`, `vec_length`, `vec_slice`, `vec_make`, `vec_empty`, `vec_reserve` | `vec.from`, `vec.get`, ... (`import collections.vec`) |
+  | `vec_from_list`, `vec_get`, `vec_length`, `vec_slice`, `vec_make`, `vec_empty`, `vec_reserve` | `vec.from`, `vec.get`, ... (`import collections.vec`) |
   | `char_at(s, i)`, which returns one byte as a `Char` | `string.byte_at(s, i)`, which returns a `Byte` |
   | `from_list` on `vec`, `stack`, `queue` and `stream` | `from` |
 
@@ -245,7 +245,11 @@ assembled from one list rather than reconstructed from git.
   it as `manual:`. It also reports a builtin whose module name the file
   binds (a parameter called `list`), and a builtin read as a value
   where no rewrite keeps its meaning. A name the file declares itself
-  is left alone. Not covered: the `array_*` primitives, which have no
+  is left alone. `string.split` panics on an empty separator where
+  `string_split` does not, so only a call with a non-empty literal
+  separator is rewritten. Not deprecated: `vec_set` and `vec_push`,
+  because the module forms copy in places the builtins write in place
+  (a handler's state, for one). Not covered: the `array_*` primitives, which have no
   module equivalent, and `array_make`, whose replacement is undecided.
 
 ## Edition selection in user packages
@@ -365,7 +369,8 @@ clean-up, and the API is now under the edition contract.
 use of it a warning carrying the message, with rule `deprecated` in
 `--diags-json` and in `kai lint`. The message names the replacement.
 Uses inside the shipped stdlib do not warn. The compiler also warns
-for a retired surface form it still parses. A deprecation is the first
+for a retired surface form it still parses. The attribute takes effect
+only with a string argument; in any other shape or position it is ignored. A deprecation is the first
 step of a removal: the old spelling keeps working until an edition cut
 removes it, and `kai migrate` rewrites it when the change is
 mechanical.

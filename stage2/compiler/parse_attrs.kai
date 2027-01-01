@@ -16,7 +16,6 @@ type AttrKind
   | AkUnstable
   | AkDoc(String)
   | AkMustUse
-  | AkDeprecated
   | AkConstructor
   | AkNativeStack
   | AkSpecialize
@@ -113,7 +112,6 @@ fn parse_attribute(p: Parser, hash_tok: Token, run: Run) : PDecl / Console {
       "derive" -> parse_attr_derive(p1, hash_tok, run)
       "doc" -> parse_attr_doc(p1, hash_tok, run)
       "must_use" -> parse_attr_must_use(p1, hash_tok, run)
-      "deprecated" -> parse_attr_deprecated(p1, hash_tok, run)
       "unstable" -> close_attr(
         p1,
         hash_tok,
@@ -277,17 +275,6 @@ fn parse_attr_must_use(p: Parser, hash_tok: Token, run: Run) : PDecl / Console {
   }
 }
 
-fn parse_attr_deprecated(p: Parser, hash_tok: Token, run: Run) : PDecl / Console {
-  let st = p_peek(p_advance(p))
-  if not (p_at(p, TkLparen) and tk_is(st.kind, TkString)) {
-    err_d(p_error(p, st, "`#[deprecated(\"...\")]` takes a string naming the replacement"))
-  } else {
-    let p_args =
-      p_eat(p_advance(p_advance(p)), TkRparen, "expected `)` to close `#[deprecated(...)]`")
-    close_attr(p_args, hash_tok, AkDeprecated, run, "expected `]` to close `#[deprecated(...)]`")
-  }
-}
-
 fn parse_attr_other(p: Parser, name: String, hash_tok: Token, run: Run) : PDecl / Console {
   let p_args = if p_at(p, TkLparen) { skip_balanced_parens(p_advance(p), 1) } else { p }
   close_attr(
@@ -322,12 +309,6 @@ fn attach(inner: PDecl, kind: AttrKind, raw: String, t: Token) : PDecl / Console
           ok_d_wrap(inner, DAttr(raw, d, t.line, t.col))
         } else {
           misfit(inner, t, "`#[must_use]` must precede a `type` declaration")
-        }
-      AkDeprecated ->
-        if is_some(deprecated_sym(inner.p, d)) {
-          ok_d_wrap(inner, DAttr(raw, d, t.line, t.col))
-        } else {
-          misfit(inner, t, "`#[deprecated]` must precede a `fn` or `const` declaration")
         }
       AkDerive(names) -> attach_derive(inner, d, names, t)
       AkUnstable -> attach_unstable(inner, d, t)
@@ -523,13 +504,12 @@ fn extern_abi_of(d: Decl) : Option[ExternAbi] = match d {
 
 #[doc("The mark the passes read a `#[deprecated(\"...\")]` on `d` by: none when `d` carries no such attribute. A mark on a function or constant travels as a `must_use` one does on a type; the class of the symbol tells which.")]
 pub(pkg) fn deprecation_marks(p: Parser, d: Decl) : [Decl] = match d {
-  DAttr(raw, inner, _, _) -> if string.starts_with(raw, "#[deprecated(") {
-    match deprecated_sym(p, inner) {
-      Some(s) -> [DMustUse(s, Some(deprecation_text(raw)))]
+  DAttr(raw, inner, _, _) -> match deprecation_text(raw) {
+    Some(text) -> match deprecated_sym(p, inner) {
+      Some(s) -> [DMustUse(s, Some(text))]
       None -> []
     }
-  } else {
-    deprecation_marks(p, inner)
+    None -> deprecation_marks(p, inner)
   }
   _ -> match decl_transparent_inner(d) {
     Some(inner) -> deprecation_marks(p, inner)
@@ -545,8 +525,16 @@ fn deprecated_sym(p: Parser, d: Decl) : Option[SymId] = match d {
   _ -> decl_transparent_inner(d) || (inner => deprecated_sym(p, inner))
 }
 
-# The parser held the parentheses to one string literal.
-fn deprecation_text(raw: String) : String {
-  let open = string_find(raw, "(")
-  doc_unquote(doc_text_normalize(string_slice(raw, open + 1, string_rfind(raw, ")") - open - 1)))
-}
+# Only a string argument takes effect; any other shape is an unknown attribute.
+fn deprecation_text(raw: String) : Option[String] =
+  if not string.starts_with(raw, "#[deprecated(") {
+    None
+  } else {
+    let open = string_find(raw, "(")
+    let arg = string.trim(string_slice(raw, open + 1, string_rfind(raw, ")") - open - 1))
+    if string.starts_with(arg, "\"") and string.ends_with(arg, "\"") {
+      Some(doc_unquote(doc_text_normalize(arg)))
+    } else {
+      None
+    }
+  }

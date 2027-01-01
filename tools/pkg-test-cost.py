@@ -41,7 +41,7 @@ def base_module(i):
     prev = f"b{i - 1}.scale(n)" if i else "n"
     return (
         f"{below}#[derive(Eq, Show)]\npub type B{i} = {{ id: Int, name: String }}\n\n"
-        f"pub fn mk(n: Int) : B{i} = B{i} {{ id: n, name: int_to_string(n) }}\n\n"
+        f"pub fn mk(n: Int) : B{i} = B{i} {{ id: n, name: \"#{{n}}\" }}\n\n"
         f"pub fn scale(n: Int) : Int = {prev} + {i}\n"
     )
 
@@ -58,7 +58,7 @@ pub type R{n} = {{ a: Int, b: Int, c: String, of: B{b} }}
 #[derive(Eq, Show)]
 pub type S{n} = Leaf{n}(Int) | Node{n}(S{n}, S{n}) | Named{n}(String)
 
-pub fn mk(n: Int) : R{n} = R{n} {{ a: n, b: n * 2, c: int_to_string(n), of: b{b}.mk(n) }}
+pub fn mk(n: Int) : R{n} = R{n} {{ a: n, b: n * 2, c: \"#{{n}}\", of: b{b}.mk(n) }}
 
 fn depth(s: S{n}) : Int = match s {{
   Leaf{n}(_) -> 1

@@ -54,6 +54,20 @@ fn separators(cx: Cx, c: Call) : [Token] =
 fn call_span(cx: Cx, from: Token, c: Call) : String =
   string.byte_slice(cx.src, from.start, c.close.start + 1 - from.start) ?? ""
 
+# ---- `string.split` ----
+
+#[doc("True when the call's last argument is a string literal that is not empty: the separators `string.split` cannot panic on.")]
+pub(pkg) fn literal_separator(cx: Cx, more: [Token]) : Bool = match call_at(cx, more) {
+  Some(c) -> match c.last {
+    Some(l) -> {
+      let s = text_of(cx, l)
+      tk_is(l.kind, TkString) and s != "\"\"" and (not string.contains(s, "#" ++ "{"))
+    }
+    None -> false
+  }
+  None -> false
+}
+
 # ---- `a ++ b` ----
 
 #[doc("`list_append` and `string_concat` as `a ++ b`.")]
@@ -184,29 +198,39 @@ pub(pkg) fn shown(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc) : Ac
   let head = before(cx, prev)
   match call_at(cx, more) {
     Some(c) -> if c.last |> is_none() {
-      if head == "|>" {
-        edited(acc, [Edit(t.start, c.close.start + 1 - t.start, "show")], 1)
-      } else {
-        shown_value(head, t, c.close.start + 1, acc)
-      }
+      shown_value(cx, head, t, c.close.start + 1, acc)
     } else {
       shown_call(cx, prev, t, c, acc)
     }
-    None -> shown_value(head, t, t.start + t.length, acc)
+    None -> shown_value(cx, head, t, t.start + t.length, acc)
   }
 }
 
 # The function itself, not a call: a pipe stage or a value handed on.
-fn shown_value(head: String, t: Token, end: Int, acc: Acc) : Acc {
-  let text = if head == "|>" {
-    "show"
+fn shown_value(cx: Cx, head: String, t: Token, end: Int, acc: Acc) : Acc {
+  let lambda = "((n) => \"" ++ hole_open() ++ "n}\")"
+  if head == "|>" {
+    if cx.nested or (not show_captured(cx)) {
+      as_show(cx, t, Edit(t.start, end - t.start, "show"), acc)
+    } else {
+      edited(acc, [Edit(t.start, end - t.start, lambda)], 1)
+    }
   } else if head == "|" or head == "||" {
-    "\"" ++ hole_open() ++ ".}\""
+    edited(acc, [Edit(t.start, end - t.start, "\"" ++ hole_open() ++ ".}\"")], 1)
   } else {
-    "((n) => \"" ++ hole_open() ++ "n}\")"
+    edited(acc, [Edit(t.start, end - t.start, lambda)], 1)
   }
-  edited(acc, [Edit(t.start, end - t.start, text)], 1)
 }
+
+# An import can bring its own `show`, which would take the bare name.
+fn show_captured(cx: Cx) : Bool = cx.imports or list.contains(cx.bound, "show")
+
+fn as_show(cx: Cx, t: Token, e: Edit, acc: Acc) : Acc =
+  if show_captured(cx) {
+    by_hand(acc, t, "`show` may name another function here: write the value in an interpolation")
+  } else {
+    edited(acc, [e], 1)
+  }
 
 fn shown_call(cx: Cx, prev: [Token], t: Token, c: Call, acc: Acc) : Acc {
   let from = c.open.start + 1
@@ -218,7 +242,7 @@ fn shown_call(cx: Cx, prev: [Token], t: Token, c: Call, acc: Acc) : Acc {
   if whole {
     edited(acc, [head, tail], 1)
   } else if cx.nested or (not quotable(arg)) {
-    edited(acc, [Edit(t.start, t.length, "show")], 1)
+    as_show(cx, t, Edit(t.start, t.length, "show"), acc)
   } else {
     edited(
       acc,

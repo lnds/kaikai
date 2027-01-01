@@ -38,7 +38,7 @@ def module(i):
     return (
         f"{imp}#[derive(Eq, Show)]\n"
         f"pub type R{n} = {{ a{n}: Int, b{n}: Int, c{n}: String }}\n"
-        f"pub fn mk{n}(n: Int) : R{n} = R{n} {{ a{n}: n, b{n}: n * 2, c{n}: int_to_string(n) }}\n"
+        f"pub fn mk{n}(n: Int) : R{n} = R{n} {{ a{n}: n, b{n}: n * 2, c{n}: \"#{{n}}\" }}\n"
         f"pub fn chain{n}(n: Int) : Int = {chain}\n"
     )
 
@@ -53,7 +53,7 @@ def generate(root, modules):
     with open(f"{root}/main.kai", "w") as f:
         f.write(
             f"import {NAME}.m{modules:03d}\n\n"
-            f"fn main() : Unit / Stdout = Stdout.print(int_to_string(chain{modules:03d}(7)))\n"
+            f"fn main() : Unit / Stdout = Stdout.print(\"#{{chain{modules:03d}(7)}}\")\n"
         )
 
 

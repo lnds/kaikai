@@ -16,7 +16,6 @@ import compiler.migrate
 import compiler.migrate_calls
 import compiler.migrate_spans
 import compiler.parse_decls
-import compiler.parse_state
 import compiler.symtab
 import compiler.written
 
@@ -36,6 +35,7 @@ pub(pkg) fn respell_retired(path: String, src: String) : Respelled / Console {
         quals: from_list_qualifiers(ds),
         sites: sites_of(parsed.p.warns, ds),
         vec_ok: false,
+        imports: not list.is_empty(imports_of(ds)),
         nested: false
       }
       let cx = Cx { ...cx, vec_ok: imports_vec(ds) or (not bare_vec_name(cx, [], toks)) }
@@ -307,6 +307,7 @@ type Rule
   = Renamed(String, String)
   | Concat
   | Joined
+  | Split
   | Shown
   | ByHand(String)
 
@@ -315,7 +316,7 @@ fn rule_of(name: String) : Option[Rule] = match name {
   "list_reverse" -> Some(Renamed("list", "reverse"))
   "string_length" -> Some(Renamed("string", "length"))
   "string_join" -> Some(Renamed("string", "join"))
-  "string_split" -> Some(Renamed("string", "split"))
+  "string_split" -> Some(Split)
   "string_contains" -> Some(Renamed("string", "contains"))
   "string_to_int" -> Some(Renamed("string", "to_int"))
   "string_to_real" -> Some(Renamed("string", "to_real"))
@@ -323,8 +324,6 @@ fn rule_of(name: String) : Option[Rule] = match name {
   "vec_from_list" -> Some(Renamed("vec", "from"))
   "vec_length" -> Some(Renamed("vec", "length"))
   "vec_get" -> Some(Renamed("vec", "get"))
-  "vec_set" -> Some(Renamed("vec", "set"))
-  "vec_push" -> Some(Renamed("vec", "push"))
   "vec_slice" -> Some(Renamed("vec", "slice"))
   "vec_make" -> Some(Renamed("vec", "make"))
   "vec_empty" -> Some(Renamed("vec", "empty"))
@@ -349,6 +348,11 @@ fn named(cx: Cx, prev: [Token], t: Token, more: [Token], name: String, acc: Acc)
       Some(Renamed(m, f)) -> renamed(cx, t, m, f, acc)
       Some(Concat) -> concatenated(cx, prev, t, more, name, acc)
       Some(Joined) -> joined(cx, prev, t, more, acc)
+      Some(Split) -> if literal_separator(cx, more) {
+        renamed(cx, t, "string", "split", acc)
+      } else {
+        by_hand(acc, t, "`string.split` panics on an empty separator, which `string_split` accepts")
+      }
       Some(Shown) -> shown(cx, prev, t, more, acc)
       Some(ByHand(why)) -> by_hand(acc, t, why)
     }
@@ -376,7 +380,7 @@ fn in_string(cx: Cx, prev: [Token], t: Token, acc: Acc) : Acc / Console {
   if not span_interpolates(lit, triple) {
     acc
   } else {
-    let r = bodies(cx, t, interp_parts(lit, triple), 0, acc)
+    let r = bodies(cx, t, interp_parts(lit, triple), 0, [], acc)
     r.edits |> list.reverse |> splice(t, lit, r.acc)
   }
 }
@@ -391,19 +395,24 @@ fn splice(edits: [Edit], t: Token, lit: String, acc: Acc) : Acc =
   }
 
 # Each body is respelled on its own; `from` is where the previous one ended in the literal.
-fn bodies(cx: Cx, at_tok: Token, parts: [IPart], from: Int, acc: Acc) : Bodies / Console {
+fn bodies(
+  cx: Cx,
+  at_tok: Token,
+  parts: [IPart],
+  from: Int,
+  edits: [Edit],
+  acc: Acc
+) : Bodies / Console {
   let lit = text_of(cx, at_tok)
   match parts {
-    [] -> Bodies { edits: [], acc: acc }
-    [IpLit(_, _), ...rest] -> bodies(cx, at_tok, rest, from, acc)
+    [] -> Bodies { edits: edits, acc: acc }
+    [IpLit(_, _), ...rest] -> bodies(cx, at_tok, rest, from, edits, acc)
     [IpExp(body), ...rest] -> {
       let at = match string.index_of(rest_of(lit, from), hole_open() ++ body ++ "}") {
         Some(i) -> from + i + 2
         None -> -1
       }
-      if at < 0 {
-        bodies(cx, at_tok, rest, from, acc)
-      } else {
+      if at >= 0 {
         let inner = Cx { ...cx, src: body, nested: true }
         let r = walk(inner, [], tokenize(body), empty_acc())
         let next = Acc {
@@ -414,13 +423,15 @@ fn bodies(cx: Cx, at_tok: Token, parts: [IPart], from: Int, acc: Acc) : Bodies /
           vec: acc.vec or r.vec
         }
 
-        let done = bodies(cx, at_tok, rest, at + string.length(body), next)
-        if list.is_empty(r.edits) {
-          done
+        let found = if list.is_empty(r.edits) {
+          edits
         } else {
           let fresh = apply(body, list.sort_by(list.reverse(r.edits), edit_order))
-          Bodies { ...done, edits: done.edits ++ [Edit(at, string.length(body), fresh)] }
+          [Edit(at, string.length(body), fresh), ...edits]
         }
+        bodies(cx, at_tok, rest, at + string.length(body), found, next)
+      } else {
+        bodies(cx, at_tok, rest, from, edits, acc)
       }
     }
   }
