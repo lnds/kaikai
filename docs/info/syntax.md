@@ -71,16 +71,31 @@ fn main() : Int = {
 }
 ```
 
-Trap: at statement level a leading `-` does NOT error — it parses as
-a fresh unary expression whose value is discarded, so the split
-silently changes meaning:
+At statement level, a statement that opens with `-` and is not the last
+expression of its block is a compile error: its value would be dropped,
+and the line above would not be subtracted from.
 
-```kaikai
+```kaikai-neg
 fn main() : Unit / Stdout = {
   let x = 1
-    - 2                                        # separate statement `-2`,
-  Stdout.print("x=#{x}")                       #   discarded: x is 1, not -1
+    - 2                                        # error: a line starting with
+  Stdout.print("x=#{x}")                       #   `-` does not continue
 }
+```
+
+To subtract, keep the `-` at the end of the previous line. To discard a
+negation on purpose, parenthesise it: `(-x)`. As the value of the block,
+a leading `-` is legal. A statement-level line starting with `% ` is a
+parse error, since `%` only opens `%{ }` / `%[ ]` there.
+
+```kaikai
+fn neg(x: Int) : Int = {
+  let y = x -                                  # trailing `-` continues
+    1
+  -y                                           # the block's value
+}
+
+fn main() : Unit / Stdout = Stdout.print("#{neg(3)}")
 ```
 
 `;` is always a valid statement terminator; use it only to put several
