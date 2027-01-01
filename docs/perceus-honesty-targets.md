@@ -219,6 +219,22 @@ walk lives in `compiler/borrow_infer.kai`. This is decided whole-program
 but is sound per-function (bounded to what the RC pass guarantees), so it
 survives the sep-comp oracle that the pre-gate revert (#1129) did not.
 
+### A projection of a value that stays alive counts nothing
+
+A read of a field, a constructor slot or a tag out of a value that is used
+again is lowered as `dup; read; drop`. `compiler/kir_rc_pairs.kai` cancels the
+pair, so the read borrows the cell. The window it cancels across holds reads
+and dups of other registers, or dups and drops of other registers, never a
+drop followed by a read: that drop could free what the read reaches. It runs
+with inlining, so a build that does not inline keeps the pairs. A last read
+that takes the field out of the cell (`kai_op_field_take_dup_at`) tests the
+count and is left alone. Fixture:
+`examples/perceus/field_read_pair_cancel.kai`.
+
+Parameter borrow inference reaches little of the compiler (about 1% of its
+boxed parameters). The limit is the shape of the code, not the escape rule:
+see `docs/borrow-design.md` §What inference reaches.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is
