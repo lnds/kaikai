@@ -372,10 +372,10 @@ caller that supplied the effect, and never the rebound one.
 handle { body } with Effect {
   initially { expr }                     # optional
   finally   { expr }                     # optional
-  op_1(args..., resume) -> expr
-  op_2(args..., resume) -> expr
+  op_1(args..., resume) -> expr          # controls the continuation
+  op_2(args...)         =  expr          # answers: resumes once with expr
   return(x)             -> expr          # optional
-}
+} with OtherEffect { ... }               # optional, wraps the handle before it
 ```
 
 - `body` is the scope where `Effect` is handled.
@@ -383,6 +383,18 @@ handle { body } with Effect {
   `resume` value, which is a callable that continues `body` with
   a value of the operation's return type (see
   `resume: one-shot, explicit` below).
+- A clause written `op(args...) = expr` (an **answer clause**) means
+  exactly `op(args..., resume) -> resume(expr)`: it resumes once, in
+  tail position, and never needs a continuation of its own. `expr` may
+  be a block. It names no `resume`, so the `->` form is the one that
+  discards, keeps or delays the continuation, and the one that writes
+  new handler state (`resume(v, next)`); in a stateful handler an answer
+  clause leaves the state unchanged, as `resume(v)` does. `return` has
+  no `=` form.
+- `handle { body } with A { ... } with B { ... }` is
+  `handle { handle { body } with A { ... } } with B { ... }`: handlers
+  chain from the innermost out. Each `with` takes its own type
+  arguments, `(init)`, `as name` and clause block.
 - `return(x)` is an optional clause that runs on `body`'s normal
   return path. If absent, the return value of `handle` is the
   return value of `body` — identity is the documented default,
@@ -867,6 +879,31 @@ catches its effect, and the outer sees the body post-handling.
 `State` is no longer in the row past the inner `with`; `Fail` is
 no longer in the row past the outer. `Stdout` is only in the
 remaining row (paid by the final `print`).
+
+A `handle` whose whole body is another `handle` can be written as a
+chain, the inner handler first:
+
+```kaikai
+effect Ask {
+  ask() : Int
+}
+
+effect Log {
+  say(s: String) : Unit
+}
+
+fn main() : Unit / Stdout = {
+  let n = handle {
+    Log.say("asking")
+    Ask.ask()
+  } with Ask {
+    ask() = 41
+  } with Log {
+    say(s) = Stdout.print(s)
+  }
+  Stdout.print("#{n}")
+}
+```
 
 ## Inference
 
