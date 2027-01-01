@@ -374,6 +374,8 @@ land in each module's own spec when implemented.
   modes (top-level module: `decimal.add`, `decimal.from_string`, …).
   `dec_div(a, b, target_scale)` returns `Option[Decimal]`: `None` on
   division by zero, `Some(q)` otherwise *(closes #363)*.
+  `Show` *(shipped)* renders as `decimal.to_string`, so `"#{price}"`
+  interpolates a `Decimal`; a currency tag adds no suffix.
   The `d` literal suffix writes a `Decimal` (`19.99d`); the type, the
   suffix and the functions all take `import decimal`.
 
