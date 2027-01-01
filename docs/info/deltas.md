@@ -45,8 +45,7 @@ Every entry is verified against the compiler; when in doubt,
 - Attributes are `#[derive(Eq, Show)]` / `#[doc(...)]` — not
   `#derive(...)` — and they come BEFORE `pub`.
 - No multi-clause function heads (`fn fib(0) = 0`). Use one
-  clause-block body: `fn fib(n: Int) : Int { case 0 -> 0 ... }`.
-  Its guard keyword is `when`; a plain `match` guard is `if`.
+  `match` body: `fn fib(n: Int) : Int = match n { 0 -> 0 ... }`.
 - No type classes, interfaces, or traits — single-dispatch
   `protocol P { ... }` + `impl P for T`.
 - No `async` / `await` — structured concurrency is the `Spawn`

@@ -41,10 +41,9 @@ The principle above is the target; Hanga Roa does not meet it yet.
   build on a current compiler.
 - **`kai migrate` covers a handful of rules** (listed under *Migration
   policy*), not the breaking changes accumulated so far.
-- **There are no deprecation warnings.** `#[deprecated]`, like any
-  attribute kaikai does not recognise, is accepted and ignored without
-  a diagnostic (the recognised ones are `#[doc]`, `#[derive]`,
-  `#[unstable]`, `#[constructor]` and the field-level `#[json(...)]`).
+- **Deprecation is available, and not yet the rule.** A change may
+  deprecate before it removes (see *Deprecation*); many removals
+  above shipped without one.
 
 ## What an edition fixes (the stable surface)
 
@@ -225,22 +224,29 @@ assembled from one list rather than reconstructed from git.
   `kai migrate --write` writes every missing bound, in a package of any
   edition; a file that does not type-check is reported as `manual:`.
 
-- **Core helpers superseded by surface features** (audit in the
-  closed issue #1807; scheduled, not yet removed). Seven core helpers
-  remain callable although their replacement shipped:
-  `string_concat(a, b)` → `a ++ b`; `string_concat_all(xs)` →
-  `string_join(xs, "")`; `int_to_string` / `real_to_string` → string
-  interpolation (`"#{n}"`) or `Show`; `string_to_int` /
-  `string_to_real` → the parse path (replacement unverified in the
-  audit); `array_make(n, v)` → constructor under review (indexed
-  access and assignment already cover reads/writes). They keep
-  working through Hanga Roa — some are still called inside
-  `impl Show` bodies — and at the Orongo cut the ones with verified
-  replacements are removed, with `kai migrate` rewriting user call
-  sites (all mechanical except `array_make`). Open before the flip:
-  verify the parse-path replacement for the two `string_to_*`
-  helpers, and decide `array_make`'s fate (retain as the sole
-  constructor or replace with a literal form).
+- **One spelling where there were two** (deprecated now, removed at
+  the Orongo cut). Each old form compiles in Hanga Roa with a warning
+  naming its replacement, and `kai migrate --write` rewrites it.
+
+  | Deprecated | Write instead |
+  |------------|---------------|
+  | `fn f(t: Tree) : Int { case Leaf(n) when n > 0 -> ... }` | `fn f(t: Tree) : Int = match t { Leaf(n) if n > 0 -> ... }`; several parameters are matched together, `match xs, ys { ... }` |
+  | `whole @ Some(n)` | `whole as Some(n)` |
+  | `list_length`, `list_reverse` | `list.length`, `list.reverse`, or `xs \|> length` |
+  | `list_append(xs, ys)`, `string_concat(a, b)` | `a ++ b` |
+  | `string_length`, `string_join`, `string_split`, `string_contains`, `string_to_int`, `string_to_real`, `string_reverse` | `string.length`, `string.join`, `string.split`, `string.contains`, `string.to_int`, `string.to_real`, `string.reverse` |
+  | `string_concat_all(xs)` | `string.join(xs, "")` |
+  | `int_to_string(n)`, `real_to_string(x)` | `"#{n}"`, or `show` |
+  | `vec_from_list`, `vec_get`, `vec_set`, `vec_push`, `vec_length`, `vec_slice`, `vec_make`, `vec_empty`, `vec_reserve` | `vec.from`, `vec.get`, ... (`import collections.vec`) |
+  | `char_at(s, i)`, which returns one byte as a `Char` | `string.byte_at(s, i)`, which returns a `Byte` |
+  | `from_list` on `vec`, `stack`, `queue` and `stream` | `from` |
+
+  `char_at` changes the type of its result, so `kai migrate` reports
+  it as `manual:`. It also reports a builtin whose module name the file
+  binds (a parameter called `list`), and a builtin read as a value
+  where no rewrite keeps its meaning. A name the file declares itself
+  is left alone. Not covered: the `array_*` primitives, which have no
+  module equivalent, and `array_make`, whose replacement is undecided.
 
 ## Edition selection in user packages
 
@@ -353,6 +359,17 @@ When the author commits to an unstable decl, they remove the
 notice a missing warning, drop the `[unstable]` entry on their next
 clean-up, and the API is now under the edition contract.
 
+## Deprecation
+
+`#[deprecated("use `twice`")]` before a `fn` or a `const` makes every
+use of it a warning carrying the message, with rule `deprecated` in
+`--diags-json` and in `kai lint`. The message names the replacement.
+Uses inside the shipped stdlib do not warn. The compiler also warns
+for a retired surface form it still parses. A deprecation is the first
+step of a removal: the old spelling keeps working until an edition cut
+removes it, and `kai migrate` rewrites it when the change is
+mechanical.
+
 ## Migration policy
 
 When edition `N → N+1` introduces breaking changes, the kaikai
@@ -369,9 +386,8 @@ toolchain ships migration help:
   `--write` applies it in place, and a second `--write` run is a
   byte-stable no-op. Non-mechanical changes are reported as
   `manual: <line>:<col> — …` pointers, not silently dropped.
-- **Deprecation warnings** pointing at a future change are the
-  intended third tool; kaikai has no mechanism for them today
-  (`#[deprecated]` is ignored).
+- **Deprecation warnings** point at a removal before it happens (see
+  *Deprecation*).
 
 The principle: a user planning to upgrade can read the release
 notes, run `kai migrate`, and have a working build. Worst case,
@@ -390,7 +406,9 @@ the migration leaves diagnostics that explain what to fix.
 - the protocol bounds an exported signature lacks, read from the typed
   program once the package's own files are rewritten;
 - `array.from` / `array.copy` with a `default` argument → reported as
-  `manual:`.
+  `manual:`;
+- the retired spellings of *One spelling where there were two*, from
+  any source edition, `orongo` included.
 
 It does not cover the breaking changes that have landed within Hanga
 Roa (see *Current state*).

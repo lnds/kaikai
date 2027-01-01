@@ -431,6 +431,14 @@ fn main() : Int = one()
 
 Move it directly above a declaration, or write `#`.
 
+### deprecated
+
+A use of a `#[deprecated("...")]` function or constant, or a retired
+surface form (`{ case ... }` function body, `name @ pattern`). The
+compiler reports it in every mode, not only under `kai lint`; the
+message names the replacement, and `kai migrate --write` rewrites what
+is mechanical.
+
 ## Output
 
 The JSON form mirrors `--diags-json` / `--holes-json`: a single array,

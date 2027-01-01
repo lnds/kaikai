@@ -71,7 +71,7 @@ Rect(w: w, ..)                            # payloads, by label: `x:` binds
                                           # `x`, `..` drops the rest
 Ok()                                      # the `Unit` payload: `Ok(())`
 
-name @ pattern                            # as-pattern: bind whole
+name as pattern                           # as-pattern: bind whole
                                           # to `name`, also destructure
 
 A | B | C                                 # or-pattern: any of them
@@ -109,7 +109,7 @@ fn area_at_origin(p: Point) : Int = match p {
 }
 
 fn list_info(xs: [Int]) : String = match xs {
-  whole @ [_, ..._] -> "non-empty len=#{whole |> length()}"
+  whole as [_, ..._] -> "non-empty len=#{whole |> length()}"
   []                -> "empty"
 }
 
@@ -239,10 +239,10 @@ fn classify(n: Int) : String = match n {
   _      -> "large"
 }
 
-fn grade(c: Char) : String {
-  case 'a'..'z' -> "lower"
-  case '0'..'9' -> "digit"
-  case _        -> "other"
+fn grade(c: Char) : String = match c {
+  'a'..'z' -> "lower"
+  '0'..'9' -> "digit"
+  _        -> "other"
 }
 
 fn main() : Unit / Stdout = {
@@ -297,31 +297,34 @@ fn sign(o: Option[Int]) : Int = match o {
 fn main() : Unit / Stdout = Stdout.print("#{sign(Some(4))}")
 ```
 
-## `case`-led fn body
+## A function by cases
 
-A function whose body is `{ case <pat> (when <guard>)? -> <body> ...
-}` desugars into a `match` against the function's parameter(s). The
-guard keyword inside `case` arms is `when`, not `if`. Multi-arg form
-matches a tuple of up to 4 parameters per arm.
+A function that dispatches on its parameters is a `match` body; several
+parameters are matched together.
 
 ```kaikai
-fn classify(n: Int) : String {
-  case 0            -> "zero"
-  case n when n < 0 -> "neg"
-  case _            -> "pos"
+fn classify(n: Int) : String = match n {
+  0 -> "zero"
+  n if n < 0 -> "neg"
+  _ -> "pos"
+}
+
+fn longer(xs: [Int], ys: [Int]) : Bool = match xs, ys {
+  [], _ -> false
+  _, [] -> true
+  [_, ...a], [_, ...b] -> longer(a, b)
 }
 
 fn main() : Unit / Stdout = Stdout.print(classify(-3))
 ```
 
-Useful when the function exists to dispatch on its parameters and an
-explicit `= match { ... }` would just add a wrapper.
+The clause-block body `{ case <pat> when <guard> -> <body> }` is
+deprecated and warns; `kai migrate --write` rewrites it to the form above.
 
 ## NOT IN KAIKAI
 
-- `case x of pat -> ...` (Haskell/Erlang). The `case` keyword exists
-  in kaikai but only in a *clause-block fn body* (`fn f(x: Int) : T {
-  case 0 -> ...; case _ -> ... }`); it is not a standalone expression.
+- `case x of pat -> ...` (Haskell/Erlang). Use `match x { ... }`.
+- `name @ pattern` (Haskell/Rust). Deprecated: write `name as pattern`.
 - `switch / case` (C/JS). Use `match`.
 - `if let PATTERN = value` (Rust/Swift). Use `match`, `let ... else`, or
   `value is PATTERN` when nothing needs binding.
