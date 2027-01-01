@@ -1,0 +1,309 @@
+#[doc("Lints for a form the language already writes shorter: a tuple taken apart by hand, a default `return` clause, an arm that only passes an error on, and strings built by concatenation.")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.expr_positions
+import compiler.lint_idiom
+import compiler.parse_type_decls
+import compiler.symtab
+import compiler.written
+
+# ---- tuple_lambda_destructure ------------------------------------------
+
+#[doc("A lambda over one tuple that reads it only by position, judged at a node of a typed body.")]
+pub(pkg) fn tuple_lambda_findings(e: Expr) : [LintFinding] = match e.kind {
+  ELambda([p], body) ->
+    if params_point_free([p]) or is_some(p.ptype) or is_field_chain(body) {
+      []
+    } else if not takes_tuple(e.ty) {
+      []
+    } else {
+      match tuple_reads(body, p.binder.id) {
+        Reads(fields, others) -> if fields > 0 and others == 0 {
+          [
+            LF(
+              "tuple_lambda_destructure",
+              e.line,
+              e.col,
+              "lambda reads a tuple by position; destructure it with `{ (a, b) -> ... }`"
+            )
+          ]
+        } else {
+          []
+        }
+      }
+    }
+  _ -> []
+}
+
+# A bare `.fst` chain is the point-free section's case, not this one.
+fn is_field_chain(body: Expr) : Bool = match body.kind {
+  EField(base, _) -> match base.kind {
+    ELocal(_) -> true
+    _ -> is_field_chain(base)
+  }
+  _ -> false
+}
+
+fn takes_tuple(t: Option[Ty]) : Bool = match t {
+  Some(TyFnT([TyCon(s, _)], _, _)) ->
+    is_core_tuple_sym(s, "Pair") or is_core_tuple_sym(s, "Triple") or is_core_tuple_sym(s, "Quad")
+  _ -> false
+}
+
+fn is_core_tuple_sym(s: SymId, name: String) : Bool = sym_same(s, ref_sym(tuple_type_ref(name)))
+
+# How often a body reads `l` through a position, and how often any other way.
+type Reads = Reads(Int, Int)
+
+fn tuple_reads(e: Expr, l: LocalId) : Reads = match e.kind {
+  EField(base, name) -> if is_local(base, l) and is_position(name) {
+    Reads(1, 0)
+  } else {
+    tuple_reads(base, l)
+  }
+  ELocal(x) -> if local_eq(x, l) { Reads(0, 1) } else { Reads(0, 0) }
+  _ -> foldl(
+    xp_positions(e),
+    Reads(0, 0),
+    (acc, p) => match p {
+      XP(_, x) -> add_reads(acc, tuple_reads(x, l))
+    }
+  )
+}
+
+fn add_reads(a: Reads, b: Reads) : Reads = match a {
+  Reads(af, ao) -> match b {
+    Reads(bf, bo) -> Reads(af + bf, ao + bo)
+  }
+}
+
+fn is_local(e: Expr, l: LocalId) : Bool = match e.kind {
+  ELocal(x) -> local_eq(x, l)
+  _ -> false
+}
+
+fn is_position(name: String) : Bool =
+  name == "fst" or name == "snd" or name == "trd" or name == "frt"
+
+# ---- the forms as the source writes them -------------------------------
+
+#[doc("The default_return_clause, identity_arm and concat_to_interpolation findings of a body before surface lowering, in source order.")]
+pub(pkg) fn written_form_findings(body: Expr) : [LintFinding] = form_walk(body, true, false)
+
+# `tail` says `e` is the value of its function; `joined` that an enclosing
+# concatenation already carries the finding.
+fn form_walk(e: Expr, tail: Bool, joined: Bool) : [LintFinding] {
+  let concat_here = is_concat_chain(e)
+  let here = match e.kind {
+    EHandle(_, _, _, _, _, _, Some(r)) -> return_findings(r)
+    EMatch(_, arms) -> identity_findings(e, arms, tail)
+    _ -> if concat_here and (not joined) { [concat_finding(e)] } else { [] }
+  }
+  list_append(here, form_children(e, tail, joined or concat_here))
+}
+
+fn form_children(e: Expr, tail: Bool, joined: Bool) : [LintFinding] = match e.kind {
+  EBlock(stmts, Some(last)) ->
+    list_append(
+      flat_map(
+        xp_positions_kind(EBlock(stmts, None)),
+        p => match p {
+          XP(_, x) -> form_walk(x, false, false)
+        }
+      ),
+      form_walk(last, tail, joined)
+    )
+  EMatch(scrut, arms) ->
+    list_append(form_walk(scrut, false, false), flat_map(arms, a => arm_forms(a, tail)))
+  EIf(c, t, el) ->
+    concat([
+      form_walk(c, false, false),
+      form_walk(t, tail, false),
+      match el {
+        Some(x) -> form_walk(x, tail, false)
+        None -> []
+      }
+    ])
+  _ -> flat_map(
+    xp_positions(e),
+    p => match p {
+      XP(_, x) -> form_walk(x, false, joined)
+    }
+  )
+}
+
+fn arm_forms(a: Arm, tail: Bool) : [LintFinding] = match a {
+  Arm(_, guard, body) -> match guard {
+    Some(g) -> list_append(form_walk(g, false, false), form_walk(body, tail, false))
+    None -> form_walk(body, tail, false)
+  }
+}
+
+# ---- default_return_clause ---------------------------------------------
+
+fn return_findings(r: HReturn) : [LintFinding] = match r {
+  HR(b, body, line, col) -> if is_name(unblock(body), written_text(b.name)) {
+    [
+      LF(
+        "default_return_clause",
+        line,
+        col,
+        "`return(x) -> x` is what a handler does without a `return` clause; drop it"
+      )
+    ]
+  } else {
+    []
+  }
+}
+
+fn unblock(e: Expr) : Expr = match e.kind {
+  EBlock([], Some(x)) -> x
+  _ -> e
+}
+
+fn is_name(e: Expr, name: String) : Bool = match e.kind {
+  EName(w) -> written_text(w) == name
+  _ -> false
+}
+
+# ---- identity_arm ------------------------------------------------------
+
+fn identity_findings(e: Expr, arms: [Arm], tail: Bool) : [LintFinding] = match arms {
+  [Arm(p1, None, b1), Arm(p2, None, b2)] -> match ctor_binder(p1) {
+    Some((first, x1)) -> match ctor_binder(p2) {
+      Some((second, x2)) -> if first == "Ok" and second == "Err" {
+        result_arms(e, x1, unblock(b1), x2, unblock(b2), tail)
+      } else if first == "Err" and second == "Ok" {
+        result_arms(e, x2, unblock(b2), x1, unblock(b1), tail)
+      } else {
+        []
+      }
+      None -> []
+    }
+    None -> []
+  }
+  _ -> []
+}
+
+# `Ctor(name)`, the only shape a plain rewrite covers; `_` binds as `"_"`.
+fn ctor_binder(p: Pattern) : Option[(String, String)] = match p.pkind {
+  PVariant(DrWritten(None, ctor), [sub]) -> match sub.pkind {
+    PBind(b) -> Some((written_text(ctor), written_text(b.name)))
+    PWild -> Some((written_text(ctor), "_"))
+    _ -> None
+  }
+  _ -> None
+}
+
+fn result_arms(
+  e: Expr,
+  ok: String,
+  ok_body: Expr,
+  err: String,
+  err_body: Expr,
+  tail: Bool
+) : [LintFinding] =
+  if wraps(err_body, "Err", err) {
+    if wraps_any(ok_body, "Ok") {
+      [identity_finding(e, "`Err(e) -> Err(e)` only passes the error on; map the value with `|`")]
+    } else if tail {
+      [
+        identity_finding(
+          e,
+          "`Err(e) -> Err(e)` only passes the error on; write `let x = r!` and continue"
+        )
+      ]
+    } else {
+      [identity_finding(e, "`Err(e) -> Err(e)` only passes the error on; chain with `||`")]
+    }
+  } else if is_name(ok_body, ok) and err == "_" and is_literal(err_body) {
+    [identity_finding(e, "`Ok(x) -> x` with a default is `ok(r) ?? default`")]
+  } else {
+    []
+  }
+
+fn identity_finding(e: Expr, msg: String) : LintFinding = LF("identity_arm", e.line, e.col, msg)
+
+fn wraps(e: Expr, ctor: String, name: String) : Bool = match e.kind {
+  ECall(f, [x]) -> is_name(f, ctor) and is_name(x, name)
+  _ -> false
+}
+
+fn wraps_any(e: Expr, ctor: String) : Bool = match e.kind {
+  ECall(f, [_]) -> is_name(f, ctor)
+  _ -> false
+}
+
+fn is_literal(e: Expr) : Bool = match e.kind {
+  EInt(_, _) -> true
+  EReal(_, _) -> true
+  EBool(_) -> true
+  EChar(_) -> true
+  EStr(_, _) -> true
+  _ -> false
+}
+
+# ---- concat_to_interpolation -------------------------------------------
+
+# A concatenation that mixes text the source spells with other values.
+fn is_concat_chain(e: Expr) : Bool = match e.kind {
+  ECall(f, args_) -> match f.kind {
+    EName(w) -> concat_call(written_text(w), args_)
+    _ -> false
+  }
+  EBinop(BoConcat, l, r) -> (is_str(l) and is_int_text(r)) or (is_int_text(l) and is_str(r))
+  _ -> false
+}
+
+fn concat_call(name: String, args_: [Expr]) : Bool =
+  if name == "concat_all" or name == "string_concat_all" {
+    match args_ {
+      [parts] -> match parts.kind {
+        EList(els) -> mixes_text(els)
+        _ -> false
+      }
+      _ -> false
+    }
+  } else if name == "string_concat" {
+    match args_ {
+      [l, r] -> is_str(l) != is_str(r) or is_int_text(l) or is_int_text(r)
+      _ -> false
+    }
+  } else {
+    false
+  }
+
+fn mixes_text(els: [ListElem]) : Bool =
+  all(els, is_plain_elem)
+    and any(els, el => is_str(elem_expr(el)))
+    and any(els, el => not is_str(elem_expr(el)))
+
+fn is_plain_elem(el: ListElem) : Bool = match el {
+  ElPlain(_) -> true
+  ElSpread(_) -> false
+}
+
+fn elem_expr(el: ListElem) : Expr = match el {
+  ElPlain(x) -> x
+  ElSpread(x) -> x
+}
+
+fn is_str(e: Expr) : Bool = match e.kind {
+  EStr(_, _) -> true
+  _ -> false
+}
+
+fn is_int_text(e: Expr) : Bool = match e.kind {
+  ECall(f, [_]) -> is_name(f, "int_to_string")
+  _ -> false
+}
+
+fn concat_finding(e: Expr) : LintFinding =
+  LF(
+    "concat_to_interpolation",
+    e.line,
+    e.col,
+    string_concat("string built by concatenation; write it as one literal with `#", "{...}`")
+  )

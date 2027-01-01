@@ -75,8 +75,9 @@ here: the compiler itself warns on it (`rule: must_use_discard`, see
 `kai info syntax` §Attributes), so the lint stays silent to avoid a
 second report.
 
-To drop a value on purpose, say so: close it with `|> ignore` (a core
-function) or bind it with `let _ =`. Neither is flagged:
+To drop a value on purpose, say so with `let _ =`; `|> ignore` (a core
+function) means the same and `kai fmt` rewrites a statement of that form.
+Neither is flagged:
 
 ```kaikai
 fn parse(s: String) : Result[Int, String] / Stdout = {
@@ -431,6 +432,81 @@ fn main() : Int = one()
 
 Move it directly above a declaration, or write `#`.
 
+### tuple_lambda_destructure
+
+A lambda over one tuple that reads it only by position has a form that
+names the parts:
+
+```kaikai
+fn sums(ps: [(Int, Int)]) : [Int] = ps | p => p.fst + p.snd   # tuple_lambda_destructure
+
+fn named(ps: [(Int, Int)]) : [Int] = ps | { (a, b) -> a + b }
+
+fn main() : Int = 0
+```
+
+A lambda that also uses the tuple whole, or that is only a field chain
+(the `point_free_nudge` case), is left alone.
+
+### qualified_call_pipe
+
+A qualified call whose first argument the pipe can take, where the bare
+name in the pipe settles on the same function:
+
+```kaikai
+fn size(xs: [Int]) : Int = list.length(xs)   # qualified_call_pipe: `x |> length`
+
+fn main() : Int = size([1, 2])
+```
+
+The lint stays silent unless it can tell the two forms mean the same: the
+file must not use the bare name for anything else, the function must be a
+core one or come from a module the file imports, and no other function of
+that name and arity may take the piped value.
+
+### redundant_plain_import
+
+A plain `import m` beside `import m.{...}` that the file takes nothing
+from: every bare name it uses from `m` is already picked, and `m.f` works
+under the selective import alone.
+
+```text
+import geometry           # redundant_plain_import: drop it
+import geometry.{area}
+```
+
+### default_return_clause
+
+`return(x) -> x` in a handler is what a handler does without a `return`
+clause.
+
+### identity_arm
+
+A two-arm `match` over a `Result` whose `Err` arm only passes the error
+on is `|` (the `Ok` arm wraps with `Ok`), `!` (the match is the
+function's value) or `||`. `Ok(x) -> x` beside `Err(_) -> literal` is
+`ok(r) ?? literal`. Only those plain shapes are reported.
+
+```kaikai
+fn bump(r: Result[Int, String]) : Result[Int, String] = match r {
+  Ok(x)  -> Ok(x + 1)    # identity_arm: map the value with `|`
+  Err(e) -> Err(e)
+}
+
+fn main() : Int = 0
+```
+
+### concat_to_interpolation
+
+A `string_concat`, `concat_all` or `string_concat_all` chain that mixes
+literal text with values is one literal with `#{...}`:
+
+```kaikai
+fn label(n: Int) : String = string_concat("n=", int_to_string(n))   # concat_to_interpolation
+
+fn main() : Int = 0
+```
+
 ## Output
 
 The JSON form mirrors `--diags-json` / `--holes-json`: a single array,
@@ -439,7 +515,7 @@ one object per finding, stable schema.
 ```text
 [{"file": "src/main.kai", "line": 4, "col": 3,
   "rule": "discard_pure_value", "severity": "warning",
-  "message": "value of type Int discarded; close it with `|> ignore` or bind it with `let _ =`"}]
+  "message": "value of type Int discarded; drop it on purpose with `let _ =`"}]
 ```
 
 ## A growing catalog
@@ -456,5 +532,7 @@ Today's rules: `discard_pure_value`, `point_free_nudge`,
 `non_tail_list_recursion`, `dead_code_unused_priv`, `dangling_doc_comment`,
 `effect_over_declared`,
 `effect_ffi_without_extern`, `tuple_record_literal`, `tuple_record_type`,
-`nested_tuple_access`. More land over time as new equivalences
+`nested_tuple_access`, `tuple_lambda_destructure`, `qualified_call_pipe`,
+`redundant_plain_import`, `default_return_clause`, `identity_arm`,
+`concat_to_interpolation`. More land over time as new equivalences
 earn their place.
