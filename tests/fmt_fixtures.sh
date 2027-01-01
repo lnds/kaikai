@@ -82,6 +82,24 @@ for input in "$ROOT"/examples/fmt/*.input.kai "$ROOT"/examples/fmt/width/*.input
   pass=$((pass + 1))
 done
 
+# `--fmt-docs` rewrites `#[doc]` as `##` runs: its output is pinned, is a
+# fixed point of both formats, and carries the same docs.
+for input in "$ROOT"/examples/fmt/doc_rewrite/*.input.kai; do
+  name=$(basename "$input" .input.kai)
+  expected="${input%.input.kai}.expected.kai"
+  if "$KAIC2" $EDITION_FLAG --fmt-docs "$input" > "$tmp/docs.kai" 2> "$tmp/err" \
+     && diff -u "$expected" "$tmp/docs.kai" >> "$tmp/err" \
+     && "$KAIC2" $EDITION_FLAG --fmt-docs-check "$expected" >> "$tmp/err" 2>&1 \
+     && "$KAIC2" $EDITION_FLAG --fmt-check "$expected" >> "$tmp/err" 2>&1; then
+    echo "  OK   $name (doc rewrite)"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL $name — doc rewrite:"
+    sed 's/^/      /' "$tmp/err"
+    fail=$((fail + 1))
+  fi
+done
+
 # Layout search must stay linear in nesting depth: a match nested 255
 # deep in its arms, written on one line, formats inside the budget and
 # is a fixed point. A search that re-renders each level per probe never

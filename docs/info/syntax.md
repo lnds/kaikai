@@ -11,7 +11,8 @@ syntax stays close to Python/Elixir/JS; advanced surface (effects,
 handlers, fibers, holes) is novel by design.
 
 Comments start with `#`. Files have no module header — the path is
-the package name (see `kai info packages`).
+the package name (see `kai info packages`). A `##` run directly above a
+declaration is its documentation (see [Doc comments](#doc-comments)).
 
 ## Newlines and statement termination
 
@@ -464,6 +465,42 @@ blank line, is the **module doc** — at most one per file. One doc per
 item; `#[doc(hidden)]` / `alias` / `since` forms do not exist yet
 (post-1.0). Doc text is extracted by `kai info builtins --json`,
 `kaic2 --doc-json`, and rides typed-hole reports (`--holes-json`).
+
+## Doc comments
+
+Consecutive `##` lines directly above a declaration, its attributes
+included, are that declaration's documentation, exactly as
+`#[doc("""...""")]` is: CommonMark, the text after `## `, lines joined
+with newlines. `kai doc`, editor hover and `--holes-json` read either.
+
+```kaikai
+## The module doc: at the top of the file, before any declaration,
+## and followed by a blank line.
+
+## Adds one to its argument.
+##
+## ## Notes
+## Indentation after `## ` is kept, and `#{x}` is plain text.
+pub fn addone(x: Int) : Int = x + 1
+
+fn main() : Int = addone(41)
+```
+
+A declaration takes `##` or `#[doc]`, never both:
+
+```kaikai-neg
+## Said once.
+#[doc("Said twice.")]
+fn f() : Int = 1
+
+fn main() : Int = f()
+```
+
+A run that no declaration follows (a blank line, a `test`, an `import`,
+a line inside a body, or between an attribute and its `fn` / `type`) is
+an ordinary comment, and `kai lint` reports it as
+`dangling_doc_comment`. `###` opens an ordinary comment.
+`kai fmt --doc-comments` rewrites `#[doc]` attributes as `##` runs.
 
 ## Reserved words
 
@@ -1621,7 +1658,7 @@ type Foo<T> = T                                # angle generics
 
 ```kaikai-neg
 /// Rust-style doc comment                     # no /// or //! docs
-pub fn documented() : Int = 1                  # (use #[doc("...")])
+pub fn documented() : Int = 1                  # (use `##` lines)
 ```
 
 ```kaikai-neg
