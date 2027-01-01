@@ -1,6 +1,5 @@
 #[doc("Typing of match, if and lazy-sequence expressions: scrutinee routing, arm checking, exhaustiveness and the branches that share an expected type.")]
 
-import compiler.infer_patterns
 import compiler.util
 import compiler.diag
 import compiler.ast
@@ -23,6 +22,8 @@ import compiler.infer_instantiate
 import compiler.infer_tparam_escape
 import compiler.infer_fuse_arith
 import compiler.infer_forms
+import compiler.or_pattern
+import compiler.infer_arm_group
 import compiler.infer_unify_rows
 
 pub(pkg) fn synth_if(
@@ -182,12 +183,13 @@ pub(pkg) fn check_match(
 fn synth_fixed_vec_match(
   st: InferState,
   scr: Expr,
-  arms: [Arm],
+  written: [Arm],
   scr_ty: Ty,
   expected: Option[Ty],
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
+  let arms = inline_arm_marks(written)
   let g = vec_match_check_arms(st, arms)
   if g.ok {
     let n = fixed_vec_n(scr_ty)
@@ -233,11 +235,12 @@ fn synth_fixed_vec_match(
 fn synth_vec_match(
   st: InferState,
   scr: Expr,
-  arms: [Arm],
+  written: [Arm],
   expected: Option[Ty],
   line: Int,
   col: Int
 ) : Inferred / Console + File + Mutable {
+  let arms = inline_arm_marks(written)
   let g = vec_match_validate(st, arms, line, col)
   if g.ok {
     let chain = vec_match_build(scr, arms, line, col)
@@ -256,11 +259,12 @@ fn synth_vec_match(
 fn synth_seq_match(
   st: InferState,
   scr: Expr,
-  arms: [Arm],
+  written: [Arm],
   expected: Option[Ty],
   line: Int,
   col: Int
-) : Inferred / Console + File + Mutable =
+) : Inferred / Console + File + Mutable {
+  let arms = inline_arm_marks(written)
   match seq_match_fault(arms, line, col) {
     Some(f) -> {
       let d =
@@ -279,6 +283,7 @@ fn synth_seq_match(
       }
     }
   }
+}
 
 # A part of a `lazy [...]` performs nothing. A thunk's effects are its
 # lambda's row: a label it holds, or a row of the enclosing signature it
@@ -384,34 +389,30 @@ fn check_arms_loop(
   match arms {
     [] -> InferredArms { st: st, arms: list_reverse(done), pat_failed: failed, joined: None }
     [a, ...rest] -> match a {
-      Arm(pat, guard, body) -> {
+      Arm(_, _, _) -> {
         let outer = st
-        let pc = check_pattern_stamped(st, pat, scrut_ty)
-        let s_p = pc.st
-        let guard_res = match guard {
-          None -> InferredOptExpr { st: s_p, expr: None }
-          Some(gx) -> {
-            let rg = w_synth(s_p, gx)
-            let s_g = st_unify_flow(rg.st, TyBool, rg.ty, "match guard", gx.line, gx.col)
-            InferredOptExpr { st: s_g, expr: Some(rg.expr) }
-          }
-        }
-        let rb = w_check_body(guard_res.st, body, expected, "match arm", body.line, body.col)
-        let s_b = st_unify_flow(rb.st, expected, rb.ty, "match arm", body.line, body.col)
+        let g = open_arm(st, a, rest, scrut_ty)
+        let reach = check_else_reachable(g.st, body_of(a), done, scrut_ty, failed)
+        let rb = w_check_body(reach, g.body, expected, g.label, g.body.line, g.body.col)
+        let s_b = st_unify_flow(rb.st, expected, rb.ty, g.label, g.body.line, g.body.col)
         let s_scoped = st_restore_entries(outer, s_b)
         check_arms_loop(
           s_scoped,
-          rest,
+          g.rest,
           scrut_ty,
           expected,
           line,
           col,
-          [Arm(pc.pat, guard_res.expr, rb.expr), ...done],
-          failed or pc.st.errs > st.errs
+          close_arm(g, rb.expr, done),
+          failed or g.failed
         )
       }
     }
   }
+}
+
+fn body_of(a: Arm) : Expr = match a {
+  Arm(_, _, body) -> body
 }
 
 # Check mode of `synth_if`; see `check_match`.
@@ -477,31 +478,23 @@ fn synth_arms_loop(
       joined: joined_arm_tys(st, rev_tys)
     }
     [a, ...rest] -> match a {
-      Arm(pat, guard, body) -> {
+      Arm(_, _, _) -> {
         let outer = st
-        let pc = check_pattern_stamped(st, pat, scrut_ty)
-        let s_p = pc.st
-        let guard_res = match guard {
-          None -> InferredOptExpr { st: s_p, expr: None }
-          Some(gx) -> {
-            let rg = w_synth(s_p, gx)
-            let s_g = st_unify_flow(rg.st, TyBool, rg.ty, "match guard", gx.line, gx.col)
-            InferredOptExpr { st: s_g, expr: Some(rg.expr) }
-          }
-        }
-        let rb = w_synth(guard_res.st, body)
-        let s_b = st_unify_join(rb.st, body_ty, rb.ty, "match arm", body.line, body.col)
+        let g = open_arm(st, a, rest, scrut_ty)
+        let reach = check_else_reachable(g.st, body_of(a), done, scrut_ty, failed)
+        let rb = w_synth(reach, g.body)
+        let s_b = st_unify_join(rb.st, body_ty, rb.ty, g.label, g.body.line, g.body.col)
         let s_scoped = st_restore_entries(outer, s_b)
         synth_arms_loop(
           s_scoped,
-          rest,
+          g.rest,
           scrut_ty,
           body_ty,
           line,
           col,
-          [Arm(pc.pat, guard_res.expr, rb.expr), ...done],
+          close_arm(g, rb.expr, done),
           [rb.ty, ...rev_tys],
-          failed or pc.st.errs > st.errs
+          failed or g.failed
         )
       }
     }

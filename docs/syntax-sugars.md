@@ -1415,6 +1415,27 @@ Three types defer work, one intent each:
   enclosing row, a captured `Ref`, a spread before the end, patterns
   one read cannot decide.
 
+## 14. Pattern forms — `|`, `let ... else`, `is`, `..`
+
+All four are dissolved before name resolution; no later stage knows them.
+
+| Written | Means |
+|---|---|
+| `A \| B -> body` | one arm per alternative, sharing `body` |
+| `let P = e else o` + rest | `match e { P -> { rest } _ -> o }` |
+| `e is P` | `match e { P -> true _ -> false }` |
+| `{ f, .. }` | `{ f }` |
+
+The arms of one alternation are typed once: the body's type, effects and
+diagnostics are those of a single arm, and every alternative's binders are
+unified. An alternation in a multi-scrutinee or `case` arm matches over
+the tuple of scrutinees.
+
+`|` separates alternatives only inside a pattern, so the pipe is
+unaffected; `let ... else` reads `else` after the bound expression, and an
+`if` there keeps its own. `is` is an ordinary identifier, read as the test
+when it follows an expression on the same line.
+
 ## Cross-sugar interaction
 
 All five sugars compose without ambiguity because their grammar

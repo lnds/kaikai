@@ -28,6 +28,9 @@ fn main() : Unit / Stdout = {
 }
 ```
 
+To go on with the rest of the block only when the pattern matches, give
+the `let` an `else` (below).
+
 ## Patterns
 
 ```text
@@ -58,8 +61,14 @@ MAX       m.MAX       Some(m.MAX)         # constants: equal to the
 { x, y }                                  # punning: bind both
                                           # (no type prefix in pattern)
 
+{ x: 0, .. }                              # `..` says the other fields
+                                          # are ignored; it comes last
+
 name @ pattern                            # as-pattern: bind whole
                                           # to `name`, also destructure
+
+A | B | C                                 # or-pattern: any of them
+Some(1 | 2)                               # nested at any depth
 ```
 
 A record LITERAL in expression position needs the type prefix
@@ -110,6 +119,101 @@ fn main() : Unit / Stdout = {
   Stdout.print(list_info([1, 2, 3]))
 }
 ```
+
+## Or-patterns
+
+`A | B -> body` takes the arm when any alternative matches. It may sit at
+any depth (`Rect(Red | Blue, w)`) and wherever a refutable pattern goes:
+`match` arms, `case` arms, multi-scrutinee arms, `let ... else` and `is`.
+A guard applies to the whole alternation, and a line may break after `|`.
+
+Every alternative binds the same names at the same types. Exhaustiveness
+and redundancy read each alternative as an arm of its own.
+
+```kaikai
+type Card = Ace | Jack | Queen | King | Num(Int)
+
+type Token = Word(String) | Digits(String) | Space
+
+fn value(c: Card) : Int = match c {
+  Ace                 -> 11
+  Jack | Queen | King -> 10
+  Num(n)              -> n
+}
+
+fn text(t: Token) : String = match t {
+  Word(s) | Digits(s) -> s
+  Space               -> " "
+}
+
+fn main() : Unit / Stdout = Stdout.print("#{value(Queen)} #{text(Word("a"))}")
+```
+
+```kaikai-neg
+type S = A(Int) | B(Int)
+
+fn f(s: S) : Int = match s {
+  A(x) | B(_) -> x                           # error: `x` is not bound by B
+}
+
+fn main() : Unit / Stdout = Stdout.print("#{f(A(1))}")
+```
+
+## `let ... else`
+
+`let PATTERN = value else other` binds the pattern's names for the rest of
+the block. When the value does not match, the block's value is `other`, an
+expression of the block's type or one that does not return (`panic`).
+It means exactly:
+
+```text
+match value {
+  PATTERN -> <rest of the block>
+  _       -> other
+}
+```
+
+```kaikai
+fn total(a: String, b: String) : Result[Int, String] {
+  let Some(x) = string_to_int(a) else Err("not a number: #{a}")
+  let Some(y) = string_to_int(b) else Err("not a number: #{b}")
+  Ok(x + y)
+}
+
+fn main() : Unit / Stdout = match total("1", "2") {
+  Ok(n)  -> Stdout.print("#{n}")
+  Err(e) -> Stdout.print(e)
+}
+```
+
+An `else` that follows an `if` belongs to the `if`. A pattern that cannot
+fail takes no `else` (compile error), and `var` takes none.
+
+## `is`
+
+`value is PATTERN` is a `Bool`: true when the value matches. It binds
+tighter than `and` / `or` and looser than arithmetic, like a comparison.
+The pattern binds no names; write `_` for the parts that do not matter.
+Negate it with `not (x is P)`. `is` is not a reserved word: it is read as
+the test only after an expression, on the same line.
+
+```kaikai
+type Shape = Circle(Int) | Square(Int) | Dot
+
+fn main() : Unit / Stdout = {
+  let s = Circle(2)
+  if s is Circle(_) {
+    Stdout.print("round")
+  }
+  if not (s is Square(_) | Dot) {
+    Stdout.print("has no corners")
+  }
+}
+```
+
+In a condition, `{` after a bare constructor opens the block (`if c is Red
+{ ... }`). To test a record variant's fields there, parenthesise the
+test: `if (m is Put { .. }) { ... }`.
 
 ## Range patterns
 
@@ -212,7 +316,9 @@ explicit `= match { ... }` would just add a wrapper.
   in kaikai but only in a *clause-block fn body* (`fn f(x: Int) : T {
   case 0 -> ...; case _ -> ... }`); it is not a standalone expression.
 - `switch / case` (C/JS). Use `match`.
-- Or-patterns `A | B -> ...` as a single arm. Write two arms.
+- `if let PATTERN = value` (Rust/Swift). Use `match`, `let ... else`, or
+  `value is PATTERN` when nothing needs binding.
+- `x is not P`. Write `not (x is P)`.
 - View patterns. Use a guard.
 - Fall-through between arms. Arms are independent.
 

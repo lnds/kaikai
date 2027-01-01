@@ -563,7 +563,7 @@ stmt        ::= let_stmt
               | assert_stmt
               | use_stmt
               | expr
-let_stmt    ::= 'let' pattern (':' type)? '=' expr
+let_stmt    ::= 'let' pattern (':' type)? '=' expr ('else' expr)?
 var_stmt    ::= 'var' IDENT (':' type)? '=' expr
 assign_stmt ::= IDENT ':=' expr                        (* capability set *)
               | index_lhs '[' expr ']' ':=' expr        (* indexed write *)
@@ -590,7 +590,8 @@ pipe_expr   ::= or_expr (pipe_op or_expr)*
 pipe_op     ::= '|>' | '|' | '||' | '|?' | '|!'
 or_expr     ::= and_expr ('or' and_expr)*
 and_expr   ::= cmp_expr ('and' cmp_expr)*
-cmp_expr    ::= coalesce_expr (cmp_op coalesce_expr)? (* non-associative *)
+cmp_expr    ::= coalesce_expr (cmp_op coalesce_expr | 'is' pattern)?
+                                              (* non-associative *)
 cmp_op      ::= '==' | '!=' | '<' | '>' | '<=' | '>='
 coalesce_expr ::= concat_expr ('??' coalesce_expr)?   (* right-associative;
                                                         Option only *)
@@ -838,7 +839,8 @@ not a function call. Trailing-lambda sugar does not apply to it.
 ### 2.7 Patterns
 
 ```
-pattern     ::= '_'                                    (* wildcard *)
+pattern     ::= single_pattern ('|' NEWLINE* single_pattern)*   (* or-pattern *)
+single_pattern ::= '_'                                 (* wildcard *)
               | literal_pattern
               | hole_pattern
               | IDENT
@@ -858,6 +860,7 @@ literal_pattern ::= INT_LIT | '-' INT_LIT              (* negative literal *)
 hole_pattern   ::= HOLE_LIT | HOLE_NAME_LIT            (* `?` or `?name` *)
 pattern_list ::= pattern (',' pattern)*
 field_pat_list ::= field_pat (',' field_pat)* ','?
+              | (field_pat ',')* '..'                  (* record patterns only *)
 field_pat   ::= IDENT (':' pattern)?                   (* punning if no ':' *)
 list_spread ::= '...'                                  (* tail discarded — preferred *)
               | '...' '_'                              (* tail discarded — uniform-with-`_` *)

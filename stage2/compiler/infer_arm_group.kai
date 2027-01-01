@@ -1,0 +1,210 @@
+#[doc("""
+Typing the arms that share one body: a pattern with alternatives, which
+must bind the same names at the same types, and the marked bodies of `is`
+and `let ... else`.
+""")]
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.written
+import compiler.diag
+import compiler.tree_children
+import compiler.or_pattern
+import compiler.infer_env
+import compiler.infer_index
+import compiler.infer_state
+import compiler.infer_apply
+import compiler.infer_instantiate
+import compiler.infer_patterns
+import compiler.infer_arms_vec
+import compiler.infer_fuse_arith
+
+#[doc("""
+The arms that share the next body, checked up to it: the state with their
+binders in scope, each arm's typed pattern and guard in source order, the
+body to type and what to call it, and the arms after them.
+""")]
+pub(pkg) type ArmGroup = {
+  st: InferState,
+  heads: [(Pattern, Option[Expr])],
+  body: Expr,
+  label: String,
+  rest: [Arm],
+  failed: Bool
+}
+
+#[doc("Check the patterns and guards of `a` and of the alternatives of it that head `rest`.")]
+pub(pkg) fn open_arm(
+  st: InferState,
+  a: Arm,
+  rest: [Arm],
+  scrut_ty: Ty
+) : ArmGroup / Console + File + Mutable = match a {
+  Arm(pat, guard, body) -> {
+    let pc = check_pattern_stamped(st, pat, scrut_ty)
+    let checked = check_guard(pc.st, guard)
+    let first = ArmGroup {
+      st: checked.st,
+      heads: [(pc.pat, checked.expr)],
+      body: body,
+      label: "match arm",
+      rest: rest,
+      failed: pc.st.errs > st.errs
+    }
+    let group = if binds_alternatives(rest) {
+      add_alternatives(first, bound_types(checked.st, pc.pat), scrut_ty)
+    } else {
+      first
+    }
+    own_body(group, scrut_ty)
+  }
+}
+
+#[doc("`done`, which is in reverse order, with the arms of `group` over the typed `body`.")]
+pub(pkg) fn close_arm(group: ArmGroup, body: Expr, done: [Arm]) : [Arm] =
+  foldl(
+    group.heads,
+    done,
+    (acc, head) => match head {
+      (pat, guard) -> [Arm(pat, guard, body), ...acc]
+    }
+  )
+
+fn binds_alternatives(rest: [Arm]) : Bool = match rest {
+  [Arm(_, _, body), ..._] -> is_same_arm(body)
+  [] -> false
+}
+
+fn check_guard(st: InferState, guard: Option[Expr]) : InferredOptExpr / Console + File + Mutable =
+  match guard {
+    None -> InferredOptExpr { st: st, expr: None }
+    Some(g) -> {
+      let r = w_synth(st, g)
+      let checked = st_unify_flow(r.st, TyBool, r.ty, "match guard", g.line, g.col)
+      InferredOptExpr { st: checked, expr: Some(r.expr) }
+    }
+  }
+
+fn add_alternatives(
+  group: ArmGroup,
+  types: [(Binder, Ty)],
+  scrut_ty: Ty
+) : ArmGroup / Console + File + Mutable =
+  match group.rest {
+    [Arm(pat, guard, body), ...rest] if is_same_arm(body) -> {
+      let pc = check_pattern_stamped(group.st, pat, scrut_ty)
+      let same = if pc.st.errs > group.st.errs {
+        pc.st
+      } else {
+        same_types(pc.st, types, bound_types(pc.st, pc.pat), pc.pat)
+      }
+      let checked = check_guard(same, guard)
+      let next = ArmGroup {
+        ...group,
+        st: checked.st,
+        heads: list_append(group.heads, [(pc.pat, checked.expr)]),
+        rest: rest,
+        failed: group.failed or same.errs > group.st.errs
+      }
+      add_alternatives(next, types, scrut_ty)
+    }
+    _ -> group
+  }
+
+# Every local `pat` binds, with the type it was just bound at.
+fn bound_types(st: InferState, pat: Pattern) : [(Binder, Ty)] {
+  let below = flat_map(pat_kids(pat), q => bound_types(st, q))
+  foldl(
+    pat_binders(pat),
+    below,
+    (acc, b) => match idx_chain_local(st.env.locals, b.id) {
+      [entry, ..._] -> match entry.scheme {
+        Scheme(_, _, _, _, ty) -> [(b, ty), ...acc]
+      }
+      [] -> acc
+    }
+  )
+}
+
+fn same_types(
+  st: InferState,
+  first: [(Binder, Ty)],
+  other: [(Binder, Ty)],
+  pat: Pattern
+) : InferState / Console + File + Mutable =
+  match other {
+    [] -> st
+    [(b, ty), ...rest] -> {
+      let next = match type_of(first, b.id) {
+        None -> st
+        Some(expected) ->
+          st_unify_flow(
+            st,
+            apply_ty(st.sub, expected),
+            apply_ty(st.sub, ty),
+            "`#{written_text(b.name)}` in this alternative",
+            pat.line,
+            pat.col
+          )
+      }
+      same_types(next, first, rest, pat)
+    }
+  }
+
+fn type_of(types: [(Binder, Ty)], id: LocalId) : Option[Ty] = match types {
+  [] -> None
+  [(b, ty), ...rest] -> if local_raw(b.id) == local_raw(id) { Some(ty) } else { type_of(rest, id) }
+}
+
+# The body a marked arm stands for.
+fn own_body(group: ArmGroup, scrut_ty: Ty) : ArmGroup / Console + File =
+  if is_test_arm(group.body) {
+    ArmGroup { ...group, body: mk_expr(EBool(true), group.body.line, group.body.col) }
+  } else {
+    match else_arm_value(group.body) {
+      None -> group
+      Some(value) -> ArmGroup { ...group, body: value, label: "`else` value" }
+    }
+  }
+
+#[doc("Reject a `let ... else` whose pattern, the arms `done` in reverse, misses no value.")]
+pub(pkg) fn check_else_reachable(
+  st: InferState,
+  body: Expr,
+  done: [Arm],
+  scrut_ty: Ty,
+  failed: Bool
+) : InferState / Console + File =
+  match else_arm_value(body) {
+    None -> st
+    Some(_) -> match done {
+      [Arm(pat, _, _), ..._] if not failed -> {
+        let probe = check_exhaustive(
+          InferState { ...st, diags: [] },
+          list_reverse(done),
+          apply_ty(st.sub, scrut_ty),
+          pat.line,
+          pat.col
+        )
+        match probe.diags {
+          [] -> unreachable_else(st, pat)
+          _ -> st
+        }
+      }
+      _ -> st
+    }
+  }
+
+fn unreachable_else(st: InferState, pat: Pattern) : InferState {
+  let help = "remove `else` and what follows it: the pattern matches every value"
+  let d = mk_diag(
+    SevError,
+    st.file,
+    pat.line,
+    pat.col,
+    "the `else` of this `let` is never used: its pattern cannot fail",
+    [ri_help(st.file, pat.line, pat.col, help)]
+  )
+  st_bump_err(st_push_diag(st, d))
+}
