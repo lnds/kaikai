@@ -171,6 +171,10 @@ static void kai_par_spawn_helpers(KaiParJob *job, int64_t helpers) {
         kai_decref(kai_spawn_fiber_sized(thunk, NULL, stack));
     }
     kai_decref(thunk);
+    /* A push wakes nobody while a worker is searching, and that search takes
+     * one fiber and passes on one wake: a burst needs its own. */
+    int64_t woken = 0;
+    for (int t = 0; t < kai_nthreads && woken < helpers; ++t) woken += kai_sched_wake_thread(t);
 }
 
 /* Out of line: the caller can resume on another thread, so it must not hold

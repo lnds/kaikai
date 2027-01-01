@@ -164,6 +164,11 @@ static void kai_stack_pool_release(void) {
 #if KAI_HOST_STACK_GUARD
     KaiStackPool *pl = &kai_stack_pool;
     pthread_mutex_lock(&pl->mu);
+    while (pl->n_kept > 0) {
+        --pl->n_kept;
+        munmap(pl->kept[pl->n_kept].base, pl->kept[pl->n_kept].size + kai_page_size());
+        pl->vmas_used -= 2;
+    }
     if (pl->n_free > 0) {
         size_t bytes = kai_fiber_stack_size() + kai_page_size();
         qsort(pl->free_slots, pl->n_free, sizeof *pl->free_slots, kai_stack_slot_order);
