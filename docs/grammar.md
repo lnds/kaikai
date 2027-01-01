@@ -400,7 +400,8 @@ type_decl   ::= derive_attr? 'type' IDENT type_params? '=' type_body
 type_body   ::= type                                   (* alias *)
               | '{' field_list? '}'                    (* record *)
               | variant ('|' variant)*                 (* sum *)
-variant     ::= IDENT ('(' type_list ')')?
+variant     ::= IDENT ('(' (type_list | named_types) ')')?
+named_types ::= IDENT ':' type (',' IDENT ':' type)*  (* all named or none *)
 field_list  ::= field (',' field)* ','?
 field       ::= 'priv'? IDENT ':' type                 (* priv = module-private *)
 type_list   ::= type (',' type)*
@@ -615,6 +616,8 @@ postfix     ::= '.' field_name                         (* field *)
 field_name  ::= IDENT
 arg_list    ::= arg (',' arg)*
 arg         ::= expr
+              | IDENT ':' expr?                        (* by label; `x:` puns. All
+                                                          follow the positional ones *)
               | '_'                                    (* pipe placeholder
                                                         — only inside the
                                                         RHS call of `|>` *)
@@ -847,7 +850,8 @@ single_pattern ::= '_'                                 (* wildcard *)
               | IDENT '@' pattern                      (* @-bind *)
               | IDENT ':' type                         (* type narrow *)
               | qualified_ctor type_args?
-                  ('(' pattern_list ')')?              (* ctor pattern *)
+                  ('(' (pattern_list? (',' labelled_pats)? | labelled_pats) ')')?
+                                                       (* ctor pattern *)
               | qualified_ctor '{' field_pat_list '}'  (* record/variant pattern *)
               | '{' field_pat_list '}'                 (* anonymous record *)
               | '[' (pattern (',' pattern)* (',' list_spread)?)? ']'
@@ -859,6 +863,8 @@ literal_pattern ::= INT_LIT | '-' INT_LIT              (* negative literal *)
                   | CHAR_LIT | STRING_LIT
 hole_pattern   ::= HOLE_LIT | HOLE_NAME_LIT            (* `?` or `?name` *)
 pattern_list ::= pattern (',' pattern)*
+labelled_pats ::= labelled_pat (',' labelled_pat)* (',' '..')?  | '..'
+labelled_pat  ::= IDENT ':' pattern?                    (* `x:` binds `x` *)
 field_pat_list ::= field_pat (',' field_pat)* ','?
               | (field_pat ',')* '..'                  (* record patterns only *)
 field_pat   ::= IDENT (':' pattern)?                   (* punning if no ':' *)

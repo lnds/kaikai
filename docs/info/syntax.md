@@ -1444,6 +1444,55 @@ A record literal may qualify the type through a module alias
 (`geo.Point { x: 1, y: 2 }`), and a record pattern may carry the
 type prefix too (`Point { x: 0, y } ->`).
 
+A record is also built with parentheses, by position or by label:
+
+```kaikai
+type Point = { x: Int, y: Int }
+
+fn main() : Int {
+  let x = 1
+  let y = 2
+  let a = Point(1, 2)                    # fields in declaration order
+  let b = Point(y: 2, x: 1)              # by name, in any order
+  let c = Point(x:, y:)                  # pun: `x:` is `x: x`
+  let Point(x: ax, ..) = a               # pattern by label, `..` drops the rest
+  let Point(_, by) = b                   # pattern by position: every field
+  ax + by + c.x
+}
+```
+
+A bare `Point(x, y)` is positional, never a pun. When the type has a
+`#[constructor]`, `T(args)` calls it instead of filling the fields.
+
+## Labelled arguments
+
+A call to a declared function, record, variant, effect operation or
+protocol operation may name its arguments after the parameter or field
+names. Labels go in any order; positional arguments come first, then
+labelled ones; a trailing block takes the free parameter. A pipe passes
+its left side as the first argument. There are no default values, so
+every parameter is still given once.
+
+```kaikai
+type Shape = Circle(r: Int) | Rect(w: Int, h: Int)    # named payloads
+
+fn area(s: Shape, scale: Int) : Int = match s {
+  Circle(r:) -> 3 * r * r * scale        # pun in a pattern
+  Rect(w: w, ..) -> w * scale            # without `..`, name every payload
+}
+
+fn main() : Int =
+  area(scale: 2, s: Rect(h: 3, w: 4)) + (Circle(1) |> area(scale: 1))
+```
+
+A variant names all of its payloads or none; one that names none takes no
+labels. Names do not add field access: read a payload with a pattern. A
+function *value* declares no parameter names, so it takes no labels.
+Arguments are evaluated in the order written.
+
+A variant (or function) whose single argument is `Unit` may be called
+with none: `Ok()` is `Ok(())`, as an expression and as a pattern.
+
 ## N-tuples
 
 `(a, b)`, `(a, b, c)`, `(a, b, c, d)` desugar to `Pair`, `Triple`,
@@ -1796,6 +1845,20 @@ fn main() : Int =
   handle { Ask.ask() } with Ask {
     ask() = resume(1)            # a `=` clause has no `resume`: write `ask() = 1`
   }
+```
+
+```kaikai-neg
+fn pad(s: String, n: Int = 2) : String = s     # no default arguments
+```
+
+```kaikai-neg
+fn sub(a: Int, b: Int) : Int = a - b
+fn main() : Int = sub(a: 1, 2)                 # no positional after a label
+```
+
+```kaikai-neg
+fn sub(a: Int, b: Int) : Int = a - b
+fn main() : Int = sub(a = 1, b = 2)            # a label is `a: 1`
 ```
 
 ```kaikai-neg
