@@ -646,6 +646,14 @@ void      kaix_res_take(KaiValue *w) { kai_res_take(w); }
 KaiValue *kaix_res_box(KaiValue *w) { return kai_res_box(w); }
 KaiValue *kaix_res_unbox(KaiValue *v) { return kai_res_unbox(v); }
 
+/* A returned tuple's components past the first (runtime/ret_regs.h). */
+void kaix_ret_put1(KaiValue *v) { kai_ret_store(0, v); }
+void kaix_ret_put2(KaiValue *v) { kai_ret_store(1, v); }
+void kaix_ret_put3(KaiValue *v) { kai_ret_store(2, v); }
+KaiValue *kaix_ret_get1(void) { return kai_ret_load(0); }
+KaiValue *kaix_ret_get2(void) { return kai_ret_load(1); }
+KaiValue *kaix_ret_get3(void) { return kai_ret_load(2); }
+
 /* Does the constructor of the cell `v`, or the one its enum slot `i` names, have
  * that place in its type? Tells apart the constructors of one type only. The
  * place is the second byte of the constructor's word. */
