@@ -1,16 +1,18 @@
 ## How the functions a unit calls are called: the slots each lends and takes, and
 ## which accept a donated cell.
 ##
-## An exported function is called as its signature says. What a private one adds
-## is read off its body, so only the unit that holds the body can tell.
+## What a function borrows is read off its body, so the unit that holds the body
+## tells its callers. A caller is rebuilt when those facts change, not when the
+## body does.
 
 import compiler.ast
 import compiler.ast_decl
 import compiler.ast_ids
 import compiler.borrow_infer
+import compiler.borrow_uses
+import compiler.borrow_map
 import compiler.emit_reuse
 import compiler.fn_iface
-import compiler.perceus_arm
 import compiler.perceus_borrow
 import compiler.symtab
 
@@ -29,18 +31,27 @@ pub(pkg) fn facts_of_signatures(decls: [Decl], tab: SymTab): CallFacts {
   CallFacts {
     lent: bm_add(bm_add(bm_empty(), pcs_prim_borrows()), rows),
     planned: bm_add(bm_empty(), rows),
-    taken: foldl(settled, cix_empty(), (ix, d) => pcs_consume_entry_of(d, ix, tab)),
+    taken: foldl(settled, cix_empty(), (ix, d) => pcs_consume_entry_of(d, ix, bm_empty(), tab)),
     donors: []
   }
 }
 
-## `facts` with what the private functions of `unboxed` lend and take.
-pub(pkg) fn facts_of_bodies(facts: CallFacts, unboxed: [Decl], tab: SymTab): CallFacts {
-  let private = filter(unboxed, d => not cf_settled(d))
+## `facts` with what the functions of `unboxed` lend and take, but for those their signature settles. `bare` gives the slots of a declaration that hold no reference.
+pub(pkg) fn facts_of_bodies(
+  facts: CallFacts,
+  unboxed: [Decl],
+  bare: (Decl) -> [Int],
+  tab: SymTab
+): CallFacts {
+  let open_ = filter(unboxed, d => not cf_settled(d))
+  let lent = bm_add(
+    facts.lent,
+    borrow_infer_unit(tab, flat_map(open_, d => cf_body(d, bare(d))), facts.lent)
+  )
   CallFacts {
     ...facts,
-    lent: bm_add(facts.lent, flat_map(private, d => cf_lent(d, tab))),
-    taken: foldl(private, facts.taken, (ix, d) => pcs_consume_entry_of(d, ix, tab))
+    lent: lent,
+    taken: foldl(open_, facts.taken, (ix, d) => pcs_consume_entry_of(d, ix, lent, tab))
   }
 }
 
@@ -55,9 +66,9 @@ pub(pkg) fn facts_of_plan(facts: CallFacts, owned: [Decl]): CallFacts =
 pub(pkg) fn facts_of_donors(facts: CallFacts, owned: [Decl]): CallFacts =
   CallFacts { ...facts, donors: rd_scan_capable(owned) ++ facts.donors }
 
-## How a private function is called, as its unit found it.
+## How a function whose body says more than its signature is called, as its unit found it.
 #[derive(BinSerialize)]
-pub(pkg) type PrivateCall = {
+pub(pkg) type BodyCall = {
   id: SymId,
   lent: [Int],
   planned: [Int],
@@ -65,13 +76,13 @@ pub(pkg) type PrivateCall = {
   donor: Bool
 }
 
-## What `facts` holds of the private functions `decls` declares. A copy is in every unit that names it, so no unit asks another for one.
-pub(pkg) fn private_calls(facts: CallFacts, decls: [Decl]): [PrivateCall] =
+## What `facts` holds of the functions `decls` declares. A copy is in every unit that names it, so no unit asks another for one.
+pub(pkg) fn body_calls(facts: CallFacts, decls: [Decl]): [BodyCall] =
   flat_map(
     filter(decls, d => not cf_settled(d)),
     d => match fn_sig_of(d, sym_none()) {
       Some(s) if fnid_inst(s.id) == spec_none() -> [
-        PrivateCall {
+        BodyCall {
           id: fnid_sym(s.id),
           lent: bm_lookup(facts.lent, s.id),
           planned: bm_lookup(facts.planned, s.id),
@@ -83,8 +94,8 @@ pub(pkg) fn private_calls(facts: CallFacts, decls: [Decl]): [PrivateCall] =
     }
   )
 
-## `facts` with the private functions of another unit.
-pub(pkg) fn facts_with_private(facts: CallFacts, ps: [PrivateCall]): CallFacts {
+## `facts` with the functions of another unit.
+pub(pkg) fn facts_with_bodies(facts: CallFacts, ps: [BodyCall]): CallFacts {
   let id = p => FnId(p.id, spec_none())
   CallFacts {
     lent: bm_add(facts.lent, map(ps, p => BwE(id(p), p.lent))),
@@ -92,12 +103,6 @@ pub(pkg) fn facts_with_private(facts: CallFacts, ps: [PrivateCall]): CallFacts {
     taken: foldl(ps, facts.taken, (ix, p) => cix_add(ix, CE(id(p), p.taken))),
     donors: map(filter(ps, .donor), id) ++ facts.donors
   }
-}
-
-## Whether `d` is a function other modules may name.
-pub(pkg) fn cf_exported(d: Decl): Bool = match fn_sig_of(d, sym_none()) {
-  Some(s) -> s.exported
-  None -> false
 }
 
 fn cf_settled(d: Decl): Bool = match fn_sig_of(d, sym_none()) {
@@ -110,7 +115,8 @@ fn cf_planned(d: Decl): [BorrowEntry] = match fn_sig_of(d, sym_none()) {
   None -> []
 }
 
-fn cf_lent(d: Decl, tab: SymTab): [BorrowEntry] = match fn_sig_of(d, sym_none()) {
-  Some(s) -> [BwE(s.id, pcs_lent_slots_of(d, s, tab))]
-  None -> []
+fn cf_body(d: Decl, bare: [Int]): [BiFn] = match d {
+  DFn(exported, id, _, params, _, _, body, _, _, _, _, _) ->
+    [BiFn { id, exported, params, body, bare }]
+  _ -> []
 }

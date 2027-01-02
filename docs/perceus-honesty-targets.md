@@ -174,7 +174,8 @@ so a read that follows every capture in the walk is free to move, and a
 non-`pub` parameter the closure only reads stays borrowed. Fixtures
 `examples/perceus/vec_own_*` pin the shapes on both backends.
 
-> **Current state:** three shapes still copy on every write. A `let` bound
+> **Current state:** four shapes still copy on every write. A loop parameter
+> that an owning callee consumed earlier in the same iteration. A `let` bound
 > inside a loop or closure body and then written: every read inside such a
 > body takes a reference. An arm binder read and then written
 > (`Box(v, n) -> Box(vec_set(v, i, vec_get(v, i) + 1), n)`): the lend rule
@@ -185,9 +186,8 @@ non-`pub` parameter the closure only reads stays borrowed. Fixtures
 ### User-parameter borrow (#1127)
 
 The borrow **surface** extends to **user function parameters**: `^` on a
-`pub` parameter (calling convention = ABI, serialized in the module
-interface), plus inference on non-`pub` functions. The emit soundness gates
-that make a borrowed scrutinee safe on the native backend (arm-move /
+parameter, plus inference on every function, `pub` or not. The emit soundness
+gates that make a borrowed scrutinee safe on the native backend (arm-move /
 goto-tail / reuse recogniser inhibited, TCO dropmask unions the borrow set)
 ship too.
 
@@ -205,19 +205,11 @@ positions), so it survives the sep-comp oracle. Because the runtime call
 variant now exists, `pcs_closure_param_names` is no longer subtracted from the
 effective borrow set — a called closure param borrows soundly.
 
-The **relaxed read-path inference** shipped in #1131. A non-`pub` param is
-borrowed when every use is an INSPECTION (a bare match scrutinee), a CALLEE
-position, or a SELF-BORROW-THROUGH. A read-only tree descent
-(`examples/perceus/borrow_descent_1127.kai`) drops from **23097 → 21097**
-increfs with NO annotation — the per-level dup is elided. The soundness
-gate that makes it sep-comp-safe: a child the arm binds is an **interior
-pointer** of the borrowed scrutinee (the RC pass does not dup it at the
-bind), so the borrow is refused if any arm lets a child ESCAPE — returned in
-tail position, stored in a ctor/record/list, captured, or passed owned. A
-pure read (binop operand, callee inspection) does not escape. The escape
-walk lives in `compiler/borrow_infer.kai`. This is decided whole-program
-but is sound per-function (bounded to what the RC pass guarantees), so it
-survives the sep-comp oracle that the pre-gate revert (#1129) did not.
+**Inference** covers every use that does not consume: reading a field or
+element, matching without rebuilding, and passing on to another borrowed slot,
+found as a fixed point over the calls of a unit, with the facts of the units
+below it. A parameter that a self tail call would have to own, or that reuse
+in place wants, stays owned. Rules and limits: `docs/borrow-design.md`.
 
 ### A projection of a value that stays alive counts nothing
 
@@ -231,9 +223,9 @@ that takes the field out of the cell (`kai_op_field_take_dup_at`) tests the
 count and is left alone. Fixture:
 `examples/perceus/field_read_pair_cancel.kai`.
 
-Parameter borrow inference reaches little of the compiler (about 1% of its
-boxed parameters). The limit is the shape of the code, not the escape rule:
-see `docs/borrow-design.md` §What inference reaches.
+Borrow inference reaches 12% of the compiler's boxed parameters (1% when only
+private match scrutinees were inferred), 16% fewer increments on a
+self-compile; see `docs/borrow-design.md` §What inference reaches.
 
 ### Lazy cells (`Seq`): a write no program can observe
 

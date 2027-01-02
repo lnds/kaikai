@@ -28,24 +28,15 @@ Koka's own rb-tree bench uses no `^` at all, and kaikai's insert path is
 already at Koka counter-parity. Borrow is a read-path and HOF lever, not a
 reuse lever.
 
-## Prior art already in-tree
+## Where it lives
 
-Perceus already carries an interprocedural borrow map keyed by callee name +
-parameter position: `pcs_build_borrow_views` / `pcs_strip_borrow_args` in
-`stage2/compiler/perceus.kai`, with `BorrowEntry` and the per-module views in
-`stage2/compiler/borrow_view.kai`. Each body reads the view of its own module,
-so a bare callee name several modules declare resolves to the declaration the
-emitter links (own module, then the root file, then the first in program
-order). Two producers feed it today:
-
-- **Inference, ultra-conservative:** a parameter is borrowed only when the
-  function's match arms bind *nothing* that is later read (the `is_red`
-  shape). The moment an arm binds a child that the body uses, the parameter
-  falls back to owned — that is precisely the case this design relaxes.
-- **The prim table:** `array_get`/`array_length` position 0, with `_borrow`
-  runtime variants and the non-shadowed gate.
-
-The generalization rides this machinery; it does not build a parallel one.
+The borrow map (`compiler/borrow_map.kai`) is keyed by function identity and
+parameter position. `compiler/borrow_uses.kai` reads what each use in a body
+says about a parameter and `compiler/borrow_infer.kai` settles the fixed point. The back half builds it unit by unit:
+`compiler/call_facts.kai` infers what the functions of a unit borrow, and the
+callers in later units receive those positions as facts. `compiler/perceus*.kai`
+reads the map on both sides of a call. The builtins with a `_borrow` runtime
+variant (`array_get`, `array_length`, `vec_get`, `vec_length`) seed it.
 
 ## Koka's mechanics (verified against the Koka source)
 
@@ -65,23 +56,47 @@ The generalization rides this machinery; it does not build a parallel one.
   families: indexed-read prims (vector/string) and HOF closure parameters
   (`map(xs, ^f)`, `partition(xs, ^pred)`, `is-empty(^xs)`).
 
-## The kaikai model — hybrid (inferred private, explicit public)
+## The kaikai model: inferred everywhere, `^` as a statement of intent
 
-The same discipline kaikai already applies to effect rows:
+1. **Every function is inferred**, `pub` or not: a parameter no use consumes is
+   borrowed. Inference runs once per unit over a greatest fixed point, so a
+   value passed on to a borrowed slot is not consumed by being passed.
+2. **`^` states it in the signature.** A marked parameter is borrowed whatever
+   its body does (dup-on-consume pays for the uses that need an owned value).
+3. Only `extern` shims, runtime-backed declarations and protocol dispatchers
+   are called as their signature says.
 
-1. **Non-`pub` functions: inferred.** Relax the conservative rule with the
-   Koka callee discipline — a parameter whose children are bound and read can
-   still be borrowed; each child use dups instead of consuming the parent.
-   No annotation, no surface; the whole-bundle view makes it safe.
-2. **`pub` functions: explicit `^`.** Borrow-ness changes the calling
-   convention, i.e. it is ABI. Public signatures state it; separate
-   compilation serializes it in the module interface alongside the effect row.
-   Inference never flips a `pub` boundary silently.
+A parameter stays owned when a use consumes it: it is returned, stored,
+captured, handed to an owned slot, matched by arms that rebuild what they take
+apart (reuse in place needs ownership), or walked as a list whose rest is
+bound. Two rules protect tail calls: a self tail call that would hand a
+borrowed slot a value the caller owns keeps that slot owned, and the members
+of a mutual tail cycle borrow nothing they did not write.
 
-Known trade-off inherited from inference: a refactor can silently flip a
-private parameter back to owned (a perf cliff without a diagnostic). Koka's
-answer is annotation-everywhere; ours is the `pub` boundary plus, later, an
-opt-in report of inferred borrows. Not a v1 gate.
+A capture consumes. The one exception is a non-`pub` function that has taken
+nothing apart, whose closure body only reads: its parameter stays borrowed.
+
+### Why a `pub` parameter may be inferred
+
+Borrow-ness is a calling convention, and this design first kept it out of
+inference for `pub` functions so that a body edit could not change another
+module's object code unannounced. What bounds that cost:
+
+- **No source-level contract changes.** The convention is a compiler internal
+  (`docs/editions.md` lists the RC discipline among them) and kaikai has no
+  binary interface between packages: every package is compiled from source.
+  So there is no line at the package boundary.
+- **Dependants rebuild only when the facts change.** A unit's object is keyed
+  by the facts of the functions it names. An edit that leaves the borrowed
+  positions alone rebuilds the edited unit, as before; one that flips a
+  position also rebuilds the units that call that function.
+- **Function values keep one convention.** A function used as a value, stored,
+  or reached through a protocol table or an effect handler is entered through
+  its thunk or adapter, which takes owned arguments and releases what the
+  function only borrowed. Only direct calls see the borrowed entry.
+
+The trade-off that remains is the one inference always has: a refactor can
+turn a parameter back to owned without a diagnostic. `^` pins it.
 
 ## Surface
 
@@ -145,8 +160,8 @@ fn main() : Int = match lookup(Node(Leaf, 1, 10, Leaf), 1) {
 1. **Callee discipline + relaxed inference (no surface).** Implement rules
    1–6 for inferred borrows on non-`pub` functions. Measurable alone: the two
    probe shapes above drop to ~0 without any annotation.
-2. **`^` surface + `pub` ABI + stdlib sweep.** Parse `^` in parameter
-   position, serialize in interfaces, annotate the stdlib HOFs and read-only
+2. **`^` surface + stdlib sweep.** Parse `^` in parameter
+   position, annotate the stdlib HOFs and read-only
    container/inspection functions. `kai info syntax` gains one line; `kai fmt`
    normalizes `^` hugging the name.
 
@@ -156,33 +171,32 @@ matter, not part of this surface.
 
 ## What inference reaches
 
-Boxed parameters of the compiler compiling itself (39,469; lambda parameters
-not counted), by the first line that applies:
+Boxed parameters of the compiler compiling itself (41,095; scalar and
+capability slots not counted), by the first line that applies:
 
 | why the parameter is owned | share |
 |---|--:|
-| `pub`: the signature fixes the convention | 30% |
-| private, some use consumes it (stored, returned, captured, matched to be consumed, record update, projected value consumed) | 29% |
-| private, passed on to a `pub` function | 18% |
-| private, passed on to a private function that consumes it | 16% |
-| private, passed on to a callee whose convention is not in the program (closure, effect operation, extern) | 3% |
-| borrowed today | 1% |
-| private, reachable by a fixed point over the call graph plus borrowing a projection that is only read | 3% |
+| passed to a function of another unit that consumes it | 26.6% |
+| passed to a function of its own unit that consumes it | 25.7% |
+| stored or returned | 14.6% |
+| matched by arms that rebuild what they take apart, walked as a list, or a part matched again | 13.2% |
+| captured by a closure or handler | 6.7% |
+| handed to a closure or an effect operation | 0.4% |
+| a self tail call would hand a borrowed slot a value it owns | 0.4% |
+| unread, or a member of a mutual tail cycle | 0.1% |
+| borrowed | 12.3% |
 
-The last row is all that a wider private inference could add without changing
-a public convention: removing at most about 2% of the increments executed.
-Borrowing a parameter whose projected field is then consumed would also lose
-in-place update, since the field would be shared where it is moved today. The
-cost of reading a field of a value that stays alive does not need a borrowed
-parameter: the dup/drop pair around the read cancels
-(`compiler/kir_rc_pairs.kai`).
+The first two rows are consequences of the others: a value passed along is
+owned because something further down stores, returns or rebuilds it. Widening
+past that point means changing what those uses cost (dup on store against
+reuse in place), not seeing further through calls.
 
 ## References
 
 - `docs/perceus-honesty-targets.md` — RC discipline tiers this extends.
-- `stage2/compiler/perceus.kai` — `pcs_build_borrow_views`,
-  `pcs_strip_borrow_args`.
-- `stage2/compiler/borrow_view.kai` — `BorrowEntry` and the per-module views.
+- `stage2/compiler/borrow_uses.kai`, `borrow_infer.kai`, `borrow_map.kai` — the
+  inference and the borrow map.
+- `stage2/compiler/call_facts.kai` — how facts travel between units.
 - Koka source: `src/Core/Borrowed.hs`, `src/Backend/C/Parc.hs`
   (`parcBorrowApp`), `lib/std/core/vector.kk` / `list.kk` (`^` usage).
 - Issue #1120 — prim-level borrow (shipped); the measurement method

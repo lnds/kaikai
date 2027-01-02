@@ -6275,11 +6275,11 @@ test-perceus-1135-vec-raw: $(TARGET) build
 	  diff -q $$exp build/s2-$$name.out > /dev/null \
 	    || { echo "perceus-1135-vec-raw FAIL ($$name output diff)"; diff $$exp build/s2-$$name.out; exit 1; }; \
 	done; \
-	grep -q 'vec_inplace=101 vec_cow=2' build/s2-vec_rec_raw_fusion_1135.rc \
-	  || { echo "perceus-1135-vec-raw FAIL (raw fusion: expected vec_inplace=101 vec_cow=2)"; \
+	grep -q 'vec_inplace=102 vec_cow=1' build/s2-vec_rec_raw_fusion_1135.rc \
+	  || { echo "perceus-1135-vec-raw FAIL (raw fusion: expected vec_inplace=102 vec_cow=1)"; \
 	       grep vec_ build/s2-vec_rec_raw_fusion_1135.rc || true; exit 1; }; \
-	grep -q 'vec_inplace=284 vec_cow=6' build/s2-vec_bare_words.rc \
-	  || { echo "perceus-1135-vec-raw FAIL (bare words: expected vec_inplace=284 vec_cow=6)"; \
+	grep -q 'vec_inplace=286 vec_cow=4' build/s2-vec_bare_words.rc \
+	  || { echo "perceus-1135-vec-raw FAIL (bare words: expected vec_inplace=286 vec_cow=4)"; \
 	       grep vec_ build/s2-vec_bare_words.rc || true; exit 1; }; \
 	echo "perceus-1135-vec-raw OK (raw moves ride unique-or-copy; qualified self-call keeps the goto)"
 
@@ -6293,11 +6293,11 @@ test-perceus-1135-vec-raw-native: $(TARGET) bin-kai build
 	  diff -q $$exp build/s2-$$name-n.out > /dev/null \
 	    || { echo "perceus-1135-vec-raw-native FAIL ($$name output diff)"; diff $$exp build/s2-$$name-n.out; exit 1; }; \
 	done; \
-	grep -q 'vec_inplace=101 vec_cow=2' build/s2-vec_rec_raw_fusion_1135-n.rc \
-	  || { echo "perceus-1135-vec-raw-native FAIL (raw fusion: expected vec_inplace=101 vec_cow=2)"; \
+	grep -q 'vec_inplace=102 vec_cow=1' build/s2-vec_rec_raw_fusion_1135-n.rc \
+	  || { echo "perceus-1135-vec-raw-native FAIL (raw fusion: expected vec_inplace=102 vec_cow=1)"; \
 	       grep vec_ build/s2-vec_rec_raw_fusion_1135-n.rc || true; exit 1; }; \
-	grep -q 'vec_inplace=284 vec_cow=6' build/s2-vec_bare_words-n.rc \
-	  || { echo "perceus-1135-vec-raw-native FAIL (bare words: expected vec_inplace=284 vec_cow=6)"; \
+	grep -q 'vec_inplace=286 vec_cow=4' build/s2-vec_bare_words-n.rc \
+	  || { echo "perceus-1135-vec-raw-native FAIL (bare words: expected vec_inplace=286 vec_cow=4)"; \
 	       grep vec_ build/s2-vec_bare_words-n.rc || true; exit 1; }; \
 	KAI_NATIVE_DUMP_IR=build/s2-vec_bare_words-n.ll KAI_BACKEND=native ../bin/kai build ../examples/perceus/vec_bare_words.kai -o build/s2-vec_bare_words-ir 2> build/s2-vec_bare_words-ir.err \
 	  || { echo "perceus-1135-vec-raw-native FAIL (bare words: whole-program build errored)"; cat build/s2-vec_bare_words-ir.err; exit 1; }; \
@@ -6972,7 +6972,8 @@ test-perceus-arm-branch-read: $(TARGET) build
 # A `^` param read into a position that owns its value (return, owned
 # callee slot, list element, variant slot) takes a dup. The ledger stays
 # at 0 without it; the output and the ASAN companion catch the early free.
-BORROW_OWN_FIXTURES := borrow_own_return borrow_own_callee_arg borrow_own_list_elem borrow_own_ctor_arg
+BORROW_OWN_FIXTURES := borrow_own_return borrow_own_callee_arg borrow_own_list_elem borrow_own_ctor_arg \
+  borrow_inferred borrow_list_rest_selftail borrow_after_consume_selftail
 
 test-perceus-borrow-own: $(TARGET) build
 	@set -e; \

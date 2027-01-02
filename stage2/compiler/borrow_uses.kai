@@ -1,0 +1,409 @@
+## What each use a function makes of a parameter says about borrowing it.
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.infer_index
+import compiler.expr_positions
+import compiler.symtab
+import compiler.ctor_ix
+import compiler.fnreg
+import compiler.trmc_self_call
+import compiler.perceus_reads
+import compiler.core_builtins
+import compiler.modules_homes
+import compiler.mutation_carriers
+import compiler.borrow_map
+import compiler.borrow_shapes
+
+## A function of the unit: `exported` fixes the `^` marks it writes, and `bare` are the slots that hold no reference.
+pub(pkg) type BiFn = { id: FnId, exported: Bool, params: [Param], body: Expr, bare: [Int] }
+
+# Why a position of the function being read cannot be borrowed. `BiUse` is a
+# consuming use; `BiOwn` one a `^` mark does not survive; `BiPass(i, g, j)`
+# borrows `i` only while function `g` borrows `j`; `BiTail(j, i)` borrows slot
+# `j` of a self tail call only while `i`, which it is handed, is borrowed.
+pub(pkg) type BiEv = BiUse(Int) | BiOwn(Int) | BiPass(Int, Int, Int) | BiTail(Int, Int)
+
+# What a value read where it is goes to.
+type BiTo = BiRead | BiKeep | BiSlot(Int, Int)
+
+# A local that names a parameter or a part of one. `param` is the parameter
+# itself; `lent` is a name that holds no reference of its own.
+pub(pkg) type BiName = { local: LocalId, root: Int, param: Bool, lent: Bool }
+
+pub(pkg) type BiRef = { id: FnId, at: Int }
+
+pub(pkg) type BiCx = {
+  tab: SymTab,
+  me: SelfRef,
+  fns: NameIndex[BiRef],
+  known: BorrowMap,
+  closures: [LocalId],
+  private_fn: Bool
+}
+
+# `calls` are the unit's functions this one tail calls.
+pub(pkg) type BiAcc = { names: [BiName], evs: [BiEv], calls: [Int] }
+
+pub(pkg) fn bi_index(fns: [BiFn], at: Int, ix: NameIndex[BiRef]): NameIndex[BiRef] = match fns {
+  [] -> ix
+  [f, ...rest] ->
+    bi_index(rest, at + 1, idx_prepend_sym(ix, fnid_sym(f.id), BiRef { id: f.id, at }))
+}
+
+# The parameters declared with a function type: a call through one of them can
+# leave the closure with the caller.
+pub(pkg) fn bi_closures(ps: [Param]): [LocalId] = match ps {
+  [] -> []
+  [p, ...rest] -> match p.ptype {
+    Some(t) -> match t.tkind {
+      TyFn(_, _, _) -> [p.binder.id, ...bi_closures(rest)]
+      _ -> bi_closures(rest)
+    }
+    None -> bi_closures(rest)
+  }
+}
+
+fn bi_local_fn(cx: BiCx, id: FnId): Option[Int] =
+  bi_find_fn(idx_chain_sym(cx.fns, fnid_sym(id)), id)
+
+fn bi_find_fn(rs: [BiRef], id: FnId): Option[Int] = match rs {
+  [] -> None
+  [r, ...rest] -> if fnid_eq(r.id, id) { Some(r.at) } else { bi_find_fn(rest, id) }
+}
+
+pub(pkg) fn bi_read(cx: BiCx, f: BiFn): BiAcc {
+  let start = BiAcc { names: bi_params(f.params, 0, []), evs: [], calls: [] }
+  let done = bi_walk(cx, f.body, BiKeep, true, start)
+  BiAcc {
+    ...done,
+    evs: bi_unread(f.params, 0, f.body, map(f.bare, i => BiUse(i)) ++ done.evs)
+  }
+}
+
+fn bi_params(ps: [Param], i: Int, acc: [BiName]): [BiName] = match ps {
+  [] -> acc
+  [p, ...rest] -> bi_params(rest, i + 1, [
+    BiName { local: p.binder.id, root: i, param: true, lent: true },
+    ...acc
+  ])
+}
+
+# A parameter nothing reads is released as the function starts: borrowing it
+# would leave the release to after the call.
+fn bi_unread(ps: [Param], i: Int, body: Expr, evs: [BiEv]): [BiEv] = match ps {
+  [] -> evs
+  [p, ...rest] -> {
+    let more = if pcs_mentions(p.binder, body) { evs } else { [BiUse(i), ...evs] }
+    bi_unread(rest, i + 1, body, more)
+  }
+}
+
+fn bi_name(names: [BiName], l: LocalId): Option[BiName] = match names {
+  [] -> None
+  [n, ...rest] -> if local_eq(n.local, l) { Some(n) } else { bi_name(rest, l) }
+}
+
+fn bi_root(names: [BiName], l: LocalId): Option[Int] = map(bi_name(names, l), n => n.root)
+
+# The parameter `e` is, or is a field or an element of.
+fn bi_base(e: Expr, names: [BiName]): Option[Int] = match e.kind {
+  ELocal(l) -> bi_root(names, l)
+  EField(x, _) -> bi_base(x, names)
+  EIndex(x, _) -> bi_base(x, names)
+  _ -> None
+}
+
+# A scalar part of a value costs nothing to consume.
+fn bi_immediate(e: Expr): Bool = match e.ty {
+  Some(t) -> ty_is_unboxable_t(t)
+  None -> false
+}
+
+fn bi_to(acc: BiAcc, i: Int, to: BiTo): BiAcc = match to {
+  BiRead -> acc
+  BiKeep -> BiAcc { ...acc, evs: [BiUse(i), ...acc.evs] }
+  BiSlot(g, j) -> BiAcc { ...acc, evs: [BiPass(i, g, j), ...acc.evs] }
+}
+
+# `e` read into `to`; `tail` when its value is what the function returns.
+fn bi_walk(cx: BiCx, e: Expr, to: BiTo, tail: Bool, acc: BiAcc): BiAcc = match e.kind {
+  ELocal(l) -> match bi_name(acc.names, l) {
+    Some(n) -> if bi_immediate(e) and (not n.param) { acc } else { bi_to(acc, n.root, to) }
+    None -> acc
+  }
+  EField(x, _) -> bi_part(cx, e, x, to, acc)
+  EIndex(x, at) -> bi_lend(cx, at, BiRead, bi_part(cx, e, x, to, acc))
+  EBinop(_, a, b) -> bi_operand(cx, b, bi_operand(cx, a, acc))
+  EUnop(_, x) -> bi_lend(cx, x, BiRead, acc)
+  EIf(c, t, oe) -> {
+    let a1 = bi_walk(cx, c, BiRead, false, acc)
+    let a2 = bi_walk(cx, t, to, tail, a1)
+    match oe {
+      Some(x) -> bi_walk(cx, x, to, tail, a2)
+      None -> a2
+    }
+  }
+  EBlock(stmts, last) -> {
+    let a1 = bi_stmts(cx, stmts, acc)
+    match last {
+      Some(x) -> bi_walk(cx, x, to, tail, a1)
+      None -> a1
+    }
+  }
+  EMatch(s, arms) -> bi_match(cx, s, arms, to, tail, acc)
+  ECall(f, xs) -> bi_call(cx, f, xs, tail, acc)
+  EPipe(a, g) -> bi_walk(cx, pipe_as_call(a, g), to, tail, acc)
+  EList(_) -> bi_each(cx, xp_positions_kind(e.kind), tail, acc)
+  ERecordLit(_, _) -> bi_each(cx, xp_positions_kind(e.kind), tail, acc)
+  ELambda(_, body) -> bi_closure(cx, body, acc)
+  EHandle(_, _, _, _, _, _, _) ->
+    foldl(
+      xp_positions_kind(e.kind),
+      acc,
+      (a, px) => match px {
+        XP(_, c) -> bi_captured(c, a)
+      }
+    )
+  _ -> bi_each(cx, xp_positions_kind(e.kind), false, acc)
+}
+
+# Only a name, or a part of one, can be lent where it is read; the value of
+# any other expression is handed on whole.
+fn bi_lend(cx: BiCx, e: Expr, to: BiTo, acc: BiAcc): BiAcc = match e.kind {
+  ELocal(_) -> bi_walk(cx, e, to, false, acc)
+  EField(_, _) -> bi_walk(cx, e, to, false, acc)
+  EIndex(_, _) -> bi_walk(cx, e, to, false, acc)
+  _ -> bi_walk(cx, e, BiKeep, false, acc)
+}
+
+# A field or element of `x`: consuming it consumes what holds it.
+fn bi_part(cx: BiCx, e: Expr, x: Expr, to: BiTo, acc: BiAcc): BiAcc =
+  match bi_base(x, acc.names) {
+    Some(i) ->
+      if bi_immediate(e) { acc } else { bi_to(acc, i, to) }
+    None -> bi_lend(cx, x, BiRead, acc)
+  }
+
+# An operator consumes a parameter it is given; a part of one is dupped for it,
+# which costs the part no reuse.
+fn bi_operand(cx: BiCx, e: Expr, acc: BiAcc): BiAcc = match e.kind {
+  ELocal(l) -> match bi_name(acc.names, l) {
+    Some(n) -> if n.param and (not bi_immediate(e)) { bi_to(acc, n.root, BiKeep) } else { acc }
+    None -> acc
+  }
+  _ -> bi_lend(cx, e, BiRead, acc)
+}
+
+fn bi_each(cx: BiCx, ps: [XPos], tail: Bool, acc: BiAcc): BiAcc = match ps {
+  [] -> acc
+  [XP(_, c), ...rest] -> bi_each(cx, rest, tail, bi_walk(cx, c, BiKeep, tail, acc))
+}
+
+# A closure holds every value its body names. In a private function that has
+# taken nothing apart, one whose body only reads leaves its parameters borrowed.
+fn bi_closure(cx: BiCx, body: Expr, acc: BiAcc): BiAcc {
+  let inside = bi_walk(cx, body, BiKeep, false, acc)
+  let reads = list_length(inside.evs) == list_length(acc.evs)
+  if cx.private_fn and reads and all(acc.names, n => n.param) {
+    acc
+  } else {
+    bi_captured(body, acc)
+  }
+}
+
+fn bi_captured(e: Expr, acc: BiAcc): BiAcc = match e.kind {
+  ELocal(l) -> match bi_root(acc.names, l) {
+    Some(i) -> bi_to(acc, i, BiKeep)
+    None -> acc
+  }
+  _ -> foldl(
+    xp_positions_kind(e.kind),
+    acc,
+    (a, px) => match px {
+      XP(_, c) -> bi_captured(c, a)
+    }
+  )
+}
+
+fn bi_stmts(cx: BiCx, stmts: [Stmt], acc: BiAcc): BiAcc = match stmts {
+  [] -> acc
+  [s, ...rest] -> bi_stmts(cx, rest, bi_stmt(cx, s, acc))
+}
+
+# A local bound to a part of a parameter stands for it.
+fn bi_stmt(cx: BiCx, s: Stmt, acc: BiAcc): BiAcc = match s {
+  SLet(p, _, rhs) -> match (p.pkind, rhs.kind, bi_base(rhs, acc.names)) {
+    (PBind(b), EField(_, _), Some(i)) -> bi_named(acc, b.id, i, false)
+    (PBind(b), EIndex(_, at), Some(i)) ->
+      bi_walk(cx, at, BiRead, false, bi_named(acc, b.id, i, false))
+    _ -> bi_walk(cx, rhs, BiKeep, false, acc)
+  }
+  _ -> foldl(stmt_exprs(s), acc, (a, x) => bi_walk(cx, x, BiKeep, false, a))
+}
+
+fn bi_named(acc: BiAcc, l: LocalId, i: Int, lent: Bool): BiAcc =
+  BiAcc { ...acc, names: [BiName { local: l, root: i, param: false, lent }, ...acc.names] }
+
+fn bi_match(
+  cx: BiCx,
+  s: Expr,
+  arms: [Arm],
+  to: BiTo,
+  tail: Bool,
+  acc: BiAcc
+): BiAcc {
+  match bi_scrutinee(s, acc.names) {
+    Some(n) -> {
+      # A part matched in its turn is released inside the arms that bind it,
+      # so what holds it has to be owned.
+      let takes = (not n.param) or bi_walks_list(arms) or bi_takes_apart(cx.tab, arms)
+      let a1 = if takes { bi_to(acc, n.root, BiKeep) } else { acc }
+      bi_arms(cx, arms, Some(n.root), to, tail, a1)
+    }
+    None -> bi_arms(cx, arms, None, to, tail, bi_lend(cx, s, BiRead, acc))
+  }
+}
+
+fn bi_scrutinee(s: Expr, names: [BiName]): Option[BiName] = match s.kind {
+  ELocal(l) -> bi_name(names, l)
+  _ -> None
+}
+
+fn bi_arms(
+  cx: BiCx,
+  arms: [Arm],
+  root: Option[Int],
+  to: BiTo,
+  tail: Bool,
+  acc: BiAcc
+): BiAcc = match arms {
+  [] -> acc
+  [Arm(p, guard, body), ...rest] -> {
+    let a1 = match root {
+      Some(i) -> foldl(pat_binders(p, []), acc, (a, b) => bi_named(a, b.id, i, true))
+      None -> acc
+    }
+    let a2 = match guard {
+      Some(g) -> bi_walk(cx, g, BiRead, false, a1)
+      None -> a1
+    }
+    bi_arms(cx, rest, root, to, tail, bi_walk(cx, body, to, tail, a2))
+  }
+}
+
+fn bi_call(cx: BiCx, f: Expr, xs: [Expr], tail: Bool, acc: BiAcc): BiAcc =
+  if is_self_callee(f, cx.me) {
+    bi_self_args(cx, xs, 0, tail, acc)
+  } else {
+    match f.kind {
+      ESym(s, inst) -> bi_symbol_call(cx, f, FnId(s, inst), xs, tail, acc)
+      ELocal(c) -> bi_closure_call(cx, f, c, xs, tail, acc)
+      _ -> bi_owned_args(cx, xs, bi_walk(cx, f, BiKeep, false, acc))
+    }
+  }
+
+fn bi_symbol_call(cx: BiCx, f: Expr, id: FnId, xs: [Expr], tail: Bool, acc: BiAcc): BiAcc =
+  if sym_is_ctor(cx.tab, fnid_sym(id)) {
+    bi_ctor_args(cx, xs, tail, acc)
+  } else if bi_lends_slot0(f) {
+    match xs {
+      [] -> acc
+      [a, ...rest] -> bi_owned_args(cx, rest, bi_lend(cx, a, BiRead, acc))
+    }
+  } else {
+    bi_named_call(cx, id, xs, tail, acc)
+  }
+
+# A closure bound by a pattern is consumed by its call.
+fn bi_closure_call(
+  cx: BiCx,
+  f: Expr,
+  c: LocalId,
+  xs: [Expr],
+  tail: Bool,
+  acc: BiAcc
+): BiAcc {
+  let lends = (not tail) and any(cx.closures, l => local_eq(l, c))
+  bi_owned_args(cx, xs, bi_lend(cx, f, if lends { BiRead } else { BiKeep }, acc))
+}
+
+fn bi_owned_args(cx: BiCx, xs: [Expr], acc: BiAcc): BiAcc =
+  foldl(xs, acc, (a, x) => bi_walk(cx, x, BiKeep, false, a))
+
+fn bi_ctor_args(cx: BiCx, xs: [Expr], tail: Bool, acc: BiAcc): BiAcc =
+  foldl(xs, acc, (a, x) => bi_walk(cx, x, BiKeep, tail, a))
+
+# A builtin that only reads its first argument.
+fn bi_lends_slot0(f: Expr): Bool = match builtin_ref(f) {
+  Some(b) -> match builtin_lending_form(b) {
+    Some(_) -> true
+    None -> builtin_is_lending_form(b)
+  }
+  None -> false
+}
+
+fn bi_named_call(cx: BiCx, id: FnId, xs: [Expr], tail: Bool, acc: BiAcc): BiAcc =
+  match bi_local_fn(cx, id) {
+    Some(g) -> {
+      let a1 = if tail { BiAcc { ...acc, calls: [g, ...acc.calls] } } else { acc }
+      bi_slot_args(cx, xs, 0, j => BiSlot(g, j), a1)
+    }
+    None -> {
+      let lent = bm_lookup(cx.known, id)
+      bi_slot_args(cx, xs, 0, j => if bi_has(lent, j) { BiRead } else { BiKeep }, acc)
+    }
+  }
+
+fn bi_slot_args(cx: BiCx, xs: [Expr], j: Int, to: (Int) -> BiTo, acc: BiAcc): BiAcc =
+  match xs {
+    [] -> acc
+    [a, ...rest] ->
+      bi_slot_args(cx, rest, j + 1, to, bi_lend(cx, a, to(j), acc))
+  }
+
+pub(pkg) fn bi_has(ps: [Int], i: Int): Bool = any(ps, p => p == i)
+
+# A self tail call is a loop: nothing runs after it to release what a borrowed
+# slot was handed, so the slot takes only values the caller lent.
+fn bi_self_args(cx: BiCx, xs: [Expr], j: Int, tail: Bool, acc: BiAcc): BiAcc = match xs {
+  [] -> acc
+  [a, ...rest] -> {
+    let me = match cx.me {
+      SelfRef(id) -> bi_local_fn(cx, id)
+    }
+    let a1 = match me {
+      Some(g) -> bi_lend(cx, a, BiSlot(g, j), acc)
+      None -> bi_walk(cx, a, BiKeep, false, acc)
+    }
+    let a2 = if tail { bi_back_edge(a, j, a1) } else { a1 }
+    bi_self_args(cx, rest, j + 1, tail, a2)
+  }
+}
+
+fn bi_back_edge(a: Expr, j: Int, acc: BiAcc): BiAcc {
+  let from = match a.kind {
+    ELocal(l) -> match bi_name(acc.names, l) {
+      Some(n) if n.lent -> Some(n.root)
+      _ -> None
+    }
+    _ -> None
+  }
+  match from {
+    Some(i) -> BiAcc { ...acc, evs: [BiTail(j, i), ...acc.evs] }
+    None ->
+      if bi_holds_no_ref(a) {
+        acc
+      } else {
+        BiAcc { ...acc, evs: [BiOwn(j), ...acc.evs] }
+      }
+  }
+}
+
+fn bi_holds_no_ref(a: Expr): Bool = match a.kind {
+  EIntrinsic(InAbsent, _) -> true
+  EUnit -> true
+  EBool(_) -> true
+  _ -> false
+}
