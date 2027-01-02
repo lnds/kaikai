@@ -44,6 +44,9 @@ import compiler.desugar_brand
 import compiler.driver_load
 import compiler.driver_scope
 import compiler.front_units
+import compiler.unit_diags
+import compiler.unit_plan
+import compiler.diag_file
 
 pub(pkg) type StampRunOut = {
   rd: ResolvedDecls,
@@ -51,6 +54,7 @@ pub(pkg) type StampRunOut = {
   stamped: Stamped,
   proto_reg: ProtocolReg,
   stamp_ids: [SymId],
+  found: UnitDiags,
   nursery_brands: [BrandRec],
   nursery_calls: [BrandCall]
 }
@@ -109,7 +113,7 @@ pub(pkg) type CheckedOut = {
   proto_reg: ProtocolReg,
   typed_prog: TypedProgram,
   typed_vds: [Verdict],
-  noisy: [String],
+  diags: UnitDiags,
   needs: Option[ProgramNeeds]
 }
 
@@ -144,7 +148,8 @@ pub(pkg) fn stage_stamp(req: Req, cx: Ready): StampRun / Console + File + Mutabl
     sym_tab,
     target_mod_name,
     callee_ops,
-    loops_on(req.mode)
+    loops_on(req.mode),
+    diag_units(cx.cutrun.plan)
   )
   let post = post_resolve_units(
     rd0.units,
@@ -158,7 +163,14 @@ pub(pkg) fn stage_stamp(req: Req, cx: Ready): StampRun / Console + File + Mutabl
       transp: brand_transp_index([])
     }
   )
-  let brand_diags = post.diags
+  # Units that did not resolve name no brand.
+  let brand_diags = if rd0.errs == 0 {
+    replayed(diag_units(cx.cutrun.plan), .brand, post.diags)
+  } else {
+    post.diags
+  }
+  # The errors among them are printed where they are found.
+  render_found(df_quiet(diag_ctx), brand_diags |? (d => not diag_is_error(d)))
   let rd = ResolvedDecls { ...rd0, units: post.units, diags: rd0.diags ++ brand_diags }
   let chk = rd.errs + list.length(filter(brand_diags, diag_is_error))
   let known = fu_ifaces_par(rd.units, sym_tab)
@@ -184,6 +196,12 @@ pub(pkg) fn stage_stamp(req: Req, cx: Ready): StampRun / Console + File + Mutabl
       stamped,
       proto_reg,
       stamp_ids,
+      found: UnitDiags {
+        scope: cx.lowered.unstable,
+        resolve: rd0.diags,
+        brand: brand_diags,
+        typed: []
+      },
       nursery_brands: post.brands,
       nursery_calls: post.calls
     }
@@ -309,7 +327,11 @@ pub(pkg) fn stage_infer(req: Req, cx: Solved): Flow[InferRun] / Console + File +
     _ -> false
   })
   let typed_prog0 = match tout {
-    TcOut(tp, _) -> tp
+    TcOut(tp, _) -> {
+      let found = replayed(diag_units(cx.cutrun.plan), .typed, tp.diags)
+      render_found(df_quiet(cx.tablesrun.diag_ctx), found)
+      TypedProgram { ...tp, diags: found }
+    }
   }
   let asked_bare = match tout {
     TcOut(_, ms) -> ms
@@ -509,7 +531,7 @@ pub(pkg) fn stage_check(req: Req, cx: InferRun): Flow[Checked] / Console + File 
         proto_reg,
         typed_prog,
         typed_vds,
-        noisy: req.noisy ++ flat_map(typed_vds, vd_files),
+        diags: UnitDiags { ...cx.stamprun.found, typed: typed_prog.diags },
         needs
       }
     })

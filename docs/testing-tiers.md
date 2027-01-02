@@ -68,8 +68,10 @@ partitions `make tier1` across the `tier1-shard-N` runners;
 `tier1-native.yml` builds the native `kaic2` once and gates that backend.
 The required checks are `tier1`, `tier1-native`, `tier1-tsan`,
 `tier1-mn-corpus`, `tier1-macos-mn` and `cost-ab`; the workflow structure
-is in `docs/ci-time-analysis.md`. Running `make tier1` locally is
-optional, for faster feedback.
+is in `docs/ci-time-analysis.md`. `cost-ab` measures self-compile, the
+empty program and an edit of a multi-module program whose modules give
+warnings (`docs/build-system.md` §`tools/cost-ab.sh`). Running
+`make tier1` locally is optional, for faster feedback.
 
 **Disciplina**: the evidence is the CI run on the PR's head commit —
 "make test clean" as prose is not the same as `make test exit 0` as

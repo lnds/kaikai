@@ -27,6 +27,7 @@ import compiler.core_builtins
 import compiler.desugar_cell_access
 import compiler.resolve_cells
 import compiler.resolve_deprecated
+import compiler.unit_diags
 
 # The environment a unit leaves to the next, and the place in the program its first declaration takes.
 type ResAt = { env: Env, index: Int }
@@ -65,16 +66,22 @@ pub(pkg) fn resolve_decls_looped(
   tab: SymTab,
   target: String,
   ops: [ProtoRung],
-  loops: Bool
+  loops: Bool,
+  read: [DiagUnit]
 ): ResolvedDecls / Console + File {
-  let r = resolve_program_looped(df, units, views, tab, target, ops, loops)
+  let r = resolve_program_looped(df, units, views, tab, target, ops, loops, read)
   let cell_diags = if r.errs == 0 and has_scoped_binders(r.env) {
     fu_each_par(r.units, ds => check_cell_escapes_decls(ds, df))
   } else {
     []
   }
+  let found = replayed(read, .resolve, r.diags)
+  # A walk with an error prints as it goes.
+  if not r.env.had_error {
+    render_found(df_quiet(df), found |? (d => (not is_deprecation(d)) and (not diag_is_error(d))))
+  }
   each(cell_diags, render_diag)
-  let walked = settle_deprecations(df, r.diags)
+  let walked = settle_deprecations(df, found)
   ResolvedDecls {
     errs: r.errs + list.length(cell_diags),
     units: if r.errs == 0 { r.units } else { units },
@@ -103,7 +110,7 @@ fn resolve_program_with(
   target: String
 ): Resolution / Console + File {
   let units = [FrontUnit { mods: [target], decls }]
-  resolve_run(df, units, ifaces_of(decls, tab), rs_on(tab, target), tab, [])
+  resolve_run(df, units, ifaces_of(decls, tab), rs_on(tab, target), tab, [], [])
 }
 
 ## Resolve a program whose files resolve under `views`: a bare name climbs the file's own imports, picks and cores, not its home alone.
@@ -115,7 +122,7 @@ pub(pkg) fn resolve_program_views(
   target: String,
   ops: [ProtoRung]
 ): Resolution / Console + File =
-  resolve_program_looped(df, units, views, tab, target, ops, true)
+  resolve_program_looped(df, units, views, tab, target, ops, true, [])
 
 ## `resolve_program_views`, a literal `while`/`until`/`repeat` call of the core lowered to a loop intrinsic when `loops` is set.
 pub(pkg) fn resolve_program_looped(
@@ -125,12 +132,21 @@ pub(pkg) fn resolve_program_looped(
   tab: SymTab,
   target: String,
   ops: [ProtoRung],
-  loops: Bool
+  loops: Bool,
+  read: [DiagUnit]
 ): Resolution / Console + File {
   let known = fu_ifaces_par(units, tab)
   let prelude = prelude_index(kai_unshadowed(core_names(), iface_decls(known), tab))
   let rs = rs_on_views(tab, views, target, prelude)
-  resolve_run(df, units, known, if loops { rs } else { ResState { ...rs, loops: [] } }, tab, ops)
+  resolve_run(
+    df,
+    units,
+    known,
+    if loops { rs } else { ResState { ...rs, loops: [] } },
+    tab,
+    ops,
+    read
+  )
 }
 
 # The environment is the declared names of the program, from its interfaces;
@@ -141,7 +157,8 @@ fn resolve_run(
   known: Ifaces,
   rs0: ResState,
   tab: SymTab,
-  ops: [ProtoRung]
+  ops: [ProtoRung],
+  read: [DiagUnit]
 ): Resolution / Console + File {
   let file = df_root(df)
   let target = rs_home_name(rs0)
@@ -156,7 +173,7 @@ fn resolve_run(
   let e1 = add_all(e0, core_names())
   let e2 = use_file_opens(register_decls(e1, all, target), all)
   # A push folds a crowded outermost scope into its index; done here, it is done once for all units.
-  let (walked, e3) = walk_units(env_pop(env_push(e2)), units, df, target)
+  let (walked, e3) = walk_units(env_pop(env_push(e2)), units, df, target, read)
   let out = fu_with(units, walked)
   let arities = collect_effect_arities(all)
   let checks =
@@ -175,12 +192,13 @@ fn resolve_run(
 
 # The walk of a unit reads the environment of the program's names and no other unit's, so the
 # units walk muted on every thread and what each recorded is joined in unit order. A program with
-# diagnostics walks again one unit at a time, which prints them in source order.
+# an error walks again one unit at a time, which prints its diagnostics in source order.
 fn walk_units(
   e: Env,
   units: [FrontUnit],
   df: DiagFiles,
-  target: String
+  target: String,
+  read: [DiagUnit]
 ): ([[Decl]], Env) / Console + File {
   let (starts, _) = foldl(units, ([], 0), (acc, u) => {
     let (got, at) = acc
@@ -194,24 +212,36 @@ fn walk_units(
       (ds, at) -> (ds, walk_notes(muted, at.env))
     }
   )
-  # Deprecation warnings print after the walk, so they do not need the walk repeated in order.
-  if any(walked, w => w.snd.had_error or any(w.snd.diags, d => not is_deprecation(d))) {
-    walk_in_order(e, parts, df, target, [])
+  # Warnings print after the walk, so only an error needs the walk repeated in order.
+  if any(walked, w => w.snd.had_error) {
+    walk_in_order(e, zip(parts, map(units, u => kept_for(read, u.mods, .resolve))), df, target, [])
   } else {
     (map(walked, .fst), foldl(walked, e, (acc, w) => join_notes(acc, w.snd)))
   }
 }
 
+# A unit whose code is not read has no error, and its kept warnings print in the place of what
+# its walk would.
 fn walk_in_order(
   e: Env,
-  parts: [([Decl], Int)],
+  parts: [(([Decl], Int), Option[[Diagnostic]])],
   df: DiagFiles,
   target: String,
   acc: [[Decl]]
 ): ([[Decl]], Env) / Console + File = match parts {
   [] -> (list.reverse(acc), e)
-  [p, ...rest] -> match chk_files_loop(e, p.fst, df, target, p.snd, []) {
+  [(p, None), ...rest] -> match chk_files_loop(e, p.fst, df, target, p.snd, []) {
     (ds, at) -> walk_in_order(at.env, rest, df, target, [ds, ...acc])
+  }
+  [(p, Some(kept)), ...rest] -> {
+    let muted = Env { ...e, muted: true }
+    match chk_files_loop(muted, p.fst, df, target, p.snd, []) {
+      (ds, at) -> {
+        render_found(e.quiet, kept |? (d => not is_deprecation(d)))
+        let notes = WalkNotes { ...walk_notes(muted, at.env), diags: list.reverse(kept) }
+        walk_in_order(join_notes(e, notes), rest, df, target, [ds, ...acc])
+      }
+    }
   }
 }
 

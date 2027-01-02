@@ -49,6 +49,7 @@ import compiler.unit_plan
 import compiler.unit_record
 import compiler.unwind_operands
 import compiler.written
+import compiler.unit_diags
 
 ## True when `req` builds one object for each unit.
 pub(pkg) fn builds_units(req: Req): Bool = (by_units(req.backend) or req.backend == BkCModular)
@@ -62,7 +63,7 @@ pub(pkg) fn builds_units(req: Req): Bool = (by_units(req.backend) or req.backend
 
 # What every unit of a build is compiled with. `plan` is there when the
 # build keeps its objects, `chosen` tells each unit what the compiler chose
-# over the program, and `noisy` are the files that gave a warning.
+# over the program, and `warned` the warnings to keep with the records.
 type Build = {
   door: BackDoor,
   opts: BackOpts,
@@ -74,7 +75,7 @@ type Build = {
   ident: String,
   plan: Option[UnitPlan],
   chosen: [(String, String)],
-  noisy: [String]
+  warned: DiagIndex
 }
 
 # A unit at its place in the order: the name of its record, what it names and
@@ -109,8 +110,8 @@ type Progress = {
   ok: Bool
 }
 
-## How a build by units ended: with an exit code, or finding that the units named had to be read whole, with the files that gave a warning so far.
-pub(pkg) type UnitsEnd = UnitsMade(Int) | UnitsStale([String], [String])
+## How a build by units ended: with an exit code, or finding that the units named had to be read whole.
+pub(pkg) type UnitsEnd = UnitsMade(Int) | UnitsStale([String])
 
 ## Compile the program `cx` by units and print the path of each object.
 pub(pkg) fn stage_units(req: Req, cx: Monoed): UnitsEnd / Console + File + Mutable {
@@ -139,7 +140,7 @@ pub(pkg) fn stage_units(req: Req, cx: Monoed): UnitsEnd / Console + File + Mutab
   if p.stale != [] {
     # What was compiled before a unit was found stale is kept for the next build.
     let _kept = __par_map(list.reverse(p.unemitted), one => kept_unit(b, one))
-    UnitsStale(p.stale, cx.checked.noisy)
+    UnitsStale(p.stale)
   } else {
     UnitsMade(finish(req, cx, b, p))
   }
@@ -245,7 +246,7 @@ fn build_of(req: Req, cx: Monoed): (Build, [BackUnit]) / Console + File + Mutabl
     ident: exports_text(frame.exports),
     plan,
     chosen,
-    noisy: map(cx.checked.noisy, abspath)
+    warned: diag_index(cx.checked.diags)
   }
   (build, units)
 }
@@ -563,13 +564,12 @@ fn stands(b: Build, u: Placed): Bool = match u.plan || .front {
 fn stale(p: Progress, u: Placed): Progress =
   Progress { ...p, stale: [u.unit.name, ...p.stale] }
 
-# Leave the next build what tells that `u` is clean. A unit with a warning is
-# read whole each time, so that it gives it again.
+# Leave the next build what tells that `u` is clean.
 fn note_front(b: Build, u: Placed, tells: UnitTells): Unit / Console + File = match (
   u.plan,
   b.plan
 ) {
-  (Some(p), Some(plan)) if is_none(p.front) and (not u.unit.root) and (not is_noisy(b, p)) ->
+  (Some(p), Some(plan)) if is_none(p.front) and (not u.unit.root) ->
     front_write(p, UnitFront {
       sources: p.sources,
       aliases: plan.aliases,
@@ -579,7 +579,8 @@ fn note_front(b: Build, u: Placed, tells: UnitTells): Unit / Console + File = ma
       chosen: chosen_for(b, u.unit.name),
       code: u.code,
       named: u.named,
-      pasted: pasted_of(tells)
+      pasted: pasted_of(tells),
+      diags: kept_of(b.warned, p.text.srcs)
     })
   _ -> ()
 }
@@ -592,9 +593,6 @@ fn pasted_of(tells: UnitTells): [SymId] {
       | (r => fnid_sym(kfn_fid(r.f)))
   map(tells.leaves, kin_tmpl_decl) ++ split
 }
-
-fn is_noisy(b: Build, p: PlannedUnit): Bool =
-  any(p.text.srcs, s => contains(b.noisy, abspath(s.file)))
 
 fn wait(p: Progress, u: Placed): Progress = Progress {
   ...p,
