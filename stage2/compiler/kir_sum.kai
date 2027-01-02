@@ -88,8 +88,7 @@ fn ks_shape_named(name: String): Option[Bool] =
 fn ks_lookup(sums: SumIx, sym: String): Option[Bool] =
   map(find(idx_chain(sums.ix, sym), e => e.fst == sym), .snd)
 
-## `kp` with the word forms of its functions, and the calls whose result is taken
-## apart made to them. It runs before inlining, which then inlines the word forms.
+## `kp` with the word forms of its functions, and the values that need no cell held as words.
 pub(pkg) fn kir_sum_program(kp: KProgram, sums: SumIx): KProgram =
   if not sums.any {
     kp
@@ -104,20 +103,14 @@ fn ks_own(sums: SumIx, f: KFn): Option[SumOwn] = match (f.kind, f.unit) {
   _ -> None
 }
 
-# The callees whose word form the unit may ask for: one whose result is matched,
-# or one a function that returns a word itself can pass on.
-fn ks_want(wanted: NameIndex[String], f: KFn, sums: SumIx): NameIndex[String] {
-  let passes = is_some(ks_own(sums, f))
-  foldl(
-    f.blocks,
-    wanted,
-    (acc, b) => if passes {
-      foldl(b.stmts, acc, (w, s) => ks_want_call(w, s, sums))
-    } else {
-      foldl(ks_matched(b.stmts, [], sums, []), acc, (w, m) => idx_prepend(w, m.sym, m.sym))
-    }
-  )
-}
+# The callees whose word form a function of the unit may ask for: only one
+# that tests a tag, or returns a word itself, can.
+fn ks_want(wanted: NameIndex[String], f: KFn, sums: SumIx): NameIndex[String] =
+  if ks_has_test(f.blocks) or is_some(ks_own(sums, f)) {
+    foldl(f.blocks, wanted, (acc, b) => foldl(b.stmts, acc, (w, s) => ks_want_call(w, s, sums)))
+  } else {
+    wanted
+  }
 
 fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: SumIx): NameIndex[String] = match s {
   KLet(_, _, KCall(sym, _), _) -> if is_some(ks_lookup(sums, sym)) {
@@ -126,51 +119,6 @@ fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: SumIx): NameIndex[Str
     wanted
   }
   _ -> wanted
-}
-
-# A call whose result the block tests the tag of, in `tested` or a copy of it.
-type KsMatched = { reg: String, tested: String, sym: String, res: Bool }
-
-# A register of the block holding the result of the call that defined `reg`.
-type KsCalled = { held: String, reg: String, sym: String }
-
-fn ks_matched(
-  stmts: [KStmt],
-  called: [KsCalled],
-  sums: SumIx,
-  acc: [KsMatched]
-): [KsMatched] = match stmts {
-  [] -> acc
-  [s, ...rest] -> match s {
-    KLet(r, SBoxed, KCall(sym, _), _) ->
-      ks_matched(rest, [KsCalled { held: r, reg: r, sym }, ...called], sums, acc)
-    KLet(x, _, KLitOp(KVar(b)), _) -> ks_matched(rest, ks_alias(called, x, b), sums, acc)
-    KStore(x, KVar(b), _) -> ks_matched(rest, ks_alias(called, x, b), sums, acc)
-    KLet(_, _, KTagOf(KVar(r), _), _) ->
-      ks_matched(rest, called, sums, ks_match_of(r, called, sums, acc))
-    KLet(_, _, KPrim(KpCtorIs, [KVar(r), _]), _) ->
-      ks_matched(rest, called, sums, ks_match_of(r, called, sums, acc))
-    _ -> ks_matched(rest, called, sums, acc)
-  }
-}
-
-fn ks_alias(called: [KsCalled], x: String, b: String): [KsCalled] =
-  match find(called, c => c.held == b) {
-    Some(c) -> [KsCalled { ...c, held: x }, ...called]
-    None -> called
-  }
-
-fn ks_match_of(
-  r: String,
-  called: [KsCalled],
-  sums: SumIx,
-  acc: [KsMatched]
-): [KsMatched] = match find(called, c => c.held == r) {
-  Some(c) -> match ks_lookup(sums, c.sym) {
-    Some(res) -> [KsMatched { reg: c.reg, tested: r, sym: c.sym, res }, ...acc]
-    None -> acc
-  }
-  None -> acc
 }
 
 fn ks_fn(f: KFn, sums: SumIx, wanted: NameIndex[String]): [KFn] = match ks_own(sums, f) {
@@ -182,18 +130,27 @@ fn ks_fn(f: KFn, sums: SumIx, wanted: NameIndex[String]): [KFn] = match ks_own(s
   None -> [ks_plain(f, sums)]
 }
 
-# A function that keeps its cells takes apart, as words, the results it matches.
-fn ks_plain(f: KFn, sums: SumIx): KFn {
-  let matched = foldl(f.blocks, [], (acc, b) => ks_matched(b.stmts, [], sums, acc))
-  if list_is_empty(matched) or ks_has_handlers(f.blocks) {
+# A function that tests no tag gains nothing unless it returns the word.
+fn ks_plain(f: KFn, sums: SumIx): KFn =
+  if not ks_has_test(f.blocks) or not ks_has_seed(f.blocks, sums) or ks_has_handlers(f.blocks) {
     f
   } else {
-    let seeds = map(matched, m => (m.reg, m.res))
+    let seeds = ks_seeds(f.blocks, sums)
     let out =
-      ks_rewrite(f, None, ks_edges(f.blocks), map(matched, .tested), seeds, sums)
+      ks_rewrite(f, None, ks_edges(f.blocks), ks_tested(f.blocks), seeds, sums)
     if out.gained { kfn_with_blocks(f, out.blocks) } else { f }
   }
+
+fn ks_has_test(bs: [KBlock]): Bool = any(bs, b => any(b.stmts, ks_is_test))
+
+fn ks_is_test(s: KStmt): Bool = match s {
+  KLet(_, _, KTagOf(_, _), _) -> true
+  KLet(_, _, KPrim(KpCtorIs, _), _) -> true
+  _ -> false
 }
+
+fn ks_has_seed(bs: [KBlock], sums: SumIx): Bool =
+  any(bs, b => any(b.stmts, s => is_some(ks_seed(s, sums))))
 
 # The largest body copied to keep both forms.
 fn ks_copy_cap(): Int = 16
