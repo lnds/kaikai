@@ -201,7 +201,8 @@ cache, and by size:
 - **It runs in a detached, low-priority child** of a `kai` verb that is
   done, when `<cache root>/trim-stamp` says the next one is due: a minute
   after the last, or twenty times as long as that one took. One runs at a
-  time (`trim-lock`). It walks the stores once to weigh them by last use and
+  time (`trim-lock`), taken before the command returns: a script that
+  removes or measures the cache locks that file first. It walks the stores once to weigh them by last use and
   once to remove. Between two trims the cache can pass the limit by what
   the builds of that time write beyond the free tenth.
 - **It takes nothing a running build uses.** A build holds a lock on

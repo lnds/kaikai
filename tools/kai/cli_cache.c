@@ -278,12 +278,9 @@ static void pin_outputs(const char *base) {
 }
 
 static void trim(const char *base, int64_t max_age, int64_t max_bytes) {
-    char lock[PATH_MAX], running[PATH_MAX], stamp[PATH_MAX];
-    if (snprintf(lock, sizeof lock, "%s/trim-lock", base) >= (int) sizeof lock) return;
+    char running[PATH_MAX], stamp[PATH_MAX];
     snprintf(running, sizeof running, "%s/running", base);
     snprintf(stamp, sizeof stamp, "%s/trim-stamp", base);
-    int fd = open(lock, O_RDWR | O_CREAT, 0666);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) return;
     trim_now = time(NULL);
     trim_cutoff = trim_now - (time_t) max_age;
     pin_outputs(base);
@@ -294,10 +291,22 @@ static void trim(const char *base, int64_t max_age, int64_t max_bytes) {
 }
 
 /* The trim runs in a detached, low-priority child so the build that
-   triggered it never waits; the child holds no stdio of the caller. */
+   triggered it never waits; the child holds no stdio of the caller. It does
+   hold `trim-lock`, taken here before the fork: once the command that started
+   it has returned, whoever locks that file knows no trim is still writing. */
 int kaicli_trim_spawn(const char *base, int64_t max_age, int64_t max_bytes) {
+    char lock[PATH_MAX];
+    if (snprintf(lock, sizeof lock, "%s/trim-lock", base) >= (int) sizeof lock) return 0;
+    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (fd >= 0) close(fd);
+        return 0;
+    }
     pid_t pid = fork();
-    if (pid != 0) return pid > 0;
+    if (pid != 0) {
+        close(fd);
+        return pid > 0;
+    }
     setsid();
     int null = open("/dev/null", O_RDWR);
     if (null >= 0) {

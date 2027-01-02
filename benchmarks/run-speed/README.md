@@ -12,9 +12,10 @@ benchmarks/run-speed/bench.py --kai <prefix>/bin/kai --cases option,result --run
 
 Needs `rustc` on the path. `--cases`, `--tools` and `--runs` narrow the run;
 `--build-runs` times each build more than once. The work directory keeps the
-binaries and `results.json`. The whole suite takes
-several minutes. It is not part of CI: run it by hand to compare two compilers,
-on a machine that is otherwise idle if wall times matter.
+binaries and `results.json`. The whole suite takes several minutes. The
+`run-speed` job of `daily.yml` runs it once a day and keeps the tables as the
+`run-speed` artifact; no pull request runs it. Run it by hand to compare two
+compilers, on a machine that is otherwise idle if wall times matter.
 
 ## What is reported
 
@@ -30,8 +31,8 @@ the end and the run exits with an error, after measuring the rest.
   start is included, so a case where Rust takes a few milliseconds understates
   the ratio.
 - **Instructions retired**: one extra run under `/usr/bin/time -l` (macOS) or
-  `perf stat` (Linux, when the kernel allows it). Much steadier than wall time
-  on a busy machine.
+  `perf stat` (Linux, when the kernel allows it), else valgrind if installed.
+  Much steadier than wall time on a busy machine.
 - **Allocations and increfs**: one extra run with `KAI_TRACE_RC=1`, the
   runtime's own ledger. It counts cells, not the bytes inside them.
 - **Max RSS**.

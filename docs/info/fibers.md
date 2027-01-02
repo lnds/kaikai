@@ -5,7 +5,7 @@ fibers coordinated by the `Spawn` effect.
 
 ## Description
 
-kaikai concurrency is fibers (private heap, cheap, 8 MiB reserved
+kaikai concurrency is fibers (private heap, cheap, 32 MiB reserved
 stack) coordinated by structured-concurrency primitives. The `Spawn`
 effect provides spawn/await/select/cancel as ops; `nursery` is the
 stdlib helper that installs Spawn for a scope and joins all children
@@ -211,8 +211,11 @@ and exits 1, at any thread count. Set `KAI_MAIN_STACK_SIZE` (bytes, at least
 KAI_MAIN_STACK_SIZE=8388608 ./my_program
 ```
 
-Spawned fibers and the stack segments of handlers that keep their continuation reserve 8 MiB each (`KAI_FIBER_STACK_SIZE`, in bytes); only the pages a fiber touches are committed. A debug build keeps that size, so
-deep recursion inside a spawned fiber reaches less far than in an optimised one.
+Spawned fibers and the stack segments of handlers that keep their continuation reserve 32 MiB each (`KAI_FIBER_STACK_SIZE`, in bytes); only the pages a fiber touches are committed. A debug build's frames are larger, so
+the same budget reaches less deep than in an optimised one. C code of a
+`#[native_stack]` call that runs out of the thread's stack prints
+`kai: thread stack overflow` and exits 1; a thread C itself created has no
+such report.
 
 Scheduler worker threads (every thread but the one `main` runs on) get a pthread stack of `KAI_WORKER_STACK_SIZE` bytes (1 MiB to 1 GiB, default 32 MiB), reserved and committed on touch. Fibers do not run on it; it is where a `#[native_stack]` call lands (`kai info ffi`).
 

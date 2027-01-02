@@ -364,7 +364,10 @@ struct KaiValue {
            the HM substitution indexed by TyVar id, so apply_ty lookups
            are O(1) instead of O(k) over an association list. Set
            mutates in place and returns the same value (Perceus unaware
-           — callers must not alias an array across logical versions). */
+           — callers must not alias an array across logical versions).
+           The header's `sub` is 0 when the slots are `KaiValue *` and
+           KAI_REAL when they are raw doubles, 8 bytes each; a boxed
+           read turns the slots back into boxes. */
         struct {
             int64_t     len;
             int64_t     cap;

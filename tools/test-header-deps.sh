@@ -26,7 +26,8 @@ fail=0
 prereqs() {
   local dir="$1" target="$2" escaped
   escaped="$(printf '%s' "$2" | sed 's/[.[\*^$]/\\&/g')"
-  make -q -p -C "$dir" "$target" 2>/dev/null | sed -n "s/^$escaped: //p" | head -1
+  # A parent's `-k` makes GNU make 3.81 drop the database of a stale tree.
+  env -u MAKEFLAGS -u MFLAGS make -q -p -C "$dir" "$target" 2>/dev/null | sed -n "s/^$escaped: //p" | head -1
 }
 
 declares() {

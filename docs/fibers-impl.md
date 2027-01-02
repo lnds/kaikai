@@ -62,7 +62,7 @@ during R2 Phase 0.
 Each fiber owns a heap-allocated private stack. v1 ships a fixed
 size; the budget is a pure runtime parameter, no language surface.
 
-- **Default size**: 64 KB.
+- **Default size**: 32 MiB reserved (64 KB on wasm), committed on touch.
 - **Grow strategy**: none in v1. Stack overflow is detected at
   the guard page (see *Allocation*); programs that need deeper
   recursion configure the size.

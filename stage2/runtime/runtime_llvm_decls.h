@@ -25,12 +25,14 @@ static inline int32_t kaix_arm_take(KaiValue *v, int32_t unbound, int32_t n);
 static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValue *v);
 KaiValue *kaix_array_empty_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_get_borrow_thunk(KaiValue *s, KaiValue **a, int n);
+static inline __attribute__((always_inline)) double kaix_array_get_f64(KaiValue *a, int64_t i, int32_t owned);
 KaiValue *kaix_array_get_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_grow_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_length_borrow_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_length_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_make_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_same_thunk(KaiValue *s, KaiValue **a, int n);
+static inline __attribute__((always_inline)) KaiValue *kaix_array_set_f64(KaiValue *a, int64_t i, double x);
 KaiValue *kaix_array_set_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_take_thunk(KaiValue *s, KaiValue **a, int n);
 void kaix_assert_check(KaiValue *cond, const char *msg);
@@ -723,6 +725,8 @@ static inline __attribute__((always_inline)) KaiReuse kaix_arm_top_token(KaiValu
 #endif
   return kai_reuse_null;
 }
+static inline __attribute__((always_inline)) double kaix_array_get_f64(KaiValue *a, int64_t i, int32_t owned) {return kai_array_get_f64(a, i, owned); }
+static inline __attribute__((always_inline)) KaiValue *kaix_array_set_f64(KaiValue *a, int64_t i, double x) {return kai_array_set_f64(a, i, x); }
 static inline KaiValue *kaix_awaited_value(KaiValue *v) {return kai_awaited_value(v); }
 static inline KaiValue *kaix_bool(int b) {return kai_bool(b); }
 static inline int32_t kaix_bool_field(KaiValue *v) {return (int32_t) (v == &kai_singleton_true); }

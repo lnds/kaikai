@@ -74,6 +74,7 @@ static KaiValue *kai_core_array_get_borrow(KaiValue *a, KaiValue *i) {
  * unit until the write the compiler pairs this read with. */
 static KaiValue *kai_core_array_take(KaiValue *a, KaiValue *i) {
     int64_t idx = kai_intf(i);
+    if (a->sub) kai_array_box(a);
     KaiValue *r = a->as.arr.items[idx];
     a->as.arr.items[idx] = kai_unit();
     kai_decref(a);
@@ -94,6 +95,33 @@ static KaiValue *kai_core_array_set(KaiValue *a, KaiValue *i, KaiValue *v) {
     if (i) kai_decref(i);
     if (v) kai_decref(v);
     return r;
+}
+
+/* The raw paths of an `Array[Real]`. They accept either representation:
+ * an array built by code generic in its element holds boxes. `owned` says
+ * the read consumes `a`; the release itself is the caller's. */
+static inline __attribute__((always_inline)) double kai_array_get_f64(KaiValue *a, int64_t i,
+                                                                     int owned) {
+    if (__builtin_expect(!kai_is_ptr(a) || a->tag != KAI_ARRAY ||
+                         (uint64_t) i >= (uint64_t) a->as.arr.len, 0)) {
+        if (owned && kai_is_ptr(a) && a->tag == KAI_ARRAY)
+            kai_index_check_owned(a->as.arr.len, i, a, NULL);
+        KaiValue *r = kai_array_get_impl(a, i);  /* traps */
+        return r->as.r;
+    }
+    if (__builtin_expect(a->sub != 0, 1)) return ((double *) a->as.arr.items)[i];
+    return a->as.arr.items[i]->as.r;
+}
+
+/* `array_set(a, i, x)` of a raw Real; consumes `a` and returns it. */
+static inline __attribute__((always_inline)) KaiValue *kai_array_set_f64(KaiValue *a, int64_t i,
+                                                                         double x) {
+    if (__builtin_expect(kai_is_ptr(a) && a->tag == KAI_ARRAY && a->sub != 0 &&
+                         (uint64_t) i < (uint64_t) a->as.arr.len, 1)) {
+        ((double *) a->as.arr.items)[i] = x;
+        return a;
+    }
+    return kai_core_array_set(a, kai_int(i), kai_real(x));
 }
 
 static KaiValue *kai_core_array_grow(KaiValue *a, KaiValue *n, KaiValue *init) {
@@ -770,6 +798,7 @@ static void kai_pin_children(KaiValue *v, KaiPinLog *log) {
             return;
         }
         case KAI_ARRAY:
+            if (v->sub) kai_array_box(v);  /* no rewrite once shared */
             for (int64_t i = 0; i < v->as.arr.len; ++i) kai_pin_add(v->as.arr.items[i], log);
             return;
         case KAI_VEC:
@@ -924,14 +953,22 @@ static KaiValue *kai_core_reduce(KaiValue *xs, KaiValue *init, KaiValue *f) {
 KAI_RT_SHARED KaiValue *kai_core_each(KaiValue *xs, KaiValue *f) {
     KaiValue *held[2] = { xs, f };
     KaiFiber *uf = kai_unw_push(held, 2);
+    /* A cell nothing else holds is released as the walk passes it. */
+    while (kai_check_unique(held[0]) && held[0]->tag == KAI_CONS) {
+        KaiValue *cell = held[0];
+        KaiValue *x = kai_incref(cell->as.cons.head);
+        held[0] = kai_incref(cell->as.cons.tail);
+        kai_decref(cell);
+        kai_decref(kai_apply_borrow(f, 1, &x));
+    }
     KaiSeqIt it;
-    kai_seq_it_init(&it, xs);
+    kai_seq_it_init(&it, held[0]);
     for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it)) {
         KaiValue *r = kai_apply_borrow(f, 1, &x);
         kai_decref(r);
     }
     kai_unw_pop(uf);
-    if (xs) kai_decref(xs);
+    if (held[0]) kai_decref(held[0]);
     if (f)  kai_decref(f);
     return kai_unit();
 }

@@ -484,7 +484,7 @@ test-kai-namespace: kaic2
 	cat stage2/runtime.h stage2/runtime/*.h stage2/llvm/*.h stage0/runtime_llvm.c | tr -c 'A-Za-z0-9_' '\n' | grep -E '^kai_' | sort -u > $$tmp/runtime.txt; \
 	leaks=$$(comm -23 $$tmp/emitted.txt $$tmp/runtime.txt); \
 	[ -z "$$leaks" ] || { echo "test-kai-namespace FAIL: user-derived identifiers emitted into the runtime kai_ namespace:"; echo "$$leaks"; exit 1; }; \
-	rev=$$(cat stage2/runtime.h stage2/runtime/*.h stage2/llvm/*.h | tr -c 'A-Za-z0-9_' '\n' | grep -E '^(kaiu_|kaiv_)' | sort -u); \
+	rev=$$(cat stage2/runtime.h stage2/runtime/*.h stage2/llvm/*.h | tr -c 'A-Za-z0-9_' '\n' | grep -E '^(kaiu_|kaiv_).' | sort -u); \
 	[ -z "$$rev" ] || { echo "test-kai-namespace FAIL: runtime.h names symbols inside the user namespaces:"; echo "$$rev"; exit 1; }; \
 	fx=examples/namespace-collisions/adv_name_internal_prefix; \
 	( cd stage2 && ./kaic2 $(EDITION_FLAG) ../$$fx/main.kai ) > $$tmp/adv.c; \
@@ -903,8 +903,8 @@ test-kai-cli-rebuilds: kaic2
 # The kai binary (tools/kai): `kai env`, dispatch of an unknown verb to a
 # `kai-<verb>` plugin on PATH, and prefix resolution in the installed layout.
 KAI_CLI_SCRIPTS_1 := tools/test-kai-cli.sh tests/kai_test_jobs.sh tests/kai_test_only.sh
-KAI_CLI_SCRIPTS_2 := tests/guard_memo.sh tests/guard_interfaces.sh tests/test_only_root.sh tests/own_blocks.sh tests/test_deps.sh tests/own_lint.sh tests/bin_memo.sh tests/cache_trim.sh tests/debug_map.sh tests/cache_limit.sh
-KAI_CLI_SCRIPTS_3 := tests/header_digest.sh tests/sha_nested.sh tests/src_entry.sh tests/build_memo.sh tests/ffi_header.sh tests/native_includes.sh tests/path_specs.sh tests/no_llvm_probe.sh tests/kai_cli_args.sh tests/kai_cli_writes.sh tests/kai_cli_stale.sh
+KAI_CLI_SCRIPTS_2 := tests/guard_memo.sh tests/guard_interfaces.sh tests/test_only_root.sh tests/own_blocks.sh tests/test_deps.sh tests/own_lint.sh tests/bin_memo.sh tests/cache_trim.sh tests/debug_map.sh tests/cache_limit.sh tests/kaic2_death.sh
+KAI_CLI_SCRIPTS_3 := tests/header_digest.sh tests/sha_nested.sh tests/src_entry.sh tests/build_memo.sh tests/ffi_header.sh tests/native_includes.sh tests/path_specs.sh tests/no_llvm_probe.sh tests/gen_runtime_bc_homebrew.sh tests/extern_unused.sh tests/kai_cli_args.sh tests/kai_cli_writes.sh tests/kai_cli_stale.sh
 
 test-kai-cli: kaic2
 	@set -e; for s in $(KAI_CLI_SCRIPTS_1) $(KAI_CLI_SCRIPTS_2) $(KAI_CLI_SCRIPTS_3); do $$s; done

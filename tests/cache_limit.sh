@@ -10,7 +10,16 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
+
+# settle [cache-home...]: wait for the detached trims to end. A command that
+# starts one returns with `trim-lock` held, so taking the lock is the signal.
+settle() {
+  for home in "$@"; do
+    [ -f "$home/kai/trim-lock" ] || continue
+    perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die "$!\n"; flock($f, LOCK_EX) or die "$!\n"' "$home/kai/trim-lock"
+  done
+}
+trap 'settle "$work/free" "$work/capped" "$work/hot"; rm -rf "$work"' EXIT INT TERM
 
 fail=0
 ok() { echo "  ok   $1"; }
@@ -60,10 +69,9 @@ taken() {
   echo "$n"
 }
 
-# under <KiB>: the detached trim brings the cache there within a few seconds.
+# under <KiB>: the trim the last build started has brought the cache there.
 under() {
-  i=0
-  while [ "$(taken)" -gt "$1" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  settle "$xdg"
   [ "$(taken)" -le "$1" ]
 }
 
@@ -84,6 +92,7 @@ rounds() {
         build "$c" "$p" "$@"
         [ "$("$work/out$p")" = "p$p round$r" ] || bad "p$p built by compiler $c prints $("$work/out$p")"
         [ -z "$limit" ] || under "$limit" || over=$((over + 1))
+        settle "$xdg"
         n="$(taken)"
         [ "$n" -le "$peak" ] || peak="$n"
       done

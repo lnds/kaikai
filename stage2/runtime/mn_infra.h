@@ -24,6 +24,7 @@ typedef struct KaiSchedSlot {
     pthread_cond_t  park_cv;
     _Atomic int     parked;       /* owner is announced asleep */
     _Atomic int     permit;       /* a wake is pending; consumed by exchange */
+    _Atomic int     in_fiber;     /* the scheduler loop is inside a fiber */
 } KaiSchedSlot;
 
 #define KAI_MAX_THREADS 256
@@ -42,6 +43,20 @@ static KaiSchedSlot kai_sched_slots[KAI_MAX_THREADS];
  * one is, a producer leaves its fiber to that search instead of waking a
  * parked worker. `kai_sched_shutting_down` is written once at shutdown and
  * read lock-free by every worker and the reactor. */
+/* `kai_main_on_reactor` is set while the program's main fiber waits on the
+ * reactor and cleared when its thread takes it back; `kai_sched_left_work`
+ * while that thread has left queued work to a peer. */
+#if defined(KAI_SEPARATE_COMPILATION)
+extern _Atomic int kai_main_on_reactor;
+extern _Atomic int kai_sched_left_work;
+#  if defined(KAI_RUNTIME_OWNER)
+_Atomic int kai_main_on_reactor = 0;
+_Atomic int kai_sched_left_work = 0;
+#  endif
+#else
+static _Atomic int kai_main_on_reactor = 0;
+static _Atomic int kai_sched_left_work = 0;
+#endif
 #if defined(KAI_SEPARATE_COMPILATION)
 extern _Atomic int kai_sched_sleepers;
 extern _Atomic int kai_sched_spinning;

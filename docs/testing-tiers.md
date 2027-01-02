@@ -648,6 +648,7 @@ job's own files does.
 | `linux-aarch64`, `tarball`, `install` (`linux-aarch64.yml`) | daily | `scripts/build-release.sh`, `install.sh`, `tools/ci-install-toolchain.sh`, the workflow |
 | `prune-differential` (`prune-differential.yml`) | daily | its scripts and skip list, the workflow |
 | `cost-ab-release`, `cost-ab-release-base` (`daily.yml`) | daily | never |
+| `run-speed` (`daily.yml`) | daily | never |
 
 A red scheduled run opens or updates a `daily-failure` issue, and any commit
 since the last green one may be the cause. To check a branch before it merges,

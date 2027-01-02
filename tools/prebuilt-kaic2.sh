@@ -88,12 +88,19 @@ llvm_env() {
 }
 
 # One build at a time per store: concurrent seeds of a missing commit wait for the first.
+# The lock names its holder, so the lock of a killed run does not block the next.
+unlock() { rm -f "$STORE/lock/pid"; rmdir "$STORE/lock" 2>/dev/null; }
 with_lock() {
+  local holder
   mkdir -p "$STORE"
-  until mkdir "$STORE/lock" 2>/dev/null; do sleep 5; done
-  trap 'rmdir "$STORE/lock" 2>/dev/null' EXIT
+  until mkdir "$STORE/lock" 2>/dev/null; do
+    holder="$(cat "$STORE/lock/pid" 2>/dev/null || true)"
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then unlock || true; else sleep 5; fi
+  done
+  echo $$ > "$STORE/lock/pid"
+  trap 'unlock' EXIT
   "$@"
-  rmdir "$STORE/lock"; trap - EXIT
+  unlock; trap - EXIT
 }
 
 cmd_build() {
@@ -121,9 +128,12 @@ build_locked() {
   fi
   tree="$STORE/tree"
   mkdir -p "$STORE"
-  if [ -e "$tree/.git" ]; then
+  # A store shared with another clone holds that clone's tree, and a tree may
+  # outlive the clone it belongs to: neither can check out this commit.
+  if [ "$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)" = "$REPO" ]; then
     git -C "$tree" checkout -q --detach "$sha"
   else
+    rm -rf "${tree:?}"
     git -C "$REPO" worktree prune
     git -C "$REPO" worktree add -q --detach "$tree" "$sha"
   fi
