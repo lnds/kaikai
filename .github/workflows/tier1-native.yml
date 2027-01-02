@@ -47,7 +47,7 @@ permissions:
 # The boot of stage2.c (docs/build-system.md §KAIC_BOOT). Workflow-wide: a
 # job whose mode disagrees with the artifact's stage2.c.id rebuilds stage2.c.
 # The shared artifact takes one hop; `bootstrap-native` proves the two-hop
-# chain builds natively.
+# chain builds natively, with that compiler as the second hop's emitter.
 env:
   # The gates measure and check optimised programs, not the debug default.
   KAI_PROFILE: optimized
@@ -196,6 +196,8 @@ jobs:
     runs-on: ubuntu-latest
     # Keep equal to tier1-mn-corpus's scheduled build-native.
     timeout-minutes: 45
+    outputs:
+      boot-objects: ${{ steps.bootstrap-cache.outputs.cache-hit != 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -258,6 +260,15 @@ jobs:
           make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" kaic2 2>&1 \
             | tee "$RUNNER_TEMP/kaic2.log" | grep --line-buffered -E '^(kaic-boot|kaic-link|building stage2):' \
             || { tail -n 40 "$RUNNER_TEMP/kaic2.log"; exit 1; }
+      - name: Hand the boot objects to bootstrap-native
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaic2-native-obj
+          path: stage2/build/obj-cache
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
       - name: Save boot objects
         if: steps.bootstrap-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -301,7 +312,7 @@ jobs:
   # The two-hop native chain: the release compiles this tree's compiler, and
   # that compiler compiles it again. Required through the aggregator.
   bootstrap-native:
-    needs: changes
+    needs: [changes, build-native]
     env:
       KAIC_BOOT_HOPS: 2
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope != 'none'
@@ -358,12 +369,32 @@ jobs:
           key: kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-${{ github.sha }}
           restore-keys: |
             kaic2-native-obj-h${{ env.KAIC_BOOT_HOPS }}-${{ steps.cc-fp.outputs.id }}-
+      # Where the release's codegen and this tree's emit the same C, the link
+      # below reads what `build-native` read, a changed runtime header included.
+      - name: Add the objects build-native linked
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true' && needs.build-native.outputs.boot-objects == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native-obj
+          path: stage2/build/obj-cache
+      # The one-hop compiler emits stage2.c in place of the kaic2-a the boot
+      # would link: same source, same C (docs/build-system.md §KAIC_BOOT_EMITTER).
+      - name: Fetch the one-hop compiler
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: kaic2-native
+          path: one-hop
+      - name: Mark the one-hop compiler executable
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+        run: chmod +x one-hop/stage2/kaic2
       # kaic1 is not the boot; it ships because the consumers' chain carries it.
       # The log is shown only on failure, bar the lines that time each hop.
       - name: Build kaic1 and the release-booted native kaic2
         if: steps.bootstrap-cache.outputs.cache-hit != 'true'
         env:
           KAIC_BOOT_MODULAR: 1
+          KAIC_BOOT_EMITTER: ${{ github.workspace }}/one-hop/stage2/kaic2
         run: |
           set -o pipefail
           rm -f stage2/kaic2
