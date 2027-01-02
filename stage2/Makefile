@@ -915,7 +915,7 @@ test-issue-1969-typer-diag-file: $(TARGET) build
 # import its file does use is never reported, a `lazy [...]` counting as
 # a use of the module that declares `Seq`. Each fixture's warning and
 # help lines must equal its golden exactly, on both backends.
-IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole
+IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole core-import
 
 test-import-verdicts: $(TARGET) bin-kai build
 	@set -e; \
@@ -5995,6 +5995,22 @@ test-perceus-1134-pipe-fusion-terminal: $(TARGET) build
 	[ "$$tot" -lt 100 ] \
 	  && echo "perceus-1134-pipe-fusion-terminal OK (alloc_total=$$tot < 100; range + map + fold fused, nothing materialised)" \
 	  || { echo "perceus-1134-pipe-fusion-terminal FAIL (alloc_total=$$tot — range rematerialised, fusion regressed)"; exit 1; }
+
+# a ++ b grows an unshared a in place; a shared String keeps its value.
+test-perceus-string-append-in-place: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/string_append_in_place.kai; \
+	exp=../examples/perceus/string_append_in_place.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-string-append-in-place.c \
+	  || { echo "perceus-string-append-in-place FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-string-append-in-place.c -o build/s2-string-append-in-place $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-string-append-in-place > build/s2-string-append-in-place.out 2> build/s2-string-append-in-place.rc; \
+	diff -q $$exp build/s2-string-append-in-place.out > /dev/null \
+	  || { echo "perceus-string-append-in-place FAIL (output diff)"; diff $$exp build/s2-string-append-in-place.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-string-append-in-place.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 101000 ] \
+	  && echo "perceus-string-append-in-place OK (alloc_total=$$tot < 101000)" \
+	  || { echo "perceus-string-append-in-place FAIL (alloc_total=$$tot)"; exit 1; }
 
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
