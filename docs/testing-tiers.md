@@ -94,7 +94,7 @@ A stdlib function is tested by a `test` block in
 `make test-stdlib-values` runs them all. `tests/stdlib` is a package, so
 its files build as one binary and a new `*_test.kai` runs with nothing to
 register. The target runs on the C backend in `tier1-part (linearity)` and on the
-native one in `native-shard-2`, which is why a check on values needs no
+native one in `native-shard-1b`, which is why a check on values needs no
 golden program to cover both backends.
 
 A golden program under `examples/stdlib/` costs a compile, a link and a
