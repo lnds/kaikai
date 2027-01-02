@@ -263,6 +263,13 @@ instead of into a String of its own. A hole of any other type calls its
 `Show` once and copies the result. Fixture:
 `examples/perceus/interp_one_alloc.kai`.
 
+### `string.byte_at` allocates nothing
+
+A `Byte` is an immortal cell and so is the `Some` of each one
+(`kai_some_byte_cache`), so a byte read that answers `Option[Byte]` allocates
+nothing. `string.chars` and `string.bytes` still build a list, one cell per
+element. Fixture: `examples/perceus/byte_at_no_alloc.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is

@@ -444,6 +444,39 @@ static KaiValue kai_byte_cache[256] = { KAI_BYTE_CELLS_ALL };
 
 static inline KaiValue *kai_byte(uint8_t n) { return &kai_byte_cache[n]; }
 
+/* `Some` of each Byte, immortal like the Byte itself, so a byte read that
+ * answers an Option allocates nothing. */
+typedef union {
+    struct {
+        int32_t rc;
+        int32_t ctor;
+#ifdef KAI_TRACE_RC
+        void *alloc_site;
+#endif
+        KaiValue *slot __attribute__((aligned(8)));
+    } head;
+    KaiValue value;
+} KaiSomeCell;
+#define KAI_SOME_BYTE(n) \
+    { .head = { .rc = INT32_MAX, .ctor = KAI_CTOR_SOME, .slot = &kai_byte_cache[n] } }
+#define KAI_SOME_BYTES4(n)  KAI_SOME_BYTE(n), KAI_SOME_BYTE((n) + 1), \
+                            KAI_SOME_BYTE((n) + 2), KAI_SOME_BYTE((n) + 3)
+#define KAI_SOME_BYTES16(n) KAI_SOME_BYTES4(n), KAI_SOME_BYTES4((n) + 4), \
+                            KAI_SOME_BYTES4((n) + 8), KAI_SOME_BYTES4((n) + 12)
+#define KAI_SOME_BYTES64(n) KAI_SOME_BYTES16(n), KAI_SOME_BYTES16((n) + 16), \
+                            KAI_SOME_BYTES16((n) + 32), KAI_SOME_BYTES16((n) + 48)
+#define KAI_SOME_BYTES_ALL  KAI_SOME_BYTES64(0), KAI_SOME_BYTES64(64), \
+                            KAI_SOME_BYTES64(128), KAI_SOME_BYTES64(192)
+#if defined(KAI_SEPARATE_COMPILATION)
+extern KaiSomeCell kai_some_byte_cache[256];
+#  if defined(KAI_RUNTIME_OWNER)
+KaiSomeCell kai_some_byte_cache[256] = { KAI_SOME_BYTES_ALL };
+#  endif
+#else
+static KaiSomeCell kai_some_byte_cache[256] = { KAI_SOME_BYTES_ALL };
+#endif
+static inline KaiValue *kai_some_byte(uint8_t n) { return &kai_some_byte_cache[n].value; }
+
 /* Fixed-width integer boxes, used only when a raw iN value must cross into a
  * boxed slot (Show, polymorphic container); arithmetic stays raw and never
  * allocates. */
