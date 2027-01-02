@@ -79,7 +79,7 @@ jobs:
       tsan: ${{ steps.tsan.outputs.run }}
       wasm: ${{ steps.wasm.outputs.run }}
       web: ${{ steps.web.outputs.run }}
-      parts: ${{ steps.main-only.outputs.parts }}
+      groups: ${{ steps.main-only.outputs.groups }}
       asan-shards: ${{ steps.main-only.outputs.asan-shards }}
       gcc15: ${{ steps.main-only.outputs.gcc15 }}
     steps:
@@ -201,7 +201,8 @@ jobs:
       - name: Which of the gates left to main does this diff run?
         id: main-only
         run: |
-          parts='"kai-cli-1","kai-cli-2","kai-cli-3","rc-leak-1","rc-leak-2","fmt-suite","linearity"'
+          groups='"shard-2 part-rc-leak-2","shard-3 shard-10","shard-5 part-rc-leak-1","shard-6 shard-9","part-fmt-suite part-kai-cli-1"'
+          groups="$groups,\"shard-7\",\"shard-8\",\"shard-11\",\"part-kai-cli-2\",\"part-kai-cli-3\",\"part-linearity\""
           fmt=true; threads=true; gcc15=true; demos=true
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             CHANGED=$(git diff --name-only \
@@ -214,10 +215,10 @@ jobs:
               echo "$CHANGED" | grep -qE '^demos/' || demos=false
             fi
           fi
-          [ "$fmt" = false ] || parts="$parts,\"fmt-property-1\",\"fmt-property-2\",\"fmt-property-3\""
-          [ "$threads" = false ] || parts="$parts,\"check-threads\""
+          [ "$fmt" = false ] || groups="$groups,\"part-fmt-property-1\",\"part-fmt-property-2\",\"part-fmt-property-3\""
+          [ "$threads" = false ] || groups="$groups,\"part-check-threads\""
           if [ "$demos" = true ]; then asan='["a","b","c"]'; else asan='["b","c"]'; fi
-          echo "parts=[$parts]" >> "$GITHUB_OUTPUT"
+          echo "groups=[$groups]" >> "$GITHUB_OUTPUT"
           echo "asan-shards=$asan" >> "$GITHUB_OUTPUT"
           echo "gcc15=$gcc15" >> "$GITHUB_OUTPUT"
           echo "fmt-property=$fmt check-threads=$threads gcc15=$gcc15 asan demos=$demos"
@@ -556,7 +557,7 @@ jobs:
     needs: [changes, bootstrap]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       KAIC_BOOT_HOPS: 2
     steps:
@@ -576,6 +577,10 @@ jobs:
       # hop is. The compared C does not depend on how its emitter was compiled.
       - name: Self-host determinism (kaic2b.c == kaic2c.c)
         run: make CC=clang -C stage2 selfhost SELFHOST_ONCE=1
+      # Shard 1 takes the same two-hop artifact, so it rides this runner.
+      - name: tier1-shard-1 (costly self-compiles + caches + light slice)
+        if: ${{ !cancelled() }}
+        run: make CC=clang tier1-shard-1 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -604,7 +609,7 @@ jobs:
         run: make CC=clang test-doc-blocks
 
   # The tier0 gates that need a built kaic2 (`make kaic2-gates`): namespace,
-  # symid, builtin tables, demos baseline, heap-ceiling. Three groups on three
+  # symid, builtin tables, demos baseline, heap-ceiling. Two groups on two
   # runners.
   # Consumes the shared kaic2 (selfhost re-runs the binary twice and diffs —
   # determinism coverage is unchanged by sharing the build).
@@ -618,9 +623,7 @@ jobs:
           - group: a
             targets: kaic2-gates-rest
           - group: b
-            targets: kaic2-gates-symid
-          - group: c
-            targets: kaic2-gates-demos
+            targets: kaic2-gates-symid kaic2-gates-demos
     name: tier0 (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -658,94 +661,6 @@ jobs:
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::working tree dirty after tier0; build artifacts leaked into tracked paths"
-            git status; exit 1
-          fi
-
-  tier1-shard-1:
-    needs: [changes, bootstrap, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    env:
-      KAIC_BOOT_HOPS: 2
-    # A ceiling adjacent to the nominal time turns a slow runner into cancel
-    # + full re-run, which costs far more than headroom.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c-full
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-shard-1 (costly self-compiles + caches + light slice)
-        run: make CC=clang tier1-shard-1 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
-      - name: Working tree clean check
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-1"
-            git status; exit 1
-          fi
-
-  tier1-shard-2:
-    needs: [changes, build, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    # Same headroom as shard-1: the tier1 slices run near the ceiling and a
-    # slow runner has timed the demos slice out at 25.
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-shard-2 (light slice + namespace-collision corpus)
-        run: make CC=clang tier1-shard-2 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
-      - name: Working tree clean check
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-2"
-            git status; exit 1
-          fi
-
-  tier1-shard-3:
-    needs: [changes, build, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    # Same headroom as the other tier1 slices, which run near the ceiling.
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-shard-3 (light slice)
-        run: make CC=clang tier1-shard-3 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
-      - name: Working tree clean check
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-3"
             git status; exit 1
           fi
 
@@ -806,13 +721,19 @@ jobs:
             git status; exit 1
           fi
 
-  # Shard 6 — fmt meaning-preservation 2/3 + a light slice.
-  tier1-shard-6:
+  # The other shards and the long phases (TIER1_PARTS in the Makefile), packed
+  # so that no runner is left idle: each entry of the `groups` output names the
+  # `tier1-*` targets one runner works through.
+  tier1-group:
     needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.changes.outputs.groups) }}
+    name: tier1 (${{ matrix.group }})
     runs-on: ubuntu-latest
-    # Runner speed varies twofold; headroom is free on a healthy runner.
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -826,119 +747,26 @@ jobs:
         run: |
           chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
           ./tools/ci-touch-build.sh
-      - name: tier1-shard-6 (light slice)
-        run: make CC=clang tier1-shard-6 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
-      - name: Working tree clean check
+      # A red target does not hide the verdict of the next one.
+      - name: tier1 ${{ matrix.group }}
+        env:
+          GROUP: ${{ matrix.group }}
+          SELFHOSTS: ${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
         run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-6"
-            git status; exit 1
-          fi
-
-  # Shard 5 — fmt fixtures, packages, editions, kai info + a light slice.
-  tier1-shard-5:
-    needs: [changes, build, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-shard-5 (light slice)
-        run: make CC=clang tier1-shard-5 TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
+          red=""
+          for target in $GROUP; do
+            make CC=clang "tier1-$target" TIER1_SELFHOSTS="$SELFHOSTS" || red="$red tier1-$target"
+          done
+          [ -z "$red" ] || { echo "::error::failed:$red"; exit 1; }
       # clang evaluates C call arguments left to right, so only gcc on
       # x86_64 exposes an operand the C emitter left unsequenced.
       - name: C operand evaluation order under gcc (x86_64)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && contains(format(' {0} ', matrix.group), ' shard-5 ') }}
         run: make CC=clang test-eval-order-gcc
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-5"
-            git status; exit 1
-          fi
-
-  # Shards 7 and 8 — the CLI/tooling tail (7) or the last third of the fmt
-  # meaning-preservation corpus (8), plus a light slice.
-  #
-  # The fmt-property thirds (shards 3, 6, 8) run unconditionally: the corpus
-  # can regress from a stdlib or fixture change, so gating them on
-  # `compiler-touch` would leave the formatter gate silently inert exactly
-  # when nobody touched the formatter. The aggregator's view of this job is
-  # green only when both shards are.
-  tier1-shard-7:
-    needs: [changes, build, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [7, 8, 9, 10, 11]
-    name: tier1-shard-${{ matrix.shard }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-shard-${{ matrix.shard }} (CLI tail or cache identity + light slice, or the light slice alone)
-        run: make CC=clang tier1-shard-${{ matrix.shard }} TIER1_SELFHOSTS=${{ needs.changes.outputs.compiler-touch == 'true' && 1 || 0 }}
-      - name: Working tree clean check
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-shard-${{ matrix.shard }}"
-            git status; exit 1
-          fi
-
-  # The long phases that do not share a runner well, one per runner
-  # (TIER1_PARTS in the Makefile).
-  tier1-part:
-    needs: [changes, build, preflight]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(needs.changes.outputs.parts) }}
-    name: tier1-part (${{ matrix.part }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        run: ./tools/ci-install-toolchain.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-c
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: tier1-part-${{ matrix.part }}
-        run: make CC=clang tier1-part-${{ matrix.part }}
-      - name: Working tree clean check
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after tier1-part-${{ matrix.part }}"
+            echo "::error::working tree dirty after tier1 ${{ matrix.group }}"
             git status; exit 1
           fi
 
@@ -1360,7 +1188,7 @@ jobs:
   # needs no edit. A doc-only PR reaches here via the skipped jobs and succeeds
   # once doc-blocks is green.
   tier1:
-    needs: [changes, preflight, doc-blocks, tier0, bootstrap, selfhost-fixed-point, tier1-shard-1, tier1-shard-2, tier1-shard-3, tier1-shard-4, tier1-shard-5, tier1-shard-6, tier1-shard-7, tier1-part, tier1-asan, tier1-gcc15]
+    needs: [changes, preflight, doc-blocks, tier0, bootstrap, selfhost-fixed-point, tier1-shard-4, tier1-group, tier1-asan, tier1-gcc15]
     if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1383,24 +1211,18 @@ jobs:
           r0='${{ needs.tier0.result }}'
           rb='${{ needs.bootstrap.result }}'
           rx='${{ needs.selfhost-fixed-point.result }}'
-          r1='${{ needs.tier1-shard-1.result }}'
-          r2='${{ needs.tier1-shard-2.result }}'
-          r3='${{ needs.tier1-shard-3.result }}'
           r4='${{ needs.tier1-shard-4.result }}'
-          r5='${{ needs.tier1-shard-5.result }}'
-          r6='${{ needs.tier1-shard-6.result }}'
-          r7='${{ needs.tier1-shard-7.result }}'
-          rp='${{ needs.tier1-part.result }}'
+          rg='${{ needs.tier1-group.result }}'
           ra='${{ needs.tier1-asan.result }}'
           asan='${{ needs.changes.outputs.asan }}'
-          echo "results: preflight=$rf tier0=$r0 bootstrap=$rb fixed-point=$rx shards 1=$r1 2=$r2 3=$r3 4=$r4 5=$r5 6=$r6 7=$r7 parts=$rp asan=$ra (in scope: $asan)"
+          echo "results: preflight=$rf tier0=$r0 bootstrap=$rb fixed-point+shard-1=$rx shard-4=$r4 groups=$rg asan=$ra (in scope: $asan)"
           if [ "$r0" != "success" ]; then
             echo "::error::tier1 FAIL — tier0 did not succeed"; exit 1
           fi
           if [ "$rb" != "success" ] || [ "$rx" != "success" ]; then
-            echo "::error::tier1 FAIL — the two-hop bootstrap or its self-host fixed point did not succeed"; exit 1
+            echo "::error::tier1 FAIL — the two-hop bootstrap, its self-host fixed point or shard 1 did not succeed"; exit 1
           fi
-          if [ "$r1" != "success" ] || [ "$r2" != "success" ] || [ "$r3" != "success" ] || [ "$r4" != "success" ] || [ "$r5" != "success" ] || [ "$r6" != "success" ] || [ "$r7" != "success" ] || [ "$rp" != "success" ]; then
+          if [ "$r4" != "success" ] || [ "$rg" != "success" ]; then
             echo "::error::tier1 FAIL — a shard or a part did not succeed"; exit 1
           fi
           if [ "$asan" = "true" ] && [ "$ra" != "success" ]; then
