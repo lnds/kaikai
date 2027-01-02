@@ -502,10 +502,19 @@ static KaiValue *kai_native_di_set_loc(void *cv, int64_t line, int64_t col) {
 
 /* Resolve every temporary DI node — MUST run after the whole module is
  * built and BEFORE verify (an unfinalized DIBuilder leaves forward-ref
- * placeholders the verifier rejects). No-op when DI is off. */
+ * placeholders the verifier rejects). No-op when DI is off.
+ * Every defined fn also keeps a frame pointer: a stack walk over frame
+ * records drops the caller of a fn that saves one without establishing it. */
 static KaiValue *kai_native_di_finalize(void *cv) {
     KaiNativeCtx *c = (KaiNativeCtx *) cv;
-    if (c->dib) LLVMDIBuilderFinalize((LLVMDIBuilderRef) c->dib);
+    if (!c->dib) return kai_unit();
+    LLVMDIBuilderFinalize((LLVMDIBuilderRef) c->dib);
+    LLVMModuleRef m = (LLVMModuleRef) c->m;
+    LLVMAttributeRef fp = LLVMCreateStringAttribute(LLVMGetModuleContext(m),
+                                                    "frame-pointer", 13, "all", 3);
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMIsDeclaration(f)) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, fp);
+    }
     return kai_unit();
 }
 
