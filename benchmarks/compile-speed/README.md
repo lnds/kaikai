@@ -21,6 +21,11 @@ work, loops and calls into the modules it imports. The three binaries must
 print the same number after every build that is timed for an edit, or the run
 fails.
 
+Hello world is what a newcomer writes and builds without a warning. The larger
+programs deliberately keep the deprecated `string_length`, so their modules
+warn: they guard the cost of rebuilding a project that has warnings. Keep it
+when you change the generator.
+
 Where the languages differ, each gets its usual form:
 
 | | kaikai | Rust | Go |
