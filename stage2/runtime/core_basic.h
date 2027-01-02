@@ -449,7 +449,7 @@ static KAI_RC_NOINLINE KaiValue *kai_string_concat_all_impl(KaiValue *xs) {
 #define KAI_INTERP_SCALAR_MAX 64
 
 /* The text of the scalar word `w`, written into `tmp`; its length. */
-static inline size_t kai_interp_scalar(char kind, int64_t w, char *tmp) {
+static inline __attribute__((always_inline)) size_t kai_interp_scalar(char kind, int64_t w, char *tmp) {
     switch (kind) {
         case 'i': return kai_int_format(tmp, w);
         case 'r': {
