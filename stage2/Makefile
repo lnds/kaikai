@@ -603,7 +603,7 @@ test-modules: $(TARGET) build
 # rqc has an empty module table and every EField stays a
 # record-field projection.
 QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns op_two_protocols_shared constructor_qualified constructor_unmarked
-QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg type_as_value
+QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg type_as_value record_type_as_value
 
 test-modules-qualified: $(TARGET) build
 	@set -e; \
@@ -915,7 +915,7 @@ test-issue-1969-typer-diag-file: $(TARGET) build
 # import its file does use is never reported, a `lazy [...]` counting as
 # a use of the module that declares `Seq`. Each fixture's warning and
 # help lines must equal its golden exactly, on both backends.
-IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole core-import
+IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole core-import unused-import-own-name
 
 test-import-verdicts: $(TARGET) bin-kai build
 	@set -e; \
@@ -6398,7 +6398,8 @@ test-perceus-1135-vec-raw-native: $(TARGET) bin-kai build
 PERCEUS_VEC_LEND_FIXTURES := vec_lend_then_write:600:0 vec_lend_then_write_local:4:0 vec_read_after_write:0:4 \
   vec_var_loop_write:470:0 vec_in_ctor_write:400:0 ref_vec_take_write:200:0 ref_vec_take_keeps_copy:0:4 var_captured_vec_write:200:0 var_captured_keeps_copy:0:4 \
   vec_own_record_fresh:20000:0 vec_own_record_spread:20000:0 vec_own_record_pattern:20000:0 \
-  vec_own_tuple_let:20000:0 vec_own_var_module_set:20000:0 vec_own_handler_state:20000:0 vec_own_dead_closure:40000:0 vec_own_pattern_nested:60000:0
+  vec_own_tuple_let:20000:0 vec_own_var_module_set:20000:0 vec_own_handler_state:20000:0 vec_own_dead_closure:40000:0 vec_own_pattern_nested:60000:0 \
+  vec_module_handler_state:40000:0
 
 test-perceus-vec-lend-write: $(TARGET) build
 	@set -e; \

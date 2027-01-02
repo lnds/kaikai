@@ -145,8 +145,11 @@ A release tarball carries, in `share/kaikai/prepared/`, what every user's
 first build would otherwise make: the runtime owner object, the parsed core
 blobs, the units of the whole standard library for `build --optimized` and `build
 --release`, and the core unit for the verbs that build it another way (`test`,
-`bench`, `check`). A debug build and the C backend find only the first two,
-because debug information names the directory of the sources.
+`bench`, `check`). Debug information names an installed standard library
+`/kaikai/stdlib/…` and not the directory it lies in, so a debug build finds
+its units after the installation is moved. A debugger reads those sources once
+told where they are: in `lldb`, `settings set target.source-map /kaikai/stdlib
+<prefix>/share/kaikai/stdlib`.
 `scripts/build-release.sh` makes them with `kai __prepare`, which runs those
 commands on a sample, and on a program that imports every module, with an empty
 cache, and collects what the cache then holds. A checkout has none.

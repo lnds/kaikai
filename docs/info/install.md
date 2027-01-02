@@ -105,7 +105,9 @@ kai build --release app.kai    # -O2, stripped + smaller: ship this
 
 - **`--debug`** (no flag) — `-O0`, full DWARF keyed to the `.kai` source.
   `lldb`/`gdb` break on kaikai lines, and a panic prints a
-  `<file>.kai:<line>` stack trace. On Linux the DWARF stays in the
+  `<file>.kai:<line>` stack trace. An installed standard library's files are
+  named `/kaikai/stdlib/…`; `lldb` finds them after `settings set
+  target.source-map /kaikai/stdlib <prefix>/share/kaikai/stdlib`. On Linux the DWARF stays in the
   executable. On macOS it stays in the objects kai keeps in its cache, which
   the executable names, so traces and `lldb` need that cache: `kai clean --cache`
   or copying the binary to another machine loses the line numbers. Run

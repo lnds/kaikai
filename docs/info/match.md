@@ -135,7 +135,8 @@ any depth (`Rect(Red | Blue, w)`) and wherever a refutable pattern goes:
 A guard applies to the whole alternation, and a line may break after `|`.
 
 Every alternative binds the same names at the same types. Exhaustiveness
-and redundancy read each alternative as an arm of its own.
+and redundancy read each alternative as an arm of its own. Each one tests
+and binds for itself, and they all run one compiled copy of the body.
 
 ```kaikai
 type Card = Ace | Jack | Queen | King | Num(Int)
@@ -286,6 +287,11 @@ Coverage looks through nested patterns: `Some(0)` covers only part of
 on its own, so `Some(x) if x > 0` still needs a `Some(_)` arm after it.
 Only `true` and `false` exhaust a literal type: a match over `Int`,
 `Char`, `String` or `Real` literals needs a catch-all.
+
+A match over several scrutinees, and clauses over several parameters, are
+held to the same rules row by row: the witness names one value per column
+(``no arm covers `None, _` ``), and a row that repeats an earlier one, or
+follows a row of catch-alls, is rejected.
 
 ```kaikai
 fn sign(o: Option[Int]): Int = match o {
