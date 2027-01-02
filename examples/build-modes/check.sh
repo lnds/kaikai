@@ -10,6 +10,8 @@
 #               closure_call_line.kai: a panic under a closure call names
 #               the line of the call.
 #               todo_line.kai: a `todo!` keeps its line.
+#               foreign_copy.kai: a generic of another module is copied for its
+#               types, and a panic in the function handed to it names this file.
 #               export_from_module: C code of the link reaches an exported fn.
 #               The code generator runs at its fast level, and guaranteed tail
 #               calls hold there. The entry of a loop carries no line.
@@ -160,6 +162,17 @@ clo_out="$("$WORK/closure" 2>&1 || true)"
 echo "$clo_out" | grep "apply_first" | grep -Eq "closure_call_line\.kai:$call_line([^0-9]|\$)" \
   || fail "the trace does not place the closure call at line $call_line: $clo_out"
 echo "build-modes check: --debug trace places a closure call at its own line OK"
+
+# --- --debug: a copy of another module's generic keeps the caller's lines ---
+"$KAI" build --backend=native --debug "$HERE/foreign_copy.kai" -o "$WORK/foreign" 2>"$WORK/foreign.err" \
+  || fail "debug build of foreign_copy.kai errored: $(cat "$WORK/foreign.err")"
+nm "$WORK/foreign" | grep -q 'vec__foldl_loop__mono__' || fail "a debug build did not copy vec.foldl for its types"
+for_out="$("$WORK/foreign" 2>&1 || true)"
+call_line=$(grep -n 'acc + vet(x)' "$HERE/foreign_copy.kai" | cut -d: -f1)
+echo "$for_out" | grep -q "foreign_copy\.kai:" || fail "the trace does not name foreign_copy.kai: $for_out"
+echo "$for_out" | grep -Eq "vec\.kai:$call_line([^0-9]|\$)" \
+  && fail "the trace puts the caller's line in vec.kai: $for_out"
+echo "build-modes check: --debug copies a foreign generic and keeps the caller's lines OK"
 
 # --- --debug: a `todo!` is placed at its own line in the line table ---
 "$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \

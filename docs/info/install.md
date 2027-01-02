@@ -89,8 +89,13 @@ command.
 
 ## Build profiles
 
-`kai build` and `kai run` have three profiles. The default is `--debug`: it
-compiles fast, as the edit loop needs. Ship with `--release`.
+`kai build` and `kai run` have three profiles. The default is `--debug`: the
+fast-to-compile one, which the edit loop needs. `--release` is the fast-to-run
+one. A program built with no flag typically takes 1.2 to 4 times as long to run
+as its `--release` build, and far more where the optimiser folds a loop of small
+calls away. Measure and ship with `--release`.
+
+On a terminal, a build that names no profile says so in one line on stderr.
 
 ```sh
 kai build app.kai              # debug (same as --debug)
@@ -105,8 +110,8 @@ kai build --release app.kai    # -O2, stripped + smaller: ship this
   the executable names, so traces and `lldb` need that cache: `kai clean --cache`
   or copying the binary to another machine loses the line numbers. Run
   `dsymutil <binary>` to get a self-contained `.dSYM`. The
-  program runs slower: code dominated by calls and allocation can take
-  several times the instructions of an optimised build. On Linux the program
+  program runs slower: nothing is inlined and the runtime is called, not
+  merged. On Linux the program
   is linked by the `lld` that a release carries in its compiler, and otherwise by
   `mold`, `lld` or `gold`, the first one installed; each takes a fraction of the
   time GNU `ld` does after an edit. A build with its own `CC`, `CFLAGS` or native
