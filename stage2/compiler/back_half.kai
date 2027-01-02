@@ -13,6 +13,8 @@ import compiler.cell_promote
 import compiler.infer_index
 import compiler.kir
 import compiler.kir_inline
+import compiler.kir_sum
+import compiler.kir_mrv
 import compiler.kir_bounce
 import compiler.kir_inline_beta
 import compiler.kir_lower_fns
@@ -71,17 +73,22 @@ pub(pkg) fn back_half(
   let (owned, calls) = each_unit_last(unboxed, known.calls, (u, cs) => unit_owned(u, cs, door))
   let lowered = map(owned, u => unit_lowered(u, door))
   let (inlined, leaves) = if opts.inline {
-    each_unit_last(lowered, known.leaves, unit_inlined)
+    each_unit_last(
+      zip(units, lowered),
+      known.leaves,
+      (p, ls) => unit_inlined(p.snd, ls, unit_sums(p.fst, p.snd, door))
+    )
   } else {
     (map(lowered, kp => Inlined { kp, leaves: [] }), known.leaves)
   }
+  let returned = map(zip(units, inlined), p => unit_returns(p.fst, p.snd, door))
   let (shaped, tails) = if opts.tails {
-    each_unit_last(map(inlined, .kp), known.tails, unit_shaped)
+    each_unit_last(map(returned, .kp), known.tails, unit_shaped)
   } else {
-    (map(inlined, unit_unshaped), known.tails)
+    (map(returned, unit_unshaped), known.tails)
   }
   (
-    made_each(units, zip(unboxed, owned), zip(inlined, shaped), []),
+    made_each(units, zip(unboxed, owned), zip(returned, shaped), []),
     Known { calls, leaves, tails }
   )
 }
@@ -181,9 +188,19 @@ fn unit_lowered(u: Owned, door: BackDoor): KProgram / Console = lower_unit(
 
 type Inlined = { kp: KProgram, leaves: [KinTmpl] }
 
-fn unit_inlined(kp: KProgram, leaves: KinTmpls): (Inlined, KinTmpls) {
-  let done = kir_inline_unit(kp, leaves)
+# The copies a unit specialises are declared by the unit alone.
+fn unit_sums(u: BackUnit, kp: KProgram, door: BackDoor): SumIx =
+  kir_sum_ix(door.sums, filter(u.decls, bu_is_copy), kp_names(kp))
+
+fn unit_inlined(kp: KProgram, leaves: KinTmpls, sums: SumIx): (Inlined, KinTmpls) {
+  let done = kir_inline_unit(kp, leaves, sums)
   (Inlined { kp: done.kp, leaves: done.own }, done.leaves)
+}
+
+# In every profile: returning a tuple's components is how it is called.
+fn unit_returns(u: BackUnit, i: Inlined, door: BackDoor): Inlined {
+  let mrvs = kir_mrv_ix(door.mrvs, filter(u.decls, bu_is_copy), kp_names(i.kp))
+  Inlined { ...i, kp: kir_mrv_program(i.kp, mrvs) }
 }
 
 fn unit_unshaped(i: Inlined): TailUnit =
@@ -219,20 +236,27 @@ pub(pkg) fn bh_lowered(s: UnitStep, door: BackDoor): KProgram / Console =
   unit_lowered(s.owned, door)
 
 ## The unit of `s`, lowered to `kp`, with its calls pasted and shaped given what is known of the units before it.
-pub(pkg) fn bh_made(s: UnitStep, kp: KProgram, known: Known, opts: BackOpts): [UnitMade] {
+pub(pkg) fn bh_made(
+  s: UnitStep,
+  kp: KProgram,
+  known: Known,
+  door: BackDoor,
+  opts: BackOpts
+): [UnitMade] {
   let inlined = if opts.inline {
-    let (i, _) = unit_inlined(kp, known.leaves)
+    let (i, _) = unit_inlined(kp, known.leaves, unit_sums(s.unit, kp, door))
     i
   } else {
     Inlined { kp, leaves: [] }
   }
+  let returned = unit_returns(s.unit, inlined, door)
   let shaped = if opts.tails {
-    let (t, _) = unit_shaped(inlined.kp, known.tails)
+    let (t, _) = unit_shaped(returned.kp, known.tails)
     t
   } else {
-    unit_unshaped(inlined)
+    unit_unshaped(returned)
   }
-  made_each([s.unit], [(s.unboxed, s.owned)], [(inlined, shaped)], [])
+  made_each([s.unit], [(s.unboxed, s.owned)], [(returned, shaped)], [])
 }
 
 # --- the join: every copy is kept once ----------------------------------

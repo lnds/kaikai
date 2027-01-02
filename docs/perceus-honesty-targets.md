@@ -243,6 +243,17 @@ is room, else in a block twice as large, so a run of appends is linear. A
 String anything else holds is copied, as before. Fixture:
 `examples/perceus/string_append_in_place.kai`.
 
+### Literals are static cells
+
+A String or Real literal is one immortal cell in the program's image, so
+evaluating it allocates nothing and counts nothing: the C backend emits it
+with `KAI_STR_LIT` / `KAI_REAL_LIT`, and the native backend replaces each
+constant `kaix_str_n` / `kaix_real` call by the same cell before the runtime
+is linked in (`kai_llvm_static_literals`). A String `const` that repeats its
+literal is the same. The cell and its bytes are read-only: nothing mutates a
+cell whose count is saturated. A list or record literal is still built at each
+evaluation. Fixture: `examples/perceus/static_literals.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is
@@ -393,7 +404,8 @@ self-calls releases its binders on its value leaves too; a block-local
 whose only read sits in the block's tail gets its exit drop after the tail
 value is bound, the one position the block-exit pass cannot reach; the
 string-intern table no longer pins data-derived strings (number renders,
-paths, dir entries) immortal — interning is literal-only, so unique-value
+paths, dir entries) immortal — interning is for the runtime's own fixed
+texts only, so unique-value
 interpolation runs with a flat ledger; and a modulo-cons step, like the
 tcrec goto, releases what the enclosing match exits it jumps over would
 have, after the binder's last read even when that read sits in a raw argument
@@ -466,6 +478,8 @@ Remaining Tier 2 polish (perf, not honesty):
 | Phase 2 — locals + return values unboxed | `Int`/`Bool`/`Char`/`Real` live in C `int64_t`/`int`/`double` inside fn bodies; boxing only at call boundaries and storage edges. | ✅ landed | 5–10× (call-boundary boxing) |
 | Phase 3 — call boundaries unboxed (#383) | Top-level fns with all-primitive concrete signatures emit raw C signatures (`int64_t fib(int64_t)`); recursive sites pass raw scalars. | ✅ landed 2026-05-09 | **~1× C on compute** (fib 1.0×, Euler #4 1.05×) |
 | Phase 4 Option A — variant field unboxing (#440) | Each user variant whose declaration spells `Int`/`Real` literally gets a typed payload slot in `slot_mask`; runtime walkers (free, eq, to_string, reuse) branch per-slot; all-pointer cells stay on the legacy hot path. | ✅ landed; superseded by the reuse cascade | folded into the 2.64× C rb-tree result above |
+| Tuples returned as components | A function declared to return a pair, triple or quad hands its components to a caller that only takes the result apart: the first as the result, the others in per-thread return slots. No cell is built, in debug and release builds alike. A caller that stores or passes on the result gets the cell, as does a call through a closure. A body that passes on another call's result is compiled twice when it is small, and builds the cell when it is not. Records other than tuples are not covered. | ✅ landed | take-apart allocates nothing |
+| `Option` / `Result` in one word | A function declared to return `Option` or `Result` hands its caller one word (`None` is the null word, `Some` and `Ok` are the payload, `Err` is the payload with a low bit set), and a value built, matched and dropped inside one body never gets a cell. It boxes where it is stored, captured, passed on or returned through a closure; `Err` of an immediate payload allocates on that path. Needs the KIR inliner, so a debug build keeps the cells. User sum types are not covered. | ✅ landed | return-and-match allocates nothing |
 | Value-immediate `Int` | Small `Int` as a tagged value-immediate (Koka's `n*2+1` encoding) instead of a `kai_int` heap box; dup/drop on it are no-ops, and only `|n| > 2^62` falls back to a heap Int. | ✅ landed | — |
 | Phase 4 full unboxing (Tier 3) | Drop specialisation, regions, cross-fiber unboxed messages, type-erased layouts. | ⏳ post-MVP | matches C across the whole alloc mix |
 
@@ -511,3 +525,12 @@ rewrite, so its own loops are constant-stack too.
   regression was reversed by Phase 3 unboxing (#383) + the #82 sweep
   (#123) + the 2026-06 reuse cascade + the value-immediate `Int`. What
   remains in Tier 3 is performance toward Koka, not an honesty footnote.
+
+## Pipe chains
+
+A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
+in a fold-shaped consumer or a collected result, allocates only its
+result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
+stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+over elements other than `Int`, `string.bytes` and
+`lazy` sequences still build their intermediate cells.

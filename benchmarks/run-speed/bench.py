@@ -2,10 +2,11 @@
 """bench.py --kai <bin/kai> [--work DIR] [--runs N] [--cases a,b] [--tools ...]
 
 Builds every pair of programs/ with each toolchain, checks that all of them
-print the same, times the binaries and prints two markdown tables. Wall time is
-min / median of the runs. Instructions retired come from one extra run
-(`/usr/bin/time -l` on macOS, `perf stat` on Linux), and allocations from one
-more with KAI_TRACE_RC set, so neither adds to the wall times."""
+print the same, times the builds and the binaries and prints three markdown
+tables. Wall time is min / median of the runs. Instructions retired come from
+one extra run (`/usr/bin/time -l` on macOS, `perf stat` on Linux), and
+allocations from one more with KAI_TRACE_RC set, so neither adds to the wall
+times."""
 import argparse, json, os, re, shutil, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,42 +17,92 @@ TOOLS = {
     "kai build": (".kai", ["{kai}", "build", "{src}", "-o", "{out}"]),
     "kai build --release": (".kai", ["{kai}", "build", "--release", "{src}", "-o", "{out}"]),
     "rustc -O": (".rs", ["rustc", "--edition", "2024", "-O", "{src}", "-o", "{out}"]),
+    # The flags `cargo build` passes in the dev profile; debug assertions and
+    # overflow checks follow from opt-level 0.
+    "rustc dev": (".rs", ["rustc", "--edition", "2024", "-C", "debuginfo=2",
+                          "-C", "split-debuginfo=unpacked", "-C", "embed-bitcode=no",
+                          "-C", "incremental={scratch}/incremental", "{src}", "-o", "{out}"]),
 }
-DEFAULT, RELEASE, RUST = TOOLS
+DEFAULT, RELEASE, RUST, RUST_DEV = TOOLS
+
+# Files a case reads from its working directory.
+INPUTS = {"read_file": ("nums.txt", lambda: "".join("%d,%d\n" % (i, i) for i in range(500000)))}
+
+
+class Failed(Exception):
+    pass
 
 
 def fail(msg):
     sys.exit("bench.py: " + msg)
 
 
-def build(tool, case, work, env, kai):
-    ext, cmd = TOOLS[tool]
-    out = os.path.join(work, "bin", "%s.%s" % (case, re.sub(r"\W+", "-", tool)))
-    src = os.path.join(PROGRAMS, case + ext)
-    r = subprocess.run([a.format(kai=kai, src=src, out=out) for a in cmd],
-                       env=env, capture_output=True, text=True)
-    if r.returncode:
-        fail("build failed: %s, %s\n%s" % (tool, case, (r.stdout + r.stderr)[-3000:]))
-    return out
-
-
-def run(cmd, work, env):
-    """(wall seconds, max RSS bytes, stdout, stderr) of one run."""
-    out = os.path.join(work, "stdout")
-    err = os.path.join(work, "stderr")
+def timed(cmd, out, err, env, cwd):
+    """(exit code, wall seconds, rusage) of one process and its children."""
     with open(out, "wb") as o, open(err, "wb") as e:
         start = time.perf_counter()
-        p = subprocess.Popen(cmd, stdout=o, stderr=e, stdin=subprocess.DEVNULL, env=env, cwd=work)
+        p = subprocess.Popen(cmd, stdout=o, stderr=e, stdin=subprocess.DEVNULL, env=env, cwd=cwd)
         _, status, usage = os.wait4(p.pid, 0)
         wall = time.perf_counter() - start
     p.returncode = os.waitstatus_to_exitcode(status)
+    return p.returncode, wall, usage
+
+
+def prime(tool, work, env, kai):
+    """A kaikai cache as it stands after building hello world with `tool`."""
+    home = os.path.join(work, "primed", re.sub(r"\W+", "-", tool))
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    hello = os.path.join(home, "hello.kai")
+    shutil.copy(os.path.join(PROGRAMS, "startup.kai"), hello)
+    cmd = [a.format(kai=kai, src=hello, out=os.path.join(home, "hello")) for a in TOOLS[tool][1]]
+    r = subprocess.run(cmd, env=dict(env, XDG_CACHE_HOME=os.path.join(home, "cache")),
+                       capture_output=True, text=True, cwd=home)
+    if r.returncode:
+        sys.exit("bench.py: cannot build hello world: " + r.stdout + r.stderr)
+    return os.path.join(home, "cache")
+
+
+def build(tool, case, work, env, kai, primed, runs):
+    """(binary, median wall seconds, median CPU seconds) of compiling the case
+    from scratch: nothing of the program itself is cached."""
+    ext, cmd = TOOLS[tool]
+    name = "%s.%s" % (case, re.sub(r"\W+", "-", tool))
+    out = os.path.join(work, "bin", name)
+    scratch = os.path.join(work, "build", name)
+    src = os.path.join(PROGRAMS, case + ext)
+    walls, cpus = [], []
+    for _ in range(runs):
+        shutil.rmtree(scratch, ignore_errors=True)
+        os.makedirs(scratch)
+        cache = os.path.join(scratch, "cache")
+        if tool in primed:
+            shutil.copytree(primed[tool], cache, symlinks=True)
+        log = os.path.join(scratch, "log")
+        code, wall, usage = timed([a.format(kai=kai, src=src, out=out, scratch=scratch) for a in cmd],
+                                  log, log + ".err", dict(env, XDG_CACHE_HOME=cache), scratch)
+        if code:
+            text = "".join(open(f, errors="replace").read() for f in (log, log + ".err"))
+            raise Failed("build failed (%s)\n%s" % (tool, text[-3000:]))
+        walls.append(wall)
+        cpus.append(usage.ru_utime + usage.ru_stime)
+    # A kaikai build can leave a cache trim running behind it.
+    shutil.rmtree(scratch, ignore_errors=True)
+    return out, statistics.median(walls), statistics.median(cpus)
+
+
+def run(cmd, work, env):
+    """(wall seconds, max RSS bytes, stdout, stderr, CPU seconds) of one run."""
+    out = os.path.join(work, "stdout")
+    err = os.path.join(work, "stderr")
+    code, wall, usage = timed(cmd, out, err, env, work)
     with open(out, "rb") as o, open(err, "rb") as e:
         printed, errors = o.read(), e.read().decode("utf8", "replace")
-    if p.returncode:
-        fail("exit %d: %s\n%s" % (p.returncode, " ".join(cmd), errors[-3000:]))
+    if code:
+        raise Failed("exit %d: %s\n%s" % (code, " ".join(cmd), errors[-3000:]))
     # ru_maxrss is in bytes on macOS and in KiB elsewhere.
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return wall, rss, printed, errors
+    return wall, rss, printed, errors, usage.ru_utime + usage.ru_stime
 
 
 def counter():
@@ -70,9 +121,10 @@ def measure(binary, work, env, runs, count):
     samples = [run([binary], work, env) for _ in range(runs)]
     printed = {s[2] for s in samples}
     if len(printed) > 1:
-        fail("output differs between runs: " + binary)
+        raise Failed("output differs between runs: " + binary)
     walls = [s[0] for s in samples]
     result = {"min": min(walls), "median": statistics.median(walls),
+              "cpu": statistics.median(s[4] for s in samples),
               "rss": statistics.median(s[1] for s in samples), "out": printed.pop()}
     if count:
         prefix, pattern = count
@@ -112,22 +164,55 @@ def short(n):
     return "%d" % n
 
 
+# The three columns of the release comparison come first; the dev pair follows.
+MAIN = (DEFAULT, RELEASE, RUST)
+
+
+def get(r, tool, key):
+    return r.get(tool, {}).get(key)
+
+
 def time_row(case, r):
-    cells = ["%s / %s" % (ms(r[t]["min"]), ms(r[t]["median"])) if t in r else "-" for t in TOOLS]
-    rust = r.get(RUST, {}).get("median")
-    ratios = [ratio(r.get(t, {}).get("median"), rust) for t in (DEFAULT, RELEASE)]
-    return "| %s | %s | %s |" % (case, " | ".join(cells), " | ".join(ratios))
+    def cell(t):
+        return "%s / %s" % (ms(r[t]["min"]), ms(r[t]["median"])) if "median" in r.get(t, {}) else "-"
+    rust = get(r, RUST, "median")
+    ratios = [ratio(get(r, t, "median"), rust) for t in (DEFAULT, RELEASE)]
+    return "| %s | %s | %s | %s | %s |" % (
+        case, " | ".join(map(cell, MAIN)), " | ".join(ratios), cell(RUST_DEV),
+        ratio(get(r, DEFAULT, "median"), get(r, RUST_DEV, "median")))
+
+
+def mib(r, tool):
+    rss = get(r, tool, "rss")
+    return "%.1f" % (rss / 2**20) if rss else "-"
 
 
 def cost_row(case, r):
-    instr = [short(r.get(t, {}).get("instr")) for t in TOOLS]
-    rust = r.get(RUST, {})
-    rel = r.get(RELEASE, {})
-    allocs = rel.get("allocs", {})
-    rss = ["%.1f" % (r[t]["rss"] / 2**20) if t in r else "-" for t in (RELEASE, RUST)]
-    return "| %s | %s | %s | %s | %s | %s |" % (
-        case, " | ".join(instr), ratio(rel.get("instr"), rust.get("instr")),
-        short(allocs.get("alloc_total")), short(allocs.get("incref_total")), " / ".join(rss))
+    instr = [short(get(r, t, "instr")) for t in MAIN]
+    allocs = get(r, RELEASE, "allocs") or {}
+    default = get(r, DEFAULT, "allocs") or {}
+    return "| %s | %s | %s | %s | %s | %s / %s | %s | %s | %s | %s / %s |" % (
+        case, " | ".join(instr), ratio(get(r, RELEASE, "instr"), get(r, RUST, "instr")),
+        short(allocs.get("alloc_total")), short(allocs.get("incref_total")),
+        mib(r, RELEASE), mib(r, RUST), short(get(r, RUST_DEV, "instr")),
+        ratio(get(r, DEFAULT, "instr"), get(r, RUST_DEV, "instr")),
+        short(default.get("alloc_total")), mib(r, DEFAULT), mib(r, RUST_DEV))
+
+
+def build_row(case, r):
+    def cell(t):
+        b = get(r, t, "build_wall")
+        return "%s / %s" % (ms(b), ms(r[t]["build_cpu"])) if b is not None else "-"
+
+    def edit_run(t, build_key, run_key):
+        a, b = get(r, t, build_key), get(r, t, run_key)
+        return a + b if a is not None and b is not None else None
+    walls = [edit_run(t, "build_wall", "median") for t in (DEFAULT, RUST_DEV)]
+    cpus = [edit_run(t, "build_cpu", "cpu") for t in (DEFAULT, RUST_DEV)]
+    return "| %s | %s | %s | %s | %s |" % (
+        case, " | ".join(map(cell, TOOLS)),
+        " | ".join(ms(w) if w is not None else "-" for w in walls),
+        ratio(*walls), ratio(*cpus))
 
 
 def versions(kai, tools):
@@ -136,7 +221,7 @@ def versions(kai, tools):
     found = []
     if any(TOOLS[t][0] == ".kai" for t in tools):
         found.append(first([kai, "--version"]))
-    if RUST in tools:
+    if RUST in tools or RUST_DEV in tools:
         found.append(first(["rustc", "--version"]))
     return "; ".join(found)
 
@@ -146,6 +231,7 @@ def main():
     ap.add_argument("--kai", required=True, help="bin/kai of an installed layout or a built tree")
     ap.add_argument("--work", default="run-speed-work")
     ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--build-runs", type=int, default=1, help="builds timed per case")
     ap.add_argument("--cases", help="comma-separated; default: every program")
     ap.add_argument("--tools", default=",".join(TOOLS))
     args = ap.parse_args()
@@ -165,34 +251,56 @@ def main():
     print("Run speed, %d runs. Load average at start: %.1f, %d cores."
           % (args.runs, os.getloadavg()[0], os.cpu_count()))
     print(versions(kai, tools) + "\n")
-    print("Wall ms, min / median. Ratios are of the medians.\n")
-    print("| case | %s | default/Rust | release/Rust |" % " | ".join(TOOLS))
-    print("|---|" + "--:|" * (len(TOOLS) + 2), flush=True)
-    results = {}
+    primed = {t: prime(t, work, env, kai) for t in tools if TOOLS[t][0] == ".kai"}
     for case in cases:
-        binaries = {t: build(t, case, work, env, kai) for t in tools}
-        r = results[case] = {t: measure(b, work, env, args.runs, count)
-                             for t, b in binaries.items()}
-        want = r[tools[-1]]["out"]
+        if case in INPUTS:
+            name, text = INPUTS[case]
+            with open(os.path.join(work, name), "w") as f:
+                f.write(text())
+
+    print("Wall ms, min / median. Ratios are of the medians.\n")
+    print("| case | %s | default/Rust | release/Rust | %s | default/dev |"
+          % (" | ".join(MAIN), RUST_DEV))
+    print("|---|" + "--:|" * (len(TOOLS) + 3), flush=True)
+    results, failures = {}, []
+    for case in cases:
+        r = results[case] = {}
+        binaries, printed = {}, {}
         for t in tools:
-            if r[t]["out"] != want:
-                fail("%s: %s printed %r, %s printed %r"
-                     % (case, t, r[t]["out"][:80], tools[-1], want[:80]))
-        if RELEASE in r:
-            r[RELEASE]["allocs"] = allocations(binaries[RELEASE], work, env)
-        for t in tools:
-            del r[t]["out"]
+            try:
+                binaries[t], wall, cpu = build(t, case, work, env, kai, primed, args.build_runs)
+                r[t] = measure(binaries[t], work, env, args.runs, count)
+                r[t].update(build_wall=wall, build_cpu=cpu)
+                printed[t] = r[t].pop("out")
+                if t in (DEFAULT, RELEASE):
+                    r[t]["allocs"] = allocations(binaries[t], work, env)
+            except Failed as e:
+                failures.append("%s: %s" % (case, e))
+        if len(set(printed.values())) > 1:
+            failures.append("%s: outputs differ: %s" % (
+                case, ", ".join("%s %r" % (t, o[:80]) for t, o in printed.items())))
+            r.clear()
         print(time_row(case, r), flush=True)
         with open(os.path.join(work, "results.json"), "w") as f:
             json.dump(results, f, indent=1)
 
-    print("\nInstructions retired, and what the kaikai release binary allocates.\n")
-    print("| case | %s | release/Rust | allocations | increfs | max RSS MiB, release / Rust |"
+    print("\nInstructions retired, and what the kaikai binaries allocate.\n")
+    print("| case | %s | release/Rust | allocations | increfs | max RSS MiB, release / Rust "
+          "| %s | default/dev | default allocations | max RSS MiB, default / dev |"
+          % (" | ".join(MAIN), RUST_DEV))
+    print("|---|" + "--:|" * (len(TOOLS) + 7))
+    for case in cases:
+        print(cost_row(case, results[case]))
+    print("\nCompiling one program from scratch, wall / CPU ms, and compile + run of the "
+          "default pair.\n")
+    print("| case | %s | compile+run, kai build | compile+run, rustc dev | wall ratio | CPU ratio |"
           % " | ".join(TOOLS))
     print("|---|" + "--:|" * (len(TOOLS) + 4))
     for case in cases:
-        print(cost_row(case, results[case]))
+        print(build_row(case, results[case]))
     print("\n%d cases in %.0f s." % (len(cases), time.perf_counter() - started))
+    if failures:
+        sys.exit("\nbench.py: %d failures\n%s" % (len(failures), "\n".join(failures)))
 
 
 if __name__ == "__main__":
