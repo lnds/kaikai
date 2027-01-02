@@ -1214,7 +1214,7 @@ builds no intermediate list.
 |----------|----------------------------------------------------------------|
 | source   | a list value; a `Vec` (through `vec.map`, `vec.filter`, `vec.foldl` or `vec.to_list`); `string.chars(s)`; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
 | stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`, `\|> take(n)`, `\|> drop(n)` |
-| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max`, `min` and `find(p)` (`Int`), or none (the result is built once) |
+| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max` and `min` (`Int`, `Real`, `Char`), `find(p)` (those and `String`), or none (the result is built once) |
 
 A range source is walked as a counter: the range is never built. A chain
 with no consumer fuses when it has two stages or more, or one over a
@@ -1240,6 +1240,10 @@ Over a `Vec`, `vec.map` and `vec.filter` are stages and `vec.foldl`
 consumes; a chain of two of them or more with no consumer builds one
 `Vec`, and `|> vec.from` collects a list or range chain into a `Vec`
 with no list between.
+`v | f` and `v |? p` are those same stages and yield a `Vec`. With
+`collections.vec` imported, a bare `map`, `filter`, `foldl` or `length`
+piped a value that is not a `Vec` means the function of that value's own
+module.
 
 A `|` chain into the `foldl` of a container with its own `Sequence`
 instance rewrites to that `foldl`, and a `|` chain over a range annotated
