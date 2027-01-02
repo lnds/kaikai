@@ -174,6 +174,27 @@ echo "$for_out" | grep -Eq "vec\.kai:$call_line([^0-9]|\$)" \
   && fail "the trace puts the caller's line in vec.kai: $for_out"
 echo "build-modes check: --debug copies a foreign generic and keeps the caller's lines OK"
 
+# --- --debug: every kaikai frame of a panic is in the trace, in order ---
+# vec.kai lines move with the stdlib, so only its function names are compared.
+for threads in 1 4; do
+  "$KAI" build --backend=native --debug "$HERE/panic_frames.kai" -o "$WORK/frames" 2>"$WORK/frames.err" \
+    || fail "debug build of panic_frames.kai errored: $(cat "$WORK/frames.err")"
+  KAI_THREADS=$threads "$WORK/frames" >"$WORK/frames.out" 2>&1 || true
+  sed -nE 's/^  _*([^ ]+) .*[ \/(]([^ \/(:]+\.kai:[0-9]+).*/\1 \2/p' "$WORK/frames.out" \
+    | sed -E 's/__mono__[^ ]*//; s/(kaiu_lam_main)[0-9_]*/\1/; s/(vec\.kai):[0-9]+/\1/' >"$WORK/frames.trace"
+  diff "$HERE/panic_frames.trace.expected" "$WORK/frames.trace" \
+    || fail "the trace at KAI_THREADS=$threads lost or moved a frame: $(cat "$WORK/frames.out")"
+done
+for backend in native c; do
+  "$KAI" build --backend=$backend "$HERE/panic_frames.kai" -o "$WORK/frames_$backend" 2>"$WORK/frames.err" \
+    || fail "$backend build of panic_frames.kai errored: $(cat "$WORK/frames.err")"
+  rc=0
+  "$WORK/frames_$backend" >"$WORK/frames.out" 2>&1 || rc=$?
+  [ "$rc" -eq 1 ] && grep -q "panic: boom" "$WORK/frames.out" \
+    || fail "$backend panic_frames exited $rc: $(cat "$WORK/frames.out")"
+done
+echo "build-modes check: --debug panic trace keeps every kaikai frame OK"
+
 # --- --debug: a `todo!` is placed at its own line in the line table ---
 "$KAI" build --backend=native --debug "$HERE/todo_line.kai" -o "$WORK/todo" 2>"$WORK/todo.err" \
   || fail "debug build of todo_line.kai errored: $(cat "$WORK/todo.err")"
