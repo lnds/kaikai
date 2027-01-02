@@ -611,6 +611,8 @@ fn main(): Unit / Stdout = report("sum=#{sum_to(3)} ")
 - The name shadows an outer one as a `let` does, and is not visible
   before its declaration, so two local functions cannot call each
   other.
+- A call takes labelled arguments by the parameter names; another name
+  bound to the function does not.
 - No type parameters (the enclosing function's are in scope), no
   contracts, no attributes, no `^` borrows.
 - A function that calls itself cannot reach a handler alias
@@ -1477,8 +1479,8 @@ A bare `Point(x, y)` is positional, never a pun. When the type has a
 
 ## Labelled arguments
 
-A call to a declared function, record, variant, effect operation or
-protocol operation may name its arguments after the parameter or field
+A call to a declared function (a local `fn` included), record, variant,
+effect operation or protocol operation may name its arguments after the parameter or field
 names. Labels go in any order; positional arguments come first, then
 labelled ones; a trailing block takes the free parameter. A pipe passes
 its left side as the first argument. There are no default values, so
@@ -1498,8 +1500,8 @@ fn main(): Int =
 
 A variant names all of its payloads or none; one that names none takes no
 labels. Names do not add field access: read a payload with a pattern. A
-function *value* (a local `fn` included) takes no labels.
-Arguments are evaluated in the order written.
+function *value* (a local `fn` bound to another name included) takes no
+labels. Arguments are evaluated in the order written.
 
 A variant (or function) whose single argument is `Unit` may be called
 with none: `Ok()` is `Ok(())`, as an expression and as a pattern.
