@@ -49,11 +49,47 @@ static inline void kai_asan_note_root(KaiWorker *w, const void *bottom, size_t s
 #  define KAI_ASAN_SLOT(fake)
 #endif
 
+static int kai_all_deques_empty(void);
+
+static int kai_sched_main_waiting(const KaiWorker *w) {
+    return w->id == 0 && atomic_load_explicit(&kai_main_on_reactor, memory_order_relaxed);
+}
+
+/* Main can only run on thread 0, and a fiber that does not yield keeps the
+ * thread: while main waits on the reactor, thread 0 leaves queued work to a
+ * peer that is running none. True when it did. */
+static int kai_sched_leave_to_peer(KaiWorker *w) {
+    if (!kai_sched_main_waiting(w)) return 0;
+    KaiSchedSlot *s = &kai_sched_slots[0];
+    pthread_mutex_lock(&s->mu);
+    KaiFiber *head = s->steal_head;
+    int movable = head == NULL || kai_fiber_pinned_to(head) < 0;
+    pthread_mutex_unlock(&s->mu);
+    if (!movable || (!head && kai_all_deques_empty())) return 0;
+    /* Raised before `in_fiber` is read: a peer that enters a fiber after
+     * that read sees it and wakes thread 0 to decide again. */
+    atomic_store(&kai_sched_left_work, 1);
+    for (int t = 1; t < kai_nthreads; t++) {
+        if (atomic_load(&kai_sched_slots[t].in_fiber)) continue;
+        kai_sched_wake_thread(t);
+        return 1;
+    }
+    return 0;
+}
+
+static void kai_sched_enter_fiber(KaiWorker *w) {
+    atomic_store(&kai_sched_slots[w->id].in_fiber, 1);
+    if (w->id != 0 && atomic_load(&kai_sched_left_work) &&
+        atomic_exchange(&kai_sched_left_work, 0))
+        kai_sched_wake_thread(0);
+}
+
 /* Find one runnable fiber for this thread: its own queue first (LIFO
  * locality preserved by the FIFO order the owner maintains), then a
  * round-robin steal sweep over the other live threads. Returns NULL when
  * nothing is runnable anywhere this instant. */
 static KaiFiber *kai_worker_find_work(KaiWorker *w) {
+    if (kai_sched_leave_to_peer(w)) return NULL;
     KaiFiber *f = kai_sched_dequeue(w);
     if (f) return f;
     for (int i = 1; i < kai_nthreads; i++) {
@@ -339,6 +375,7 @@ static void kai_worker_loop(KaiWorker *w) {
         if (!next) continue;
         next->state = KAI_FIBER_RUNNING;
         kai_worker_run(w, next);
+        kai_sched_enter_fiber(w);
         KAI_TSAN_SWITCH_TO(next);
 #if KAI_HOST_FIBERS
         KAI_ASAN_SLOT(fake);
@@ -349,6 +386,7 @@ static void kai_worker_loop(KaiWorker *w) {
         kai_fibers_absent();
 #endif
         w->active = root;
+        atomic_store_explicit(&kai_sched_slots[w->id].in_fiber, 0, memory_order_release);
         kai_drain_pending_free(w);
         /* From the root context, after the exit
          * swap above saved the fiber's ctx: link any fiber that
@@ -807,7 +845,8 @@ static void kai_fiber_trampoline(void) {
      * whole body, so `w` was re-read from `self` above, not kept from the
      * prologue: the fiber may have been stolen since. */
     if (kai_nthreads > 1) {
-        KaiFiber *next = kai_sched_dequeue(w);
+        /* With main away, thread 0 picks its next fiber from the loop. */
+        KaiFiber *next = kai_sched_main_waiting(w) ? NULL : kai_sched_dequeue(w);
         if (next) {
             next->state = KAI_FIBER_RUNNING;
             kai_worker_run(w, next);

@@ -333,6 +333,7 @@ static void kai_sched_commit_park(KaiFiber *f) {
         return;
     }
     f->state = KAI_FIBER_PARKED;
+    if (f->pinned_main) atomic_store(&kai_main_on_reactor, 1);
     atomic_fetch_add(&kai_blocked_fiber_count, 1);
     kai_park_trace(f, "park-reactor");
     /* Publish PARKED under the slot lock so wakers (which classify state
@@ -470,6 +471,7 @@ static KaiFiber *kai_sched_dequeue(KaiWorker *w) {
             f->sched_next = NULL;
         }
         pthread_mutex_unlock(&s->mu);
+        if (f && f->pinned_main) atomic_store(&kai_main_on_reactor, 0);
         return f;
     }
     KaiFiber *f = w->ready_head;
