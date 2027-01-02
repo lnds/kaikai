@@ -1437,7 +1437,8 @@ one: `Point { y + 0, x }` is rejected; write `Point { x: ..., y: ... }`.
 
 `{ ...p, x: v }` is a copy of `p` with the named fields replaced. An
 override may name a field of a field, to any depth, and paths may share
-a prefix; `T { ...p, a.b: v }` takes paths too.
+a prefix; `T { ...p, a.b: v }` takes paths too. `{ ...p, x: }` is
+`{ ...p, x: x }`, the pun of a labelled argument.
 
 ```kaikai
 type Address = { city: String, zip: Int }
