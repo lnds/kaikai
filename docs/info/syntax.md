@@ -427,8 +427,9 @@ Eight declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
 `#[must_use]`, `#[deprecated]` or `#[deprecated("use `x`")]` (before a
 `fn`, `const`, `type`, `effect` or `protocol`: every use warns, with the
-message when there is one, and a deprecated type's constructors warn
-with it), `#[specialize]` (before a generic `fn`, see
+message when there is one; a deprecated type's constructors and a
+deprecated protocol's operations warn with it, and a type a file never
+writes warns where a value of it arrives), `#[specialize]` (before a generic `fn`, see
 `kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
 see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
