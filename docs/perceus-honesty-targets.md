@@ -246,6 +246,13 @@ literal is the same. The cell and its bytes are read-only: nothing mutates a
 cell whose count is saturated. A list or record literal is still built at each
 evaluation. Fixture: `examples/perceus/static_literals.kai`.
 
+### `string.byte_at` allocates nothing
+
+A `Byte` is an immortal cell and so is the `Some` of each one
+(`kai_some_byte_cache`), so a byte read that answers `Option[Byte]` allocates
+nothing. `string.chars` and `string.bytes` still build a list, one cell per
+element. Fixture: `examples/perceus/byte_at_no_alloc.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is

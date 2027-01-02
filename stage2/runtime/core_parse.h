@@ -352,6 +352,14 @@ static KaiValue *kai_core_string_byte_at_int(KaiValue *s, KaiValue *i) {
     return kai_int(v);
 }
 
+/* `s`'s byte at offset `i` as `Option[Byte]`, None out of bounds. */
+static KaiValue *kai_core_string_byte_opt(KaiValue *s, KaiValue *i) {
+    int64_t b = i && kai_is_int(i) ? kai_core_string_byte_at_int_raw(s, kai_intf(i)) : -1;
+    if (s) kai_decref(s);
+    if (i) kai_decref(i);
+    return b < 0 ? kai_nullary(KAI_CTOR_NONE) : kai_some_byte((uint8_t) b);
+}
+
 /* ---------- core: Array[Byte] block primitives ----------
  *
  * Every Byte is an immortal cell of `kai_byte_cache`, so a Byte slot is
@@ -722,6 +730,7 @@ static KaiValue *_kai_core_string_slice_thunk(KaiValue *s, KaiValue **a, int n) 
 static KaiValue *_kai_core_char_to_int_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_char_to_int(a[0]); }
 static KaiValue *_kai_core_int_to_char_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_int_to_char(a[0]); }
 static KaiValue *_kai_core_int_to_byte_string_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_int_to_byte_string(a[0]); }
+static KaiValue *_kai_core_string_byte_opt_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_byte_opt(a[0], a[1]); }
 static KaiValue *_kai_core_string_byte_at_int_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_byte_at_int(a[0], a[1]); }
 static KaiValue *_kai_core_string_cp_at_thunk(KaiValue *s, KaiValue **a, int n)  { (void) s; (void) n; return kai_core_string_cp_at(a[0], a[1]); }
 static KaiValue *_kai_core_string_cp_len_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) n; return kai_core_string_cp_len(a[0], a[1]); }

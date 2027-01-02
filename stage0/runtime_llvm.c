@@ -443,6 +443,7 @@ KAIX_CORE_THUNK1(int_to_char)
 KAIX_CORE_THUNK1(char_to_string)
 KAIX_CORE_THUNK1(int_to_byte_string)
 KAIX_CORE_THUNK2(string_byte_at_int)
+KAIX_CORE_THUNK2(string_byte_opt)
 KAIX_CORE_THUNK2(string_cp_at)
 KAIX_CORE_THUNK2(string_cp_len)
 KAIX_CORE_THUNK1(string_reverse)
@@ -1153,6 +1154,7 @@ KaiValue *kaix_core_int_to_char(KaiValue *i)                { return kai_core_in
 KaiValue *kaix_core_char_to_string(KaiValue *c)             { return kai_core_char_to_string(c); }
 KaiValue *kaix_core_int_to_byte_string(KaiValue *i)         { return kai_core_int_to_byte_string(i); }
 KaiValue *kaix_core_string_byte_at_int(KaiValue *s, KaiValue *i) { return kai_core_string_byte_at_int(s, i); }
+KaiValue *kaix_core_string_byte_opt(KaiValue *s, KaiValue *i) { return kai_core_string_byte_opt(s, i); }
 int64_t kaix_core_string_byte_at_int_raw(KaiValue *s, int64_t i) { return kai_core_string_byte_at_int_raw(s, i); }
 KaiValue *kaix_core_string_cp_at(KaiValue *s, KaiValue *off)  { return kai_core_string_cp_at(s, off); }
 KaiValue *kaix_core_string_cp_len(KaiValue *s, KaiValue *off) { return kai_core_string_cp_len(s, off); }
