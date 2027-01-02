@@ -477,6 +477,25 @@ static KaiSomeCell kai_some_byte_cache[256] = { KAI_SOME_BYTES_ALL };
 #endif
 static inline KaiValue *kai_some_byte(uint8_t n) { return &kai_some_byte_cache[n].value; }
 
+/* `Some` of each cached Char; `kai_char` warms the cell it points at. */
+#define KAI_SOME_CHAR(n) \
+    { .head = { .rc = INT32_MAX, .ctor = KAI_CTOR_SOME, .slot = &kai_char_cache[n] } }
+#define KAI_SOME_CHARS4(n)  KAI_SOME_CHAR(n), KAI_SOME_CHAR((n) + 1), \
+                            KAI_SOME_CHAR((n) + 2), KAI_SOME_CHAR((n) + 3)
+#define KAI_SOME_CHARS16(n) KAI_SOME_CHARS4(n), KAI_SOME_CHARS4((n) + 4), \
+                            KAI_SOME_CHARS4((n) + 8), KAI_SOME_CHARS4((n) + 12)
+#define KAI_SOME_CHARS64(n) KAI_SOME_CHARS16(n), KAI_SOME_CHARS16((n) + 16), \
+                            KAI_SOME_CHARS16((n) + 32), KAI_SOME_CHARS16((n) + 48)
+#define KAI_SOME_CHARS_ALL  KAI_SOME_CHARS64(0), KAI_SOME_CHARS64(64)
+#if defined(KAI_SEPARATE_COMPILATION)
+extern KaiSomeCell kai_some_char_cache[KAI_CHAR_CACHE_SIZE];
+#  if defined(KAI_RUNTIME_OWNER)
+KaiSomeCell kai_some_char_cache[KAI_CHAR_CACHE_SIZE] = { KAI_SOME_CHARS_ALL };
+#  endif
+#else
+static KaiSomeCell kai_some_char_cache[KAI_CHAR_CACHE_SIZE] = { KAI_SOME_CHARS_ALL };
+#endif
+
 /* Fixed-width integer boxes, used only when a raw iN value must cross into a
  * boxed slot (Show, polymorphic container); arithmetic stays raw and never
  * allocates. */
@@ -580,12 +599,19 @@ static KAI_RC_NOINLINE KaiValue *kai_char(uint32_t c) {
     return v;
 }
 
-static KAI_RC_NOINLINE KaiValue *kai_str_from_bytes(const char *bytes, size_t len) {
+/* A String of `len` bytes for the caller to fill: only a long one needs a
+ * block of its own. */
+static inline KaiValue *kai_str_uninit(size_t len) {
     KaiValue *v = kai_alloc(KAI_STR);
     v->as.s.len = len;
     v->as.s.bytes = len < KAI_STR_INLINE_CAP ? kai_str_inline_bytes(v) : (char *) kai_heap_malloc(len + 1);
-    if (len > 0) memcpy(v->as.s.bytes, bytes, len);
     v->as.s.bytes[len] = '\0';
+    return v;
+}
+
+static KAI_RC_NOINLINE KaiValue *kai_str_from_bytes(const char *bytes, size_t len) {
+    KaiValue *v = kai_str_uninit(len);
+    if (len > 0) memcpy(v->as.s.bytes, bytes, len);
     return v;
 }
 

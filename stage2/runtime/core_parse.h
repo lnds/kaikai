@@ -76,6 +76,7 @@ static KaiValue *kai_core_char_at(KaiValue *s, KaiValue *i) {
     if (i) kai_decref(i);
     if (ok) {
         KaiValue *cv = kai_char(value);
+        if (value <= KAI_CHAR_CACHE_HI) return &kai_some_char_cache[value].value;
         return kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = cv}});
     }
     return kai_nullary(KAI_CTOR_NONE);
