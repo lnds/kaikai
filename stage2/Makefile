@@ -7277,7 +7277,7 @@ test-perceus-vec-traps: $(TARGET) build
 	grep -q 'vec_cow=1$$' build/s2-vec_write_field_reread.rc \
 	  || { echo "perceus-vec-traps FAIL (a uniquely held field was copied)"; \
 	       grep vec_ build/s2-vec_write_field_reread.rc; exit 1; }; \
-	grep -q 'alloc_total=28 ' build/s2-vec_element_projection.rc \
+	grep -q 'alloc_total=18 ' build/s2-vec_element_projection.rc \
 	  || { echo "perceus-vec-traps FAIL (a projected element was built)"; \
 	       grep alloc_total build/s2-vec_element_projection.rc; exit 1; }; \
 	echo "perceus-vec-traps OK"
