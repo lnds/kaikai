@@ -549,3 +549,12 @@ rewrite, so its own loops are constant-stack too.
   regression was reversed by Phase 3 unboxing (#383) + the #82 sweep
   (#123) + the 2026-06 reuse cascade + the value-immediate `Int`. What
   remains in Tier 3 is performance toward Koka, not an honesty footnote.
+
+## Pipe chains
+
+A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
+in a fold-shaped consumer or a collected result, allocates only its
+result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
+stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+over elements other than `Int`, `string.bytes` and
+`lazy` sequences still build their intermediate cells.
