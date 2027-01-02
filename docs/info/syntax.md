@@ -1752,6 +1752,10 @@ fn main(): Unit / Stdout {
 }
 ```
 
+An `Array` index write goes into the array itself, so every name for that
+array sees it, whether the array is held by a `let` or a `var`. It does not
+rebind the `var`, unlike the write on a `Vec`.
+
 `==` on two arrays compares their contents, like every other container; `array.same(a, b)` tests identity.
 
 `Ref[t]` cells — prefix `&` makes one, prefix `@` dereferences
