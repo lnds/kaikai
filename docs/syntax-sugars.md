@@ -1212,9 +1212,9 @@ builds no intermediate list.
 
 | part     | forms                                                          |
 |----------|----------------------------------------------------------------|
-| source   | a list value; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
-| stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`                   |
-| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, or none (the result is built once) |
+| source   | a list value; a `Vec` (through `vec.map`, `vec.filter`, `vec.foldl` or `vec.to_list`); `string.chars(s)`; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
+| stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`, `\|> take(n)`, `\|> drop(n)` |
+| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max`, `min` and `find(p)` (`Int`), or none (the result is built once) |
 
 A range source is walked as a counter: the range is never built. A chain
 with no consumer fuses when it has two stages or more, or one over a
@@ -1230,15 +1230,21 @@ it is written.
 
 **What is kept.** Values are the same. Each stage still runs on every
 element, so a stage that panics still panics: `any` and `all` stop early
-only when no stage stands between them and the source. The one difference
+only when no stage stands between them and the source, and so does `find`;
+`take` passes no further element on but the ones before it still run. The one difference
 fusion can make is which message is reported when two different stages
 would each panic, on different elements: the elements are taken one at a
 time, so the first element to fail decides.
 
+Over a `Vec`, `vec.map` and `vec.filter` are stages and `vec.foldl`
+consumes; a chain of two of them or more with no consumer builds one
+`Vec`, and `|> vec.from` collects a list or range chain into a `Vec`
+with no list between.
+
 A `|` chain into the `foldl` of a container with its own `Sequence`
 instance rewrites to that `foldl`, and a `|` chain over a range annotated
-`Vec[t]` is collected into one pre-sized buffer. `lazy` sequences, `Vec`,
-`Array`, `Map`, `Set` and strings are not fused.
+`Vec[t]` is collected into one pre-sized buffer. `lazy` sequences,
+`Array`, `Map`, `Set` and `string.bytes` are not fused.
 
 ## 12. Multi-clause function bodies — `case`-led arms
 

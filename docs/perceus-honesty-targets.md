@@ -545,9 +545,9 @@ rewrite, so its own loops are constant-stack too.
 
 ## Pipe chains
 
-A chain of `map` / `filter` stages over a list or an `Int` range, ending
+A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
 in a fold-shaped consumer or a collected result, allocates only its
 result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
-stages (`take`, `drop`, `enumerate`, `zip`, `filter_map`), other
-consumers (`find`, `max`, `min`, `each`), `Vec` and string sources and
+stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
