@@ -6043,6 +6043,22 @@ test-perceus-interp-one-alloc: $(TARGET) build
 	  && echo "perceus-interp-one-alloc OK (alloc_total=$$tot < 101000)" \
 	  || { echo "perceus-interp-one-alloc FAIL (alloc_total=$$tot — interpolation allocates per part)"; exit 1; }
 
+# string.byte_at allocates nothing.
+test-perceus-byte-at-no-alloc: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/byte_at_no_alloc.kai; \
+	exp=../examples/perceus/byte_at_no_alloc.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-byte-at-no-alloc.c \
+	  || { echo "perceus-byte-at-no-alloc FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-byte-at-no-alloc.c -o build/s2-byte-at-no-alloc $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-byte-at-no-alloc > build/s2-byte-at-no-alloc.out 2> build/s2-byte-at-no-alloc.rc; \
+	diff -q $$exp build/s2-byte-at-no-alloc.out > /dev/null \
+	  || { echo "perceus-byte-at-no-alloc FAIL (output diff)"; diff $$exp build/s2-byte-at-no-alloc.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-byte-at-no-alloc.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 100 ] \
+	  && echo "perceus-byte-at-no-alloc OK (alloc_total=$$tot < 100)" \
+	  || { echo "perceus-byte-at-no-alloc FAIL (alloc_total=$$tot)"; exit 1; }
+
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element
