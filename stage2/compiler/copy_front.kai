@@ -7,6 +7,7 @@ import compiler.copies
 import compiler.copy_chunks
 import compiler.copy_inst
 import compiler.copy_policy
+import compiler.lift_args
 import compiler.decl_pieces
 import compiler.core_builtins
 import compiler.ctor_ix
@@ -66,7 +67,7 @@ pub(pkg) fn copy_front(
   policy: CopyPolicy
 ): CopyFront / Console + File + Mutable {
   let r = ready(typed, fx)
-  let (cx, got, found) = bought_and_checked(typed, fx, r, policy)
+  let (cx, got, found, lifted) = bought_and_checked(typed, fx, r, policy)
   let bindings = map(got.copies, c => CopyBinding { copy: poly_decl_fid(c.decl), bound: c.bound })
   let ds = got.decls ++ map(got.copies, .decl)
   let shared = share_copies(ds, r.needs, r.prog.decls, cx, bindings, fx.root)
@@ -74,7 +75,7 @@ pub(pkg) fn copy_front(
     prog: r.prog,
     decls: canon_handle_instances(shared.decls),
     specs: copy_names(got.copies),
-    rows: shared.rows,
+    rows: shared.rows ++ lifted,
     shared: got.shared,
     cx,
     verdict: vd_merge([endless_verdict(fx, got), checks_verdict(found)])
@@ -84,7 +85,7 @@ pub(pkg) fn copy_front(
 ## The verdict `copy_front` gives, which no policy changes, without the program.
 pub(pkg) fn copy_checks(typed: TypedProgram, fx: FrontCx): Verdict / Console + File + Mutable {
   let r = ready(typed, fx)
-  let (_, got, found) = bought_and_checked(typed, fx, r, copies_none())
+  let (_, got, found, _) = bought_and_checked(typed, fx, r, copies_none())
   vd_merge([endless_verdict(fx, got), checks_verdict(found)])
 }
 
@@ -108,8 +109,8 @@ fn bought_and_checked(
   fx: FrontCx,
   r: Ready,
   policy: CopyPolicy
-): (InstCx, Copies, [[Diagnostic]]) / Console + File + Mutable {
-  let base = inst_cx(
+): (InstCx, Copies, [[Diagnostic]], [NEnt]) / Console + File + Mutable {
+  let typed_cx = inst_cx(
     r.prog.decls,
     r.needs,
     r.insts,
@@ -120,7 +121,13 @@ fn bought_and_checked(
     fx.root,
     policy.own_known
   )
-  let jobs = [Check, ...map(pieces_of(r.prog.decls), p => Buy(p.fst, p.snd))]
+  let (base, bought_from, rows) = if policy.own_known {
+    let a = lift_args(typed_cx, r.prog.decls)
+    (inst_declaring(typed_cx, a.decls), a.decls, a.rows)
+  } else {
+    (typed_cx, r.prog.decls, [])
+  }
+  let jobs = [Check, ...map(pieces_of(bought_from), p => Buy(p.fst, p.snd))]
   let halves = __par_map(
     jobs,
     job => match job {
@@ -140,7 +147,7 @@ fn bought_and_checked(
           }
         )
       )
-      (cx, got, found)
+      (cx, got, found, rows)
     }
     _ -> panic("copies: the checks of the front are missing")
   }

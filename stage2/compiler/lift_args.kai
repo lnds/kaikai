@@ -1,0 +1,112 @@
+## Turns a lambda handed to another module's generic into a function of the module that wrote it.
+##
+## The copy then calls it by name, with raw arguments where its types have them, and its lines stay in
+## its own file, which a body pasted into the copy would not.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.copy_beta
+import compiler.ast_map
+import compiler.copy_inst
+import compiler.infer_clause_holes
+import compiler.known_fn
+import compiler.lift_local_fns
+import compiler.spec_names
+import compiler.symtab
+
+## The program with those lambdas lifted, and the table rows of the functions they became.
+pub(pkg) type ArgsLifted = { decls: [Decl], rows: [NEnt] }
+
+# The function being read: what its lifted lambdas are named after, its module, and those made so far.
+type From = { stem: String, home: String, mo: Option[String], made: Array[[(NEnt, Decl)]] }
+
+## `decls` with each such lambda lifted; `root` homes the root file's.
+pub(pkg) fn lift_args(cx: InstCx, decls: [Decl]): ArgsLifted / Mutable + Console {
+  let done = map(decls, d => lift_in(cx, d))
+  ArgsLifted {
+    decls: flat_map(done, p => [p.fst, ...map(p.snd, .snd)]),
+    rows: flat_map(done, p => map(p.snd, .fst))
+  }
+}
+
+# A generic function is left alone: its lambdas are at types only its copies know.
+fn lift_in(cx: InstCx, d: Decl): (Decl, [(NEnt, Decl)]) / Mutable + Console = match d {
+  DFn(p, fid, [], ps, ret, row, body, l, c, nl, nc, mo) -> {
+    let from = From {
+      stem: "__kai_arg_#{rt_name(cx.tab, fnid_sym(fid))}_#{sym_raw(fnid_sym(fid))}",
+      home: mo ?? cx.root,
+      mo,
+      made: array_make(1, [])
+    }
+    let body1 = walk(cx, from, body)
+    (
+      DFn(p, fid, [], ps, ret, row, body1, l, c, nl, nc, mo),
+      list.reverse(array_get(from.made, 0))
+    )
+  }
+  _ -> (d, [])
+}
+
+fn walk(cx: InstCx, from: From, e: Expr): Expr / Mutable + Console {
+  let deeper = Expr { ...e, kind: prc_map_expr_kind(e.kind, x => walk(cx, from, x)) }
+  match deeper.kind {
+    ECall(f, args) -> match f.kind {
+      ESym(s, _) -> match foreign_places(cx, from, s) {
+        [] -> deeper
+        places -> Expr {
+          ...e,
+          kind: ECall(
+            f,
+            map(
+              enumerate(args),
+              a => if contains(places, a.fst) { lifted(cx, from, a.snd) } else { a.snd }
+            )
+          )
+        }
+      }
+      _ -> deeper
+    }
+    _ -> deeper
+  }
+}
+
+# The places of the function parameters of the generic `s`, when another module declares it.
+fn foreign_places(cx: InstCx, from: From, s: SymId): [Int] / Mutable =
+  match copied_decl(cx, s) {
+    Some(d) -> if decl_module(cx, d) == from.home { [] } else { fn_param_places(d) }
+    None -> []
+  }
+
+fn lifted(cx: InstCx, from: From, a: Expr): Expr / Mutable + Console =
+  match (a.kind, a.ty) {
+    (ELambda(ps, body), Some(TyFnT(doms, ret, fx))) ->
+      if tuple_concrete([ret, ...doms]) and is_own_code(a) {
+        let made = array_get(from.made, 0)
+        let row = NEnt(
+          NCFn,
+          "#{from.stem}_#{list.length(made)}",
+          from.home,
+          false,
+          NmHelper
+        )
+        let fid = FnId(nent_sym(row), spec_none())
+        let d = lambda_decl(fid, ps, doms, ret, fx, body, a, from.mo)
+        array_set(from.made, 0, [(row, d), ...made])
+        Expr { ...a, kind: ESym(nent_sym(row), spec_none()) }
+      } else {
+        a
+      }
+    _ -> a
+  }
+
+# A lambda that captures nothing and performs nothing, and does more than hand its arguments to a name.
+fn is_own_code(a: Expr): Bool = match known_form(a, r => is_name(r)) {
+  Some(KfLambda(_, _)) -> true
+  _ -> false
+}
+
+fn is_name(r: Expr): Bool = match r.kind {
+  ESym(_, _) -> true
+  _ -> false
+}
