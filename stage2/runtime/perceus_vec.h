@@ -265,6 +265,20 @@ __attribute__((always_inline)) static inline KaiValue *kai_variant_reuse_at(KaiV
     return kai_variant_u(ctor, n, slots);
 }
 
+/* Turn a raw-slot array into a boxed one, in place. The first boxed read
+   pays it once, so code generic in the element costs what it costs over
+   any array. Equal neighbours share a box, as `array_make` shared `init`. */
+KAI_RT_SHARED KAI_RC_NOINLINE void kai_array_box(KaiValue *a) {
+    double *raw = (double *) a->as.arr.items;
+    KaiValue **boxes = (KaiValue **) kai_heap_malloc((size_t) a->as.arr.cap * sizeof(KaiValue *));
+    for (int64_t i = 0; i < a->as.arr.len; ++i)
+        boxes[i] = i > 0 && memcmp(&raw[i], &raw[i - 1], sizeof(double)) == 0
+                       ? kai_incref(boxes[i - 1]) : kai_real(raw[i]);
+    kai_heap_free(raw);
+    a->as.arr.items = boxes;
+    a->sub = 0;
+}
+
 /* Allocate an array of `len` slots, each initialised to `init`
    (incref'd once per slot). Caller owns the returned array. */
 KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_array_make(int64_t len, KaiValue *init) {
@@ -272,6 +286,13 @@ KAI_RT_SHARED KAI_RC_NOINLINE KaiValue *kai_array_make(int64_t len, KaiValue *in
     KaiValue *v = kai_alloc(KAI_ARRAY);
     v->as.arr.len = len;
     v->as.arr.cap = len > 0 ? len : 1;
+    if (len > 0 && kai_is_ptr(init) && init->tag == KAI_REAL) {
+        v->sub = KAI_REAL;
+        double *raw = (double *) kai_heap_malloc((size_t) v->as.arr.cap * sizeof(double));
+        for (int64_t i = 0; i < len; ++i) raw[i] = init->as.r;
+        v->as.arr.items = (KaiValue **) raw;
+        return v;
+    }
     v->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) v->as.arr.cap * sizeof(KaiValue *));
     for (int64_t i = 0; i < len; ++i) v->as.arr.items[i] = kai_incref(init);
     return v;
@@ -285,14 +306,31 @@ static KaiValue *kai_array_grow_impl(KaiValue *a, int64_t new_len, KaiValue *ini
     if (!a || a->tag != KAI_ARRAY) {
         kai_eprintf("kai: array_grow: not an array\n"); kai_exit(1);
     }
+    /* An empty array takes its representation from its first fill. */
+    if (a->as.arr.len == 0 && new_len > 0) {
+        int flat = kai_is_ptr(init) && init->tag == KAI_REAL;
+        if (flat != (a->sub == KAI_REAL)) {
+            kai_heap_free(a->as.arr.items);
+            a->as.arr.cap = new_len;
+            a->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) new_len *
+                (flat ? sizeof(double) : sizeof(KaiValue *)));
+            a->sub = flat ? KAI_REAL : 0;
+        }
+    }
+    size_t width = a->sub ? sizeof(double) : sizeof(KaiValue *);
     if (new_len > a->as.arr.cap) {
         int64_t nc = a->as.arr.cap * 2;
         if (nc < new_len) nc = new_len;
         a->as.arr.items = (KaiValue **) kai_heap_realloc(a->as.arr.items,
-            (size_t) a->as.arr.cap * sizeof(KaiValue *), (size_t) nc * sizeof(KaiValue *));
+            (size_t) a->as.arr.cap * width, (size_t) nc * width);
         a->as.arr.cap = nc;
     }
-    for (int64_t i = a->as.arr.len; i < new_len; ++i) a->as.arr.items[i] = kai_incref(init);
+    if (a->sub) {
+        double *raw = (double *) a->as.arr.items;
+        for (int64_t i = a->as.arr.len; i < new_len; ++i) raw[i] = init->as.r;
+    } else {
+        for (int64_t i = a->as.arr.len; i < new_len; ++i) a->as.arr.items[i] = kai_incref(init);
+    }
     if (new_len > a->as.arr.len) a->as.arr.len = new_len;
     return kai_incref(a);
 }
@@ -308,6 +346,7 @@ static KaiValue *kai_array_get_impl(KaiValue *a, int64_t i) {
                  (long long) i, (long long) a->as.arr.len);
         kai_trap_abort(buf);
     }
+    if (a->sub) kai_array_box(a);
     return kai_incref(a->as.arr.items[i]);
 }
 
@@ -322,6 +361,11 @@ static KaiValue *kai_array_set_impl(KaiValue *a, int64_t i, KaiValue *v) {
         snprintf(buf, sizeof(buf), "index %lld out of range (len=%lld)",
                  (long long) i, (long long) a->as.arr.len);
         kai_trap_abort(buf);
+    }
+    if (a->sub) {
+        ((double *) a->as.arr.items)[i] = v->as.r;
+        kai_decref(v);
+        return kai_incref(a);
     }
     kai_decref(a->as.arr.items[i]);
     a->as.arr.items[i] = v;

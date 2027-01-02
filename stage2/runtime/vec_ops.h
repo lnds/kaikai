@@ -724,6 +724,14 @@ KAI_RT_SHARED int kai_op_eq(KaiValue *a, KaiValue *b) {
         case KAI_CLOSURE: return 0;      /* closures are not equatable */
         case KAI_ARRAY: {                /* contents; `array_same` is identity */
             if (a->as.arr.len != b->as.arr.len) return 0;
+            if (a->sub || b->sub) {
+                for (int64_t i = 0; i < a->as.arr.len; ++i) {
+                    double x = a->sub ? ((double *) a->as.arr.items)[i] : a->as.arr.items[i]->as.r;
+                    double y = b->sub ? ((double *) b->as.arr.items)[i] : b->as.arr.items[i]->as.r;
+                    if (x != y) return 0;
+                }
+                return 1;
+            }
             for (int64_t i = 0; i < a->as.arr.len; ++i) {
                 if (!kai_op_eq(a->as.arr.items[i], b->as.arr.items[i])) return 0;
             }
