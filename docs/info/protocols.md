@@ -24,6 +24,12 @@ An operator on a non-primitive type calls the matching impl: `a + b` is
 `Add.add`, and unary `-x` is `Neg.neg`. A type with no impl is a compile
 error at the operator.
 
+`Show` covers the primitives (a `Byte` shows as its decimal value), lists,
+`Array`, `Vec`, tuples, `Option`, `Result`, maps, sets, the numeric
+carriers (`BigInt`, `Rational`, `Decimal`, `DecimalBig`), `Date`, and
+`Complex`, which shows as `a + bi` or `a - bi` with each part written as
+its `Real` shows (`1 - 2i`).
+
 Most user code never declares a new protocol. Implementing the
 stdlib ones for your types is the common case.
 
