@@ -31,6 +31,7 @@ KaiValue *kaix_array_length_borrow_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_length_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_make_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_same_thunk(KaiValue *s, KaiValue **a, int n);
+KaiValue *kaix_value_is_string_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_set_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_array_take_thunk(KaiValue *s, KaiValue **a, int n);
 void kaix_assert_check(KaiValue *cond, const char *msg);
