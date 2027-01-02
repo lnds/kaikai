@@ -6062,19 +6062,19 @@ test-perceus-1143-pipe-fusion-ring: $(TARGET) build
 # must fuse AND type-check: the purity gate synthesises each stage in
 # isolation, so a field read on an unannotated param must not stay
 # deferred on an unpinned receiver. Gate: compiles + exact output + the
-# emitted C still calls the fused `map_sum`.
+# emitted C runs the fused loop.
 test-perceus-1186-map-pipe-terminal-field: $(TARGET) build
 	@set -e; \
 	src=../examples/perceus/pipe_fusion_terminal_field_1186.kai; \
 	exp=../examples/perceus/pipe_fusion_terminal_field_1186.out.expected; \
 	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-1186mptf.c \
 	  || { echo "perceus-1186-map-pipe-terminal-field FAIL (kaic2 errored — annotation-needed regression)"; exit 1; }; \
-	grep -q map_sum build/s2-1186mptf.c \
-	  || { echo "perceus-1186-map-pipe-terminal-field FAIL (no map_sum — fusion regressed)"; exit 1; }; \
+	grep -q '_fz_[0-9_]*go' build/s2-1186mptf.c \
+	  || { echo "perceus-1186-map-pipe-terminal-field FAIL (no fused loop — fusion regressed)"; exit 1; }; \
 	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-1186mptf.c -o build/s2-1186mptf $(LDLIBS_M); \
 	./build/s2-1186mptf > build/s2-1186mptf.out; \
 	diff -q $$exp build/s2-1186mptf.out > /dev/null \
-	  && echo "perceus-1186-map-pipe-terminal-field OK (field-stage map-pipe fused into map_sum and typed)" \
+	  && echo "perceus-1186-map-pipe-terminal-field OK (field-stage map-pipe fused into a loop and typed)" \
 	  || { echo "perceus-1186-map-pipe-terminal-field FAIL (output diff)"; diff $$exp build/s2-1186mptf.out; exit 1; }
 
 # Closure specialisation, native. The idiomatic `vec.foldl`
