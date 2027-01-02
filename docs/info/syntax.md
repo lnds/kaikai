@@ -1503,6 +1503,10 @@ labels. Names do not add field access: read a payload with a pattern. A
 function *value* (a local `fn` bound to another name included) takes no
 labels. Arguments are evaluated in the order written.
 
+When several functions of one name order the labels differently, the value
+each takes first picks the one, as the first argument of a positional call
+does; when that leaves none or more than one, qualify the call.
+
 `x |> T(..)` builds a record, or calls a `#[constructor]` or a variant,
 with `x` first: `1 |> Point(2)` is `Point(1, 2)`.
 
