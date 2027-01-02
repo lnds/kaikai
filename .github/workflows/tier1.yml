@@ -79,6 +79,9 @@ jobs:
       tsan: ${{ steps.tsan.outputs.run }}
       wasm: ${{ steps.wasm.outputs.run }}
       web: ${{ steps.web.outputs.run }}
+      parts: ${{ steps.main-only.outputs.parts }}
+      asan-shards: ${{ steps.main-only.outputs.asan-shards }}
+      gcc15: ${{ steps.main-only.outputs.gcc15 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,6 +194,33 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "Diff changes no file of the browser target; tier1-web skipped."
           fi
+      # The gates a PR leaves to the scheduled runs of main, as it does the
+      # WebAssembly walks: the fmt meaning-preservation corpus, the thread-count
+      # gate, the gcc 15 job and the demos under ASAN. A PR runs one only when
+      # it changes that gate's own files. Non-PR events always run them.
+      - name: Which of the gates left to main does this diff run?
+        id: main-only
+        run: |
+          parts='"kai-cli-1","kai-cli-2","kai-cli-3","rc-leak-1","rc-leak-2","fmt-suite","linearity"'
+          fmt=true; threads=true; gcc15=true; demos=true
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only \
+              "${{ github.event.pull_request.base.sha }}" \
+              "${{ github.event.pull_request.head.sha }}")
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qE '^\.github/workflows/tier1\.yml$'; then
+              echo "$CHANGED" | grep -qE '^(stage2/compiler/fmt[^/]*\.kai|tests/fmt_property\.sh|examples/fmt/)' || fmt=false
+              echo "$CHANGED" | grep -qE '^(tools/check-threads-gate\.sh$|examples/check_threads/)' || threads=false
+              echo "$CHANGED" | grep -qE '^tools/test-musttail-gcc\.sh$' || gcc15=false
+              echo "$CHANGED" | grep -qE '^demos/' || demos=false
+            fi
+          fi
+          [ "$fmt" = false ] || parts="$parts,\"fmt-property-1\",\"fmt-property-2\",\"fmt-property-3\""
+          [ "$threads" = false ] || parts="$parts,\"check-threads\""
+          if [ "$demos" = true ]; then asan='["a","b","c"]'; else asan='["b","c"]'; fi
+          echo "parts=[$parts]" >> "$GITHUB_OUTPUT"
+          echo "asan-shards=$asan" >> "$GITHUB_OUTPUT"
+          echo "gcc15=$gcc15" >> "$GITHUB_OUTPUT"
+          echo "fmt-property=$fmt check-threads=$threads gcc15=$gcc15 asan demos=$demos"
       # Scope of the tier1-tsan gate: the code that can produce a data race
       # under the M:N scheduler. Non-PR events always run.
       - name: Does this diff reach the M:N surface?
@@ -833,7 +863,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [fmt-property-1, fmt-property-2, fmt-property-3, kai-cli-1, kai-cli-2, kai-cli-3, rc-leak-1, rc-leak-2, fmt-suite, linearity]
+        part: ${{ fromJSON(needs.changes.outputs.parts) }}
     name: tier1-part (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -868,7 +898,7 @@ jobs:
   # modular C must compile.
   tier1-gcc15:
     needs: [changes, build]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.gcc15 == 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
@@ -895,7 +925,7 @@ jobs:
       # signal, not redundant work.
       fail-fast: false
       matrix:
-        shard: [a, b, c]
+        shard: ${{ fromJSON(needs.changes.outputs.asan-shards) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1319,7 +1349,7 @@ jobs:
           if [ "$asan" = "true" ] && [ "$ra" != "success" ]; then
             echo "::error::tier1 FAIL — tier1-asan did not succeed"; exit 1
           fi
-          if [ "${{ needs.tier1-gcc15.result }}" != "success" ]; then
+          if [ "${{ needs.changes.outputs.gcc15 }}" = "true" ] && [ "${{ needs.tier1-gcc15.result }}" != "success" ]; then
             echo "::error::tier1 FAIL — tier1-gcc15 did not succeed"; exit 1
           fi
-          echo "tier1 OK — tier0, bootstrap, fast-gates, all shards, tier1-gcc15 and tier1-asan (when in scope) green"
+          echo "tier1 OK — tier0, bootstrap, fast-gates, all shards, and tier1-gcc15 and tier1-asan when in scope, green"

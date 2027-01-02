@@ -569,11 +569,11 @@ be fixed or excused against an open, numbered issue.
 Cost is four `kaic2` invocations per file, ~18 minutes serial, so the
 script fans out over `$(nproc)` workers (`FMT_PROPERTY_JOBS` overrides) —
 the work is per-file independent. It runs in three `tier1-part` jobs of
-`tier1.yml`, a third of the corpus each. It must run unconditionally: the work under a shard's
-`TIER1_SELFHOSTS` guard is skipped on a PR that changes no compiler source,
-and a formatter gate that went quiet with it would be silently inert exactly
-when nobody touched the formatter — the corpus it checks can still regress
-from a stdlib or fixture change. Nor does the whole sweep fit one job: it is
+`tier1.yml`, a third of the corpus each, in the scheduled runs of `main` and on
+a PR that changes the formatter or the harness (§Jobs that a pull request does
+not run). The corpus it checks can still
+regress from a stdlib or fixture change; the scheduled run finds that, the PR
+does not. Nor does the whole sweep fit one job: it is
 one CPU-bound `xargs` fan-out with no serial section, and on a 4-vCPU runner
 it took 16–26 minutes for the same corpus depending on the host. So the
 parts pass `FMT_PROPERTY_SHARD=1/3` to `3/3`: `FMT_PROPERTY_SHARD=I/N` keeps
@@ -640,6 +640,10 @@ job's own files does.
 |---|---|---|
 | `tier1-wasm` (`tier1.yml`) | every 4 hours | `stage2/wasi/`, `stage2/web/`, `examples/wasi/`, `examples/web*`, `tools/kai/cli_{wasi,wasm}.kai`, its harness and baselines, the workflow |
 | `tier1-web` (`tier1.yml`) | every 4 hours | `stage2/web/`, `examples/web*`, `tools/kai/cli_wasm.kai`, its harness, the workflow |
+| `tier1-part (fmt-property-N)` (`tier1.yml`) | every 4 hours | `stage2/compiler/fmt*.kai`, `tests/fmt_property.sh`, `examples/fmt/`, the workflow |
+| `tier1-part (check-threads)` (`tier1.yml`) | every 4 hours | `tools/check-threads-gate.sh`, `examples/check_threads/`, the workflow |
+| `tier1-gcc15` (`tier1.yml`) | every 4 hours | `tools/test-musttail-gcc.sh`, the workflow |
+| `tier1-asan (a)`, the demos under ASAN (`tier1.yml`) | every 4 hours | `demos/`, the workflow |
 | `native-wasm` (`tier1-native.yml`) | every 4 hours | as `tier1-wasm`, with its own baselines and `tools/gen-runtime-bc.sh` |
 | `linux-aarch64`, `tarball`, `install` (`linux-aarch64.yml`) | daily | `scripts/build-release.sh`, `install.sh`, `tools/ci-install-toolchain.sh`, the workflow |
 | `prune-differential` (`prune-differential.yml`) | daily | its scripts and skip list, the workflow |
