@@ -6339,7 +6339,7 @@ test-perceus-1135-vec-value: $(TARGET) build
 # shows the buffers stayed unique (vec_cow=0) within the allocation bound.
 test-perceus-flat-collections: $(TARGET) build
 	@set -e; \
-	for name in sort_flat_buffer; do \
+	for name in sort_flat_buffer map_unique_in_place hashmap_unique_in_place; do \
 	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
 	    || { echo "perceus-flat-collections FAIL ($$name kaic2 errored)"; exit 1; }; \
