@@ -1,17 +1,18 @@
-## Fold the boxes of raw Ints that never leave their function.
+## Fold the boxes of raw scalars that never leave their function.
 ##
-## An Int register boxed only to be added, subtracted, multiplied, copied, dup'd,
-## dropped or unboxed again is never boxed: the arithmetic runs on the raw words,
-## and the dups and drops of boxes that no longer exist go with them. A box that
-## is read anywhere else (passed, returned, stored, tested) keeps its definition
-## and every use.
+## A number boxed only to be added, subtracted, multiplied, divided, converted, copied,
+## dup'd, dropped or unboxed again is never boxed: the arithmetic runs on the
+## raw words, and the dups and drops of boxes that no longer exist go with
+## them. A box that is read anywhere else (passed, returned, stored, tested)
+## keeps its definition and every use.
 
 import compiler.ast_ids
 import compiler.kir
 import compiler.kir_inline_beta
+import compiler.kir_syms.{raw_scalar_slot}
 import compiler.util
 
-## `kp` with the boxes of purely local raw Ints folded away.
+## `kp` with the boxes of purely local raw scalars folded away.
 pub(pkg) fn kir_box_fold_program(kp: KProgram): KProgram =
   KProgram { ...kp, fns: map(kp.fns, bf_fn) }
 
@@ -29,33 +30,98 @@ fn bf_fn(f: KFn): KFn {
   }
 }
 
-type BfDef = BfBox(KVal) | BfCopy(String) | BfArith(BinOp, KVal, KVal)
+# `BfBox` carries the scalar boxed and whether its register is assigned again,
+# so that the raw value has to be copied where the box was made.
+type BfDef
+  = BfBox(RawScalar, KVal, Bool)
+  | BfCopy(String)
+  | BfArith(BinOp, KVal, KVal)
+  | BfConv(BfCast, String)
+
+# A numeric conversion the runtime does over a box and a register does raw.
+type BfCast = BfTrunc | BfWiden
+
+fn bf_cast_of(callee: String): Option[BfCast] = match callee {
+  "kaix_core_real_to_int" -> Some(BfTrunc)
+  "kaix_core_int_to_real" -> Some(BfWiden)
+  _ -> None
+}
+
+fn bf_cast_from(c: BfCast): RawScalar = match c {
+  BfTrunc -> RwReal
+  BfWiden -> RwInt
+}
+
+fn bf_cast_to(c: BfCast): RawScalar = match c {
+  BfTrunc -> RwInt
+  BfWiden -> RwReal
+}
+
+fn bf_cast_op(c: BfCast): PrimOp = match c {
+  BfTrunc -> KpRealToInt
+  BfWiden -> KpIntToReal
+}
 
 type BfCand = BfCand(String, BfDef)
 
 fn bf_cands(f: KFn, stmts: [KStmt]): [BfCand] = flat_map(stmts, s => bf_cand_of(f, stmts, s))
 
 fn bf_cand_of(f: KFn, stmts: [KStmt], s: KStmt): [BfCand] = match s {
-  KLet(x, SBoxed, KPrim(KpBox(RwInt), [r]), _) ->
-    if bf_stable(f, stmts, x) and bf_raw_ok(f, stmts, r) { [BfCand(x, BfBox(r))] } else { [] }
+  KLet(x, SBoxed, KPrim(KpBox(sc), [r]), _) ->
+    if bf_numeric(sc) and bf_stable(f, stmts, x) {
+      match r {
+        KVar(n) -> [BfCand(x, BfBox(sc, r, not bf_stable(f, stmts, n)))]
+        KIntV(_) -> [BfCand(x, BfBox(sc, r, false))]
+        KRealV(_) -> [BfCand(x, BfBox(sc, r, false))]
+        KFixedV(_, _) -> [BfCand(x, BfBox(sc, r, false))]
+        _ -> []
+      }
+    } else {
+      []
+    }
   KLet(y, SBoxed, KLitOp(KVar(x)), _) ->
     if bf_stable(f, stmts, y) { [BfCand(y, BfCopy(x))] } else { [] }
+  KLet(y, SBoxed, KCall(callee, [KVar(x)]), _) -> match bf_cast_of(callee) {
+    Some(c) -> if bf_stable(f, stmts, y) { [BfCand(y, BfConv(c, x))] } else { [] }
+    None -> []
+  }
   KLet(z, SBoxed, KPrim(KpBin(op, _), [a, b]), _) ->
     if bf_arith(op) and bf_stable(f, stmts, z) { [BfCand(z, BfArith(op, a, b))] } else { [] }
   _ -> []
+}
+
+# The scalars whose box is a heap cell, or a word arithmetic has to untag.
+fn bf_numeric(s: RawScalar): Bool = match s {
+  RwInt -> true
+  RwReal -> true
+  RwInt32 -> true
+  RwUInt32 -> true
+  RwUInt64 -> true
+  RwInt128 -> true
+  _ -> false
 }
 
 fn bf_arith(op: BinOp): Bool = match op {
   BoAdd -> true
   BoSub -> true
   BoMul -> true
+  BoDiv -> true
   _ -> false
 }
 
-fn bf_raw_ok(f: KFn, stmts: [KStmt], r: KVal): Bool = match r {
-  KIntV(_) -> true
-  KVar(n) -> bf_stable(f, stmts, n)
-  _ -> false
+# The scalar the value `v` boxes, when the candidates say which.
+fn bf_scalar(cs: [BfCand], v: KVal): Option[RawScalar] = match v {
+  KVar(n) -> match bf_def_of(cs, n) {
+    Some(BfBox(s, _, _)) -> Some(s)
+    Some(BfCopy(src)) -> bf_scalar(cs, KVar(src))
+    Some(BfConv(c, _)) -> Some(bf_cast_to(c))
+    Some(BfArith(_, a, b)) -> match bf_scalar(cs, a) {
+      Some(s) -> Some(s)
+      None -> bf_scalar(cs, b)
+    }
+    None -> None
+  }
+  _ -> None
 }
 
 # Defined once and never stored into.
@@ -117,8 +183,14 @@ fn bf_stmt_facts(ss: [KStmt], names: [String], acc: BfFacts): BfFacts = match ss
 fn bf_one(s: KStmt, names: [String], acc: BfFacts): BfFacts = match s {
   KRC(KDup(KVar(_)), _) -> acc
   KRC(KDrop(KVar(_)), _) -> acc
-  KLet(_, _, KPrim(KpUnbox(RwInt), [KVar(_)]), _) -> acc
+  KLet(_, _, KPrim(KpUnbox(_), [KVar(_)]), _) -> acc
   KLet(y, _, KLitOp(KVar(x)), _) ->
+    if list_has(names, y) {
+      BfFacts { ...acc, need: [(x, y), ...acc.need] }
+    } else {
+      bf_stray(s, names, acc)
+    }
+  KLet(y, _, KCall(_, [KVar(x)]), _) ->
     if list_has(names, y) {
       BfFacts { ...acc, need: [(x, y), ...acc.need] }
     } else {
@@ -164,7 +236,7 @@ fn bf_fix(cs: [BfCand], keep: [String], need: [(String, String)]): [String] {
 }
 
 fn bf_holds(cs: [BfCand], n: String, keep: [String], need: [(String, String)]): Bool =
-  bf_def_ok(bf_def_of(cs, n), keep)
+  bf_def_ok(cs, bf_def_of(cs, n), keep)
     and (not any(
       need,
       p => match p {
@@ -172,20 +244,40 @@ fn bf_holds(cs: [BfCand], n: String, keep: [String], need: [(String, String)]): 
       }
     ))
 
-fn bf_def_of(cs: [BfCand], n: String): BfDef = match cs {
-  [] -> BfBox(KUnitV)
-  [BfCand(m, d), ...rest] -> if m == n { d } else { bf_def_of(rest, n) }
+fn bf_def_of(cs: [BfCand], n: String): Option[BfDef] = match cs {
+  [] -> None
+  [BfCand(m, d), ...rest] -> if m == n { Some(d) } else { bf_def_of(rest, n) }
 }
 
-fn bf_def_ok(d: BfDef, keep: [String]): Bool = match d {
-  BfBox(_) -> true
-  BfCopy(s) -> list_has(keep, s)
-  BfArith(_, a, b) -> bf_atom_ok(a, keep) and bf_atom_ok(b, keep)
+# `/` traps on a zero integer divisor, so only a Real one runs raw.
+fn bf_def_ok(cs: [BfCand], d: Option[BfDef], keep: [String]): Bool = match d {
+  Some(BfBox(_, _, _)) -> true
+  Some(BfCopy(s)) -> list_has(keep, s)
+  Some(BfConv(c, x)) -> list_has(keep, x)
+    and (match bf_scalar(cs, KVar(x)) {
+      Some(sc) -> sc == bf_cast_from(c)
+      None -> false
+    })
+  Some(BfArith(op, a, b)) -> bf_atom_ok(a, keep)
+    and bf_atom_ok(b, keep)
+    and (match bf_arith_scalar(cs, a, b) {
+      Some(RwReal) -> true
+      Some(_) -> op != BoDiv
+      None -> false
+    })
+  None -> false
+}
+
+fn bf_arith_scalar(cs: [BfCand], a: KVal, b: KVal): Option[RawScalar] = match bf_scalar(cs, a) {
+  Some(s) -> Some(s)
+  None -> bf_scalar(cs, b)
 }
 
 fn bf_atom_ok(v: KVal, keep: [String]): Bool = match v {
   KVar(x) -> list_has(keep, x)
   KIntV(_) -> true
+  KRealV(_) -> true
+  KFixedV(_, _) -> true
   _ -> false
 }
 
@@ -195,35 +287,53 @@ fn bf_stmts(ss: [KStmt], keep: [String], cs: [BfCand]): [KStmt] =
   flat_map(ss, s => bf_stmt(s, keep, cs))
 
 fn bf_stmt(s: KStmt, keep: [String], cs: [BfCand]): [KStmt] = match s {
-  KLet(x, _, KPrim(KpBox(RwInt), [_]), _) -> if list_has(keep, x) { [] } else { [s] }
+  KLet(x, _, KPrim(KpBox(sc), [r]), pos) ->
+    if list_has(keep, x) { bf_pin(cs, x, sc, r, pos) } else { [s] }
   KLet(y, _, KLitOp(KVar(_)), _) -> if list_has(keep, y) { [] } else { [s] }
-  KLet(z, _, KPrim(KpBin(op, _), [a, b]), pos) ->
-    if list_has(keep, z) {
-      [
+  KLet(y, _, KCall(callee, [KVar(x)]), pos) ->
+    match (list_has(keep, y), bf_cast_of(callee)) {
+      (true, Some(c)) -> [
         KLet(
-          bf_raw_name(z),
-          SInt64,
-          KPrim(KpRawBin(RwInt, op), [bf_raw(a, cs), bf_raw(b, cs)]),
+          bf_raw_name(y),
+          raw_scalar_slot(bf_cast_to(c)),
+          KPrim(bf_cast_op(c), [bf_raw(KVar(x), cs)]),
           pos
         )
       ]
-    } else {
-      [s]
+      _ -> [s]
+    }
+  KLet(z, _, KPrim(KpBin(op, _), [a, b]), pos) ->
+    match (list_has(keep, z), bf_arith_scalar(cs, a, b)) {
+      (true, Some(sc)) -> [
+        KLet(
+          bf_raw_name(z),
+          raw_scalar_slot(sc),
+          KPrim(KpRawBin(sc, op), [bf_raw(a, cs), bf_raw(b, cs)]),
+          pos
+        )
+      ]
+      _ -> [s]
     }
   KRC(KDup(KVar(x)), _) -> if list_has(keep, x) { [] } else { [s] }
   KRC(KDrop(KVar(x)), _) -> if list_has(keep, x) { [] } else { [s] }
-  KLet(u, sl, KPrim(KpUnbox(RwInt), [KVar(x)]), pos) ->
+  KLet(u, sl, KPrim(KpUnbox(_), [KVar(x)]), pos) ->
     if list_has(keep, x) { [KLet(u, sl, KLitOp(bf_raw(KVar(x), cs)), pos)] } else { [s] }
   _ -> [s]
 }
+
+fn bf_pin(cs: [BfCand], x: String, sc: RawScalar, r: KVal, pos: KPos): [KStmt] =
+  match bf_def_of(cs, x) {
+    Some(BfBox(_, _, true)) -> [KLet(bf_raw_name(x), raw_scalar_slot(sc), KLitOp(r), pos)]
+    _ -> []
+  }
 
 fn bf_raw_name(z: String): String = cat2(z, "$bx")
 
 fn bf_raw(v: KVal, cs: [BfCand]): KVal = match v {
   KVar(x) -> match bf_def_of(cs, x) {
-    BfBox(r) -> r
-    BfCopy(s) -> bf_raw(KVar(s), cs)
-    BfArith(_, _, _) -> KVar(bf_raw_name(x))
+    Some(BfBox(_, r, false)) -> r
+    Some(BfCopy(s)) -> bf_raw(KVar(s), cs)
+    _ -> KVar(bf_raw_name(x))
   }
   _ -> v
 }
