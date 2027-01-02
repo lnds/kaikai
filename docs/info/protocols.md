@@ -30,6 +30,11 @@ carriers (`BigInt`, `Rational`, `Decimal`, `DecimalBig`), `Date`, and
 `Complex`, which shows as `a + bi` or `a - bi` with each part written as
 its `Real` shows (`1 - 2i`).
 
+`Queue` and `Stack` show as `[a, b]`, front or top first; `HashMap` and
+`HashSet` show like `Map` and `Set`. A `Duration` shows as decimal seconds
+(`1.5s`), an `Instant` and a `WallTime` as `Instant(1.5s)` and
+`WallTime(1.5s)`, and a `Period` as an ISO 8601 duration (`P1Y2M3D`).
+
 Most user code never declares a new protocol. Implementing the
 stdlib ones for your types is the common case.
 
