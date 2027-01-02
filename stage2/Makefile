@@ -6075,6 +6075,70 @@ test-perceus-string-append-in-place: $(TARGET) build
 	  && echo "perceus-string-append-in-place OK (alloc_total=$$tot < 101000)" \
 	  || { echo "perceus-string-append-in-place FAIL (alloc_total=$$tot)"; exit 1; }
 
+# A literal list or record is built once.
+test-perceus-static-aggregates: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/static_aggregates.kai; \
+	exp=../examples/perceus/static_aggregates.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-static-aggregates.c \
+	  || { echo "perceus-static-aggregates FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-static-aggregates.c -o build/s2-static-aggregates $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-static-aggregates > build/s2-static-aggregates.out 2> build/s2-static-aggregates.rc; \
+	diff -q $$exp build/s2-static-aggregates.out > /dev/null \
+	  || { echo "perceus-static-aggregates FAIL (output diff)"; diff $$exp build/s2-static-aggregates.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-static-aggregates.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 12000 ] \
+	  && echo "perceus-static-aggregates OK (alloc_total=$$tot < 12000)" \
+	  || { echo "perceus-static-aggregates FAIL (alloc_total=$$tot)"; exit 1; }
+
+# Printing an interpolated string builds none.
+test-perceus-print-interp-no-alloc: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/print_interp_no_alloc.kai; \
+	exp=../examples/perceus/print_interp_no_alloc.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-print-interp-no-alloc.c \
+	  || { echo "perceus-print-interp-no-alloc FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-print-interp-no-alloc.c -o build/s2-print-interp-no-alloc $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-print-interp-no-alloc > build/s2-print-interp-no-alloc.out 2> build/s2-print-interp-no-alloc.rc; \
+	diff -q $$exp build/s2-print-interp-no-alloc.out > /dev/null \
+	  || { echo "perceus-print-interp-no-alloc FAIL (output diff)"; diff $$exp build/s2-print-interp-no-alloc.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-print-interp-no-alloc.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 1000 ] \
+	  && echo "perceus-print-interp-no-alloc OK (alloc_total=$$tot < 1000)" \
+	  || { echo "perceus-print-interp-no-alloc FAIL (alloc_total=$$tot)"; exit 1; }
+
+# An Int with a unit shows it.
+test-perceus-dimensioned-show: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/dimensioned_show.kai; \
+	exp=../examples/perceus/dimensioned_show.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-dimensioned-show.c \
+	  || { echo "perceus-dimensioned-show FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-dimensioned-show.c -o build/s2-dimensioned-show $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-dimensioned-show > build/s2-dimensioned-show.out 2> build/s2-dimensioned-show.rc; \
+	diff -q $$exp build/s2-dimensioned-show.out > /dev/null \
+	  || { echo "perceus-dimensioned-show FAIL (output diff)"; diff $$exp build/s2-dimensioned-show.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-dimensioned-show.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 60 ] \
+	  && echo "perceus-dimensioned-show OK (alloc_total=$$tot < 60)" \
+	  || { echo "perceus-dimensioned-show FAIL (alloc_total=$$tot)"; exit 1; }
+
+# char_at reads an ASCII character without allocating.
+test-perceus-char-at-no-alloc: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/char_at_no_alloc.kai; \
+	exp=../examples/perceus/char_at_no_alloc.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-char-at-no-alloc.c \
+	  || { echo "perceus-char-at-no-alloc FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-char-at-no-alloc.c -o build/s2-char-at-no-alloc $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-char-at-no-alloc > build/s2-char-at-no-alloc.out 2> build/s2-char-at-no-alloc.rc; \
+	diff -q $$exp build/s2-char-at-no-alloc.out > /dev/null \
+	  || { echo "perceus-char-at-no-alloc FAIL (output diff)"; diff $$exp build/s2-char-at-no-alloc.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-char-at-no-alloc.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 50 ] \
+	  && echo "perceus-char-at-no-alloc OK (alloc_total=$$tot < 50)" \
+	  || { echo "perceus-char-at-no-alloc FAIL (alloc_total=$$tot)"; exit 1; }
+
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element

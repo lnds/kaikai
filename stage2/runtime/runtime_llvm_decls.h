@@ -81,6 +81,7 @@ static inline KaiValue *kaix_cons_reuse_move(KaiValue *scr, KaiValue *h, KaiValu
 static inline KaiValue *kaix_cons_tail(KaiValue *v);
 static inline KaiValue **kaix_cons_tail_addr(KaiValue *node);
 static inline KaiValue *kaix_const_once(KaiValue **slot, KaiValue *init);
+static inline KaiValue *kaix_const_seed(KaiValue **slot, KaiValue *v);
 static inline void kaix_cont_init_identity(KaiCont *k, KaiHandlerId hid);
 static inline KaiValue *kaix_cont_resume(KaiCont *k, KaiValue *v);
 KaiValue *kaix_core___deep_apply1(KaiValue *x, KaiValue *f);
@@ -477,6 +478,8 @@ void kaix_link_ctors(int32_t n, const uint64_t *shapes, const void *cells, const
 KaiValue *kaix_list_append_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_list_length_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_list_reverse_thunk(KaiValue *s, KaiValue **a, int n);
+static inline KaiValue *kaix_lit_get(KaiValue **slot);
+static inline KaiValue *kaix_lit_has(KaiValue **slot);
 void *kaix_lookup_impl(int32_t proto_id, int32_t op_id, int32_t head_tag);
 KaiValue *kaix_lt(KaiValue *a, KaiValue *b);
 KaiValue *kaix_mailbox_alloc_bounded_thunk(KaiValue *s, KaiValue **a, int n);
@@ -765,6 +768,7 @@ static inline KaiValue **kaix_cons_tail_addr(KaiValue *node) {
     return &node->as.cons.tail;
 }
 static inline KaiValue *kaix_const_once(KaiValue **slot, KaiValue *init) {return kai_const_once(slot, init); }
+static inline KaiValue *kaix_const_seed(KaiValue **slot, KaiValue *v) {return kai_const_seed(slot, v); }
 static inline void kaix_cont_init_identity(KaiCont *k, KaiHandlerId hid) {kai_cont_init_identity(k, hid); }
 static inline KaiValue *kaix_cont_resume(KaiCont *k, KaiValue *v) {return kai_cont_resume(k, v); }
 static inline KaiValue *kaix_core_bit_and(KaiValue *a, KaiValue *b) {KaiValue *r = kai_int(kai_intf(a) & kai_intf(b)); kai_decref(a); kai_decref(b); return r; }
@@ -874,6 +878,8 @@ static inline __attribute__((always_inline)) int kaix_is_cons(KaiValue *v) {retu
 static inline __attribute__((always_inline)) KaiValue *kaix_is_cons_b(KaiValue *v) {return kai_bool(kai_seq_norm(v) && v->tag == KAI_CONS); }
 static inline __attribute__((always_inline)) int kaix_is_nil(KaiValue *v) {return !kai_seq_norm(v) || v->tag == KAI_NIL; }
 static inline __attribute__((always_inline)) KaiValue *kaix_is_nil_b(KaiValue *v) {return kai_bool(!kai_seq_norm(v) || v->tag == KAI_NIL); }
+static inline KaiValue *kaix_lit_get(KaiValue **slot) {return __atomic_load_n(slot, __ATOMIC_ACQUIRE); }
+static inline KaiValue *kaix_lit_has(KaiValue **slot) {return kai_bool(__atomic_load_n(slot, __ATOMIC_ACQUIRE) != NULL); }
 static inline KaiValue *kaix_mod(KaiValue *a, KaiValue *b) {return kai_op_mod(a, b); }
 static inline KaiValue *kaix_mul(KaiValue *a, KaiValue *b) {return kai_op_mul(a, b); }
 static inline KaiValue *kaix_neg(KaiValue *a) {return kai_op_neg(a); }
