@@ -300,14 +300,19 @@ KAI_RT_SHARED KaiValue *kai_list_to_string(KaiValue *v) {
 
 /* Written by hand: `snprintf` takes the locale lock, which threads that
  * format numbers at once contend for. */
-static inline KaiValue *kai_int_text(int64_t n) {
+static inline size_t kai_int_format(char *out, int64_t n) {
     char buf[24];
     char *end = buf + sizeof(buf);
     char *p = end;
     uint64_t u = n < 0 ? 0 - (uint64_t) n : (uint64_t) n;
     do { *--p = (char) ('0' + u % 10); u /= 10; } while (u != 0);
     if (n < 0) *--p = '-';
-    return kai_str_from_bytes(p, (size_t) (end - p));
+    memcpy(out, p, (size_t) (end - p));
+    return (size_t) (end - p);
+}
+static inline KaiValue *kai_int_text(int64_t n) {
+    char buf[24];
+    return kai_str_from_bytes(buf, kai_int_format(buf, n));
 }
 
 KAI_RT_SHARED KaiValue *kai_to_string(KaiValue *v) {
@@ -440,6 +445,62 @@ static KAI_RC_NOINLINE KaiValue *kai_string_concat_all_impl(KaiValue *xs) {
         }
     }
     v->as.s.bytes[total] = '\0';
+    return v;
+}
+
+/* One String from the parts of an interpolation: `kinds[i]` says what word
+ * `w[i]` holds: 's' a String, released here; 'i' an Int; 'r' the bits of a
+ * Real; 'b' a Bool; 'c' a Char. The scalar words are formatted straight into
+ * the result, whose size is bounded before anything is written. */
+#define KAI_INTERP_SCALAR_MAX 64
+static KAI_RC_NOINLINE KaiValue *kai_interp(int64_t n, const int64_t *w, const char *kinds) {
+    size_t bound = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (kinds[i] == 's') {
+            KaiValue *s = (KaiValue *) (intptr_t) w[i];
+            if (kai_is_ptr(s) && s->tag == KAI_STR) bound += s->as.s.len;
+        } else {
+            bound += KAI_INTERP_SCALAR_MAX;
+        }
+    }
+    char local[256];
+    char *out = bound < sizeof local ? local : (char *) kai_heap_malloc(bound + 1);
+    size_t off = 0;
+    for (int64_t i = 0; i < n; i++) {
+        switch (kinds[i]) {
+            case 'i': off += kai_int_format(out + off, w[i]); break;
+            case 'r': {
+                char tmp[KAI_INTERP_SCALAR_MAX];
+                KaiVarSlot slot = { .i64 = w[i] };
+                kai_real_text(tmp, sizeof tmp, slot.r);
+                size_t len = strlen(tmp);
+                memcpy(out + off, tmp, len);
+                off += len;
+                break;
+            }
+            case 'b': {
+                int b = (w[i] & 1) != 0;
+                memcpy(out + off, b ? "true" : "false", b ? 4 : 5);
+                off += b ? 4 : 5;
+                break;
+            }
+            case 'c': off += (size_t) kai_utf8_encode((uint32_t) w[i], (unsigned char *) out + off); break;
+            default: {
+                KaiValue *s = (KaiValue *) (intptr_t) w[i];
+                if (kai_is_ptr(s) && s->tag == KAI_STR && s->as.s.len > 0) {
+                    memcpy(out + off, s->as.s.bytes, s->as.s.len);
+                    off += s->as.s.len;
+                }
+                kai_decref(s);
+                break;
+            }
+        }
+    }
+    if (out == local) return kai_str_from_bytes(local, off);
+    out[off] = '\0';
+    KaiValue *v = kai_alloc(KAI_STR);
+    v->as.s.len = off;
+    v->as.s.bytes = out;
     return v;
 }
 

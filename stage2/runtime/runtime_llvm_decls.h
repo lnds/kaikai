@@ -465,6 +465,7 @@ KaiValue *kaix_int_to_uint32_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_int_to_uint64_thunk(KaiValue *s, KaiValue **a, int n);
 static inline KaiValue *kaix_internal_drop(KaiValue *v);
 static inline KaiValue *kaix_internal_dup(KaiValue *v);
+static inline KaiValue *kaix_interp(int64_t n, const int64_t *w, const char *kinds);
 static inline __attribute__((always_inline)) int kaix_is_cons(KaiValue *v);
 static inline __attribute__((always_inline)) KaiValue *kaix_is_cons_b(KaiValue *v);
 static inline __attribute__((always_inline)) int kaix_is_nil(KaiValue *v);
@@ -866,6 +867,7 @@ static inline int64_t kaix_int_field(KaiValue *v) {return kai_intf(v); }
 static inline double kaix_int_to_real_raw(int64_t n) {return kai_int_to_real_raw(n); }
 static inline KaiValue *kaix_internal_drop(KaiValue *v) {return kai_internal_drop(v); }
 static inline KaiValue *kaix_internal_dup(KaiValue *v) {return kai_internal_dup(v); }
+static inline KaiValue *kaix_interp(int64_t n, const int64_t *w, const char *kinds) {return kai_interp(n, w, kinds); }
 static inline __attribute__((always_inline)) int kaix_is_cons(KaiValue *v) {return kai_seq_norm(v) && v->tag == KAI_CONS; }
 static inline __attribute__((always_inline)) KaiValue *kaix_is_cons_b(KaiValue *v) {return kai_bool(kai_seq_norm(v) && v->tag == KAI_CONS); }
 static inline __attribute__((always_inline)) int kaix_is_nil(KaiValue *v) {return !kai_seq_norm(v) || v->tag == KAI_NIL; }
