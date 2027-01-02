@@ -1503,6 +1503,9 @@ labels. Names do not add field access: read a payload with a pattern. A
 function *value* (a local `fn` bound to another name included) takes no
 labels. Arguments are evaluated in the order written.
 
+`x |> T(..)` builds a record, or calls a `#[constructor]` or a variant,
+with `x` first: `1 |> Point(2)` is `Point(1, 2)`.
+
 A variant (or function) whose single argument is `Unit` may be called
 with none: `Ok()` is `Ok(())`, as an expression and as a pattern.
 
