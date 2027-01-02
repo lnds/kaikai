@@ -1204,6 +1204,7 @@ __attribute__((always_inline)) int64_t kaix_vec_field_i64(KaiValue *v, int64_t i
 __attribute__((always_inline)) double kaix_vec_field_f64(KaiValue *v, int64_t i, int32_t fidx, int32_t n, int32_t owned) { return kai_vec_field_f64(v, i, fidx, n, owned); }
 __attribute__((always_inline)) int64_t kaix_vec_get_i64(KaiValue *v, int64_t i, int32_t owned) { return kai_vec_get_i64(v, i, owned); }
 __attribute__((always_inline)) double kaix_vec_get_f64(KaiValue *v, int64_t i, int32_t owned) { return kai_vec_get_f64(v, i, owned); }
+KaiValue *kaix_interp(int64_t n, const int64_t *w, const char *kinds) { return kai_interp(n, w, kinds); }
 __attribute__((always_inline)) KaiValue *kaix_vec_push_rec_bits(KaiValue *v, int64_t n, const int64_t *bits, const char *kinds, const char **names, int32_t mask) { return kai_vec_push_rec_bits(v, n, bits, kinds, names, (uint32_t) mask); }
 __attribute__((always_inline)) KaiValue *kaix_vec_set_rec_bits(KaiValue *v, int64_t i, int64_t n, const int64_t *bits, const char *kinds) { return kai_vec_set_rec_bits(v, i, n, bits, kinds); }
 __attribute__((always_inline)) KaiValue *kaix_vec_push_i64(KaiValue *v, int64_t x) { return kai_vec_push_bits(v, x, KAI_INT); }

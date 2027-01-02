@@ -254,6 +254,15 @@ literal is the same. The cell and its bytes are read-only: nothing mutates a
 cell whose count is saturated. A list or record literal is still built at each
 evaluation. Fixture: `examples/perceus/static_literals.kai`.
 
+### An interpolated string is one cell
+
+`string_concat_all` over a list literal, which is what `"a#{x}b"` lowers to,
+becomes one `KpInterp` (`compiler/kir_lower_interp.kai`): no list is built,
+and an `Int`, `Real`, `Bool` or `Char` hole is formatted into the result
+instead of into a String of its own. A hole of any other type calls its
+`Show` once and copies the result. Fixture:
+`examples/perceus/interp_one_alloc.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is
