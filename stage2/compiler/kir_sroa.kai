@@ -60,7 +60,16 @@ fn sr_is_handler_stmt(s: KStmt): Bool = match s {
 
 # `fields` name registers that still hold the record's values where it is read;
 # `snaps` binds the copies that stand in for the ones assigned again later.
-type SrCand = { name: String, fields: [KFieldInit], snaps: [KStmt] }
+# In an `owned` record every field is a register only the record names, so a
+# field moved out of it leaves that register unit; `shared` records are dup'd
+# and keep their fields.
+type SrCand = {
+  name: String,
+  fields: [KFieldInit],
+  snaps: [KStmt],
+  owned: Bool,
+  shared: Bool
+}
 
 fn sr_cands(f: KFn, bs: [KBlock], acc: [SrCand]): [SrCand] = match bs {
   [] -> acc
@@ -106,7 +115,13 @@ fn sr_atom_ok(v: KVal, raw: Bool): Bool = match v {
 # so such a field is copied where the record would have been built.
 fn sr_cand(f: KFn, n: String, fs: [KFieldInit], pos: KPos): SrCand {
   let pinned = list.map_indexed(fs, (i, fi) => sr_pin(f, n, i, fi, pos))
-  SrCand { name: n, fields: map(pinned, .fst), snaps: flat_map(pinned, .snd) }
+  SrCand {
+    name: n,
+    fields: map(pinned, .fst),
+    snaps: flat_map(pinned, .snd),
+    owned: false,
+    shared: false
+  }
 }
 
 fn sr_pin(f: KFn, n: String, i: Int, fi: KFieldInit, pos: KPos): (KFieldInit, [KStmt]) =
@@ -155,12 +170,69 @@ fn sr_try(bs: [KBlock], c: SrCand): Option[[KBlock]] {
   let names = sr_alias_names(bs, [c.name])
   if sr_defs_dominate(bs, names, c.name) {
     and_then(
-      sr_rewrite(bs, names, c, []),
+      and_then(sr_ready(bs, c, names), r => sr_rewrite(bs, names, r, [])),
       nbs => if any(names, n => kir_reg_used(nbs, n, true)) { None } else { Some(nbs) }
     )
   } else {
     None
   }
+}
+
+## `bs` without the record `name`, whose `fields` are the registers a call returned its components in; `None` when the record has to exist.
+pub(pkg) fn kir_sroa_returned(
+  bs: [KBlock],
+  name: String,
+  fields: [KFieldInit]
+): Option[[KBlock]] = sr_try(bs, SrCand { name, fields, snaps: [], owned: true, shared: false })
+
+# The candidate as its reads need it: one that fields are moved out of copies
+# each into a register of its own.
+fn sr_ready(bs: [KBlock], c: SrCand, names: [String]): Option[SrCand] =
+  if not any(bs, b => any(b.stmts, s => sr_takes(s, names))) {
+    Some(c)
+  } else if any(bs, b => any(b.stmts, s => sr_lists(s, names))) {
+    None
+  } else {
+    let shared = any(bs, b => any(b.stmts, s => sr_dups(s, names)))
+    let own = if c.owned { c } else { sr_own(c) }
+    Some(SrCand { ...own, shared: shared })
+  }
+
+fn sr_own(c: SrCand): SrCand {
+  let pinned = list.map_indexed(c.fields, (i, fi) => sr_copy_field(c.name, i, fi))
+  SrCand {
+    ...c,
+    fields: map(pinned, .fst),
+    snaps: c.snaps ++ flat_map(pinned, .snd),
+    owned: true
+  }
+}
+
+fn sr_copy_field(n: String, i: Int, fi: KFieldInit): (KFieldInit, [KStmt]) = match fi {
+  KFI(fname, SIBoxed(KVar(x))) -> {
+    let copy = concat_all([n, "$own", "#{i}"])
+    (KFI(fname, SIBoxed(KVar(copy))), [KLet(copy, SBoxed, KLitOp(KVar(x)), KNoPos)])
+  }
+  _ -> (fi, [])
+}
+
+fn sr_dups(s: KStmt, names: [String]): Bool = match s {
+  KRC(KDup(KVar(v)), _) -> list_has(names, v)
+  _ -> false
+}
+
+fn sr_takes(s: KStmt, names: [String]): Bool = match s {
+  KLet(_, _, KPrim(KpFieldTakeAt, [KVar(v), ..._]), _) -> list_has(names, v)
+  KLet(_, _, KPrim(KpFieldUntakeAt, [KVar(v), ..._]), _) -> list_has(names, v)
+  KDo(KPrim(KpFieldUntakeAt, [KVar(v), ..._]), _) -> list_has(names, v)
+  _ -> false
+}
+
+# An unwind frame copies what it lists, and would release a field moved out
+# later; a landing pad reads its registers when it runs.
+fn sr_lists(s: KStmt, names: [String]): Bool = match s {
+  KLet(_, _, KPrim(KpUnwPush, xs), _) -> sr_holds(xs, names)
+  _ -> false
 }
 
 # ---- the rewrite --------------------------------------------------------
@@ -231,6 +303,19 @@ fn sr_stmt(s: KStmt, names: [String], c: SrCand): SrOut = match s {
         KLet(m, sl, KPrim(KpUnwPush, sr_released(xs, names, c.fields)), pos)
       ])
     )
+  KLet(m, sl, KPrim(KpFieldTakeAt, [KVar(v), KIntV(i)]), pos) ->
+    sr_when(list_has(names, v), s, names, sr_move(m, sl, c, i, pos))
+  KLet(m, sl, KPrim(KpFieldTakeDupAt, [KVar(v), KIntV(i)]), pos) ->
+    sr_when(list_has(names, v), s, names, sr_take_dup(m, sl, c.fields, i, pos))
+  KLet(m, sl, KPrim(KpFieldUntakeAt, [KVar(v), KIntV(i)]), pos) ->
+    sr_when(
+      list_has(names, v),
+      s,
+      names,
+      SrSub([KLet(m, sl, KLitOp(KUnitV), pos), ...sr_untake(c, i, pos)])
+    )
+  KDo(KPrim(KpFieldUntakeAt, [KVar(v), KIntV(i)]), pos) ->
+    sr_when(list_has(names, v), s, names, SrSub(sr_untake(c, i, pos)))
   KRC(KDup(KVar(v)), pos) ->
     sr_when(list_has(names, v), s, names, SrSub(sr_rc(c.fields, true, pos)))
   KRC(KDrop(KVar(v)), pos) ->
@@ -292,6 +377,31 @@ fn sr_read_raw(m: String, sl: KSlot, f: Option[KSlotInit], k: Int, pos: KPos): S
     SrBad
   }
   _ -> SrBad
+}
+
+# The field leaves the record that is only held here; a dup'd record keeps it.
+fn sr_move(m: String, sl: KSlot, c: SrCand, i: Int, pos: KPos): SrOut = match sr_nth(c.fields, i) {
+  Some(SIBoxed(KVar(x))) ->
+    if c.shared {
+      SrSub([KRC(KDup(KVar(x)), pos), KLet(m, sl, KLitOp(KVar(x)), pos)])
+    } else {
+      SrSub([KLet(m, sl, KLitOp(KVar(x)), pos), KStore(x, KUnitV, pos)])
+    }
+  _ -> SrBad
+}
+
+# The read consumes one reference to the record, which is one to each field.
+fn sr_take_dup(m: String, sl: KSlot, fs: [KFieldInit], i: Int, pos: KPos): SrOut =
+  match sr_nth(fs, i) {
+    Some(SIBoxed(KVar(x))) ->
+      SrSub([KRC(KDup(KVar(x)), pos), KLet(m, sl, KLitOp(KVar(x)), pos), ...sr_rc(fs, false, pos)])
+    _ -> SrBad
+  }
+
+fn sr_untake(c: SrCand, i: Int, pos: KPos): [KStmt] = match sr_nth(c.fields, i) {
+  Some(SIBoxed(KVar(x))) ->
+    if c.shared { [] } else { [KRC(KDrop(KVar(x)), pos), KStore(x, KUnitV, pos)] }
+  _ -> []
 }
 
 fn sr_dup_atom(v: KVal, pos: KPos): [KStmt] = match v {

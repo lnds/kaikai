@@ -1,0 +1,519 @@
+## Tuples returned as their components, without a cell.
+##
+## A function declared to return a tuple has a second form under another symbol,
+## which returns the first component and leaves the others in the return slots
+## of the runtime. A caller that only reads the result's fields calls that form;
+## every other caller keeps calling the declared symbol.
+##
+## When no result comes from a call, the body moves to the component form and
+## the declared symbol builds the cell over it. A body that passes on another
+## call's result is copied instead, so the declared function keeps its tail
+## calls; one too large to copy, or with a shape this pass does not follow, has
+## its component form take apart the cell the declared one returns.
+##
+## Which symbols have a component form is read off the declared types alone, so
+## a unit calls into another without knowing what that unit decided.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ctor_num
+import compiler.enc_unit
+import compiler.fnreg
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_inline_beta
+import compiler.kir_sroa
+import compiler.kir_syms
+import compiler.parse_type_decls
+import compiler.util
+
+## The functions with a component form, by their symbol, with the tuple's arity.
+pub(pkg) type MrvIx = { priv ix: NameIndex[(String, Int)], priv any: Bool }
+
+## No function has a component form.
+pub(pkg) fn kir_mrv_none(): MrvIx = MrvIx { ix: idx_empty(), any: false }
+
+## `mrvs` with the functions of `decls` that return a tuple.
+pub(pkg) fn kir_mrv_ix(mrvs: MrvIx, decls: [Decl], nm: KNames): MrvIx {
+  let tuples = km_tuples()
+  foldl(decls, mrvs, (acc, d) => km_index(acc, d, nm, tuples))
+}
+
+fn km_index(mrvs: MrvIx, d: Decl, nm: KNames, tuples: [(SymId, Int)]): MrvIx = match d {
+  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> match km_arity_of(body, tuples) {
+    Some(n) -> {
+      let sym = unit_sym(nm, EuFn(fid))
+      MrvIx { ix: idx_prepend(mrvs.ix, sym, (sym, n)), any: true }
+    }
+    None -> mrvs
+  }
+  _ -> mrvs
+}
+
+# The tuple types with their arity.
+fn km_tuples(): [(SymId, Int)] = [
+  (ref_sym(tuple_type_ref("Pair")), 2),
+  (ref_sym(tuple_type_ref("Triple")), 3),
+  (ref_sym(tuple_type_ref("Quad")), 4)
+]
+
+# A body the compiler writes itself has no KIR function to split.
+fn km_arity_of(body: Expr, tuples: [(SymId, Int)]): Option[Int] = match body.kind {
+  ETodo(_) -> None
+  _ -> match body.ty {
+    Some(TyCon(s, _)) -> map(find(tuples, t => sym_same(t.fst, s)), .snd)
+    _ -> None
+  }
+}
+
+fn km_lookup(mrvs: MrvIx, sym: String): Option[Int] =
+  match find(idx_chain(mrvs.ix, sym), e => e.fst == sym) {
+    Some(e) -> Some(e.snd)
+    None -> None
+  }
+
+## `kp` with the component forms of its functions, and the calls whose result is only taken apart made to them.
+pub(pkg) fn kir_mrv_program(kp: KProgram, mrvs: MrvIx): KProgram =
+  if not mrvs.any {
+    kp
+  } else {
+    let nm = kp_names(kp)
+    KProgram { ...kp, fns: flat_map(kp.fns, f => km_fn(f, nm, mrvs)) }
+  }
+
+fn km_fn(f: KFn, nm: KNames, mrvs: MrvIx): [KFn] {
+  let caller = km_calls(f, mrvs)
+  match (f.kind, f.unit) {
+    (KFnNormal, EuFn(_)) -> {
+      let sym = kfn_sym(nm, f)
+      match km_lookup(mrvs, sym) {
+        Some(n) -> km_split(caller, sym, n, mrvs)
+        None -> [caller]
+      }
+    }
+    _ -> [caller]
+  }
+}
+
+# ---- the callers -----------------------------------------------------------
+
+# A landing pad reaches registers the rewrite cannot see.
+fn km_has_handlers(bs: [KBlock]): Bool = any(bs, b => any(b.stmts, km_is_handler_stmt))
+
+fn km_is_handler_stmt(s: KStmt): Bool = match s {
+  KInstall(_, _, _, _, _, _) -> true
+  KPop(_, _, _) -> true
+  KLet(_, _, KSetjmp(_, _), _) -> true
+  KBindEvState(_, _, _, _) -> true
+  KBindSelfState(_, _) -> true
+  _ -> false
+}
+
+type KmSite = { reg: String, arity: Int }
+
+# The calls of `f` to a function with a component form.
+fn km_sites(bs: [KBlock], mrvs: MrvIx): [KmSite] =
+  flat_map(bs, b => flat_map(b.stmts, s => km_site(s, mrvs)))
+
+fn km_site(s: KStmt, mrvs: MrvIx): [KmSite] = match s {
+  KLet(r, SBoxed, KCall(sym, _), _) -> match km_lookup(mrvs, sym) {
+    Some(n) -> [KmSite { reg: r, arity: n }]
+    None -> []
+  }
+  _ -> []
+}
+
+fn km_calls(f: KFn, mrvs: MrvIx): KFn =
+  match km_sites(f.blocks, mrvs) {
+    [] -> f
+    sites -> if km_has_handlers(f.blocks) {
+      f
+    } else {
+      kfn_with_blocks(f, foldl(sites, f.blocks, km_call_site))
+    }
+  }
+
+fn km_call_site(bs: [KBlock], site: KmSite): [KBlock] =
+  if km_defs(bs, site.reg) != 1 {
+    bs
+  } else {
+    let opened = map(bs, b => KBlock { ...b, stmts: flat_map(b.stmts, s => km_open(s, site)) })
+    match kir_sroa_returned(opened, site.reg, km_fields(site)) {
+      Some(done) -> done
+      None -> bs
+    }
+  }
+
+fn km_defs(bs: [KBlock], r: String): Int =
+  foldl(bs, 0, (n, b) => foldl(b.stmts, n, (m, s) => if km_binds(s, r) { m + 1 } else { m }))
+
+fn km_binds(s: KStmt, r: String): Bool = match s {
+  KLet(x, _, _, _) -> x == r
+  KStore(x, _, _) -> x == r
+  _ -> false
+}
+
+fn km_part(r: String, i: Int): String = concat_all([r, "$mv", "#{i}"])
+
+fn km_upto(from: Int, n: Int): [Int] = if from >= n { [] } else { [from, ...km_upto(from + 1, n)] }
+
+fn km_fields(site: KmSite): [KFieldInit] =
+  map(km_upto(0, site.arity), i => KFI("", SIBoxed(KVar(km_part(site.reg, i)))))
+
+# The call in component form, and a record over its components for the scalar
+# replacement to take apart.
+fn km_open(s: KStmt, site: KmSite): [KStmt] = match s {
+  KLet(r, sl, KCall(sym, xs), pos) if r == site.reg -> [
+    KLet(km_part(r, 0), SBoxed, KCall(cat2(sym, kir_mrv_suffix()), xs), pos),
+    ...map(
+      km_upto(1, site.arity),
+      i => KLet(km_part(r, i), SBoxed, KPrim(KpRetGet(i), []), pos)
+    ),
+    KLet(r, sl, KRecord(km_fields(site), false, HnNone), pos)
+  ]
+  _ -> [s]
+}
+
+# ---- the forms -------------------------------------------------------------
+
+# The largest body copied to keep both forms.
+fn km_copy_cap(): Int = 64
+
+fn km_splittable(f: KFn): Bool =
+  (not f.entry)
+    and (not f.donor)
+    and (not f.stateful)
+    and (not is_some(f.region_id))
+    and (not km_has_handlers(f.blocks))
+    and (not any(f.blocks, km_builds_spine))
+
+fn km_builds_spine(b: KBlock): Bool = match b.term {
+  KTrmcStep(_, _, _, _, _, _, _, _, _, _) -> true
+  KTrmcApply(_, _) -> true
+  _ -> false
+}
+
+fn km_stmt_count(bs: [KBlock]): Int = foldl(bs, 0, (n, b) => n + list.length(b.stmts))
+
+# The record literal a result is built by, which names the tuple's fields.
+type KmLit = { fields: [KFieldInit], head: HeadNum }
+
+type KmOut = { blocks: [KBlock], lit: Option[KmLit], forwards: Bool, opaque: Bool }
+
+fn km_split(f: KFn, sym: String, n: Int, mrvs: MrvIx): [KFn] =
+  if not km_splittable(f) {
+    [f, km_unpack_form(f, sym, n)]
+  } else {
+    let out = km_word_blocks(f, n, mrvs)
+    if out.opaque {
+      [f, km_unpack_form(f, sym, n)]
+    } else if out.forwards {
+      if km_stmt_count(f.blocks) <= km_copy_cap() {
+        [f, km_word_form(f, out.blocks)]
+      } else {
+        [f, km_unpack_form(f, sym, n)]
+      }
+    } else {
+      match out.lit {
+        Some(lit) -> [km_box_stub(f, sym, n, lit), km_word_form(f, out.blocks)]
+        None -> [f, km_unpack_form(f, sym, n)]
+      }
+    }
+  }
+
+fn km_word_form(f: KFn, bs: [KBlock]): KFn =
+  KFn { ...f, unit: EuMrv(f.unit), donor: false, blocks: bs }
+
+fn km_straight(f: KFn, stmts: [KStmt], value: KVal): [KBlock] =
+  [KBlock { label: "entry", stmts, term: KRet(value, KNoPos), region_id: None }]
+
+fn km_param_args(f: KFn): [KVal] = map(f.params, p => KVar(p.name))
+
+# The declared function over its component form: it builds the cell.
+fn km_box_stub(f: KFn, sym: String, n: Int, lit: KmLit): KFn {
+  let parts = map(km_upto(0, n), i => km_part("__mrv", i))
+  let called =
+    KLet(km_part("__mrv", 0), SBoxed, KCall(cat2(sym, kir_mrv_suffix()), km_param_args(f)), KNoPos)
+  let got =
+    map(km_upto(1, n), i => KLet(km_part("__mrv", i), SBoxed, KPrim(KpRetGet(i), []), KNoPos))
+  let fields = map(
+    zip(lit.fields, parts),
+    p => match p.fst {
+      KFI(name, _) -> KFI(name, SIBoxed(KVar(p.snd)))
+    }
+  )
+  let built = KLet("__mrv", SBoxed, KRecord(fields, false, lit.head), KNoPos)
+  KFn { ...f, blocks: km_straight(f, [called, ...got] ++ [built], KVar("__mrv")) }
+}
+
+# The component form over the declared function: it takes the cell apart.
+fn km_unpack_form(f: KFn, sym: String, n: Int): KFn {
+  let called = KLet("__mrv", SBoxed, KCall(sym, km_param_args(f)), KNoPos)
+  let out = km_take_apart("__mrv", n, "__mrv", KNoPos)
+  km_word_form(f, km_straight(f, [called, ...out], KVar(km_part("__mrv", 0))))
+}
+
+# Owned reads of the cell `x`, its release, and the components put where the
+# caller takes them; the first is left in its register.
+fn km_take_apart(x: String, n: Int, stem: String, pos: KPos): [KStmt] {
+  let reads = map(
+    km_upto(0, n),
+    i => KLet(km_part(stem, i), SBoxed, KPrim(KpFieldAt, [KVar(x), KIntV(i)]), pos)
+  )
+  let puts = map(km_upto(1, n), i => KDo(KPrim(KpRetPut(i), [KVar(km_part(stem, i))]), pos))
+  reads ++ [KRC(KDrop(KVar(x)), pos)] ++ puts
+}
+
+# ---- the component form of a body ------------------------------------------
+
+fn km_word_blocks(f: KFn, n: Int, mrvs: MrvIx): KmOut {
+  let sunk = km_sink(f.blocks)
+  foldl(
+    sunk,
+    KmOut { blocks: [], lit: None, forwards: false, opaque: false },
+    (acc, b) => km_block(acc, f, sunk, b, n, mrvs)
+  )
+    |> km_in_order
+}
+
+fn km_in_order(out: KmOut): KmOut = KmOut { ...out, blocks: list.reverse(out.blocks) }
+
+# A block that only releases and returns: a join of results.
+fn km_join_of(bs: [KBlock], label: String): Option[(String, [KStmt], KPos)] =
+  match find(bs, b => b.label == label) {
+    Some(b) -> match b.term {
+      KRet(KVar(t), pos) if all(b.stmts, km_is_rc) -> Some((t, b.stmts, pos))
+      _ -> None
+    }
+    None -> None
+  }
+
+fn km_is_rc(s: KStmt): Bool = match s {
+  KRC(_, _) -> true
+  _ -> false
+}
+
+# A jump to a join after binding its result returns that result where it is, so
+# that it is seen beside the statement that builds it.
+fn km_sink(bs: [KBlock]): [KBlock] {
+  let next = map(bs, b => km_sink_block(bs, b))
+  if any(zip(bs, next), p => km_jumps(p.fst) and (not km_jumps(p.snd))) {
+    km_sink(km_prune(next))
+  } else {
+    next
+  }
+}
+
+# Drops the joins nothing jumps to any more.
+fn km_prune(bs: [KBlock]): [KBlock] = match bs {
+  [entry, ...rest] -> {
+    let targets = flat_map(bs, km_targets)
+    [entry, ...filter(rest, b => list_has(targets, b.label) or (not km_returns(b)))]
+  }
+  [] -> []
+}
+
+fn km_returns(b: KBlock): Bool = match b.term {
+  KRet(_, _) -> true
+  _ -> false
+}
+
+fn km_targets(b: KBlock): [String] = match b.term {
+  KBr(l, _) -> [l]
+  KCondBr(_, x, y, _) -> [x, y]
+  KSwitch(_, cases, d, _) -> [
+    d,
+    ...map(
+      cases,
+      c => match c {
+        KC(_, l) -> l
+      }
+    )
+  ]
+  _ -> []
+}
+
+fn km_jumps(b: KBlock): Bool = match b.term {
+  KBr(_, _) -> true
+  _ -> false
+}
+
+fn km_sink_block(bs: [KBlock], b: KBlock): KBlock = match b.term {
+  KBr(l, _) -> match km_join_of(bs, l) {
+    Some((t, drops, pos)) -> match km_bound_last(list.reverse(b.stmts), t, []) {
+      Some((before, v, after)) ->
+        KBlock { ...b, stmts: before ++ after ++ drops, term: KRet(v, pos) }
+      None -> b
+    }
+    None -> b
+  }
+  _ -> b
+}
+
+# The statements around the last one that gives `t` its value, when only
+# releases of other registers follow it.
+fn km_bound_last(
+  rev: [KStmt],
+  t: String,
+  after: [KStmt]
+): Option[([KStmt], KVal, [KStmt])] = match rev {
+  [KStore(x, v, _), ...before] if x == t -> Some((list.reverse(before), v, after))
+  [KLet(x, _, KLitOp(v), _), ...before] if x == t -> Some((list.reverse(before), v, after))
+  [KRC(op, pos), ...before] -> km_bound_last(before, t, [KRC(op, pos), ...after])
+  _ -> None
+}
+
+fn km_block(out: KmOut, f: KFn, bs: [KBlock], b: KBlock, n: Int, mrvs: MrvIx): KmOut =
+  match b.term {
+    KRet(KVar(v), pos) -> km_ret(out, f, bs, b, v, pos, n, mrvs)
+    _ -> KmOut { ...out, blocks: [b, ...out.blocks] }
+  }
+
+# What the block does to build the result `v`.
+type KmDef
+  = KmBuilt([KStmt], [KFieldInit], HeadNum, [KStmt])
+  | KmPassed([KStmt], KStmt, [KStmt])
+  | KmOther
+
+fn km_mentions(s: KStmt, v: String): Bool =
+  kir_reg_used(
+    [KBlock { label: "", stmts: [s], term: KUnreachable(KNoPos), region_id: None }],
+    v,
+    true
+  )
+
+# Searched from the end of the block: `after` holds releases only.
+fn km_def(rev: [KStmt], v: String, after: [KStmt], mrvs: MrvIx, n: Int): KmDef = match rev {
+  [KLet(x, _, KRecord(fs, false, head), _), ...before] if x == v ->
+    if list.length(fs) == n { KmBuilt(list.reverse(before), fs, head, after) } else { KmOther }
+  [KLet(x, sl, KCall(sym, xs), pos), ...before] if x == v -> match km_lookup(mrvs, sym) {
+    Some(m) if m == n ->
+      KmPassed(
+        list.reverse(before),
+        KLet(x, sl, KCall(cat2(sym, kir_mrv_suffix()), xs), pos),
+        after
+      )
+    _ -> KmOther
+  }
+  [KRC(op, pos), ...before] ->
+    if km_mentions(KRC(op, pos), v) {
+      KmOther
+    } else {
+      km_def(before, v, [KRC(op, pos), ...after], mrvs, n)
+    }
+  _ -> KmOther
+}
+
+fn km_ret(
+  out: KmOut,
+  f: KFn,
+  bs: [KBlock],
+  b: KBlock,
+  v: String,
+  pos: KPos,
+  n: Int,
+  mrvs: MrvIx
+): KmOut {
+  let only = km_defs(bs, v) == 1
+  match km_def(list.reverse(b.stmts), v, [], mrvs, n) {
+    KmBuilt(before, fs, head, after) if only -> {
+      let (binds, parts) = km_components(fs, v, pos)
+      match parts {
+        [first, ...rest] -> {
+          let puts = list.map_indexed(rest, (i, p) => KDo(KPrim(KpRetPut(i + 1), [p]), pos))
+          let done =
+            KBlock { ...b, stmts: before ++ binds ++ after ++ puts, term: KRet(first, pos) }
+          KmOut { ...out, blocks: [done, ...out.blocks], lit: Some(KmLit { fields: fs, head }) }
+        }
+        [] -> km_generic(out, f, bs, b, v, pos, n, mrvs)
+      }
+    }
+    KmPassed(before, call, after) if only -> {
+      let done = KBlock { ...b, stmts: before ++ [call] ++ after }
+      KmOut { ...out, blocks: [done, ...out.blocks], forwards: true }
+    }
+    _ -> km_generic(out, f, bs, b, v, pos, n, mrvs)
+  }
+}
+
+# The components of a literal as boxed atoms, with the statements that box the
+# raw ones.
+fn km_components(fs: [KFieldInit], v: String, pos: KPos): ([KStmt], [KVal]) {
+  let each = list.map_indexed(
+    fs,
+    (i, f) => match f {
+      KFI(_, SIBoxed(a)) -> ([], [a])
+      KFI(_, SIInt64(a)) -> (
+        [KLet(km_part(v, i), SBoxed, KPrim(KpBox(RwInt), [a]), pos)],
+        [KVar(km_part(v, i))]
+      )
+      _ -> ([], [])
+    }
+  )
+  let parts = flat_map(each, .snd)
+  (flat_map(each, .fst), if list.length(parts) == list.length(fs) { parts } else { [] })
+}
+
+# A result that is a cell from elsewhere is taken apart where it is returned. One
+# that a call can produce would leave that call out of tail position.
+fn km_generic(
+  out: KmOut,
+  f: KFn,
+  bs: [KBlock],
+  b: KBlock,
+  v: String,
+  pos: KPos,
+  n: Int,
+  mrvs: MrvIx
+): KmOut =
+  if km_from_call(bs, [v], []) {
+    KmOut { ...out, blocks: [b, ...out.blocks], opaque: true }
+  } else {
+    let stem = concat_all([v, "$", b.label])
+    let done = KBlock {
+      ...b,
+      stmts: b.stmts ++ km_take_apart(v, n, stem, pos),
+      term: KRet(KVar(km_part(stem, 0)), pos)
+    }
+    KmOut { ...out, blocks: [done, ...out.blocks] }
+  }
+
+# Whether any register whose value reaches one of `work` is bound to the result
+# of a call that runs program code.
+fn km_from_call(bs: [KBlock], work: [String], seen: [String]): Bool = match work {
+  [] -> false
+  [r, ...rest] ->
+    if list_has(seen, r) {
+      km_from_call(bs, rest, seen)
+    } else {
+      let binds = flat_map(bs, b => filter(b.stmts, s => km_binds(s, r)))
+      any(binds, km_is_call)
+        or km_from_call(bs, flat_map(binds, km_source) ++ rest, [r, ...seen])
+    }
+}
+
+fn km_source(s: KStmt): [String] = match s {
+  KStore(_, KVar(x), _) -> [x]
+  KLet(_, _, KLitOp(KVar(x)), _) -> [x]
+  _ -> []
+}
+
+fn km_is_call(s: KStmt): Bool = match s {
+  KLet(_, _, op, _) -> match op {
+    KCall(sym, _) -> km_is_program_sym(sym)
+    KCallIndirect(_, _) -> true
+    KCallIndirectBorrow(_, _) -> true
+    KPerform(_, _, _, _, _) -> true
+    KResumeOp(_, _) -> true
+    KResume2Op(_, _, _) -> true
+    KPrim(KpBounce, _) -> true
+    KPrim(KpTailApply, _) -> true
+    _ -> false
+  }
+  _ -> false
+}
+
+# A symbol that runs a function of the program, as against a runtime entry.
+fn km_is_program_sym(sym: String): Bool =
+  string_starts_with_q(sym, "kaiu_") or string_starts_with_q(sym, kir_dispatch_stem())
