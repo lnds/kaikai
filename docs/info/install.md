@@ -91,9 +91,9 @@ command.
 
 `kai build` and `kai run` have three profiles. The default is `--debug`: the
 fast-to-compile one, which the edit loop needs. `--release` is the fast-to-run
-one. A program built with no flag typically takes 1.2 to 3 times as long to run
-as its `--release` build, and more when most of its time is in small calls or in
-vector accesses. Measure and ship with `--release`.
+one. A program built with no flag typically takes 1.2 to 4 times as long to run
+as its `--release` build, and far more where the optimiser folds a loop of small
+calls away. Measure and ship with `--release`.
 
 On a terminal, a build that names no profile says so in one line on stderr.
 
