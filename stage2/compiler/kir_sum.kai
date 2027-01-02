@@ -10,109 +10,50 @@
 ## function, so that no cycle of tail calls can run through the stub left
 ## behind; otherwise the word form is a copy, or unpacks the cell the declared
 ## one returns.
-##
-## Which symbols have a word form is read off the declared types alone, so a
-## unit calls into another without knowing what that unit decided.
 
 import compiler.ast
-import compiler.ast_decl
 import compiler.ast_ids
 import compiler.ctor_num
 import compiler.enc_unit
-import compiler.fnreg
 import compiler.infer_index
 import compiler.kir
+import compiler.kir_forms
 import compiler.kir_lin_model
 import compiler.kir_syms
 import compiler.util
 
-## The functions with a word form: by symbol for the calls to them, by name for their bodies.
-pub(pkg) type SumIx = {
-  priv ix: NameIndex[(String, Bool)],
-  priv own: NameIndex[SumOwn],
-  priv any: Bool
+fn ks_lookup(forms: FormIx, sym: String): Option[Bool] = match kir_forms_of(forms, sym) {
+  Some(FmSum(res)) -> Some(res)
+  _ -> None
 }
-
-# `shared` marks a function other units call: its word form is always emitted.
-type SumOwn = { fid: FnId, sym: String, res: Bool, shared: Bool }
-
-## No function has a word form.
-pub(pkg) fn kir_sum_none(): SumIx = SumIx { ix: idx_empty(), own: idx_empty(), any: false }
-
-## `sums` with the public functions of `decls`, which any unit may call.
-pub(pkg) fn kir_sum_shared(sums: SumIx, decls: [Decl], nm: KNames): SumIx =
-  foldl(decls, sums, (acc, d) => if ks_is_pub(d) { ks_index(acc, d, nm) } else { acc })
-
-## `sums` with every function of `decls`, the declarations of the unit being compiled.
-pub(pkg) fn kir_sum_ix(sums: SumIx, decls: [Decl], nm: KNames): SumIx =
-  foldl(decls, sums, (acc, d) => ks_index(acc, d, nm))
-
-fn ks_is_pub(d: Decl): Bool = match d {
-  DFn(is_pub, _, _, _, _, _, _, _, _, _, _, _) -> is_pub
-  _ -> false
-}
-
-fn ks_index(sums: SumIx, d: Decl, nm: KNames): SumIx = match d {
-  DFn(is_pub, fid, _, _, _, _, body, _, _, _, _, _) -> match ks_shape_of(body) {
-    Some(res) -> {
-      let sym = unit_sym(nm, EuFn(fid))
-      SumIx {
-        ix: idx_prepend(sums.ix, sym, (sym, res)),
-        own: idx_prepend_sym(sums.own, fnid_sym(fid), SumOwn { fid, sym, res, shared: is_pub }),
-        any: true
-      }
-    }
-    None -> sums
-  }
-  _ -> sums
-}
-
-# A body the compiler writes itself has no KIR function to split.
-fn ks_shape_of(body: Expr): Option[Bool] = match body.kind {
-  ETodo(_) -> None
-  _ -> match body.ty {
-    Some(TyCon(s, _)) -> and_then(core_type_name_of(s), ks_shape_named)
-    _ -> None
-  }
-}
-
-fn ks_shape_named(name: String): Option[Bool] =
-  if name == "Option" {
-    Some(false)
-  } else if name == "Result" {
-    Some(true)
-  } else {
-    None
-  }
-
-fn ks_lookup(sums: SumIx, sym: String): Option[Bool] =
-  map(find(idx_chain(sums.ix, sym), e => e.fst == sym), .snd)
 
 ## `kp` with the word forms of its functions, and the values that need no cell held as words.
-pub(pkg) fn kir_sum_program(kp: KProgram, sums: SumIx): KProgram =
-  if not sums.any {
+pub(pkg) fn kir_sum_program(kp: KProgram, sums: FormIx): KProgram =
+  if not kir_forms_has_sums(sums) {
     kp
   } else {
     let wanted = foldl(kp.fns, idx_empty(), (acc, f) => ks_want(acc, f, sums))
     KProgram { ...kp, fns: flat_map(kp.fns, f => ks_fn(f, sums, wanted)) }
   }
 
-fn ks_own(sums: SumIx, f: KFn): Option[SumOwn] = match (f.kind, f.unit) {
-  (KFnNormal, EuFn(fid)) ->
-    find(idx_chain_sym(sums.own, fnid_sym(fid)), o => fnid_eq(o.fid, fid))
-  _ -> None
-}
-
 # The callees whose word form a function of the unit may ask for: only one
 # that tests a tag, or returns a word itself, can.
-fn ks_want(wanted: NameIndex[String], f: KFn, sums: SumIx): NameIndex[String] =
-  if ks_has_test(f.blocks) or is_some(ks_own(sums, f)) {
+fn ks_want(wanted: NameIndex[String], f: KFn, sums: FormIx): NameIndex[String] =
+  if ks_has_test(f.blocks) or ks_returns_sum(f, sums) {
     foldl(f.blocks, wanted, (acc, b) => foldl(b.stmts, acc, (w, s) => ks_want_call(w, s, sums)))
   } else {
     wanted
   }
 
-fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: SumIx): NameIndex[String] = match s {
+fn ks_returns_sum(f: KFn, sums: FormIx): Bool = match kir_forms_own(sums, f) {
+  Some(o) -> match o.shape {
+    FmSum(_) -> true
+    FmTuple(_) -> false
+  }
+  None -> false
+}
+
+fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: FormIx): NameIndex[String] = match s {
   KLet(_, _, KCall(sym, _), _) -> if is_some(ks_lookup(sums, sym)) {
     idx_prepend(wanted, sym, sym)
   } else {
@@ -121,18 +62,18 @@ fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: SumIx): NameIndex[Str
   _ -> wanted
 }
 
-fn ks_fn(f: KFn, sums: SumIx, wanted: NameIndex[String]): [KFn] = match ks_own(sums, f) {
-  Some(o) -> if o.shared or any(idx_chain(wanted, o.sym), w => w == o.sym) {
-    ks_split(f, o.sym, o.res, sums)
-  } else {
-    [ks_plain(f, sums)]
+fn ks_fn(f: KFn, sums: FormIx, wanted: NameIndex[String]): [KFn] = match kir_forms_own(sums, f) {
+  Some(o) -> match o.shape {
+    FmSum(res) if o.shared or any(idx_chain(wanted, o.sym), w => w == o.sym) ->
+      ks_split(f, o.sym, res, sums)
+    _ -> [ks_plain(f, sums)]
   }
   None -> [ks_plain(f, sums)]
 }
 
 # A function that tests no tag gains nothing unless it returns the word.
-fn ks_plain(f: KFn, sums: SumIx): KFn =
-  if (not ks_has_test(f.blocks)) or (not ks_has_seed(f.blocks, sums)) or ks_has_handlers(f.blocks) {
+fn ks_plain(f: KFn, sums: FormIx): KFn =
+  if (not ks_has_test(f.blocks)) or (not ks_has_seed(f.blocks, sums)) or kir_forms_has_handlers(f.blocks) {
     f
   } else {
     let seeds = ks_seeds(f.blocks, sums)
@@ -149,14 +90,14 @@ fn ks_is_test(s: KStmt): Bool = match s {
   _ -> false
 }
 
-fn ks_has_seed(bs: [KBlock], sums: SumIx): Bool =
+fn ks_has_seed(bs: [KBlock], sums: FormIx): Bool =
   any(bs, b => any(b.stmts, s => is_some(ks_seed(s, sums))))
 
 # The largest body copied to keep both forms.
 fn ks_copy_cap(): Int = 16
 
-fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] {
-  let seeds = if ks_splittable(f) { ks_seeds(f.blocks, sums) } else { [] }
+fn ks_split(f: KFn, sym: String, res: Bool, sums: FormIx): [KFn] {
+  let seeds = if kir_forms_splittable(f) { ks_seeds(f.blocks, sums) } else { [] }
   if list_is_empty(seeds) {
     [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
   } else {
@@ -167,7 +108,7 @@ fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] {
       [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
     } else if not ks_result_calls(f, sym, edges, tested, ks_forwards_call(sums)) {
       [ks_box_stub(f, sym, res), ks_word_form(f, out.blocks)]
-    } else if ks_stmt_count(f.blocks) <= ks_copy_cap() {
+    } else if kir_forms_size(f.blocks) <= ks_copy_cap() {
       [ks_plain(f, sums), ks_word_form(f, out.blocks)]
     } else {
       [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
@@ -175,70 +116,37 @@ fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] {
   }
 }
 
-fn ks_splittable(f: KFn): Bool =
-  (not f.entry)
-    and (not f.donor)
-    and (not f.stateful)
-    and (not is_some(f.region_id))
-    and (not ks_has_handlers(f.blocks))
-    and (not any(f.blocks, ks_builds_spine))
-
-fn ks_builds_spine(b: KBlock): Bool = match b.term {
-  KTrmcStep(_, _, _, _, _, _, _, _, _, _) -> true
-  KTrmcApply(_, _) -> true
-  _ -> false
-}
-
-fn ks_stmt_count(bs: [KBlock]): Int = foldl(bs, 0, (n, b) => n + list.length(b.stmts))
-
-# A landing pad reaches registers the walk below cannot see.
-fn ks_has_handlers(bs: [KBlock]): Bool = any(bs, b => any(b.stmts, ks_is_handler_stmt))
-
-fn ks_is_handler_stmt(s: KStmt): Bool = match s {
-  KInstall(_, _, _, _, _, _) -> true
-  KPop(_, _, _) -> true
-  KLet(_, _, KSetjmp(_, _), _) -> true
-  KBindEvState(_, _, _, _) -> true
-  KBindSelfState(_, _) -> true
-  _ -> false
-}
-
 # ---- the forms -------------------------------------------------------------
 
 fn ks_word_form(f: KFn, bs: [KBlock]): KFn =
   KFn { ...f, unit: EuSum(f.unit), blocks: bs }
 
-fn ks_param_args(f: KFn): [KVal] = map(f.params, p => KVar(p.name))
-
-fn ks_straight(f: KFn, stmts: [KStmt], value: String): [KBlock] =
-  [KBlock { label: "entry", stmts, term: KRet(KVar(value), KNoPos), region_id: None }]
-
 # The declared function over its word form: it builds the cell.
 fn ks_box_stub(f: KFn, sym: String, res: Bool): KFn {
   let called =
-    KLet("__sum_w", SBoxed, KCall(cat2(sym, kir_sum_suffix()), ks_param_args(f)), KNoPos)
+    KLet("__sum_w", SBoxed, KCall(cat2(sym, kir_sum_suffix()), kir_forms_args(f)), KNoPos)
   let boxed =
     KLet("__sum_v", SBoxed, KPrim(KpSum(SuBox, res), [KVar("__sum_w")]), KNoPos)
-  KFn { ...f, blocks: ks_straight(f, [called, boxed], "__sum_v") }
+  KFn { ...f, blocks: kir_forms_straight([called, boxed], KVar("__sum_v")) }
 }
 
 # The word form over the declared function: it takes the cell apart.
 fn ks_unpack_form(f: KFn, sym: String, res: Bool): KFn {
-  let called = KLet("__sum_v", SBoxed, KCall(sym, ks_param_args(f)), KNoPos)
+  let called = KLet("__sum_v", SBoxed, KCall(sym, kir_forms_args(f)), KNoPos)
   let unpacked =
     KLet("__sum_w", SBoxed, KPrim(KpSum(SuUnbox, res), [KVar("__sum_v")]), KNoPos)
   KFn {
     ...f,
     unit: EuSum(f.unit),
     donor: false,
-    blocks: ks_straight(f, [called, unpacked], "__sum_w")
+    blocks: kir_forms_straight([called, unpacked], KVar("__sum_w"))
   }
 }
 
 # ---- which registers hold a word -------------------------------------------
 
 # A definition that yields a sum value this pass can hold as a word.
-fn ks_seed(s: KStmt, sums: SumIx): Option[(String, Bool)] = match s {
+fn ks_seed(s: KStmt, sums: FormIx): Option[(String, Bool)] = match s {
   KLet(r, SBoxed, KCon(_, num, _, _, false), _) ->
     map(ks_fixed_shape(num), res => (r, res))
   KLet(r, SBoxed, KCall(sym, _), _) -> map(ks_lookup(sums, sym), res => (r, res))
@@ -364,7 +272,7 @@ fn ks_default(w: KsWebs, s: KStmt): KsStep {
   }
 }
 
-fn ks_stmt(s: KStmt, w: KsWebs, sums: SumIx): KsStep = match s {
+fn ks_stmt(s: KStmt, w: KsWebs, sums: FormIx): KsStep = match s {
   KLet(r, SBoxed, KCon(_, num, _, inits, false), pos) ->
     ks_build(s, w, r, num, inits, pos)
   KLet(r, SBoxed, KCall(sym, xs), pos) -> match (ks_held(w, r), ks_lookup(sums, sym)) {
@@ -506,10 +414,10 @@ fn ks_add_tested(acc: [String], s: KStmt): [String] = match s {
   _ -> acc
 }
 
-fn ks_seeds(bs: [KBlock], sums: SumIx): [(String, Bool)] =
+fn ks_seeds(bs: [KBlock], sums: FormIx): [(String, Bool)] =
   foldl(bs, [], (acc, b) => foldl(b.stmts, acc, (found, s) => ks_add_seed(found, s, sums)))
 
-fn ks_add_seed(acc: [(String, Bool)], s: KStmt, sums: SumIx): [(String, Bool)] =
+fn ks_add_seed(acc: [(String, Bool)], s: KStmt, sums: FormIx): [(String, Bool)] =
   match ks_seed(s, sums) {
     Some(seed) -> [seed, ...acc]
     None -> acc
@@ -522,7 +430,7 @@ fn ks_rewrite(
   edges: NameIndex[(String, String)],
   tested: [String],
   seeds: [(String, Bool)],
-  sums: SumIx
+  sums: FormIx
 ): KsOut {
   let none = KsWebs { mem: idx_empty(), bad: [], used: [], next: 0 }
   let grown = foldl(seeds, none, (w, seed) => ks_grow(w, edges, seed))
@@ -571,7 +479,7 @@ fn ks_check_block(
   b: KBlock,
   ret: Option[Bool],
   tested: [String],
-  sums: SumIx
+  sums: FormIx
 ): KsWebs {
   let stmts = foldl(
     b.stmts,
@@ -598,7 +506,7 @@ fn ks_check_ret(w: KsWebs, v: String, ret: Option[Bool], tested: [String]): KsWe
     }
   }
 
-fn ks_block(b: KBlock, w: KsWebs, ret: Option[Bool], sums: SumIx): KBlock {
+fn ks_block(b: KBlock, w: KsWebs, ret: Option[Bool], sums: FormIx): KBlock {
   let stmts = flat_map(
     b.stmts,
     s => match ks_stmt(s, w, sums) {
@@ -680,24 +588,13 @@ fn ks_result_reg(b: KBlock): [String] = match b.term {
   _ -> []
 }
 
-fn ks_forwards_call(sums: SumIx): (KOp, String) -> Bool = (op, self) => match op {
+fn ks_forwards_call(sums: FormIx): (KOp, String) -> Bool = (op, self) => match op {
   KCall(callee, _) -> callee != self and is_some(ks_lookup(sums, callee))
   _ -> false
 }
 
-fn ks_opaque_call(sums: SumIx): (KOp, String) -> Bool = (op, self) => match op {
+fn ks_opaque_call(sums: FormIx): (KOp, String) -> Bool = (op, self) => match op {
   KCall(callee, _) ->
-    callee != self and (not is_some(ks_lookup(sums, callee))) and ks_is_program_sym(callee)
-  KCallIndirect(_, _) -> true
-  KCallIndirectBorrow(_, _) -> true
-  KPerform(_, _, _, _, _) -> true
-  KResumeOp(_, _) -> true
-  KResume2Op(_, _, _) -> true
-  KPrim(KpBounce, _) -> true
-  KPrim(KpTailApply, _) -> true
-  _ -> false
+    callee != self and (not is_some(ks_lookup(sums, callee))) and kir_forms_program_sym(callee)
+  _ -> kir_forms_calls_unknown(op)
 }
-
-# A symbol that runs a function of the program, as against a runtime entry.
-fn ks_is_program_sym(sym: String): Bool =
-  string_starts_with_q(sym, "kaiu_") or string_starts_with_q(sym, kir_dispatch_stem())

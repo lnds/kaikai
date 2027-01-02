@@ -1,0 +1,194 @@
+## Which functions have a second entry, and what the passes that split them share.
+##
+## A function declared to return an `Option` or a `Result` has a form that
+## returns one word; one declared to return a tuple has a form that returns its
+## components. The shape is read off the declared type alone, so a unit calls
+## into another without knowing what that unit decided, and no function has both.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.enc_unit
+import compiler.fnreg
+import compiler.infer_index
+import compiler.kir
+import compiler.kir_syms
+import compiler.parse_type_decls
+
+## The second form of a function: the word form of a sum, true for `Result`, or the component form of a tuple of this arity.
+pub(pkg) type FormShape = FmSum(Bool) | FmTuple(Int)
+
+## The functions with a second form: by symbol for the calls to them, by name for their bodies.
+pub(pkg) type FormIx = {
+  priv ix: NameIndex[(String, FormShape)],
+  priv own: NameIndex[FormOwn],
+  priv sums: Bool,
+  priv tuples: Bool
+}
+
+## A function with a second form; `shared` marks one other units call, whose form is always emitted.
+pub(pkg) type FormOwn = { fid: FnId, sym: String, shape: FormShape, shared: Bool }
+
+## No function has a second form.
+pub(pkg) fn kir_forms_none(): FormIx =
+  FormIx { ix: idx_empty(), own: idx_empty(), sums: false, tuples: false }
+
+## `forms` with the public functions of `decls`, which any unit may call.
+pub(pkg) fn kir_forms_shared(forms: FormIx, decls: [Decl], nm: KNames): FormIx {
+  let tuples = fm_tuple_types()
+  foldl(
+    decls,
+    forms,
+    (acc, d) => if fm_is_pub(d) { fm_index(acc, d, nm, tuples) } else { acc }
+  )
+}
+
+## `forms` with every function of `decls`, the declarations of the unit being compiled.
+pub(pkg) fn kir_forms_unit(forms: FormIx, decls: [Decl], nm: KNames): FormIx {
+  let tuples = fm_tuple_types()
+  foldl(decls, forms, (acc, d) => fm_index(acc, d, nm, tuples))
+}
+
+## Whether any function has a word form.
+pub(pkg) fn kir_forms_has_sums(forms: FormIx): Bool = forms.sums
+
+## Whether any function has a component form.
+pub(pkg) fn kir_forms_has_tuples(forms: FormIx): Bool = forms.tuples
+
+## The second form of the function emitted as `sym`.
+pub(pkg) fn kir_forms_of(forms: FormIx, sym: String): Option[FormShape] =
+  map(find(idx_chain(forms.ix, sym), e => e.fst == sym), .snd)
+
+## The second form of `f`, when it is the declared function itself.
+pub(pkg) fn kir_forms_own(forms: FormIx, f: KFn): Option[FormOwn] = match (f.kind, f.unit) {
+  (KFnNormal, EuFn(fid)) ->
+    find(idx_chain_sym(forms.own, fnid_sym(fid)), o => fnid_eq(o.fid, fid))
+  _ -> None
+}
+
+fn fm_is_pub(d: Decl): Bool = match d {
+  DFn(is_pub, _, _, _, _, _, _, _, _, _, _, _) -> is_pub
+  _ -> false
+}
+
+fn fm_index(forms: FormIx, d: Decl, nm: KNames, tuples: [(SymId, Int)]): FormIx = match d {
+  DFn(is_pub, fid, _, _, _, _, body, _, _, _, _, _) -> match fm_shape_of(body, tuples) {
+    Some(shape) -> {
+      let sym = unit_sym(nm, EuFn(fid))
+      let own = FormOwn { fid, sym, shape, shared: is_pub }
+      let (sums, tupled) = match shape {
+        FmSum(_) -> (true, forms.tuples)
+        FmTuple(_) -> (forms.sums, true)
+      }
+      FormIx {
+        ix: idx_prepend(forms.ix, sym, (sym, shape)),
+        own: idx_prepend_sym(forms.own, fnid_sym(fid), own),
+        sums,
+        tuples: tupled
+      }
+    }
+    None -> forms
+  }
+  _ -> forms
+}
+
+# The tuple types with their arity.
+fn fm_tuple_types(): [(SymId, Int)] = [
+  (ref_sym(tuple_type_ref("Pair")), 2),
+  (ref_sym(tuple_type_ref("Triple")), 3),
+  (ref_sym(tuple_type_ref("Quad")), 4)
+]
+
+# A body the compiler writes itself has no KIR function to split.
+fn fm_shape_of(body: Expr, tuples: [(SymId, Int)]): Option[FormShape] = match body.kind {
+  ETodo(_) -> None
+  _ -> match body.ty {
+    Some(TyCon(s, args)) -> match core_type_name_of(s) {
+      Some(name) -> fm_sum_named(name)
+      None -> fm_tuple_of(s, args, tuples)
+    }
+    _ -> None
+  }
+}
+
+fn fm_sum_named(name: String): Option[FormShape] =
+  if name == "Option" {
+    Some(FmSum(false))
+  } else if name == "Result" {
+    Some(FmSum(true))
+  } else {
+    None
+  }
+
+# Components cross a return boxed, so two `Real`s would cost two boxes where
+# the cell that holds them raw costs one.
+fn fm_tuple_of(s: SymId, args: [Ty], tuples: [(SymId, Int)]): Option[FormShape] =
+  if count(args, fm_is_real) > 1 {
+    None
+  } else {
+    map(find(tuples, t => sym_same(t.fst, s)), t => FmTuple(t.snd))
+  }
+
+fn fm_is_real(t: Ty): Bool = match t {
+  TyReal -> true
+  TyDimT(base, _) -> fm_is_real(base)
+  TyRefineT(base, _, _) -> fm_is_real(base)
+  _ -> false
+}
+
+# ---- what a body allows ----------------------------------------------------
+
+## Whether a landing pad may reach registers a walk of the blocks cannot see.
+pub(pkg) fn kir_forms_has_handlers(bs: [KBlock]): Bool =
+  any(bs, b => any(b.stmts, fm_is_handler_stmt))
+
+fn fm_is_handler_stmt(s: KStmt): Bool = match s {
+  KInstall(_, _, _, _, _, _) -> true
+  KPop(_, _, _) -> true
+  KLet(_, _, KSetjmp(_, _), _) -> true
+  KBindEvState(_, _, _, _) -> true
+  KBindSelfState(_, _) -> true
+  _ -> false
+}
+
+## Whether the body of `f` can be moved or copied into a second form.
+pub(pkg) fn kir_forms_splittable(f: KFn): Bool =
+  (not f.entry)
+    and (not f.donor)
+    and (not f.stateful)
+    and (not is_some(f.region_id))
+    and (not kir_forms_has_handlers(f.blocks))
+    and (not any(f.blocks, fm_builds_spine))
+
+fn fm_builds_spine(b: KBlock): Bool = match b.term {
+  KTrmcStep(_, _, _, _, _, _, _, _, _, _) -> true
+  KTrmcApply(_, _) -> true
+  _ -> false
+}
+
+## The statements of `bs`, which bounds what is copied to keep both forms.
+pub(pkg) fn kir_forms_size(bs: [KBlock]): Int =
+  foldl(bs, 0, (n, b) => n + list.length(b.stmts))
+
+## Whether `sym` runs a function of the program, as against a runtime entry.
+pub(pkg) fn kir_forms_program_sym(sym: String): Bool =
+  string_starts_with_q(sym, "kaiu_") or string_starts_with_q(sym, kir_dispatch_stem())
+
+## Whether `op` calls program code the passes cannot name.
+pub(pkg) fn kir_forms_calls_unknown(op: KOp): Bool = match op {
+  KCallIndirect(_, _) -> true
+  KCallIndirectBorrow(_, _) -> true
+  KPerform(_, _, _, _, _) -> true
+  KResumeOp(_, _) -> true
+  KResume2Op(_, _, _) -> true
+  KPrim(KpBounce, _) -> true
+  KPrim(KpTailApply, _) -> true
+  _ -> false
+}
+
+## The parameters of `f` as the arguments of a call that passes them on.
+pub(pkg) fn kir_forms_args(f: KFn): [KVal] = map(f.params, p => KVar(p.name))
+
+## A body of one block that runs `stmts` and returns `value`.
+pub(pkg) fn kir_forms_straight(stmts: [KStmt], value: KVal): [KBlock] =
+  [KBlock { label: "entry", stmts, term: KRet(value, KNoPos), region_id: None }]
