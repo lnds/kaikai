@@ -210,23 +210,65 @@ jobs:
           { echo "### Compile cost vs ${{ steps.base.outputs.tag }}"; echo; cat cost-ab.md; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
 
+  # The run-speed suite on the native backend, kept as a table to compare
+  # compilers by. Instructions are counted by valgrind: a hosted runner has
+  # no hardware counters.
+  run-speed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      KAIC_BOOT: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (clang, libLLVM, valgrind)
+        run: |
+          ./tools/ci-install-toolchain.sh llvm
+          ./tools/ci-install-toolchain.sh packages valgrind
+
+      - name: Build kaic2 (KAI_LLVM=1) and bin/kai
+        run: |
+          make -C stage2 CC=clang LLVM_CONFIG="$LLVM_CONFIG" KAI_LLVM=1 kaic2
+          make -s -C tools/kai kai
+
+      # The suite builds `kai build` in the default profile, not the one
+      # this workflow's gates set.
+      - name: Measure
+        run: |
+          set -o pipefail
+          rustc --version
+          env -u KAI_PROFILE benchmarks/run-speed/bench.py --kai bin/kai --work run-speed-work --runs 1 \
+            | tee run-speed.md
+          { echo "### Run speed"; echo; cat run-speed.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: run-speed
+          path: |
+            run-speed.md
+            run-speed-work/results.json
+          retention-days: 90
+
   daily:
-    needs: [daily-build, daily-part, edit-cost, cost-ab-release]
+    needs: [daily-build, daily-part, edit-cost, cost-ab-release, run-speed]
     # `always()`: a part killed at its timeout reports `cancelled`, and that
     # must still reach the gate and the issue below.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Require the build, every part, the edit cost and the compile cost
+      - name: Require the build, every part, the edit cost, the compile cost and run speed
         run: |
-          echo "build=${{ needs.daily-build.result }} parts=${{ needs.daily-part.result }} edit-cost=${{ needs.edit-cost.result }} cost-ab-release=${{ needs.cost-ab-release.result }}"
+          echo "build=${{ needs.daily-build.result }} parts=${{ needs.daily-part.result }} edit-cost=${{ needs.edit-cost.result }} cost-ab-release=${{ needs.cost-ab-release.result }} run-speed=${{ needs.run-speed.result }}"
           [ "${{ needs.daily-build.result }}" = success ] && [ "${{ needs.daily-part.result }}" = success ] \
             || { echo "::error::daily FAIL — the build or a part did not succeed"; exit 1; }
           [ "${{ needs.edit-cost.result }}" = success ] \
             || { echo "::error::daily FAIL — edit-cost did not succeed: after an edit a cached build is slower than an uncached one, or was not measured"; exit 1; }
           [ "${{ needs.cost-ab-release.result }}" = success ] \
             || { echo "::error::daily FAIL — cost-ab-release did not succeed: the compiler costs over 1% more than the base release, or was not measured"; exit 1; }
+          [ "${{ needs.run-speed.result }}" = success ] \
+            || { echo "::error::daily FAIL — run-speed did not succeed: a case failed to build or run, or printed something else than its Rust twin"; exit 1; }
           echo "daily OK — every part green"
 
       - name: Open issue on daily failure
@@ -262,7 +304,7 @@ jobs:
 
           1. Inspect the run: ${run_url}
           2. Reproduce locally: \`make CC=clang daily\` (baseline from demos/baseline.txt).
-          3. Identify whether the failure is in \`tier1\`, stress fixtures, the coverage probe, the BinSerialize budget, the large-package test cost, \`edit-cost\`, or \`cost-ab-release\`.
+          3. Identify whether the failure is in \`tier1\`, stress fixtures, the coverage probe, the BinSerialize budget, the large-package test cost, \`edit-cost\`, \`cost-ab-release\`, or \`run-speed\`.
           4. Open a focused PR fixing the specific gate; close this issue once the next daily run is green.
           EOF
           )"

@@ -4,9 +4,9 @@
 Builds every pair of programs/ with each toolchain, checks that all of them
 print the same, times the builds and the binaries and prints three markdown
 tables. Wall time is min / median of the runs. Instructions retired come from
-one extra run (`/usr/bin/time -l` on macOS, `perf stat` on Linux), and
-allocations from one more with KAI_TRACE_RC set, so neither adds to the wall
-times."""
+one extra run (`/usr/bin/time -l` on macOS, `perf stat` or valgrind on Linux),
+and allocations from one more with KAI_TRACE_RC set, so neither adds to the
+wall times."""
 import argparse, json, os, re, shutil, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -114,6 +114,9 @@ def counter():
                                capture_output=True, text=True)
         if re.search(r"^\d+,", probe.stderr, re.M):
             return ["perf", "stat", "-x,", "-e", "instructions:u"], r"(?m)^(\d+),"
+    if shutil.which("valgrind"):
+        return (["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null"],
+                r"I\s+refs:\s+([\d,]+)")
     return None
 
 
@@ -129,7 +132,7 @@ def measure(binary, work, env, runs, count):
     if count:
         prefix, pattern = count
         found = re.search(pattern, run(prefix + [binary], work, env)[3])
-        result["instr"] = int(found.group(1)) if found else 0
+        result["instr"] = int(found.group(1).replace(",", "")) if found else 0
     return result
 
 
