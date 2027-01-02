@@ -65,6 +65,7 @@
 #include "runtime/ranges.h"
 #include "runtime/perceus_vec.h"
 #include "runtime/vec_ops.h"
+#include "runtime/sum_word.h"
 #ifdef KAI_BOOT_COMPAT_FIELD_BY_NAME
 #include "boot_compat/field_by_name.h"
 #endif
