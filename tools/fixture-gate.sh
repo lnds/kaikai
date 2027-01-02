@@ -23,6 +23,7 @@
 #   llvm             skip unless the compiler was built with the native backend (KAI_LLVM=1)
 #   strict           asan only: -fno-sanitize-recover=all on the make CFLAGS
 #   nocellpool       asan only: build with -DKAI_NO_CELL_POOL
+#   release          native only: build with --release
 #   bound=K<N        (implies KAI_TRACE_RC=1) the `K=` counter of the RC report is below N
 #   bound=K>N        ... above N
 #   bound=free-eq-alloc    every allocation was freed
@@ -81,7 +82,7 @@ run_row() {
   shift
   backend=$1; fixtures=$2; shift 2
   skip_c_only=0; env_list=""; merge=0; tolerate=0; tmo=""; strict=0; cellpool=1; bounds=""
-  want_exit=0; has=""; match=""; sweep=""; stack=0; gold_check=1
+  want_exit=0; has=""; match=""; sweep=""; stack=0; gold_check=1; prof=""
   for o in "$@"; do
     case $o in
       env=*) env_list="$env_list ${o#env=}" ;;
@@ -93,6 +94,7 @@ run_row() {
       stderr-match=*) match="$match ${o#stderr-match=}" ;;
       threads=*) sweep=$(echo "${o#threads=}" | tr , ' ') ;;
       stack) stack=1 ;;
+      release) prof=--release ;;
       nogold) gold_check=0 ;;
       llvm) skip_c_only=1 ;;
       strict) strict=1 ;;
@@ -128,7 +130,7 @@ gate_fixtures() {
     cflags=$(../tools/fixture-meta.sh CFLAGS "$fixture" 2>/dev/null) || cflags=""
 
     if [ "$backend" = native ]; then
-      env ${cflags:+CFLAGS="$cflags"} KAI_BACKEND=native ../bin/kai build "$src" -o "$b" 2> "$b.err" || fail "$fixture: native build errored" "$b.err"
+      env ${cflags:+CFLAGS="$cflags"} KAI_BACKEND=native ../bin/kai build $prof "$src" -o "$b" 2> "$b.err" || fail "$fixture: native build errored" "$b.err"
     else
       $KAIC2 --path ../stdlib "$src" > "$b.c" || fail "$fixture: kaic2 errored"
       if [ $strict = 1 ]; then

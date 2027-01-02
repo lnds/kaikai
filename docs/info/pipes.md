@@ -184,6 +184,30 @@ fn main(): Unit / Stdout {
 
 Non-List head dispatch is gated on edition `hanga-roa` or later.
 
+## Chains that fuse
+
+A chain over a list, `string.chars(s)` or a range of `Int` compiles to one loop with no
+intermediate list when its stages are `|`, `|?`, `map`, `filter`,
+`take` or `drop`, it ends in `sum`, `product`, `length`, `count`,
+`foldl`, `any`, `all`, `max`, `min`, `find` or nothing (the last three
+over `Int`), and no function in it performs an effect (`Mutable` included;
+a row variable of the enclosing function counts as one). A range source
+is never built. Anything else runs list by list, in written order.
+
+```kaikai
+fn even(x: Int): Bool = x % 2 == 0
+
+fn main(): Unit / Stdout {
+  println("#{[1..1000000] |? even | (x => x * x) |> sum}")   # one loop, no list
+}
+```
+
+The same holds over a `Vec` written with `vec.map`, `vec.filter` and
+`vec.foldl`, and `|> vec.from` collects a chain without a list.
+
+`nth` and `++` inside a loop are not helped by fusion: each walks the
+list. Build with `[x, ...acc]` and `list.reverse` once, or use a `Vec`.
+
 ## Precedence
 
 Pipes are at the bottom of the precedence table (looser

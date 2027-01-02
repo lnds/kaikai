@@ -72,7 +72,7 @@ size; the budget is a pure runtime parameter, no language surface.
   `Spawn.spawn`. Out-of-range values fall back to the default and
   log a warning to stderr.
 - **`main`'s stack**: one budget at every thread count, whatever
-  `ulimit -s` or the link flags say: 32 MiB by default, or the
+  `ulimit -s` or the link flags say: 128 MiB by default, or the
   `KAI_MAIN_STACK_SIZE` a build defines (`kaic2` is built with 1 GiB, so
   how deep an input the compiler accepts is the same on every host).
   `main` runs on a reserved stack of that size on the same OS thread,
@@ -95,11 +95,11 @@ size; the budget is a pure runtime parameter, no language surface.
   `PROT_NONE` via `mprotect`. Stacks grow down on x86_64 / arm64,
   so the guard sits at the overflow target. A SIGSEGV/SIGBUS
   handler installed on first `Spawn.spawn` runs on a `sigaltstack`,
-  detects faults inside the active fiber's guard, prints
-  `kai: fiber stack overflow at <ptr>` to stderr, and re-raises
-  with the default disposition so the process exits with the
-  standard signal-killed status. Faults outside any guard fall
-  through to default (we do not interfere with NULL derefs etc.).
+  detects faults in the active fiber's guard or within 1 MiB under it,
+  prints `kai: fiber stack overflow at <ptr>` and the variables that
+  raise the limit to stderr, and exits 1. Other faults fall through to
+  the default (we do not interfere with NULL derefs etc.). A frame larger
+  than a page can step over the guard into a mapped neighbour undetected.
   Coverage: `examples/effects/m8_fiber_stack_overflow.kai`.
 
 Grow strategies considered and rejected for v1:

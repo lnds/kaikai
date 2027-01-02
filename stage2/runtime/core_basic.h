@@ -718,28 +718,29 @@ KAI_RT_SHARED void kai_panic_backtrace(void) {
     int off = snprintf(cmd, sizeof cmd, "addr2line -f -p -e %s", qexe);
 #endif
     if (off <= 0 || off >= (int) sizeof cmd) return;
-    /* Skip frame 0 (this fn) and frame 1 (kai_core_panic): start at the
-     * panic's caller. atos gets the runtime address (it applies -l itself);
-     * addr2line gets the static offset (runtime - base). */
-    for (int i = 2; i < n && off < (int) sizeof cmd - 32; i++) {
+    /* A return address names the instruction after the call, which may belong
+     * to another line or another fn: symbolise the byte before it. Runtime
+     * frames, the walker's own included, are filtered out below. atos gets the
+     * runtime address (it applies -l itself), addr2line the static offset. */
+    for (int i = 0; i < n && off < (int) sizeof cmd - 32; i++) {
+        uintptr_t at = (uintptr_t) frames[i] - 1;
 #if defined(__APPLE__)
-        off += snprintf(cmd + off, sizeof cmd - off, " %p", frames[i]);
+        off += snprintf(cmd + off, sizeof cmd - off, " %p", (void *) at);
 #else
-        off += snprintf(cmd + off, sizeof cmd - off, " %p",
-                        (void *) ((uintptr_t) frames[i] - base));
+        off += snprintf(cmd + off, sizeof cmd - off, " %p", (void *) (at - base));
 #endif
     }
 
     fflush(stderr);
     FILE *p = popen(cmd, "r");
     if (!p) return;
-    /* Print only the frames the symboliser resolved to a `.kai` source — the
-     * runtime/libc frames (no `.kai`) are noise. Header is emitted lazily so
+    /* Print only the frames the symboliser resolved to a `.kai` line — the
+     * runtime/libc frames are noise, even under a `.kaikai` install path. Header is emitted lazily so
      * a build whose symboliser resolves nothing prints no empty header. */
     char line[1024];
     int printed = 0;
     while (fgets(line, sizeof line, p)) {
-        if (!strstr(line, ".kai")) continue;
+        if (!strstr(line, ".kai:")) continue;
         if (!printed) { kai_eprintf("stack trace (kaikai source):\n"); printed = 1; }
         kai_eprintf("  %s", line);
     }

@@ -501,6 +501,42 @@ fn nemit_raw_conv(
   }
 }
 
+# A raw integer of width `from` as one of width `to`: the low bits, widened by
+# the sign of `from`. Widths that share a register need no instruction.
+fn nemit_raw_cast(ctx: Handle, from: RawScalar, to: RawScalar, cargs: [KVal]): Handle / Console =
+  match cargs {
+    [a] -> {
+      let v = nemit_atom_raw(ctx, a, raw_scalar_slot(from))
+      let b = native_ctx_b(ctx)
+      let ty = nslot_type(ctx, raw_scalar_slot(to))
+      let (have, want) = (raw_int_bits(from), raw_int_bits(to))
+      if from == RwByte {
+        let low = llvm_build_trunc(b, v, llvm_int_type(native_ctx_m(ctx), 8))
+        llvm_build_zext(b, low, ty)
+      } else if have > want {
+        llvm_build_trunc(b, v, ty)
+      } else if have == want {
+        v
+      } else if from == RwUInt32 {
+        llvm_build_zext(b, v, ty)
+      } else {
+        llvm_build_sext(b, v, ty)
+      }
+    }
+    _ -> {
+      nemit_unsupported(ctx, "raw conv arity")
+      nemit_null(ctx)
+    }
+  }
+
+fn raw_int_bits(s: RawScalar): Int = match s {
+  RwInt32 -> 32
+  RwUInt32 -> 32
+  RwByte -> 32
+  RwInt128 -> 128
+  _ -> 64
+}
+
 # Box a raw scalar: `kaix_real(f64)` / `kaix_bool(i32)`. The raw→boxed
 # border the `lower_expr` guard inserts (`box_wrap` in the oracle). The
 # param type is the raw scalar's (`f64`/`i32`); result is a boxed `ptr`.
@@ -811,6 +847,36 @@ fn nemit_ctor_is(ctx: Handle, cargs: [KVal]): Handle / Console = match cargs {
   }
 }
 
+fn nemit_ret_value(ctx: Handle, cargs: [KVal]): Handle / Console = match cargs {
+  [v, ..._] -> nemit_atom(ctx, v)
+  [] -> {
+    nemit_unsupported(ctx, "a return component without a value")
+    nemit_null(ctx)
+  }
+}
+
+# The entries of `runtime/sum_word.h`. A `take` names the binders after the
+# word, for the ownership check only.
+fn nemit_sum(ctx: Handle, op: SumOp, res: Bool, cargs: [KVal]): Handle / Console {
+  let sym = kir_sum_sym(op, res)
+  let p = native_ctx_ptrt(ctx)
+  let i32t = native_ctx_i32t(ctx)
+  match (op, cargs) {
+    (SuNone, _) -> ncall_finish(ctx, sym, p, llvm_buf_new(), llvm_buf_new())
+    (SuIs, [w, place]) ->
+      ncall_sig2(ctx, sym, p, p, i32t, nemit_atom(ctx, w), nemit_atom_raw(ctx, place, SInt32))
+    (SuTag, [w, ..._]) -> ncall_sig1(ctx, sym, i32t, p, nemit_atom(ctx, w))
+    (SuDup, [w, ..._]) -> ncall_sig1(ctx, sym, native_ctx_voidt(ctx), p, nemit_atom(ctx, w))
+    (SuDrop, [w, ..._]) -> ncall_sig1(ctx, sym, native_ctx_voidt(ctx), p, nemit_atom(ctx, w))
+    (SuTake, [w, ..._]) -> ncall_sig1(ctx, sym, native_ctx_voidt(ctx), p, nemit_atom(ctx, w))
+    (_, [w, ..._]) -> ncall_sig1(ctx, sym, p, p, nemit_atom(ctx, w))
+    _ -> {
+      nemit_unsupported(ctx, "a sum op without a word")
+      nemit_null(ctx)
+    }
+  }
+}
+
 # `sym(ptr cell, i32...) -> i32`: whether a constructor has a place in its type.
 fn nemit_place_test(ctx: Handle, sym: String, cargs: [KVal]): Handle / Console = match cargs {
   [cell, ...at] -> {
@@ -874,6 +940,17 @@ fn nemit_prim(ctx: Handle, p: PrimOp, cargs: [KVal]): Handle / Console = match p
   KpLitSeed -> nemit_lit_seed(ctx, cargs)
   # `kir_lower_variant` emits `KpCtorIs` for arms sharing a top-level tag.
   KpCtorIs -> nemit_ctor_is(ctx, cargs)
+  KpSum(op, res) -> nemit_sum(ctx, op, res, cargs)
+  KpRetPut(_) ->
+    ncall_sig1(
+      ctx,
+      kprim_text(p),
+      native_ctx_voidt(ctx),
+      native_ctx_ptrt(ctx),
+      nemit_ret_value(ctx, cargs)
+    )
+  KpRetGet(_) ->
+    ncall_finish(ctx, kprim_text(p), native_ctx_ptrt(ctx), llvm_buf_new(), llvm_buf_new())
   KpPlaceIs -> nemit_place_test(ctx, "kaix_place_is", cargs)
   KpEnumIs -> nemit_place_test(ctx, "kaix_enum_is", cargs)
   KpTailApply -> nemit_tail_apply(ctx, cargs)
@@ -900,6 +977,7 @@ fn nemit_prim(ctx: Handle, p: PrimOp, cargs: [KVal]): Handle / Console = match p
     native_ctx_f64t(ctx),
     cargs
   )
+  KpConvert(from, to) -> nemit_raw_cast(ctx, from, to, cargs)
   KpRawBin(s, op) -> nemit_raw_bin(ctx, s, op, cargs)
   KpRawBit(b) -> nemit_raw_bit(ctx, b, cargs)
   KpBin(op, _) -> nemit_call_freeing(ctx, nprim_binop_sym(op), nemit_atoms_buf(ctx, cargs))

@@ -1,0 +1,286 @@
+# Recognises a chain of list stages ending in a consumer, over the typed
+# body of a declaration.
+#
+# A chain fuses when every stage and the consumer's function performs no
+# effect at all (no label, not even `Mutable`, and no row variable the
+# enclosing declaration writes), so running them element by element
+# instead of list by list cannot be observed. The other operands must be
+# values, because the fused loop evaluates them before the first element.
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.symtab
+import compiler.expr_positions
+import compiler.infer_state
+import compiler.infer_apply
+import compiler.infer_row_kinds
+
+## One stage of a chain: a function applied to each element, or a count of elements to pass or to skip.
+pub(pkg) type FzStage = FzMap(Expr) | FzFilter(Expr) | FzTake(Expr) | FzDrop(Expr)
+
+## What a chain ends in.
+pub(pkg) type FzSink
+  = FzSum
+  | FzProduct
+  | FzLength
+  | FzFold(Expr, Expr)
+  | FzAny(Expr)
+  | FzAll(Expr)
+  | FzCount(Expr)
+  | FzFind(Expr)
+  | FzMax
+  | FzMin
+  | FzCollect
+  | FzCollectVec
+
+## Where the elements come from: a list value, a `Vec` value, the characters of a `String`, or a range of `Int`s with the bindings written ahead of it, its bounds and its step.
+pub(pkg) type FzSource
+  = FzList(Expr)
+  | FzVec(Expr)
+  | FzChars(Expr)
+  | FzRange([Stmt], Expr, Expr, Option[Expr])
+
+## A recognised chain, its stages in application order.
+pub(pkg) type FzChain = { source: FzSource, stages: [FzStage], sink: FzSink }
+
+type Peeled = { source: FzSource, stages: [FzStage] }
+
+## The chain `e` ends, when fusing it saves a list.
+pub(pkg) fn fz_recognise(e: Expr, sub: Subst): Option[FzChain] =
+  match e.kind {
+    ECall(callee, args) -> match callee.kind {
+      ESym(s, _) -> recognise_call(e, s, args, sub)
+      _ -> None
+    }
+    _ -> None
+  }
+
+fn recognise_call(e: Expr, s: SymId, args: [Expr], sub: Subst): Option[FzChain] =
+  match args {
+    [xs] -> unary_chain(s, xs, sub)
+    [xs, f] -> if is_stage_fn(s) {
+      collect(e, FzCollect, sub)
+    } else if is_vec_stage_fn(s) {
+      collect(e, FzCollectVec, sub)
+    } else if applicable(f, sub) {
+      predicate_chain(s, xs, f, sub)
+    } else {
+      None
+    }
+    [xs, init, f] ->
+      if (is_list_fn(s, "foldl") or is_vec_fn(s, "foldl"))
+        and applicable(f, sub)
+        and is_value(init, sub) {
+        consumer(xs, FzFold(init, f), sub)
+      } else {
+        None
+      }
+    _ -> None
+  }
+
+fn unary_chain(s: SymId, xs: Expr, sub: Subst): Option[FzChain] =
+  if is_vec_fn(s, "from") {
+    into_vec(xs, sub)
+  } else if is_list_fn(s, "sum") {
+    numeric_sink(xs, FzSum, sub)
+  } else if is_list_fn(s, "product") {
+    numeric_sink(xs, FzProduct, sub)
+  } else if is_list_fn(s, "length") {
+    consumer(xs, FzLength, sub)
+  } else if is_list_fn(s, "max") {
+    int_sink(xs, FzMax, sub)
+  } else if is_list_fn(s, "min") {
+    int_sink(xs, FzMin, sub)
+  } else {
+    None
+  }
+
+fn predicate_chain(s: SymId, xs: Expr, p: Expr, sub: Subst): Option[FzChain] =
+  if is_list_fn(s, "any") {
+    consumer(xs, FzAny(p), sub)
+  } else if is_list_fn(s, "all") {
+    consumer(xs, FzAll(p), sub)
+  } else if is_list_fn(s, "count") {
+    consumer(xs, FzCount(p), sub)
+  } else if is_list_fn(s, "find") {
+    int_sink(xs, FzFind(p), sub)
+  } else {
+    None
+  }
+
+fn is_list_fn(s: SymId, name: String): Bool =
+  sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmList)))
+
+fn is_stage_fn(s: SymId): Bool =
+  is_list_fn(s, "map")
+    or is_list_fn(s, "filter")
+    or is_list_fn(s, "take")
+    or is_list_fn(s, "drop")
+
+fn is_vec_stage_fn(s: SymId): Bool = is_vec_fn(s, "map") or is_vec_fn(s, "filter")
+
+fn is_vec_fn(s: SymId, name: String): Bool =
+  sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmVec)))
+
+# A consumer of a plain list with no stage walks it once already.
+fn consumer(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] {
+  let p = peel(xs, sub, [])
+  let worth = match p.source {
+    FzRange(_, _, _, _) -> true
+    FzChars(_) -> true
+    _ -> match p.stages {
+      [] -> false
+      _ -> true
+    }
+  }
+  if worth { Some(FzChain { source: p.source, stages: p.stages, sink }) } else { None }
+}
+
+# `sum` and `product` are written into the loop as the operator, which
+# only the machine scalars define.
+fn numeric_sink(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] =
+  match xs.ty {
+    Some(TyListT(TyInt)) -> consumer(xs, sink, sub)
+    Some(TyListT(TyReal)) -> consumer(xs, sink, sub)
+    _ -> None
+  }
+
+# `max`, `min` and `find` keep an element between turns, starting from a
+# zero that only `Int` spells.
+fn int_sink(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] =
+  match xs.ty {
+    Some(TyListT(TyInt)) -> consumer(xs, sink, sub)
+    _ -> None
+  }
+
+# A chain with no consumer builds its result: one stage over a stored
+# sequence is already the one sequence it must build.
+fn collect(e: Expr, sink: FzSink, sub: Subst): Option[FzChain] {
+  let p = peel(e, sub, [])
+  let worth = match p.stages {
+    [] -> false
+    [_] -> match p.source {
+      FzRange(_, _, _, _) -> true
+      FzChars(_) -> true
+      _ -> false
+    }
+    _ -> true
+  }
+  if worth { Some(FzChain { source: p.source, stages: p.stages, sink }) } else { None }
+}
+
+# `vec.from` takes the elements as they come instead of as a list.
+fn into_vec(xs: Expr, sub: Subst): Option[FzChain] {
+  let p = peel(xs, sub, [])
+  let worth = match (p.source, p.stages) {
+    (FzRange(_, _, _, _), _) -> true
+    (FzChars(_), _) -> true
+    (_, []) -> false
+    _ -> true
+  }
+  if worth {
+    Some(FzChain { source: p.source, stages: p.stages, sink: FzCollectVec })
+  } else {
+    None
+  }
+}
+
+fn peel(e: Expr, sub: Subst, after: [FzStage]): Peeled =
+  match e.kind {
+    ECall(callee, [xs, f]) -> match stage_of(callee, f, sub) {
+      Some(s) -> peel(xs, sub, [s, ...after])
+      None -> Peeled { source: FzList(e), stages: after }
+    }
+    ECall(callee, [v]) ->
+      if calls_vec_fn(callee, "to_list") {
+        Peeled { source: FzVec(v), stages: after }
+      } else if calls_chars(callee) {
+        Peeled { source: FzChars(v), stages: after }
+      } else {
+        Peeled { source: source_of(e), stages: after }
+      }
+    _ -> Peeled { source: source_of(e), stages: after }
+  }
+
+fn calls_chars(callee: Expr): Bool = match callee.kind {
+  ESym(s, _) -> sym_raw(s) == sym_raw(sym_derive(NCFn, "chars", core_module_name(CmString)))
+  _ -> false
+}
+
+fn calls_vec_fn(callee: Expr, name: String): Bool = match callee.kind {
+  ESym(s, _) -> is_vec_fn(s, name)
+  _ -> false
+}
+
+# A range of `Chars` is walked as the list it makes.
+fn source_of(e: Expr): FzSource = match e.ty {
+  Some(TyCon(c, _)) -> if core_ty_is(c, CtVec) { FzVec(e) } else { FzList(e) }
+  Some(TyListT(TyInt)) -> match e.kind {
+    ERange(a, b, step) -> FzRange([], a, b, step)
+    EBlock(binds, Some(tail)) -> match tail.kind {
+      ERange(a, b, step) -> FzRange(binds, a, b, step)
+      _ -> FzList(e)
+    }
+    _ -> FzList(e)
+  }
+  _ -> FzList(e)
+}
+
+fn stage_of(callee: Expr, f: Expr, sub: Subst): Option[FzStage] =
+  match callee.kind {
+    ESym(s, _) ->
+      if (is_list_fn(s, "map") or is_vec_fn(s, "map")) and applicable(f, sub) {
+        Some(FzMap(f))
+      } else if (is_list_fn(s, "filter") or is_vec_fn(s, "filter")) and applicable(f, sub) {
+        Some(FzFilter(f))
+      } else if is_list_fn(s, "take") and is_value(f, sub) {
+        Some(FzTake(f))
+      } else if is_list_fn(s, "drop") and is_value(f, sub) {
+        Some(FzDrop(f))
+      } else {
+        None
+      }
+    _ -> None
+  }
+
+# A function value the loop may call, or paste, once per element.
+fn applicable(f: Expr, sub: Subst): Bool = is_value(f, sub) and fz_pure_fn(f.ty, sub)
+
+## True when a function of type `t` performs nothing under any instance of the declaration.
+pub(pkg) fn fz_pure_fn(t: Option[Ty], sub: Subst): Bool = match t {
+  Some(TyFnT(_, _, row0)) -> match apply_row(sub, row0).labels {
+    [] -> match apply_row(sub, row0).tail {
+      Some(v) -> not subst_row_is_rigid(sub, v)
+      None -> true
+    }
+    _ -> false
+  }
+  _ -> false
+}
+
+# An operand whose evaluation performs nothing.
+fn is_value(e: Expr, sub: Subst): Bool = match e.kind {
+  EInt(_, _) -> true
+  EReal(_, _) -> true
+  EBool(_) -> true
+  EChar(_) -> true
+  EStr(_, _) -> true
+  EUnit -> true
+  ESym(_, _) -> true
+  ELocal(_) -> true
+  ELambda(_, _) -> true
+  EUnop(_, _) -> all_values(xp_children(e), sub)
+  EList(_) -> all_values(xp_children(e), sub)
+  ERecordLit(_, _) -> all_values(xp_children(e), sub)
+  ECall(f, args) -> match f.kind {
+    ESym(_, _) -> fz_pure_fn(f.ty, sub) and all_values(args, sub)
+    _ -> false
+  }
+  _ -> false
+}
+
+fn all_values(es: [Expr], sub: Subst): Bool = match es {
+  [] -> true
+  [e, ...rest] -> is_value(e, sub) and all_values(rest, sub)
+}
