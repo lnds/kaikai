@@ -7203,7 +7203,7 @@ REUSE_NESTED_REBUILD = reuse_nested_rebuild reuse_nested_rebuild_deep reuse_flat
 
 test-perceus-vec-traps: $(TARGET) build
 	@set -e; \
-	for name in vec_write_field_reread vec_element_projection; do \
+	for name in vec_write_field_reread vec_element_projection take_hoist_nested; do \
 	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
 	    || { echo "perceus-vec-traps FAIL ($$name kaic2 errored)"; exit 1; }; \
@@ -7217,7 +7217,7 @@ test-perceus-vec-traps: $(TARGET) build
 	grep -q 'vec_cow=1$$' build/s2-vec_write_field_reread.rc \
 	  || { echo "perceus-vec-traps FAIL (a uniquely held field was copied)"; \
 	       grep vec_ build/s2-vec_write_field_reread.rc; exit 1; }; \
-	grep -q 'alloc_total=28 ' build/s2-vec_element_projection.rc \
+	grep -q 'alloc_total=27 ' build/s2-vec_element_projection.rc \
 	  || { echo "perceus-vec-traps FAIL (a projected element was built)"; \
 	       grep alloc_total build/s2-vec_element_projection.rc; exit 1; }; \
 	echo "perceus-vec-traps OK"
