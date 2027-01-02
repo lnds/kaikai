@@ -385,55 +385,6 @@ jobs:
       - name: Assert P2 bitcode
         run: tools/assert-runtime-bc.sh
 
-  # Native self-host gate: compile the compiler itself with the native
-  # backend and ratchet the `unbound register` subset-gap count against
-  # tools/native-selfhost-baseline.txt — green at baseline, red only on
-  # regression (count rises). Also asserts byte-identical C for a
-  # Layout-bearing program. Native-only — does not touch the C bootstrap.
-  # Its subject is the one-hop compiler: the emit is single-threaded and long,
-  # and waiting for the two-hop chain put it past every other job.
-  # Runs parallel to the shards on the shared artifact: nothing consumes its
-  # output, and the aggregator (a Required check) gates on it. The gate
-  # script runs the artifact's kaic2 as published — build-native already
-  # linked it against libLLVM — and probes that binary for the native
-  # backend before self-compiling.
-  native-selfhost-gate:
-    needs: [changes, build-native]
-    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain (clang + libLLVM)
-        run: ./tools/ci-install-toolchain.sh llvm
-      - uses: actions/download-artifact@v4
-        with:
-          name: kaic2-native
-      - name: Restore artifact mtimes (no rebuild)
-        run: |
-          chmod +x stage0/kaic0 stage1/kaic1 stage2/kaic2
-          ./tools/ci-touch-build.sh
-      - name: "Native self-host gate (ratchet — fails only on regression)"
-        run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-selfhost-gate.sh
-      # A job killed for memory keeps no log, so the sample series the gate
-      # writes is the only record of how the self-compile died.
-      - name: Memory samples
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: selfhost-memory-samples
-          path: selfhost-memory-samples.txt
-          retention-days: 3
-          if-no-files-found: ignore
-      - name: Working tree clean check
-        run: |
-          rm -f selfhost-memory-samples.txt
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::working tree dirty after native-selfhost-gate"; git status; exit 1
-          fi
-
   # The user and core cache fixtures on the native driver paths, the curated
   # smoke (examples/native, a separate corpus from the ratchet dirs) and the
   # use-after-free ASAN fixtures. The ASAN step hides the runtime bitcode in
@@ -741,8 +692,21 @@ jobs:
 
   # The Perceus leak ledger's native column, on the shared native build.
   # tier1 checks the C column; this job is the only one that reads the other.
-  # It also carries the effects goldens, two namespace-collision axes and an
-  # ASAN fixture: the ledger alone leaves most of a runner idle.
+  # It also carries the effects goldens, two namespace-collision axes, an ASAN
+  # fixture and the native self-host gate: each alone leaves most of a runner
+  # idle.
+  #
+  # Native self-host gate: compile the compiler itself with the native
+  # backend and ratchet the `unbound register` subset-gap count against
+  # tools/native-selfhost-baseline.txt — green at baseline, red only on
+  # regression (count rises). Also asserts byte-identical C for a
+  # Layout-bearing program. Native-only — does not touch the C bootstrap.
+  # Its subject is the one-hop compiler: the emit is single-threaded and long,
+  # and waiting for the two-hop chain put it past every other job.
+  # Nothing consumes its output. The gate
+  # script runs the artifact's kaic2 as published — build-native already
+  # linked it against libLLVM — and probes that binary for the native
+  # backend before self-compiling.
   native-rc-leak-gate:
     needs: [changes, build-native]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -782,8 +746,20 @@ jobs:
         env:
           KAI_NATIVE_OPT: "0"
         run: make -C stage2 KAI_LLVM=1 LLVM_CONFIG="$LLVM_CONFIG" test-perceus-nested-reuse-asan-native
+      - name: "Native self-host gate (ratchet — fails only on regression)"
+        if: ${{ !cancelled() }}
+        run: CC=clang LLVM_CONFIG="$LLVM_CONFIG" tools/test-native-selfhost-gate.sh
+      - name: Memory samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-memory-samples
+          path: selfhost-memory-samples.txt
+          retention-days: 3
+          if-no-files-found: ignore
       - name: Working tree clean check
         run: |
+          rm -f selfhost-memory-samples.txt
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::working tree dirty after native-rc-leak-gate"; git status; exit 1
           fi
@@ -979,7 +955,7 @@ jobs:
   # shards, the self-host gate, the native RC leak ledger and, when the diff
   # reaches their paths, the RC detector and pkg-cost-ab pass.
   tier1-native:
-    needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-shard-2b, native-selfhost-gate, native-fixtures, native-rc-leak-gate, rc-detector, pkg-cost-ab]
+    needs: [changes, bootstrap-native, native-parity, native-shard-1, native-shard-1b, native-shard-2, native-shard-2b, native-fixtures, native-rc-leak-gate, rc-detector, pkg-cost-ab]
     if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -995,18 +971,17 @@ jobs:
           r1b='${{ needs.native-shard-1b.result }}'
           r2='${{ needs.native-shard-2.result }}'
           r2b='${{ needs.native-shard-2b.result }}'
-          r3='${{ needs.native-selfhost-gate.result }}'
           r4='${{ needs.native-rc-leak-gate.result }}'
           rf='${{ needs.native-fixtures.result }}'
           r5='${{ needs.rc-detector.result }}'
           rcdet='${{ needs.changes.outputs.rcdet }}'
           r6='${{ needs.pkg-cost-ab.result }}'
           pkgcost='${{ needs.changes.outputs.pkgcost }}'
-          echo "native results: bootstrap=$rb parity=$rp shard1=$r1 shard1b=$r1b shard2=$r2 shard2b=$r2b selfhost-gate=$r3 fixtures=$rf rc-leak-gate=$r4 rc-detector=$r5 (in scope: $rcdet) pkg-cost-ab=$r6 (in scope: $pkgcost)"
-          if [ "$rb" = "success" ] && [ "$rp" = "success" ] && [ "$r1" = "success" ] && [ "$r1b" = "success" ] && [ "$r2" = "success" ] && [ "$r2b" = "success" ] && [ "$r3" = "success" ] && [ "$rf" = "success" ] && [ "$r4" = "success" ]; then
+          echo "native results: bootstrap=$rb parity=$rp shard1=$r1 shard1b=$r1b shard2=$r2 shard2b=$r2b fixtures=$rf rc-leak-and-selfhost-gate=$r4 rc-detector=$r5 (in scope: $rcdet) pkg-cost-ab=$r6 (in scope: $pkgcost)"
+          if [ "$rb" = "success" ] && [ "$rp" = "success" ] && [ "$r1" = "success" ] && [ "$r1b" = "success" ] && [ "$r2" = "success" ] && [ "$r2b" = "success" ] && [ "$rf" = "success" ] && [ "$r4" = "success" ]; then
             :
           else
-            echo "::error::tier1-native FAIL — the two-hop bootstrap, a shard, the parity ratchet, the self-host gate, the native fixtures or the native RC leak ledger did not succeed"; exit 1
+            echo "::error::tier1-native FAIL — the two-hop bootstrap, a shard, the parity ratchet, the native fixtures, or the native RC leak ledger with the self-host gate, did not succeed"; exit 1
           fi
           if [ "$rcdet" = "true" ] && [ "$r5" != "success" ]; then
             echo "::error::tier1-native FAIL — the RC detector did not succeed"; exit 1
