@@ -16,8 +16,8 @@ import compiler.infer_state
 import compiler.infer_apply
 import compiler.infer_row_kinds
 
-## One stage of a chain: the function applied to each element.
-pub(pkg) type FzStage = FzMap(Expr) | FzFilter(Expr)
+## One stage of a chain: a function applied to each element, or a count of elements to pass or to skip.
+pub(pkg) type FzStage = FzMap(Expr) | FzFilter(Expr) | FzTake(Expr) | FzDrop(Expr)
 
 ## What a chain ends in.
 pub(pkg) type FzSink
@@ -28,6 +28,9 @@ pub(pkg) type FzSink
   | FzAny(Expr)
   | FzAll(Expr)
   | FzCount(Expr)
+  | FzFind(Expr)
+  | FzMax
+  | FzMin
   | FzCollect
 
 ## Where the elements come from: a list value, or a range of `Int`s with the bindings written ahead of it, its bounds and its step.
@@ -50,28 +53,14 @@ pub(pkg) fn fz_recognise(e: Expr, sub: Subst): Option[FzChain] =
 
 fn recognise_call(e: Expr, s: SymId, args: [Expr], sub: Subst): Option[FzChain] =
   match args {
-    [xs] ->
-      if is_list_fn(s, "sum") {
-        numeric_sink(xs, FzSum, sub)
-      } else if is_list_fn(s, "product") {
-        numeric_sink(xs, FzProduct, sub)
-      } else if is_list_fn(s, "length") {
-        consumer(xs, FzLength, sub)
-      } else {
-        None
-      }
-    [xs, f] ->
-      if is_list_fn(s, "any") and applicable(f, sub) {
-        consumer(xs, FzAny(f), sub)
-      } else if is_list_fn(s, "all") and applicable(f, sub) {
-        consumer(xs, FzAll(f), sub)
-      } else if is_list_fn(s, "count") and applicable(f, sub) {
-        consumer(xs, FzCount(f), sub)
-      } else if is_stage_fn(s) {
-        collect(e, sub)
-      } else {
-        None
-      }
+    [xs] -> unary_chain(s, xs, sub)
+    [xs, f] -> if is_stage_fn(s) {
+      collect(e, sub)
+    } else if applicable(f, sub) {
+      predicate_chain(s, xs, f, sub)
+    } else {
+      None
+    }
     [xs, init, f] ->
       if is_list_fn(s, "foldl") and applicable(f, sub) and is_value(init, sub) {
         consumer(xs, FzFold(init, f), sub)
@@ -81,10 +70,42 @@ fn recognise_call(e: Expr, s: SymId, args: [Expr], sub: Subst): Option[FzChain] 
     _ -> None
   }
 
+fn unary_chain(s: SymId, xs: Expr, sub: Subst): Option[FzChain] =
+  if is_list_fn(s, "sum") {
+    numeric_sink(xs, FzSum, sub)
+  } else if is_list_fn(s, "product") {
+    numeric_sink(xs, FzProduct, sub)
+  } else if is_list_fn(s, "length") {
+    consumer(xs, FzLength, sub)
+  } else if is_list_fn(s, "max") {
+    int_sink(xs, FzMax, sub)
+  } else if is_list_fn(s, "min") {
+    int_sink(xs, FzMin, sub)
+  } else {
+    None
+  }
+
+fn predicate_chain(s: SymId, xs: Expr, p: Expr, sub: Subst): Option[FzChain] =
+  if is_list_fn(s, "any") {
+    consumer(xs, FzAny(p), sub)
+  } else if is_list_fn(s, "all") {
+    consumer(xs, FzAll(p), sub)
+  } else if is_list_fn(s, "count") {
+    consumer(xs, FzCount(p), sub)
+  } else if is_list_fn(s, "find") {
+    int_sink(xs, FzFind(p), sub)
+  } else {
+    None
+  }
+
 fn is_list_fn(s: SymId, name: String): Bool =
   sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmList)))
 
-fn is_stage_fn(s: SymId): Bool = is_list_fn(s, "map") or is_list_fn(s, "filter")
+fn is_stage_fn(s: SymId): Bool =
+  is_list_fn(s, "map")
+    or is_list_fn(s, "filter")
+    or is_list_fn(s, "take")
+    or is_list_fn(s, "drop")
 
 # A consumer of a plain list with no stage walks it once already.
 fn consumer(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] {
@@ -105,6 +126,14 @@ fn numeric_sink(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] =
   match xs.ty {
     Some(TyListT(TyInt)) -> consumer(xs, sink, sub)
     Some(TyListT(TyReal)) -> consumer(xs, sink, sub)
+    _ -> None
+  }
+
+# `max`, `min` and `find` keep an element between turns, starting from a
+# zero that only `Int` spells.
+fn int_sink(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] =
+  match xs.ty {
+    Some(TyListT(TyInt)) -> consumer(xs, sink, sub)
     _ -> None
   }
 
@@ -148,12 +177,14 @@ fn source_of(e: Expr): FzSource = match e.ty {
 fn stage_of(callee: Expr, f: Expr, sub: Subst): Option[FzStage] =
   match callee.kind {
     ESym(s, _) ->
-      if not applicable(f, sub) {
-        None
-      } else if is_list_fn(s, "map") {
+      if is_list_fn(s, "map") and applicable(f, sub) {
         Some(FzMap(f))
-      } else if is_list_fn(s, "filter") {
+      } else if is_list_fn(s, "filter") and applicable(f, sub) {
         Some(FzFilter(f))
+      } else if is_list_fn(s, "take") and is_value(f, sub) {
+        Some(FzTake(f))
+      } else if is_list_fn(s, "drop") and is_value(f, sub) {
+        Some(FzDrop(f))
       } else {
         None
       }

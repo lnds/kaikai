@@ -1213,8 +1213,8 @@ builds no intermediate list.
 | part     | forms                                                          |
 |----------|----------------------------------------------------------------|
 | source   | a list value; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
-| stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`                   |
-| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, or none (the result is built once) |
+| stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`, `\|> take(n)`, `\|> drop(n)` |
+| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max`, `min` and `find(p)` (`Int`), or none (the result is built once) |
 
 A range source is walked as a counter: the range is never built. A chain
 with no consumer fuses when it has two stages or more, or one over a
@@ -1230,7 +1230,8 @@ it is written.
 
 **What is kept.** Values are the same. Each stage still runs on every
 element, so a stage that panics still panics: `any` and `all` stop early
-only when no stage stands between them and the source. The one difference
+only when no stage stands between them and the source, and so does `find`;
+`take` passes no further element on but the ones before it still run. The one difference
 fusion can make is which message is reported when two different stages
 would each panic, on different elements: the elements are taken one at a
 time, so the first element to fail decides.

@@ -187,9 +187,10 @@ Non-List head dispatch is gated on edition `hanga-roa` or later.
 ## Chains that fuse
 
 A chain over a list or a range of `Int` compiles to one loop with no
-intermediate list when its stages are `|`, `|?`, `map` or `filter`, it
-ends in `sum`, `product`, `length`, `count`, `foldl`, `any`, `all` or
-nothing, and no function in it performs an effect (`Mutable` included;
+intermediate list when its stages are `|`, `|?`, `map`, `filter`,
+`take` or `drop`, it ends in `sum`, `product`, `length`, `count`,
+`foldl`, `any`, `all`, `max`, `min`, `find` or nothing (the last three
+over `Int`), and no function in it performs an effect (`Mutable` included;
 a row variable of the enclosing function counts as one). A range source
 is never built. Anything else runs list by list, in written order.
 
