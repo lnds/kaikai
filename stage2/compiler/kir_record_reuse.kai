@@ -1,33 +1,115 @@
-## Reuse-in-place for a record rebuilt from one that dies right after it.
+## Reuse-in-place for a record rebuilt from one that dies next to it.
 ##
-## `{ ...r, x: v }` reads `r`, builds a record and drops `r`. Building into `r`
-## when nothing else holds it turns the allocation and the free into stores. The
-## runtime tests uniqueness and shape, so a shared or different record still gets
-## a fresh cell; the drop stays and releases the reference the reuse returns.
+## `{ ...r, x: v }` reads `r`, builds a record and drops `r`, and a nested
+## spread drops the inner record just before building its successor. The literal
+## takes over the dying reference: the runtime builds into that cell when nothing
+## else holds it and releases it otherwise, so the drop goes away. Only
+## statements that neither call nor unwind may lie between the two.
 
+import compiler.ast_ids
+import compiler.ctor_num
 import compiler.kir
 import compiler.kir_inline_beta
 import compiler.util
 
-## `bs` with every record literal that replaces a dying record built into it.
-pub(pkg) fn kir_record_reuse_blocks(bs: [KBlock]): [KBlock] =
-  map(bs, b => KBlock { ...b, stmts: rr_stmts(b.stmts, [], []) })
+## `bs` with every record literal that replaces a dying record built into it; `params` are the function's.
+pub(pkg) fn kir_record_reuse_blocks(params: [KParam], bs: [KBlock]): [KBlock] =
+  map(bs, b => rr_block(params, b))
+
+fn rr_block(params: [KParam], b: KBlock): KBlock {
+  let stmts = rr_stmts(b.stmts, [], [])
+  match b.term {
+    KTcrecGoto(l, asg, DropIdx(ds), pos) -> {
+      let (kept, trimmed) = rr_loop_drops(params, 0, ds, stmts, [])
+      KBlock { ...b, stmts: trimmed, term: KTcrecGoto(l, asg, DropIdx(kept), pos) }
+    }
+    _ -> KBlock { ...b, stmts: stmts }
+  }
+}
+
+# A loop that rebuilds a parameter keeps a reference to release at the back
+# edge, which would leave the cell shared at the rebuild. That release cancels
+# against an earlier `dup` of the parameter.
+fn rr_loop_drops(
+  params: [KParam],
+  i: Int,
+  ds: [Int],
+  ss: [KStmt],
+  kept: [Int]
+): ([Int], [KStmt]) = match params {
+  [] -> (list.reverse(kept), ss)
+  [p, ...rest] -> if any(ds, d => d == i) {
+    match rr_cancel_dup(list.reverse(ss), p.name, [], false) {
+      Some(trimmed) -> rr_loop_drops(rest, i + 1, ds, trimmed, kept)
+      None -> rr_loop_drops(rest, i + 1, ds, ss, [i, ...kept])
+    }
+  } else {
+    rr_loop_drops(rest, i + 1, ds, ss, kept)
+  }
+}
+
+# `rev` is the block newest first. Past the reuse of `d`, the nearest `dup d`
+# reached over quiet statements goes.
+fn rr_cancel_dup(
+  rev: [KStmt],
+  d: String,
+  after: [KStmt],
+  built: Bool
+): Option[[KStmt]] = match rev {
+  [] -> None
+  [KRC(KDup(KVar(x)), _), ...older] if built and x == d -> Some(list.reverse(older) ++ after)
+  [s, ...older] -> if built {
+    if rr_quiet(s) { rr_cancel_dup(older, d, [s, ...after], true) } else { None }
+  } else {
+    rr_cancel_dup(older, d, [s, ...after], rr_consumes(s, d))
+  }
+}
+
+fn rr_consumes(s: KStmt, d: String): Bool = match s {
+  KLet(_, _, KRecordReuse(KVar(x), _, kept, _), _) -> x == d and kir_reuse_consumes(kept)
+  _ -> false
+}
+
+## Whether the reuse `kept` describes takes over its donor's reference.
+pub(pkg) fn kir_reuse_consumes(kept: Int): Bool = kept >= rr_consume_bit()
+
+# The mask bit the runtime reads as "the donor's reference is yours"; a record
+# with this many fields is left alone.
+fn rr_consume_bit(): Int = 4611686018427387904
+
+fn rr_max_fields(): Int = 62
 
 # `read` holds the registers this block has read a field of: only a cell with
-# slots can be read that way, which is what the runtime test requires.
+# slots can be read that way, which is what the runtime test requires. `acc` is
+# the rewritten block so far, newest first.
 fn rr_stmts(ss: [KStmt], read: [String], acc: [KStmt]): [KStmt] = match ss {
   [] -> list.reverse(acc)
-  [s, ...rest] -> rr_stmts(rest, rr_note(s, read), [rr_built(s, rest, read), ...acc])
+  [s, ...rest] -> match s {
+    KLet(t, SBoxed, KRecord(fs, false, head), pos) if list.length(fs) < rr_max_fields() ->
+      match rr_donor_after(s, rest, read, []) {
+        Some((d, rest1)) -> rr_stmts(rest1, read, [rr_built(t, d, fs, head, pos), ...acc])
+        None -> match rr_donor_before(s, acc, read, []) {
+          Some((d, acc1)) -> rr_stmts(rest, read, [rr_built(t, d, fs, head, pos), ...acc1])
+          None -> rr_stmts(rest, read, [s, ...acc])
+        }
+      }
+    _ -> rr_stmts(rest, rr_note(s, read), [s, ...acc])
+  }
 }
 
-fn rr_built(s: KStmt, rest: [KStmt], read: [String]): KStmt = match s {
-  KLet(t, SBoxed, KRecord(fs, false, head), pos) -> match rr_donor(rest, read) {
-    Some(d) if not rr_mentions(s, d) ->
-      KLet(t, SBoxed, KRecordReuse(KVar(d), fs, rr_pointer_slots(fs, 1, 0), head), pos)
-    _ -> s
-  }
-  _ -> s
-}
+fn rr_built(
+  t: String,
+  d: String,
+  fs: [KFieldInit],
+  head: HeadNum,
+  pos: KPos
+): KStmt =
+  KLet(
+    t,
+    SBoxed,
+    KRecordReuse(KVar(d), fs, rr_pointer_slots(fs, 1, rr_consume_bit()), head),
+    pos
+  )
 
 fn rr_note(s: KStmt, read: [String]): [String] = match s {
   KLet(_, _, KPrim(KpFieldAt, [KVar(v), _]), _) -> [v, ...read]
@@ -38,12 +120,54 @@ fn rr_note(s: KStmt, read: [String]): [String] = match s {
   _ -> read
 }
 
-# The record dropped next, with only register moves in between: anything else
-# could still hold a pointer borrowed from it.
-fn rr_donor(ss: [KStmt], read: [String]): Option[String] = match ss {
-  [KLet(_, _, KLitOp(_), _), ...rest] -> rr_donor(rest, read)
-  [KRC(KDrop(KVar(d)), _), ..._] -> if list_has(read, d) { Some(d) } else { None }
+# The record dropped after the literal, and what follows with that drop gone.
+fn rr_donor_after(
+  built: KStmt,
+  ss: [KStmt],
+  read: [String],
+  between: [KStmt]
+): Option[(String, [KStmt])] = match ss {
+  [KRC(KDrop(KVar(d)), _), ...rest] if list_has(read, d)
+    and (not rr_mentions(built, d))
+    and (not any(between, b => rr_mentions(b, d))) -> Some((d, list.reverse(between) ++ rest))
+  [s, ...rest] if rr_quiet(s) -> rr_donor_after(built, rest, read, [s, ...between])
   _ -> None
+}
+
+# The record dropped before the literal, nearest first, and what precedes with
+# that drop gone. Nothing mentions a register after its drop, so releasing it
+# later changes only when.
+fn rr_donor_before(
+  built: KStmt,
+  acc: [KStmt],
+  read: [String],
+  between: [KStmt]
+): Option[(String, [KStmt])] = match acc {
+  [KRC(KDrop(KVar(d)), _), ...older] if list_has(read, d) and (not rr_mentions(built, d)) ->
+    Some((d, list.reverse(between) ++ older))
+  [s, ...older] if rr_quiet(s) -> rr_donor_before(built, older, read, [s, ...between])
+  _ -> None
+}
+
+# A statement that calls nothing and cannot unwind.
+fn rr_quiet(s: KStmt): Bool = match s {
+  KRC(_, _) -> true
+  KLet(_, _, KLitOp(_), _) -> true
+  KLet(_, _, KProjKind(_, _, _), _) -> true
+  KLet(_, _, KPrim(p, _), _) -> rr_quiet_prim(p)
+  _ -> false
+}
+
+fn rr_quiet_prim(p: PrimOp): Bool = match p {
+  KpFieldAt -> true
+  KpFieldTakeDupAt -> true
+  KpFieldTakeAt -> true
+  KpBox(_) -> true
+  KpUnbox(_) -> true
+  KpRawBin(_, BoAdd) -> true
+  KpRawBin(_, BoSub) -> true
+  KpRawBin(_, BoMul) -> true
+  _ -> false
 }
 
 fn rr_mentions(s: KStmt, n: String): Bool = kir_reg_used(
