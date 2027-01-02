@@ -613,6 +613,67 @@ static int kai_llvm_verifies(void) {
     return !kai_llvm_debug_build();
 }
 
+/* A literal's cell as a constant of the image: the immortal count, the tag and
+ * the payload fields, padded to a whole value. The union starts at offset 8 on
+ * every target. */
+static LLVMValueRef kai_llvm_literal_cell(LLVMModuleRef m, int tag, LLVMValueRef first,
+                                          LLVMValueRef second) {
+    LLVMContextRef ctx = LLVMGetModuleContext(m);
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
+    LLVMValueRef fields[7];
+    unsigned n = 0;
+    fields[n++] = LLVMConstInt(LLVMInt32TypeInContext(ctx), (unsigned long long) INT32_MAX, 0);
+    fields[n++] = LLVMConstInt(i8, (unsigned long long) tag, 0);
+    fields[n++] = LLVMConstInt(i8, 0, 0);
+    fields[n++] = LLVMConstInt(LLVMInt16TypeInContext(ctx), 0, 0);
+    fields[n++] = first;
+    if (second) fields[n++] = second;
+    fields[n++] = LLVMConstNull(LLVMArrayType(i8, (unsigned) sizeof(KaiValue)));
+    LLVMValueRef init = LLVMConstStructInContext(ctx, fields, n, 0);
+    LLVMValueRef g = LLVMAddGlobal(m, LLVMTypeOf(init), "lit");
+    LLVMSetInitializer(g, init);
+    LLVMSetGlobalConstant(g, 1);
+    LLVMSetLinkage(g, LLVMPrivateLinkage);
+    LLVMSetUnnamedAddr(g, 1);
+    LLVMSetAlignment(g, 16);
+    return g;
+}
+
+/* The emitter boxes a literal by calling its constructor on constants. Replace
+ * each such call by the address of a static cell, before the constructor's body
+ * is linked in, so evaluating a literal neither allocates nor counts. */
+static void kai_llvm_static_literals_of(LLVMModuleRef m, const char *ctor, int is_str) {
+    LLVMValueRef f = LLVMGetNamedFunction(m, ctor);
+    if (!f) return;
+    LLVMUseRef use = LLVMGetFirstUse(f);
+    while (use) {
+        LLVMValueRef call = LLVMGetUser(use);
+        use = LLVMGetNextUse(use);
+        if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != f) continue;
+        LLVMValueRef first = LLVMGetOperand(call, 0);
+        LLVMValueRef cell;
+        if (is_str) {
+            LLVMValueRef len = LLVMGetOperand(call, 1);
+            if (!LLVMIsAGlobalVariable(first) || !LLVMIsAConstantInt(len)) continue;
+            LLVMContextRef ctx = LLVMGetModuleContext(m);
+            LLVMTargetDataRef dl = LLVMGetModuleDataLayout(m);
+            LLVMTypeRef size_t_ty = LLVMIntPtrTypeInContext(ctx, dl);
+            cell = kai_llvm_literal_cell(
+                m, KAI_STR, LLVMConstInt(size_t_ty, LLVMConstIntGetZExtValue(len), 0), first);
+        } else {
+            if (!LLVMIsAConstantFP(first)) continue;
+            cell = kai_llvm_literal_cell(m, KAI_REAL, first, NULL);
+        }
+        LLVMReplaceAllUsesWith(call, cell);
+        LLVMInstructionEraseFromParent(call);
+    }
+}
+
+static void kai_llvm_static_literals(LLVMModuleRef m) {
+    kai_llvm_static_literals_of(m, "kaix_str_n", 1);
+    kai_llvm_static_literals_of(m, "kaix_real", 0);
+}
+
 /* Verify the module, link the runtime bitcode, optimise, and emit a native
  * object at `out`, in process. Returns 0 on success, non-zero on a verify, link, pass or codegen
  * failure. */
@@ -651,6 +712,9 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
     LLVMTargetMachineRef tm = kai_llvm_create_target_machine(target, triple);
     LLVMSetTarget((LLVMModuleRef) m, triple);
     LLVMSetModuleDataLayout((LLVMModuleRef) m, LLVMCreateTargetDataLayout(tm));
+
+    /* Needs the target's data layout, and the constructors still undefined. */
+    kai_llvm_static_literals((LLVMModuleRef) m);
 
     /* Link the runtime as bitcode BEFORE opt, so the passes see the `kaix_*`
      * bodies; needs the triple and data layout set above.
