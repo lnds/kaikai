@@ -27,6 +27,13 @@ pub(pkg) fn plo_moves_after_lends(nm: Binder, e: Expr, lent: (Expr) -> [Int]): B
     _ -> false
   }
 
+# No path reads `nm` once it has handed it over.
+pub(pkg) fn plo_no_late_read(nm: Binder, e: Expr, lent: (Expr) -> [Int]): Bool =
+  match plo_expr(nm, e, lent) {
+    LoLate -> false
+    _ -> true
+  }
+
 pub(pkg) fn plo_lend_move_lets(
   body: Expr,
   uses: UseIx,
@@ -278,7 +285,22 @@ fn plt_has_back_edge(e: Expr, self_name: SelfRef): Bool = match e.kind {
   ECall(f, _) -> is_self_callee(f, self_name)
   EMatch(_, arms) -> plt_arms_back_edge(arms, self_name)
   EIf(_, t, oe) -> plt_has_back_edge(t, self_name) or plt_opt_back_edge(oe, self_name)
-  EBlock(_, bt) -> plt_opt_back_edge(bt, self_name)
+  EBlock(stmts, bt) -> plt_opt_back_edge(bt, self_name)
+    or any(stmts, s => plt_returned(s, bt) and plt_stmt_back_edge(s, self_name))
+  _ -> false
+}
+
+# A result bound to release the parameters after it is still in tail position.
+fn plt_returned(s: Stmt, bt: Option[Expr]): Bool = match (s, bt) {
+  (SLet(p, _, _), Some(t)) -> match (p.pkind, t.kind) {
+    (PBind(b), ELocal(l)) -> local_eq(b.id, l)
+    _ -> false
+  }
+  _ -> false
+}
+
+fn plt_stmt_back_edge(s: Stmt, self_name: SelfRef): Bool = match s {
+  SLet(_, _, rhs) -> plt_has_back_edge(rhs, self_name)
   _ -> false
 }
 
@@ -320,7 +342,13 @@ fn plt_kind(k: ExprKind, cx: PltCx, sc: PltScope, tail: Bool): ExprKind = match 
     )
   EBlock(stmts, bt) ->
     EBlock(
-      map(stmts, s => prc_map_stmt_exprs(s, x => plt_expr(x, cx, sc, false))),
+      map(
+        stmts,
+        s => {
+          let last = tail and plt_returned(s, bt)
+          prc_map_stmt_exprs(s, x => plt_expr(x, cx, sc, last))
+        }
+      ),
       prc_map_opt_expr(bt, x => plt_expr(x, cx, sc, tail))
     )
   ECall(f, xs) -> ECall(f, plt_call_args(f, xs, cx, sc, tail))
@@ -673,12 +701,14 @@ pub(pkg) fn pcs_callee_is_ref(f: Expr): Bool = match f.kind {
 # A value headed for a boxed slot is a reference the caller owns, whatever its surface type.
 pub(pkg) fn pcs_arg_is_owned_rvalue(a: Expr, boxed_slot: Bool): Bool = match a.kind {
   ELambda(_, _) -> true
-  ECall(callee, _) ->
-    if pcs_callee_is_ref(pcs_unwrap_dup_callee(callee)) and (not pcs_is_unit_coercion(callee)) {
+  ECall(callee, _) -> {
+    let calls = pcs_callee_is_ref(pcs_unwrap_dup_callee(callee)) or pcs_is_borrowed_apply(callee)
+    if calls and (not pcs_is_unit_coercion(callee)) {
       pcs_owns_ref(boxed_slot, a.ty)
     } else {
       false
     }
+  }
   EField(_, _) -> pcs_owns_ref(boxed_slot, a.ty)
   EStr(_, _) -> pcs_owns_ref(boxed_slot, a.ty)
   ERecordLit(_, _) -> pcs_owns_ref(boxed_slot, a.ty)
@@ -687,6 +717,12 @@ pub(pkg) fn pcs_arg_is_owned_rvalue(a: Expr, boxed_slot: Bool): Bool = match a.k
   EIf(_, _, Some(_)) -> pcs_owns_ref(boxed_slot, a.ty)
   EMatch(_, _) -> pcs_owns_ref(boxed_slot, a.ty)
   EBlock(_, Some(_)) -> pcs_owns_ref(boxed_slot, a.ty)
+  _ -> false
+}
+
+# A call through a borrowed closure yields what any other call does.
+fn pcs_is_borrowed_apply(callee: Expr): Bool = match callee.kind {
+  EMark(MkApplyBorrow) -> true
   _ -> false
 }
 
