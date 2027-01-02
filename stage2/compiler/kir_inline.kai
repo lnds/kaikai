@@ -7,7 +7,6 @@ import compiler.kir_inline_beta
 import compiler.kir_inline_donor
 import compiler.kir_rc_pairs
 import compiler.kir_sroa
-import compiler.kir_sum
 import compiler.kir_box_fold
 import compiler.kir_nullary
 import compiler.ast_ids
@@ -479,17 +478,13 @@ type KinBlksOut = KBO([KBlock], Int)
 pub(pkg) type KinUnit = { kp: KProgram, own: [KinTmpl], leaves: KinTmpls }
 
 ## Inlines small functions into the call sites of the unit `kp`: its own and the `leaves` other units offer (direct calls first, then indirect-call beta reduction over the exposed KClosure sites), then cancels the dup/drop pairs that leaves adjacent.
-pub(pkg) fn kir_inline_unit(kp: KProgram, leaves: KinTmpls, sums: SumIx): KinUnit {
+pub(pkg) fn kir_inline_unit(kp: KProgram, leaves: KinTmpls): KinUnit {
   let own = kin_collect(kp.fns, kp_names(kp), [])
   let offered = filter(own, kin_tmpl_is_leaf)
   KinUnit {
     own: offered,
     kp: kir_rc_pairs_program(
-      kir_box_fold_program(
-        kir_nullary_program(
-          kir_sum_program(kir_sroa_program(kin_unit(kp, own, leaves)), sums)
-        )
-      )
+      kir_box_fold_program(kir_nullary_program(kir_sroa_program(kin_unit(kp, own, leaves))))
     ),
     leaves: kin_tmpls_over(offered, leaves)
   }
@@ -831,6 +826,8 @@ fn kin_scan(
     c
   )
   [s, ...rest] -> match kin_site(s, tmpls, caller) {
+    Some(t) if kin_boxes_word(s, t) ->
+      kin_scan(label, kin_split_word(s, t.ret) ++ rest, term, tmpls, caller, c, pre_rev, done_rev)
     Some(t) -> match s {
       KLet(x, slot, KCall(_, cargs), pos) -> {
         let sfx = cat2("$in", "#{c}")
@@ -872,6 +869,24 @@ fn kin_scan(
     }
     None -> kin_scan(label, rest, term, tmpls, caller, c, [s, ...pre_rev], done_rev)
   }
+}
+
+# A callee that returns a word is pasted at the word: the cell its caller
+# wants is built after it.
+fn kin_boxes_word(s: KStmt, callee: KFn): Bool = match s {
+  KLet(_, SBoxed, _, _) -> kslot_is_word(callee.ret)
+  _ -> false
+}
+
+fn kin_split_word(s: KStmt, ret: KSlot): [KStmt] = match s {
+  KLet(x, sl, call, pos) -> {
+    let word = cat2(x, "$w")
+    [
+      KLet(word, ret, call, pos),
+      KLet(x, sl, KPrim(KpSum(SuBox, ret == SRes), [KVar(word)]), pos)
+    ]
+  }
+  _ -> [s]
 }
 
 # The site filter: a `KLet`-bound saturated direct call to an admitted

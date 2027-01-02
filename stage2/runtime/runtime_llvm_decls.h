@@ -503,6 +503,7 @@ static inline KaiValue *kaix_not(KaiValue *a);
 void kaix_op_discard(KaiEvidence *node, KaiValue *op_r);
 int kaix_op_discarded(void *node_v, void *k_v);
 static inline KaiValue *kaix_op_finish(void *node_v, void *k_v, KaiValue *op_r);
+static inline int32_t kaix_opt_at(KaiValue *w, int32_t place);
 static inline KaiValue *kaix_opt_box(KaiValue *w);
 static inline KaiValue *kaix_opt_is(KaiValue *w, int32_t place);
 static inline KaiValue *kaix_opt_none(void);
@@ -510,6 +511,7 @@ static inline KaiValue *kaix_opt_payload(KaiValue *w);
 static inline int32_t kaix_opt_tag(KaiValue *w);
 static inline void kaix_opt_take(KaiValue *w);
 static inline KaiValue *kaix_opt_unbox(KaiValue *v);
+static inline KaiValue *kaix_opt_wrap(KaiValue *v);
 static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b);
 static inline void kaix_pad_release(KaiValue *v);
 void kaix_panic_no_impl(const char *proto, const char *op, int32_t head);
@@ -567,6 +569,7 @@ KaiValue *kaix_ref_store_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_ref_take_ok_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_ref_take_thunk(KaiValue *s, KaiValue **a, int n);
 void kaix_register_one_impl(int32_t proto_id, int32_t op_id, int32_t head_tag, void *fn);
+static inline int32_t kaix_res_at(KaiValue *w, int32_t place);
 static inline KaiValue *kaix_res_box(KaiValue *w);
 static inline void kaix_res_drop(KaiValue *w);
 static inline void kaix_res_dup(KaiValue *w);
@@ -576,6 +579,7 @@ static inline KaiValue *kaix_res_payload(KaiValue *w);
 static inline int32_t kaix_res_tag(KaiValue *w);
 static inline void kaix_res_take(KaiValue *w);
 static inline KaiValue *kaix_res_unbox(KaiValue *v);
+static inline KaiValue *kaix_res_wrap(KaiValue *v);
 KaiValue *kaix_resume_frame_push(KaiValue *clo);
 void kaix_resume_frames_drop(KaiEvidence *node);
 KaiValue *kaix_resume_frames_run(KaiEvidence *node, KaiValue *v);
@@ -916,6 +920,7 @@ static inline KaiValue *kaix_op_finish(void *node_v, void *k_v, KaiValue *op_r) 
         kaix_op_discard(node, op_r);
     return op_r;
 }
+static inline int32_t kaix_opt_at(KaiValue *w, int32_t place) {return (w == NULL) == place; }
 static inline KaiValue *kaix_opt_box(KaiValue *w) {return kai_opt_box(w); }
 static inline KaiValue *kaix_opt_is(KaiValue *w, int32_t place) {return kai_bool((w == NULL) == place); }
 static inline KaiValue *kaix_opt_none(void) {return NULL; }
@@ -923,6 +928,7 @@ static inline KaiValue *kaix_opt_payload(KaiValue *w) {return w; }
 static inline int32_t kaix_opt_tag(KaiValue *w) {return w == NULL; }
 static inline void kaix_opt_take(KaiValue *w) {(void) w; }
 static inline KaiValue *kaix_opt_unbox(KaiValue *v) {return kai_opt_unbox(v); }
+static inline KaiValue *kaix_opt_wrap(KaiValue *v) {return v; }
 static inline KaiValue *kaix_or(KaiValue *a, KaiValue *b) {
     int r = kai_op_truthy(a) || kai_op_truthy(b);
     kai_decref(a); kai_decref(b);
@@ -953,6 +959,7 @@ static inline KaiValue *kaix_record_s(int n, int32_t mask, KaiVarSlot *slots, co
 static inline KaiValue *kaix_record_w4(int n, int32_t mask, const char **names, const char ***site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     return kai_record_w4(n, (uint32_t) mask, names, site, a, b, c, d);
 }
+static inline int32_t kaix_res_at(KaiValue *w, int32_t place) {return 2 + kai_res_is_err(w) == place; }
 static inline KaiValue *kaix_res_box(KaiValue *w) {return kai_res_box(w); }
 static inline void kaix_res_drop(KaiValue *w) {kai_res_drop(w); }
 static inline void kaix_res_dup(KaiValue *w) {kai_res_dup(w); }
@@ -962,6 +969,7 @@ static inline KaiValue *kaix_res_payload(KaiValue *w) {return kai_res_payload(w)
 static inline int32_t kaix_res_tag(KaiValue *w) {return 2 + kai_res_is_err(w); }
 static inline void kaix_res_take(KaiValue *w) {kai_res_take(w); }
 static inline KaiValue *kaix_res_unbox(KaiValue *v) {return kai_res_unbox(v); }
+static inline KaiValue *kaix_res_wrap(KaiValue *v) {return v; }
 static inline KaiValue *kaix_ret_get1(void) {return kai_ret_load(0); }
 static inline KaiValue *kaix_ret_get2(void) {return kai_ret_load(1); }
 static inline KaiValue *kaix_ret_get3(void) {return kai_ret_load(2); }

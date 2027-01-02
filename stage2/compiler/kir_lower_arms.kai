@@ -192,7 +192,7 @@ pub(pkg) fn match_arm_scr_drop(
   body: Expr,
   st: LowerSt
 ): LowerSt =
-  match arm_scr_release(owned, guarded, p, body, st) {
+  match arm_scr_release(owned, guarded, p, body, word_takes(sd, st)) {
     ScrFreed ->
       ls_emit(
         ls_emit(st, KRC(KDrop(KVar(sd)), kpos_of(body))),
@@ -272,7 +272,7 @@ pub(pkg) fn tcp_seed_after_arm_rc(
     tcp_seed_inherit(body, pend0, st)
   } else {
     tcp_seed_arm(
-      owned and scr_kept(arm_scr_release(owned, guarded, p, body, st)),
+      owned and scr_kept(arm_scr_release(owned, guarded, p, body, word_takes(sd, st))),
       sd,
       pat_alias_binders(p, st.ctor_ix),
       body,
@@ -342,13 +342,25 @@ pub(pkg) fn match_preamble(x: Expr, scrv: KVal, owned: Bool, st: LowerSt): LSPre
       # An owned scrutinee no bracket holds is released by the arms' pads; an
       # arm that reuses its cell rebinds the register to unit first.
       let st_fl = if owned and (not bracketed) { lower_flight_hold(sd, st_uw) } else { st_uw }
-      LSPre(join, sd, decl_match_join(join, if_join_slot(x), x, st_fl))
+      let want = st_fl.jword
+      let js = if kslot_is_word(want) { want } else { if_join_slot(x) }
+      LSPre(join, sd, decl_match_join(join, js, x, LowerSt { ...st_fl, jword: SBoxed }))
     }
   }
 
-# A raw join is recorded so its arms lower raw.
+## `st` with `join` recorded as a word join when `slot` is a word's.
+pub(pkg) fn word_join(join: String, slot: KSlot, st: LowerSt): LowerSt =
+  if kslot_is_word(slot) { LowerSt { ...st, wjoins: [(join, slot), ...st.wjoins] } } else { st }
+
+# A raw or word join is recorded so its arms lower to it.
 fn decl_match_join(join: String, js: KSlot, x: Expr, st: LowerSt): LowerSt {
-  let st1 = if js == SBoxed { st } else { LowerSt { ...st, rjoins: [join, ...st.rjoins] } }
+  let st1 = if js == SBoxed {
+    st
+  } else if kslot_is_word(js) {
+    word_join(join, js, st)
+  } else {
+    LowerSt { ...st, rjoins: [join, ...st.rjoins] }
+  }
   ls_emit(st1, KLet(join, js, KLitOp(if_join_init(js)), kpos_of(x)))
 }
 
@@ -597,7 +609,7 @@ pub(pkg) fn arm_site(owned: Bool, guarded: Bool, st: LowerSt): ArmSite =
   ArmSite {
     owned,
     guarded,
-    in_region: st.in_region,
+    in_region: st.in_region or st.noreuse,
     token_held: is_some(st.arm_tok)
   }
 
@@ -634,7 +646,7 @@ pub(pkg) fn lower_arm_rc(
       )
       ls_emit(st1, KStore(sd, kv_settled(), kpos_of(body)))
     }
-    None -> match arm_scr_release(owned, guarded, p, body, st) {
+    None -> match arm_scr_release(owned, guarded, p, body, word_takes(sd, st)) {
       ScrTaken -> match arm_take_plan(p, st.ctor_ix) {
         ArmTake(bs, n, mask) -> {
           let st1 =
@@ -645,6 +657,10 @@ pub(pkg) fn lower_arm_rc(
       _ -> set_reuse_gc_for_arm(p, body, dup_variant_arm_binders(p, body, st))
     }
   }
+
+# A word has no shell to rebuild, and its payload still moves to the binder.
+fn word_takes(sd: String, st: LowerSt): LowerSt =
+  if any(st.words, w => w.reg == sd) { LowerSt { ...st, noreuse: false } } else { st }
 
 # A binder nested under a slot is owned by the arm before the token takes the
 # shell: releasing that slot would otherwise free it under the body.
