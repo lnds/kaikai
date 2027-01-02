@@ -5,8 +5,11 @@
 A PR that touches the compiler builds it twice: `tier1.yml` builds the C
 `kaic2` and runs against it tier0, the tier1 shards, `tier1-tsan`,
 `tier1-gcc15`, `doc-blocks`, `cost-ab` (against the base commit's compiler,
-from `cost-ab-base`) and the path-gated `tier1-asan`, with `fast-gates` riding
-the `selfhost-fixed-point` job;
+from `cost-ab-base`) and the path-gated `tier1-asan`. Beside the build,
+`preflight` runs the checks that need no compiler of the tree (actionlint, the
+format of the changed files under the release's formatter, `fast-gates`); the
+fan-out needs it, and when it is red it cancels the other two workflows. Shards
+and parts share runners (`tier1-group`, and shard 1 on `selfhost-fixed-point`);
 `tier1-native.yml` builds the native `kaic2` and runs its shards, the parity
 corpus, the native self-host gate, `native-fixtures`, `native-rc-leak-gate`,
 `tier1-mn-corpus` and the path-gated `rc-detector` and `pkg-cost-ab`. The critical path is the slower of the two workflows. The wasm, web,
@@ -23,6 +26,14 @@ The addendum on overlapping PRs has what was changed for that case. The addenda 
 the layout got here; their per-phase numbers describe the layout of their
 time.
 
+> **Addendum (2027-01-02).** The account's runners were the limit: a pull
+> request asked for more than 60 jobs, and three in flight held them all.
+> Short shards and parts now run two to a runner, `bootstrap-native` takes the
+> one-hop compiler as its second hop's emitter, and shard 4 carries no light
+> slice beside the whole-compiler self-host (`base 4` in
+> `tools/tier1-light-costs.txt`; a refresh from warm-store runs lowers it
+> again). A job's fixed overhead is 20-60 s, checkout the larger part.
+>
 > **Addendum (2027-01-01).** A shard ran its fixed work and its light slice
 > one after the other, so the three slowest tier1 jobs took 15-17 min while
 > their light slices took 3-6: the fmt meaning-preservation thirds (6-10 min
