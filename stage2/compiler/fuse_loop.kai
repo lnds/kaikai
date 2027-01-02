@@ -1,0 +1,430 @@
+# Rewrites each recognised chain into a local `fn` that walks the source
+# once: one tail-recursive loop, or recursion under the cons it builds.
+# The local `fn` is lifted like a written one, so the loop is a direct
+# call with unboxed scalar parameters and needs no closure.
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.expr_positions
+import compiler.util
+import compiler.infer_glue
+import compiler.infer_row_kinds
+import compiler.fuse_chain
+import compiler.real_lit
+
+## `body` with each chain in it fused.
+pub(pkg) fn fz_rewrite(body: Expr, sub: Subst): Expr =
+  match fz_recognise(body, sub) {
+    Some(chain) -> build(inner_first(chain, sub), body)
+    None -> Expr {
+      kind: inf_map_expr_kind(body.kind, x => fz_rewrite(x, sub)),
+      line: body.line,
+      col: body.col,
+      ty: body.ty,
+      mode: body.mode,
+      site: body.site
+    }
+  }
+
+# Chains inside the source and the stage functions, before they are placed.
+fn inner_first(c: FzChain, sub: Subst): FzChain =
+  FzChain {
+    source: match c.source {
+      FzList(e) -> FzList(fz_rewrite(e, sub))
+      FzRange(binds, a, b, step) -> FzRange(
+        map(binds, s => inf_map_stmt_exprs(s, x => fz_rewrite(x, sub))),
+        fz_rewrite(a, sub),
+        fz_rewrite(b, sub),
+        step | (k => fz_rewrite(k, sub))
+      )
+    },
+    stages: map(
+      c.stages,
+      s => match s {
+        FzMap(f) -> FzMap(fz_rewrite(f, sub))
+        FzFilter(p) -> FzFilter(fz_rewrite(p, sub))
+      }
+    ),
+    sink: match c.sink {
+      FzFold(init, f) -> FzFold(fz_rewrite(init, sub), fz_rewrite(f, sub))
+      FzAny(p) -> FzAny(fz_rewrite(p, sub))
+      FzAll(p) -> FzAll(fz_rewrite(p, sub))
+      FzCount(p) -> FzCount(fz_rewrite(p, sub))
+      k -> k
+    }
+  }
+
+# Where the generated nodes sit, and the name their binders extend.
+type At = { line: Int, col: Int, key: String }
+
+fn at_of(e: Expr): At =
+  At { line: e.line, col: e.col, key: concat_all(["__fz_", "#{e.line}", "_", "#{e.col}", "_"]) }
+
+fn node(at: At, k: ExprKind, t: Ty): Expr = with_ty(mk_expr(k, at.line, at.col), t)
+
+fn binder(at: At, name: String): Binder = binder_minted(concat_all([at.key, name]))
+
+fn read(at: At, b: Binder, t: Ty): Expr = node(at, ELocal(b.id), t)
+
+fn pat(at: At, b: Binder): Pattern = mk_pat(PBind(b), at.line, at.col)
+
+fn let_in(at: At, b: Binder, v: Expr, body: Expr): Expr =
+  match body.ty {
+    Some(t) -> node(at, EBlock([SLet(pat(at, b), None, v)], Some(body)), t)
+    None -> node(at, EBlock([SLet(pat(at, b), None, v)], Some(body)), TyAny)
+  }
+
+fn pure_fn_ty(doms: [Ty], ret: Ty): Ty =
+  TyFnT(doms, ret, Row { labels: [], tail: None, display_alias: None })
+
+fn ty_of(e: Expr): Ty = match e.ty {
+  Some(t) -> t
+  None -> TyAny
+}
+
+fn codomain(f: Expr): Ty = match ty_of(f) {
+  TyFnT(_, r, _) -> r
+  _ -> TyAny
+}
+
+fn elem_ty(source: FzSource): Ty = match source {
+  FzRange(_, _, _, _) -> TyInt
+  FzList(e) -> match ty_of(e) {
+    TyListT(a) -> a
+    _ -> TyAny
+  }
+}
+
+# The loop being built: its name and type, the chain's result type, and
+# the consumer's running value when it keeps one.
+type Loop = {
+  at: At,
+  name: Binder,
+  ty: Ty,
+  result: Ty,
+  sink: FzSink,
+  acc: Option[Binder],
+  acc_ty: Ty,
+  drains: Bool
+}
+
+# `any` and `all` may stop at the first answer only when no stage would
+# still have run on the elements left.
+fn acc_of(sink: FzSink, drains: Bool, result: Ty): Option[Ty] = match sink {
+  FzSum -> Some(result)
+  FzProduct -> Some(result)
+  FzLength -> Some(TyInt)
+  FzCount(_) -> Some(TyInt)
+  FzFold(_, _) -> Some(result)
+  FzAny(_) -> if drains { Some(TyBool) } else { None }
+  FzAll(_) -> if drains { Some(TyBool) } else { None }
+  FzCollect -> None
+}
+
+fn build(c: FzChain, root: Expr): Expr {
+  let at = at_of(root)
+  let drains = match c.stages {
+    [] -> false
+    _ -> true
+  }
+  let result = ty_of(root)
+  let acc_ty = match acc_of(c.sink, drains, result) {
+    Some(t) -> t
+    None -> TyAny
+  }
+  let acc = match acc_of(c.sink, drains, result) {
+    Some(_) -> Some(binder(at, "acc"))
+    None -> None
+  }
+  let cursor_ty = match c.source {
+    FzRange(_, _, _, _) -> TyInt
+    FzList(e) -> ty_of(e)
+  }
+  let doms = match acc {
+    Some(_) -> [cursor_ty, acc_ty]
+    None -> [cursor_ty]
+  }
+  let staged = hoist(c.stages, c.sink, at)
+  let loop = Loop {
+    at,
+    name: binder(at, "go"),
+    ty: pure_fn_ty(doms, result),
+    result,
+    sink: staged.sink,
+    acc,
+    acc_ty,
+    drains
+  }
+  let walk = match c.source {
+    FzList(e) -> list_walk(loop, staged.stages, e, elem_ty(c.source))
+    FzRange(binds, a, b, step) -> wrap(at, binds, range_walk(loop, staged.stages, a, b, step))
+  }
+  wrap(at, staged.binds, walk)
+}
+
+fn wrap(at: At, binds: [Stmt], body: Expr): Expr = match binds {
+  [] -> body
+  _ -> node(at, EBlock(binds, Some(body)), ty_of(body))
+}
+
+# A lambda that cannot be pasted into the loop is closed once, ahead of it.
+type Hoisted = { binds: [Stmt], stages: [FzStage], sink: FzSink }
+
+fn hoist(stages: [FzStage], sink: FzSink, at: At): Hoisted {
+  let st = hoist_stages(stages, at, 0, [], [])
+  let (sink_binds, sink1) = hoist_sink(sink, at)
+  Hoisted { binds: st.binds ++ sink_binds, stages: st.stages, sink: sink1 }
+}
+
+fn mk_unit(at: At): Expr = node(at, EUnit, TyUnit)
+
+fn hoist_stages(
+  stages: [FzStage],
+  at: At,
+  i: Int,
+  binds: [Stmt],
+  done: [FzStage]
+): Hoisted = match stages {
+  [] -> Hoisted { binds: list.reverse(binds), stages: list.reverse(done), sink: FzCollect }
+  [s, ...rest] -> {
+    let name = concat_all(["s", "#{i}"])
+    let (bs, s1) = match s {
+      FzMap(f) -> {
+        let (bs, f1) = hoist_fn(f, at, name)
+        (bs, FzMap(f1))
+      }
+      FzFilter(p) -> {
+        let (bs, p1) = hoist_fn(p, at, name)
+        (bs, FzFilter(p1))
+      }
+    }
+    hoist_stages(rest, at, i + 1, list.reverse(bs) ++ binds, [s1, ...done])
+  }
+}
+
+fn hoist_sink(sink: FzSink, at: At): ([Stmt], FzSink) = match sink {
+  FzFold(init, f) -> {
+    let (bs, f1) = hoist_fn(f, at, "k")
+    (bs, FzFold(init, f1))
+  }
+  FzAny(p) -> {
+    let (bs, p1) = hoist_fn(p, at, "k")
+    (bs, FzAny(p1))
+  }
+  FzAll(p) -> {
+    let (bs, p1) = hoist_fn(p, at, "k")
+    (bs, FzAll(p1))
+  }
+  FzCount(p) -> {
+    let (bs, p1) = hoist_fn(p, at, "k")
+    (bs, FzCount(p1))
+  }
+  k -> ([], k)
+}
+
+fn hoist_fn(f: Expr, at: At, name: String): ([Stmt], Expr) = match f.kind {
+  ELambda(_, body) ->
+    if returns_early(body) {
+      let b = binder(at, name)
+      ([SLet(pat(at, b), None, f)], read(at, b, ty_of(f)))
+    } else {
+      ([], f)
+    }
+  _ -> ([], f)
+}
+
+# `!` returns from the lambda it is written in.
+fn returns_early(e: Expr): Bool = match e.kind {
+  EBang(_) -> true
+  _ -> any(xp_children(e), x => returns_early(x))
+}
+
+# `f` applied to `args`: a lambda's body under its parameters, a call otherwise.
+fn apply(f: Expr, args: [Expr], at: At): Expr = match f.kind {
+  ELambda(ps, body) -> bind_params(ps, args, body, at)
+  _ -> node(at, ECall(f, args), codomain(f))
+}
+
+fn bind_params(ps: [Param], args: [Expr], body: Expr, at: At): Expr =
+  match (ps, args) {
+    ([p, ...more], [a, ...rest]) -> let_in(at, p.binder, a, bind_params(more, rest, body, at))
+    _ -> body
+  }
+
+# The next turn of the loop, carrying `acc` when the consumer keeps one.
+fn again(l: Loop, next: Expr, acc: Option[Expr]): Expr {
+  let args = match acc {
+    Some(a) -> [next, a]
+    None -> [next]
+  }
+  node(l.at, ECall(read(l.at, l.name, l.ty), args), l.result)
+}
+
+fn same_acc(l: Loop): Option[Expr] = l.acc | (b => read(l.at, b, l.acc_ty))
+
+fn if_else(l: Loop, c: Expr, t: Expr, f: Expr): Expr = node(l.at, EIf(c, t, Some(f)), l.result)
+
+fn binop(l: Loop, op: BinOp, a: Expr, b: Expr, t: Ty): Expr = node(l.at, EBinop(op, a, b), t)
+
+# One element through the stages from the `i`-th on, then the consumer.
+fn element(l: Loop, stages: [FzStage], x: Expr, next: Expr, i: Int): Expr =
+  match stages {
+    [] -> consume(l, x, next)
+    [FzMap(f), ...rest] -> {
+      let b = binder(l.at, concat_all(["y", "#{i}"]))
+      let_in(
+        l.at,
+        b,
+        apply(f, [x], l.at),
+        element(l, rest, read(l.at, b, codomain(f)), next, i + 1)
+      )
+    }
+    [FzFilter(p), ...rest] -> if_else(
+      l,
+      apply(p, [x], l.at),
+      element(l, rest, x, next, i + 1),
+      again(l, next, same_acc(l))
+    )
+  }
+
+fn consume(l: Loop, x: Expr, next: Expr): Expr {
+  let acc = match same_acc(l) {
+    Some(a) -> a
+    None -> mk_unit(l.at)
+  }
+  match l.sink {
+    FzSum -> again(l, next, Some(binop(l, BoAdd, acc, x, l.acc_ty)))
+    FzProduct -> again(l, next, Some(binop(l, BoMul, acc, x, l.acc_ty)))
+    FzLength -> again(l, next, Some(plus_one(l, acc)))
+    FzCount(p) -> if_else(
+      l,
+      apply(p, [x], l.at),
+      again(l, next, Some(plus_one(l, acc))),
+      again(l, next, Some(acc))
+    )
+    FzFold(_, f) -> again(l, next, Some(apply(f, [acc, x], l.at)))
+    FzAny(p) ->
+      if l.drains {
+        again(l, next, Some(binop(l, BoOr, acc, apply(p, [x], l.at), TyBool)))
+      } else {
+        if_else(l, apply(p, [x], l.at), node(l.at, EBool(true), TyBool), again(l, next, None))
+      }
+    FzAll(p) ->
+      if l.drains {
+        again(l, next, Some(binop(l, BoAnd, acc, apply(p, [x], l.at), TyBool)))
+      } else {
+        if_else(l, apply(p, [x], l.at), again(l, next, None), node(l.at, EBool(false), TyBool))
+      }
+    FzCollect -> node(l.at, EList([ElPlain(x), ElSpread(again(l, next, None))]), l.result)
+  }
+}
+
+fn plus_one(l: Loop, acc: Expr): Expr =
+  binop(l, BoAdd, acc, node(l.at, mk_int_synth(1), TyInt), TyInt)
+
+# What the loop answers once the source is spent.
+fn finish(l: Loop): Expr = match same_acc(l) {
+  Some(a) -> a
+  None -> match l.sink {
+    FzAny(_) -> node(l.at, EBool(false), TyBool)
+    FzAll(_) -> node(l.at, EBool(true), TyBool)
+    _ -> node(l.at, EList([]), l.result)
+  }
+}
+
+fn seed(l: Loop): Option[Expr] = match l.sink {
+  FzSum -> Some(scalar(l, 0))
+  FzProduct -> Some(scalar(l, 1))
+  FzLength -> Some(node(l.at, mk_int_synth(0), TyInt))
+  FzCount(_) -> Some(node(l.at, mk_int_synth(0), TyInt))
+  FzFold(init, _) -> Some(init)
+  FzAny(_) -> if l.drains { Some(node(l.at, EBool(false), TyBool)) } else { None }
+  FzAll(_) -> if l.drains { Some(node(l.at, EBool(true), TyBool)) } else { None }
+  FzCollect -> None
+}
+
+fn scalar(l: Loop, n: Int): Expr = match l.acc_ty {
+  TyReal -> node(l.at, EReal(RealLit(int_to_real(n)), concat_all(["#{n}", ".0"])), TyReal)
+  _ -> node(l.at, mk_int_synth(n), TyInt)
+}
+
+fn param(at: At, b: Binder): Param =
+  Param { binder: b, ptype: None, pline: at.line, pcol: at.col, pborrow: false }
+
+# `{ fn go(cursor, acc) = body; go(start, seed) }`
+fn looped(l: Loop, cursor: Binder, body: Expr, start: Expr): Expr {
+  let ps = match l.acc {
+    Some(b) -> [param(l.at, cursor), param(l.at, b)]
+    None -> [param(l.at, cursor)]
+  }
+  let lam = node(l.at, ELambda(ps, body), l.ty)
+  let marked = node(l.at, ECall(node(l.at, EMark(MkLocalFn), l.ty), [lam]), l.ty)
+  node(
+    l.at,
+    EBlock([SLet(pat(l.at, l.name), None, marked)], Some(again(l, start, seed(l)))),
+    l.result
+  )
+}
+
+fn list_walk(l: Loop, stages: [FzStage], source: Expr, a: Ty): Expr {
+  let xs = binder(l.at, "xs")
+  let head = binder(l.at, "h")
+  let tail = binder(l.at, "t")
+  let list_ty = ty_of(source)
+  let turn = element(l, stages, read(l.at, head, a), read(l.at, tail, list_ty), 0)
+  let arms = [
+    Arm(mk_pat(PList([], None), l.at.line, l.at.col), None, finish(l)),
+    Arm(mk_pat(PList([pat(l.at, head)], Some(tail)), l.at.line, l.at.col), None, turn)
+  ]
+  let body = node(l.at, EMatch(read(l.at, xs, list_ty), arms), l.result)
+  looped(l, xs, body, source)
+}
+
+# The bounds and the step are read once, in the order the range writes
+# them. A step that is not a literal is tested each turn, and the range it
+# spells is still built once, so a zero step traps as it does unfused.
+fn range_walk(l: Loop, stages: [FzStage], from: Expr, to: Expr, step: Option[Expr]): Expr {
+  let lo = binder(l.at, "lo")
+  let hi = binder(l.at, "hi")
+  let i = binder(l.at, "i")
+  let iv = read(l.at, i, TyInt)
+  let top = read(l.at, hi, TyInt)
+  let literal = match step {
+    None -> Some(1)
+    Some(e) -> match try_int_literal(e) {
+      Some(k) -> if k == 0 { None } else { Some(k) }
+      None -> None
+    }
+  }
+  let by = binder(l.at, "by")
+  let stride = match literal {
+    Some(k) -> node(l.at, mk_int_synth(k), TyInt)
+    None -> read(l.at, by, TyInt)
+  }
+  let past = binop(l, BoGt, iv, top, TyBool)
+  let below = binop(l, BoLt, iv, top, TyBool)
+  let done = match literal {
+    Some(k) -> if k > 0 { past } else { below }
+    None -> {
+      let up = binop(l, BoGt, stride, node(l.at, mk_int_synth(0), TyInt), TyBool)
+      node(l.at, EIf(up, past, Some(below)), TyBool)
+    }
+  }
+  let next = binop(l, BoAdd, iv, stride, TyInt)
+  let body = if_else(l, done, finish(l), element(l, stages, iv, next, 0))
+  let walk = looped(l, i, body, read(l.at, lo, TyInt))
+  let stepped = match (literal, step) {
+    (None, Some(e)) -> let_in(
+      l.at,
+      by,
+      e,
+      let_in(l.at, binder(l.at, "r"), spelled_range(l, lo, hi, stride), walk)
+    )
+    _ -> walk
+  }
+  let_in(l.at, lo, from, let_in(l.at, hi, to, stepped))
+}
+
+fn spelled_range(l: Loop, lo: Binder, hi: Binder, by: Expr): Expr =
+  node(l.at, ERange(read(l.at, lo, TyInt), read(l.at, hi, TyInt), Some(by)), TyListT(TyInt))
