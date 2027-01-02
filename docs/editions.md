@@ -241,16 +241,27 @@ assembled from one list rather than reconstructed from git.
   | `char_at(s, i)`, which returns one byte as a `Char` | `string.byte_at(s, i)`, which returns a `Byte` |
   | `from_list` on `vec`, `stack`, `queue` and `stream` | `from` |
 
-  `char_at` changes the type of its result, so `kai migrate` reports
-  it as `manual:`. It also reports a builtin whose module name the file
-  binds (a parameter called `list`), and a builtin read as a value
-  where no rewrite keeps its meaning. A name the file declares itself
-  is left alone. `string.split` panics on an empty separator where
-  `string_split` does not, so only a call with a non-empty literal
-  separator is rewritten. Not deprecated: `vec_set` and `vec_push`,
-  because the module forms copy in places the builtins write in place
-  (a handler's state, for one). Not covered: the `array_*` primitives, which have no
-  module equivalent, and `array_make`, whose replacement is undecided.
+  `char_at` changes the type of its result, so `kai migrate` rewrites it
+  only where the behaviour stays the same: a comparison with an ASCII
+  char literal, or a `match` on the call whose arms use the byte as
+  `char_to_int(c)` or compare it with ASCII literals. Any other use is
+  reported as `manual:`; `string.byte_at(s, i) | (b =>
+  int_to_char(byte_to_int(b)))` keeps the `Char`. `string.split` panics
+  on an empty separator where `string_split` does not, so a call is
+  rewritten only when its separator cannot be empty: a non-empty
+  literal, a concatenation with one, or a name the file binds once to
+  one. Where the file binds a module's name (a parameter called
+  `list`), or importing `collections.vec` would take over a bare name,
+  the module is imported under an alias (`import core.list as lists`).
+  A builtin read as a value where no rewrite keeps its meaning is
+  reported. A name the file declares itself is left alone.
+
+  Not deprecated: `vec_set` and `vec_push`, because the module forms copy
+  in places the builtins write in place (a handler's state, for one).
+  The `array_*` primitives are not deprecated either; `kai migrate`
+  respells `array_make`, `array_empty`, `array_length`, `array_grow` and
+  `array_same` as `array.make` and so on, and leaves `array_get` and
+  `array_set`, which `array.get` and `array.set` do not match in speed.
 
 ## Edition selection in user packages
 

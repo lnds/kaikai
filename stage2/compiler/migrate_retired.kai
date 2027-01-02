@@ -11,6 +11,7 @@ import compiler.diag
 import compiler.escapes
 import compiler.lex
 import compiler.migrate
+import compiler.migrate_bytes
 import compiler.migrate_calls
 import compiler.migrate_spans
 import compiler.parse_decls
@@ -34,11 +35,18 @@ pub(pkg) fn respell_retired(path: String, src: String): Respelled / Console {
         sites: sites_of(parsed.p.warns, ds),
         vec_ok: false,
         imports: not list.is_empty(imports_of(ds)),
+        aliases: aliases_of(ds),
         nested: false
       }
       let cx = Cx { ...cx, vec_ok: imports_vec(ds) or (not bare_vec_name(cx, [], toks)) }
-      let acc = walk(cx, [], toks, empty_acc())
-      let acc2 = if acc.vec { with_vec_import(cx, ds, acc) } else { acc }
+      let facts =
+        Facts {
+          own: module_name(path),
+          matches: char_matches(ds),
+          seps: literal_names(cx, toks)
+        }
+      let acc = walk(cx, facts, [], toks, empty_acc())
+      let acc2 = with_imports(cx, ds, acc)
       Respelled {
         src: apply(src, list.sort_by(list.reverse(acc2.edits), edit_order)),
         count: acc2.count,
@@ -47,6 +55,18 @@ pub(pkg) fn respell_retired(path: String, src: String): Respelled / Console {
     }
   }
 }
+
+# What the parsed program says beyond the tokens.
+type Facts = { own: String, matches: [CharMatch], seps: [String] }
+
+fn aliases_of(ds: [Decl]): [(String, String)] =
+  ds
+    |> list.flat_map(
+      d => match d {
+        DImport(IkAlias(p, a), _, _) -> [(p, a)]
+        _ -> []
+      }
+    )
 
 fn module_name(path: String): String =
   string.drop_suffix(list.last(string.split(path, "/")) ?? path, ".kai") ?? path
@@ -184,16 +204,23 @@ fn bare_vec_in_literal(cx: Cx, lit: String): Bool {
 
 # ---- the walk over the tokens ----
 
-fn walk(cx: Cx, prev: [Token], rest: [Token], acc: Acc): Acc / Console =
+fn walk(cx: Cx, facts: Facts, prev: [Token], rest: [Token], acc: Acc): Acc / Console =
   match rest {
     [] -> acc
-    [t, ...more] -> walk(cx, [t, ...prev], more, visit(cx, prev, t, more, acc))
+    [t, ...more] -> walk(cx, facts, [t, ...prev], more, visit(cx, facts, prev, t, more, acc))
   }
 
-fn visit(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc): Acc / Console {
+fn visit(
+  cx: Cx,
+  facts: Facts,
+  prev: [Token],
+  t: Token,
+  more: [Token],
+  acc: Acc
+): Acc / Console {
   let s = text_of(cx, t)
   if string.starts_with(s, "\"") {
-    in_string(cx, prev, t, acc)
+    in_string(cx, facts, prev, t, acc)
   } else if s == "@" and is_as_site(cx.sites, t.line, t.col) {
     at_as(cx, t, acc)
   } else if s == "{" {
@@ -201,7 +228,7 @@ fn visit(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc): Acc / Consol
   } else if before(cx, prev) == "." {
     member(cx, prev, t, acc)
   } else if before(cx, prev) != "fn" {
-    named(cx, prev, t, more, s, acc)
+    named(cx, facts, prev, t, more, s, acc)
   } else {
     acc
   }
@@ -307,7 +334,7 @@ type Rule
   | Joined
   | Split
   | Shown
-  | ByHand(String)
+  | ByteAt
 
 fn rule_of(name: String): Option[Rule] = match name {
   "list_length" -> Some(Renamed("list", "length"))
@@ -326,14 +353,18 @@ fn rule_of(name: String): Option[Rule] = match name {
   "vec_make" -> Some(Renamed("vec", "make"))
   "vec_empty" -> Some(Renamed("vec", "empty"))
   "vec_reserve" -> Some(Renamed("vec", "reserve"))
+  # `array_get` and `array_set` stay: a call of `array.get` costs more than the primitive.
+  "array_make" -> Some(Renamed("array", "make"))
+  "array_empty" -> Some(Renamed("array", "empty"))
+  "array_length" -> Some(Renamed("array", "length"))
+  "array_grow" -> Some(Renamed("array", "grow"))
+  "array_same" -> Some(Renamed("array", "same"))
   "list_append" -> Some(Concat)
   "string_concat" -> Some(Concat)
   "string_concat_all" -> Some(Joined)
   "int_to_string" -> Some(Shown)
   "real_to_string" -> Some(Shown)
-  "char_at" -> Some(
-    ByHand("`char_at` reads one byte as a `Char`; `string.byte_at` gives it as a `Byte`")
-  )
+  "char_at" -> Some(ByteAt)
   _ -> None
 }
 
@@ -349,52 +380,108 @@ pub(pkg) fn retired_fix(name: String): Option[String] = match name {
       Joined -> "string.join"
       Split -> "string.split"
       Shown -> "#" ++ "{...}"
-      ByHand(_) -> "string.byte_at"
+      ByteAt -> "string.byte_at"
     })
 }
 
-fn named(cx: Cx, prev: [Token], t: Token, more: [Token], name: String, acc: Acc): Acc =
+fn named(
+  cx: Cx,
+  facts: Facts,
+  prev: [Token],
+  t: Token,
+  more: [Token],
+  name: String,
+  acc: Acc
+): Acc =
   if list.contains(cx.bound, name) {
     acc
   } else {
     match rule_of(name) {
       None -> acc
-      Some(Renamed(m, f)) -> renamed(cx, t, m, f, acc)
+      # A module's own functions are written over the primitives it wraps.
+      Some(Renamed(m, f)) -> if m == facts.own { acc } else { renamed(cx, t, m, f, acc) }
       Some(Concat) -> concatenated(cx, prev, t, more, name, acc)
       Some(Joined) -> joined(cx, prev, t, more, acc)
-      Some(Split) -> if literal_separator(cx, more) {
-        renamed(cx, t, "string", "split", acc)
-      } else {
-        by_hand(acc, t, "`string.split` panics on an empty separator, which `string_split` accepts")
-      }
+      Some(Split) -> split_call(cx, facts, t, more, acc)
       Some(Shown) -> shown(cx, prev, t, more, acc)
-      Some(ByHand(why)) -> by_hand(acc, t, why)
+      Some(ByteAt) -> byte_call(cx, facts, prev, t, more, acc)
     }
   }
 
 fn renamed(cx: Cx, t: Token, m: String, f: String, acc: Acc): Acc =
-  if m == "vec" and (not cx.vec_ok) {
-    by_hand(
-      acc,
-      t,
-      "`vec.#{f}` needs `import collections.vec`, which would take over bare names this file uses"
-    )
-  } else if list.contains(cx.bound, m) {
-    by_hand(acc, t, "`#{m}` names a binding here, so `#{m}.#{f}` cannot be written")
-  } else {
-    let next = edited(acc, [Edit(t.start, t.length, "#{m}.#{f}")], 1)
-    if m == "vec" { Acc { ...next, vec: true } } else { next }
+  match spell_module(cx, m) {
+    None -> by_hand(acc, t, "`#{m}` names a binding here, so `#{m}.#{f}` cannot be written")
+    Some((q, need)) ->
+      needing(edited(acc, [Edit(t.start, t.length, "#{q}.#{f}")], 1), need)
   }
+
+fn split_call(cx: Cx, facts: Facts, t: Token, more: [Token], acc: Acc): Acc {
+  let call = call_at(cx, more)
+  if safe_separator(cx, facts.seps, call) {
+    renamed(cx, t, "string", "split", acc)
+  } else {
+    by_hand(acc, t, split_advice(cx, "string.split", call))
+  }
+}
+
+fn byte_call(cx: Cx, facts: Facts, prev: [Token], t: Token, more: [Token], acc: Acc): Acc {
+  let call = call_at(cx, more)
+  let subject = if before(cx, prev) == "|>" { "s |> " } else { "" }
+  match spell_module(cx, "string") {
+    None -> by_hand(acc, t, char_at_advice(cx, "#{subject}string.byte_at", call))
+    Some((q, need)) -> {
+      let callee = "#{q}.byte_at"
+      let edits = option.and_then(call, c => byte_edits(cx, facts.matches, callee, prev, t, c))
+      match edits {
+        Some(es) -> needing(edited(acc, es, 1), need)
+        None -> by_hand(acc, t, char_at_advice(cx, "#{subject}#{callee}", call))
+      }
+    }
+  }
+}
+
+# How module `m` is written where the file's own names would capture it: under an alias.
+# Gives the qualifier and the import it needs, `None` when every spelling is taken.
+fn spell_module(cx: Cx, m: String): Option[(String, Option[(String, String)])] {
+  let path = module_path(m)
+  let free = (not list.contains(cx.bound, m)) and (m != "vec" or cx.vec_ok)
+  if free {
+    Some((m, if m == "vec" { Some((path, "")) } else { None }))
+  } else {
+    match list.find(cx.aliases, a => a.fst == path and (not list.contains(cx.bound, a.snd))) {
+      Some((_, a)) -> Some((a, None))
+      None -> fresh_alias(cx, ["#{m}s", "#{m}_mod"]) | (a => (a, Some((path, a))))
+    }
+  }
+}
+
+fn fresh_alias(cx: Cx, names: [String]): Option[String] =
+  list.find(
+    names,
+    n => (not list.contains(cx.bound, n)) and (not list.any(cx.aliases, a => a.snd == n))
+  )
+
+fn module_path(m: String): String = match m {
+  "list" -> "core.list"
+  "string" -> "core.string"
+  "vec" -> "collections.vec"
+  _ -> m
+}
+
+fn needing(acc: Acc, need: Option[(String, String)]): Acc = match need {
+  Some(n) -> Acc { ...acc, needs: [n, ...acc.needs] }
+  None -> acc
+}
 
 # ---- interpolation bodies ----
 
-fn in_string(cx: Cx, prev: [Token], t: Token, acc: Acc): Acc / Console {
+fn in_string(cx: Cx, facts: Facts, prev: [Token], t: Token, acc: Acc): Acc / Console {
   let lit = text_of(cx, t)
   let triple = string.starts_with(lit, "\"\"\"")
   if not span_interpolates(lit, triple) {
     acc
   } else {
-    let r = bodies(cx, t, interp_parts(lit, triple), 0, [], acc)
+    let r = bodies(cx, facts, t, interp_parts(lit, triple), 0, [], acc)
     r.edits |> list.reverse |> splice(t, lit, r.acc)
   }
 }
@@ -411,6 +498,7 @@ fn splice(edits: [Edit], t: Token, lit: String, acc: Acc): Acc =
 # Each body is respelled on its own; `from` is where the previous one ended in the literal.
 fn bodies(
   cx: Cx,
+  facts: Facts,
   at_tok: Token,
   parts: [IPart],
   from: Int,
@@ -420,7 +508,7 @@ fn bodies(
   let lit = text_of(cx, at_tok)
   match parts {
     [] -> Bodies { edits, acc }
-    [IpLit(_, _), ...rest] -> bodies(cx, at_tok, rest, from, edits, acc)
+    [IpLit(_, _), ...rest] -> bodies(cx, facts, at_tok, rest, from, edits, acc)
     [IpExp(body), ...rest] -> {
       let at = match string.index_of(rest_of(lit, from), hole_open() ++ body ++ "}") {
         Some(i) -> from + i + 2
@@ -428,13 +516,14 @@ fn bodies(
       }
       if at >= 0 {
         let inner = Cx { ...cx, src: body, nested: true }
-        let r = walk(inner, [], tokenize(body), empty_acc())
+        # The matches are keyed by positions in the file, which a body's are not.
+        let r = walk(inner, Facts { ...facts, matches: [] }, [], tokenize(body), empty_acc())
         let next = Acc {
           ...acc,
           count: acc.count + r.count,
           # A body's own positions are relative to it; the literal is what can be pointed at.
           manual: list.map(r.manual, m => at_literal(m, at_tok)) ++ acc.manual,
-          vec: acc.vec or r.vec
+          needs: r.needs ++ acc.needs
         }
 
         let found = if list.is_empty(r.edits) {
@@ -443,9 +532,9 @@ fn bodies(
           let fresh = apply(body, list.sort_by(list.reverse(r.edits), edit_order))
           [Edit(at, string.length(body), fresh), ...edits]
         }
-        bodies(cx, at_tok, rest, at + string.length(body), found, next)
+        bodies(cx, facts, at_tok, rest, at + string.length(body), found, next)
       } else {
-        bodies(cx, at_tok, rest, from, edits, acc)
+        bodies(cx, facts, at_tok, rest, from, edits, acc)
       }
     }
   }
@@ -455,19 +544,49 @@ fn at_literal(m: MigrateManual, t: Token): MigrateManual = match m {
   MM(_, _, msg) -> MM(t.line, t.col, msg)
 }
 
-# ---- `import collections.vec` ----
+# ---- the imports the edits need ----
 
-fn with_vec_import(cx: Cx, ds: [Decl], acc: Acc): Acc {
+fn with_imports(cx: Cx, ds: [Decl], acc: Acc): Acc {
   let imports = imports_of(ds)
-  if list.any(imports, i => i.fst == "collections.vec") {
+  let lines = acc.needs |> list.reverse |> missing_imports(ds, [])
+  if list.is_empty(lines) {
     acc
   } else {
     let at = match list.last(imports) {
       Some((_, line)) -> line_start(cx.src, line + 1, 1, 0)
-      None -> 0
+      None -> past_header(cx.src, 0)
     }
-    let gap = if list.is_empty(imports) { "\n\n" } else { "\n" }
-    Acc { ...acc, edits: [Edit(at, 0, "import collections.vec#{gap}"), ...acc.edits] }
+    let gap = if list.is_empty(imports) { "\n" } else { "" }
+    let block = "#{string.join(lines, "\n")}\n#{gap}"
+    Acc { ...acc, edits: [Edit(at, 0, block), ...acc.edits] }
+  }
+}
+
+fn missing_imports(needs: [(String, String)], ds: [Decl], lines: [String]): [String] =
+  match needs {
+    [] -> list.reverse(lines)
+    [n, ...rest] -> {
+      let line =
+        if n.snd == "" { "import #{n.fst}" } else { "import #{n.fst} as #{n.snd}" }
+      let present = (n.snd == "" and imports_vec(ds)) or list.contains(lines, line)
+      missing_imports(rest, ds, if present { lines } else { [line, ...lines] })
+    }
+  }
+
+# Where the first import of a file without one goes: after a leading comment set apart by a blank line.
+fn past_header(src: String, at: Int): Int {
+  let line = rest_of(src, at)
+  if (not string.starts_with(line, "#")) or string.starts_with(line, "#[") {
+    0
+  } else {
+    match string.index_of(line, "\n") {
+      None -> 0
+      Some(n) -> if string.starts_with(rest_of(line, n), "\n\n") {
+        at + n + 2
+      } else {
+        past_header(src, at + n + 1)
+      }
+    }
   }
 }
 
