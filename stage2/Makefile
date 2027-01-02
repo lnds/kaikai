@@ -23,7 +23,7 @@ export KAI_PROFILE ?= optimized
 # Debug builds skip the LLVM module verifier; the suites keep it.
 export KAI_NATIVE_VERIFY ?= 1
 
-# User programs get a 32 MiB main stack from the runtime itself (host.h); a
+# User programs get a 128 MiB main stack from the runtime itself (host.h); a
 # test that needs a tighter one sets KAI_MAIN_STACK_SIZE at run time.
 
 # `timeout(1)` is GNU coreutils: present on Linux, absent from a stock macOS
@@ -915,7 +915,7 @@ test-issue-1969-typer-diag-file: $(TARGET) build
 # import its file does use is never reported, a `lazy [...]` counting as
 # a use of the module that declares `Seq`. Each fixture's warning and
 # help lines must equal its golden exactly, on both backends.
-IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole
+IMPORT_VERDICT_FIXTURES := unused-import-load-bearing unused-import-string-text unused-import-used-bare derive-uses-import lazy-uses-import unused-import-same-basename used-import-nested-hole core-import
 
 test-import-verdicts: $(TARGET) bin-kai build
 	@set -e; \
@@ -2478,7 +2478,7 @@ test-mn-sigaltstack-asan: $(TARGET) build
 	         diff ../examples/effects/$$name.out.expected build/$$name-asan.out; exit 1; }; \
 	done
 
-# `main` has one stack budget (32 MiB unless a build defines KAI_MAIN_STACK_SIZE)
+# `main` has one stack budget (128 MiB unless a build defines KAI_MAIN_STACK_SIZE)
 # at every thread count, whatever `ulimit -s` says: a recursion past 1 MiB
 # completes, and one past the budget gets the guard-page diagnostic, at N=1 too.
 test-main-stack-sized: $(TARGET) bin-kai
@@ -4559,8 +4559,8 @@ test-effects-m8_fiber_stack_overflow: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
 	  for n in 1 4 8 16; do \
 	    rc=0; KAI_THREADS=$$n ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.stderr || rc=$$?; \
-	    if [ $$rc -eq 0 ]; then \
-	      echo "effects FAIL $$name (KAI_THREADS=$$n: expected non-zero exit from guard-page SIGSEGV, got 0)"; \
+	    if [ $$rc -ne 1 ]; then \
+	      echo "effects FAIL $$name (KAI_THREADS=$$n: expected exit 1 from the guard page, got $$rc)"; \
 	      cat build/s2-$$name.out; exit 1; \
 	    fi; \
 	    grep -q "fiber stack overflow" build/s2-$$name.stderr \
@@ -6033,6 +6033,22 @@ test-perceus-1134-pipe-fusion-terminal: $(TARGET) build
 	  && echo "perceus-1134-pipe-fusion-terminal OK (alloc_total=$$tot < 100; range + map + fold fused, nothing materialised)" \
 	  || { echo "perceus-1134-pipe-fusion-terminal FAIL (alloc_total=$$tot — range rematerialised, fusion regressed)"; exit 1; }
 
+# a ++ b grows an unshared a in place; a shared String keeps its value.
+test-perceus-string-append-in-place: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/string_append_in_place.kai; \
+	exp=../examples/perceus/string_append_in_place.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-string-append-in-place.c \
+	  || { echo "perceus-string-append-in-place FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-string-append-in-place.c -o build/s2-string-append-in-place $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-string-append-in-place > build/s2-string-append-in-place.out 2> build/s2-string-append-in-place.rc; \
+	diff -q $$exp build/s2-string-append-in-place.out > /dev/null \
+	  || { echo "perceus-string-append-in-place FAIL (output diff)"; diff $$exp build/s2-string-append-in-place.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-string-append-in-place.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 101000 ] \
+	  && echo "perceus-string-append-in-place OK (alloc_total=$$tot < 101000)" \
+	  || { echo "perceus-string-append-in-place FAIL (alloc_total=$$tot)"; exit 1; }
+
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element
@@ -6287,6 +6303,27 @@ test-perceus-1135-vec-value: $(TARGET) build
 	diff -q $$exp build/s2-vec_pure_row.out > /dev/null \
 	  || { echo "perceus-1135-vec FAIL (pure-row output diff)"; diff $$exp build/s2-vec_pure_row.out; exit 1; }; \
 	echo "perceus-1135-vec OK (in-place=150/cow=0 unique, cow=1 shared, 3 storage kinds round-trip, rows stay pure)"
+
+# Flat storage under the stdlib collections: output exact, and the trace
+# shows the buffers stayed unique (vec_cow=0) within the allocation bound.
+test-perceus-flat-collections: $(TARGET) build
+	@set -e; \
+	for name in sort_flat_buffer; do \
+	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
+	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
+	    || { echo "perceus-flat-collections FAIL ($$name kaic2 errored)"; exit 1; }; \
+	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-$$name.c -o build/s2-$$name $(LDLIBS_M); \
+	  KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.rc; \
+	  diff -q $$exp build/s2-$$name.out > /dev/null \
+	    || { echo "perceus-flat-collections FAIL ($$name output diff)"; diff $$exp build/s2-$$name.out; exit 1; }; \
+	  grep -q 'leaked=0 ' build/s2-$$name.rc && grep -q 'vec_cow=0' build/s2-$$name.rc \
+	    || { echo "perceus-flat-collections FAIL ($$name leaked or copied a buffer)"; \
+	         grep 'alloc_total\|vec_' build/s2-$$name.rc; exit 1; }; \
+	done; \
+	grep -q 'tag cons    allocs=20004$$' build/s2-sort_flat_buffer.rc \
+	  || { echo "perceus-flat-collections FAIL (sort allocated beyond input + result cells)"; \
+	       grep 'tag ' build/s2-sort_flat_buffer.rc; exit 1; }; \
+	echo "perceus-flat-collections OK"
 
 # Vec[T] raw element paths. Three gates:
 #   1. raw fusion on the inline-record carrier: fused push/set/get-field

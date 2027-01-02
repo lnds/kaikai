@@ -103,6 +103,29 @@ so it is never flagged.
 
 Precedent: OCaml Warning 10, Rust `#[must_use]`.
 
+### append_in_loop
+
+`++` on a list copies its left side. A function that calls itself with
+`acc ++ [x]`, or a `foldl` whose function does, copies the whole
+accumulator on every turn:
+
+```kaikai
+fn squares(i: Int, n: Int, acc: [Int]): [Int] =
+  if i > n { acc } else { squares(i + 1, n, acc ++ [i * i]) }   # append_in_loop
+
+fn squares_once(i: Int, n: Int, acc: [Int]): [Int] =
+  if i > n { acc |> reverse } else { squares_once(i + 1, n, [i * i, ...acc]) }
+
+fn main(): Unit / Stdout = println("#{squares(1, 3, [])} #{squares_once(1, 3, [])}")
+```
+
+### nth_in_loop
+
+`list.nth` walks the list from its head. Called with an index that
+changes from turn to turn, inside a recursive function or a stage
+lambda, it makes the loop quadratic. Match `[h, ...t]` and recurse on
+the tail, or keep the elements in a `Vec`.
+
 ### point_free_nudge
 
 A unary lambda whose body is nothing but a field chain over its

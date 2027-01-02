@@ -24,6 +24,7 @@ import compiler.unwind_pend
 import compiler.written
 import compiler.kir_lower_sig
 import compiler.kir_lower_litraw
+import compiler.kir_lower_strmatch
 
 # A block opens a lexical scope: the register scope and the live register
 # names are snapshotted on entry and restored on exit. Restoring the scope
@@ -603,8 +604,16 @@ fn lower_lit_match(
       match ls_fresh_label(st1) {
         LSLabel(lcont, st2) -> {
           let pend0 = st2.tcpend
-          let (raw, st2r) = lit_raw_scrut(scr, scrv, st2)
-          let st3 = lower_lit_arms(arms, scrv, raw, join, lcont, owned, sd, pend0, st2r)
+          let st3 = match str_switch_of(arms) {
+            Some(sw) -> {
+              let (len, st2s) = str_scrut_length(scrv, kpos_of(scr), st2)
+              lower_str_groups(sw, sw.groups, len, scrv, join, lcont, owned, sd, pend0, st2s)
+            }
+            None -> {
+              let (raw, st2r) = lit_raw_scrut(scr, scrv, st2)
+              lower_lit_arms(arms, scrv, raw, join, lcont, owned, sd, pend0, st2r)
+            }
+          }
           match_finish(owned, sd, LRes(KVar(join), ls_set_tcpend(reopen(st3, lcont), pend0)))
         }
       }
@@ -652,6 +661,90 @@ fn lower_lit_arms(
         }
       }
   }
+}
+
+# The scrutinee's byte length, read without consuming it.
+fn str_scrut_length(scrv: KVal, pos: KPos, st: LowerSt): (KVal, LowerSt) =
+  match bind_op_slot(st, KCall("kaix_core_string_length_raw", [scrv]), SInt64, pos) {
+    LRes(len, st1) -> (len, st1)
+  }
+
+# One length at a time: the arms of a length are compared only when the
+# scrutinee has it, and their last miss falls to the next length.
+fn lower_str_groups(
+  sw: StrSwitch,
+  groups: [StrGroup],
+  len: KVal,
+  scrv: KVal,
+  join: String,
+  lcont: String,
+  owned: Bool,
+  sd: String,
+  pend0: [TclEntry],
+  st: LowerSt
+): LowerSt / Console = match groups {
+  [] -> lower_lit_arms([sw.rest], scrv, None, join, lcont, owned, sd, pend0, st)
+  [StrGroup(n, arms), ...rest] -> match ls_fresh_label(st) {
+    LSLabel(inside, st1) -> match ls_fresh_label(st1) {
+      LSLabel(after, st2) -> {
+        let pos = arm_pos(sw.rest)
+        match bind_op_slot(st2, KPrim(KpRawBin(RwInt, BoEq), [len, KIntV(n)]), SBool, pos) {
+          LRes(cond, st3) -> {
+            let st4 = reopen(ls_seal(st3, KCondBr(cond, inside, after, pos), inside), inside)
+            let st5 =
+              lower_str_arms(arms, after, scrv, join, lcont, owned, sd, pend0, st4)
+            lower_str_groups(sw, rest, len, scrv, join, lcont, owned, sd, pend0, st5)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn lower_str_arms(
+  arms: [Arm],
+  after: String,
+  scrv: KVal,
+  join: String,
+  lcont: String,
+  owned: Bool,
+  sd: String,
+  pend0: [TclEntry],
+  st: LowerSt
+): LowerSt / Console = match arms {
+  [] -> st
+  [Arm(p, _, body), ...rest] -> match p.pkind {
+    PLit(lit) -> match ls_fresh_label(st) {
+      LSLabel(body_lbl, st1) -> {
+        let (fail, st2) = if rest == [] { (after, st1) } else { fresh_label(st1) }
+        let tested = lit_emit_test(lit, scrv, None, body_lbl, fail, st2)
+        let dropped =
+          whole_binder_rc(p, scrv, body, owned, sd, pend0, reopen(tested, body_lbl))
+        let done =
+          lower_branch_into(body, join, lcont, match_selftail_scr_drop(owned, sd, body, dropped))
+        lower_str_arms(
+          rest,
+          after,
+          scrv,
+          join,
+          lcont,
+          owned,
+          sd,
+          pend0,
+          reopen(done, fail)
+        )
+      }
+    }
+    _ -> panic("a string dispatch arm without a literal")
+  }
+}
+
+fn arm_pos(a: Arm): KPos = match a {
+  Arm(p, _, _) -> KAt(p.line, p.col)
+}
+
+fn fresh_label(st: LowerSt): (String, LowerSt) = match ls_fresh_label(st) {
+  LSLabel(l, st1) -> (l, st1)
 }
 
 # `match scr { <record patterns> }`: a field-test fail-chain mirroring the

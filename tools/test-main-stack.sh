@@ -24,9 +24,16 @@ for n in 1 8; do
       || { echo "main-stack DIFF ($backend, KAI_THREADS=$n, ulimit -s $limit)"; echo "$out"; exit 1; }
     rc=0
     (ulimit -s "$limit"; KAI_THREADS=$n "$work/main_stack_sized_overflow" > /dev/null 2> "$work/overflow.err") 2> /dev/null || rc=$?
-    [ "$rc" -ne 0 ] && grep -q "fiber stack overflow" "$work/overflow.err" \
+    [ "$rc" -eq 1 ] && grep -q "fiber stack overflow" "$work/overflow.err" \
       || { echo "main-stack FAIL ($backend, KAI_THREADS=$n, ulimit -s $limit: overflow not diagnosed, exit=$rc)"; cat "$work/overflow.err"; exit 1; }
   done
+done
+# The budget is the same in every profile.
+for profile in --debug --optimized --release; do
+  "$ROOT/bin/kai" build $profile --backend="$backend" "$fx/main_stack_depth.kai" -o "$work/depth" 2> "$work/build.err" \
+    || { echo "main-stack FAIL ($backend $profile: build of main_stack_depth failed)"; cat "$work/build.err"; exit 1; }
+  out="$("$work/depth" 2>&1)" && [ "$out" = "$(cat "$fx/main_stack_depth.out.expected")" ] \
+    || { echo "main-stack FAIL ($backend $profile: 700K deep did not complete)"; echo "$out"; exit 1; }
 done
 # A value that is no usable size is named, and the default stands.
 for bad in 8M 65536; do
@@ -35,4 +42,4 @@ for bad in 8M 65536; do
     && grep -q "KAI_MAIN_STACK_SIZE=$bad is not a byte count" "$work/size.err" \
     || { echo "main-stack FAIL ($backend: KAI_MAIN_STACK_SIZE=$bad not reported)"; cat "$work/size.err"; exit 1; }
 done
-echo "main-stack OK ($backend: 50K deep completes, 3M deep diagnosed, at 1 and 8 threads)"
+echo "main-stack OK ($backend: 50K deep completes, 50M deep diagnosed, at 1 and 8 threads)"

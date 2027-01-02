@@ -1012,7 +1012,7 @@ What each kind of runner is honest for:
 > empty on the host, and on wasm it compares `__stack_pointer` with the
 > running context's floor (the stack's start plus the smaller of a quarter
 > of its size and 8 KiB, kept by the shim across switches) and stops with
-> `kai: fiber stack overflow`, exit 139, as the host's guard page does.
+> `kai: fiber stack overflow`, exit 1, as the host's guard page does.
 > Runtime functions are unchecked: their recursion is bounded. The main
 > stack needs no check: the linker places it first in memory, so an overflow
 > runs off address 0 and traps. Measured (M, node 23, `-O2`, check on against
