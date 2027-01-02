@@ -205,6 +205,11 @@ fn main(): Unit / Stdout {
   `{ ...s, buf: vec_set(s.buf, i, x) }`), a handler's state
   (`resume((), vec_set(state, i, x))`), or a vector a closure captured
   and that closure is dead before the write.
+- A new element may read the field it is written into:
+  `Grid { ...g, cells: vec.set(g.cells, i, g.cells[i] + 1) }` takes the
+  field after the read.
+- `let p = ps[i]` followed only by reads of scalar fields (`p.x + p.y`)
+  reads those fields where the `let` stands and builds no element.
 - Equality (`==`) is structural, element by element.
 - `|`, `||`, `|?` and `|!` over a `Vec` dispatch to `vec.map`,
   `vec.flat_map`, `vec.filter` and `vec.each`.
