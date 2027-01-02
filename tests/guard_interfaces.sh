@@ -40,14 +40,14 @@ base="$(digest)"
 mutate moves constructor        's/Circle(Int) | Square(Int)/Circle(Int) | Square(Int) | Tri(Int)/'
 mutate moves constructor-field  's/Circle(Int) |/Circle(Real) |/'
 mutate moves record-field       's/{ x: Int, y: Int }/{ x: Int, y: Int, z: Int }/'
-mutate moves signature          's/pub fn grow(p: Point) : Point/pub fn grow(p: Point, d: Int) : Point/'
+mutate moves signature          's/pub fn grow(p: Point): Point/pub fn grow(p: Point, d: Int): Point/'
 mutate moves effect-row         's/: Unit \/ Log =/: Unit \/ Log + Stdout =/'
-mutate moves effect-op          's/log(s: String) : Unit/log(s: String, n: Int) : Unit/'
-mutate moves protocol-op        's/area(x: Self) : Int/area(x: Self) : Real/'
+mutate moves effect-op          's/log(s: String): Unit/log(s: String, n: Int) : Unit/'
+mutate moves protocol-op        's/area(x: Self): Int/area(x: Self): Real/'
 mutate moves impl-dispatch      's/^impl Area for Shape/impl Area for Point/'
 mutate moves derive             's/#\[derive(Eq)\]/#[derive(Eq, Show)]/'
-mutate moves const-type         's/LIMIT : Int = 10/LIMIT : Real = 10.0/'
-mutate moves const-value        's/LIMIT : Int = 10/LIMIT : Int = 11/'
+mutate moves const-type         's/LIMIT: Int = 10/LIMIT: Real = 10.0/'
+mutate moves const-value        's/LIMIT: Int = 10/LIMIT: Int = 11/'
 mutate moves unit               's/^unit cm/unit mm/'
 mutate moves import             's/^import math.real/import math.real\
 import fs.file/'
@@ -56,7 +56,7 @@ mutate moves generic-body       's/\[h, ..._\] -> Some(h)/[h, ..._] -> Some(h) |
 mutate moves generic-position   's/^pub const LIMIT/\
 pub const LIMIT/'
 mutate moves contract           's/requires b != 0/requires b > 0/'
-mutate moves unrowed-main-body  's/^fn main() : Int = 0/fn main() : Int = 1/'
+mutate moves unrowed-main-body  's/^fn main(): Int = 0/fn main(): Int = 1/'
 mutate stays plain-body         's/x: p.x + 1/x: p.x + 2/'
 mutate stays plain-body-line    's/^  Blue -> "blue"/  Blue ->\
     "blue"/'
