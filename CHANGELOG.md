@@ -84,6 +84,39 @@ is closed:
 [0.1.1]: https://github.com/lnds/kaikai/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lnds/kaikai/releases/tag/v0.1.0
 
+## v0.217.0 (2027-01-02)
+
+### BREAKING CHANGE
+
+- a let whose pattern some value would miss, such as
+let Some(x) = e or let [a, b] = xs, is now a compile error; use match.
+
+### Added
+
+- **syntax**: one spelling for builtins, case functions and as-patterns (#3860)
+- **lint**: suggest shorter spellings, and stage the formatter rewrites (#3861)
+- **syntax**: labelled arguments for records, variants and calls (#3859)
+- **patterns**: or-patterns, let-else, `is` and `..` in record patterns (#3857)
+- **effects**: answer clauses `op() = v` and chained `with` (#3853)
+- **syntax**: tuple indexes, exclusive ranges, Vec index writes, literal operands, import-free literals (#3856)
+- **syntax**: typeless record update and variants qualified by type (#3855)
+- **syntax**: local functions (#3858)
+- **parser**: `##` doc comments (#3854)
+
+### Fixed
+
+- **compiler**: reuse the units that gave warnings (#3871)
+- **parser**: reject a discarded statement that starts with - (#3850)
+- **typer**: resolve a qualified call of a marked constructor (#3852)
+- **typer**: reject a positional record literal that reads as a pun (#3847)
+- **native**: keep the exit status of a failing exit taken while other threads run LLVM (#3849)
+- **typer**: reject a refutable pattern in let (#3848)
+- **stdlib**: give Decimal a Show impl (#3846)
+
+### Changed
+
+- **perceus**: cancel the dup/drop pair around a projection (#3851)
+
 ## v0.216.1 (2027-01-01)
 
 ### Fixed
