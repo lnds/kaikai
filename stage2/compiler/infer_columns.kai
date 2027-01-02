@@ -1,0 +1,248 @@
+## Coverage of a multi-column match: one of `match a, b` or of clauses over
+## several parameters. It lowers to a chain of single-column matches, whose
+## catch-all edges hide both an uncovered row and a row no value reaches, so
+## both are decided here on the rows as written.
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.diag
+import compiler.symtab
+import compiler.written
+import compiler.exhaust
+import compiler.infer_state
+import compiler.infer_call_labels
+import compiler.infer_apply
+import compiler.kinds
+import compiler.infer_patterns
+import compiler.infer_arms_vec
+import compiler.infer_env_exhaust
+
+# A row as typed: its patterns, whether a guard narrows it, and where it is.
+type ColRow = { pats: [Pattern], guarded: Bool, line: Int, col: Int }
+
+# What one column of a row tests, when a later row can repeat it.
+type ColHead = ChAny | ChLit(ArmHead) | ChCtor(SymId)
+
+## Check the rows `args_` ends with against the scrutinees it starts with. The node itself is a unit.
+pub(pkg) fn synth_columns(
+  st: InferState,
+  args_: [Expr],
+  line: Int,
+  col: Int
+): Inferred / Console + File + Mutable {
+  let checked = match list.reverse(args_) {
+    [rows, ...scruts] -> match rows.kind {
+      EMatch(_, arms) -> check_columns(st, list.reverse(scruts), arms, line, col)
+      _ -> st
+    }
+    [] -> st
+  }
+  mk_inferred(checked, TyUnit, with_ty(mk_expr(EUnit, line, col), TyUnit))
+}
+
+fn check_columns(
+  st: InferState,
+  scruts: [Expr],
+  arms: [Arm],
+  line: Int,
+  col: Int
+): InferState / Console + File + Mutable {
+  let (st_tys, tys) = column_types(st, scruts)
+  let (st_rows, typed) = typed_rows(st_tys, arms, tys, [])
+  # The chain types the same patterns and reports what is wrong with them,
+  # so only the substitution and the fresh ids are kept from this pass.
+  let rejected = st_rows.errs > st.errs
+  let st1 = InferState { ...st_rows, diags: st.diags, errs: st.errs, holes: st.holes }
+  match typed {
+    Some(rows) if not rejected -> {
+      let st2 = check_rows_reachable(st1, rows, [], false)
+      if st2.errs > st1.errs {
+        st2
+      } else {
+        check_rows_cover(st2, rows, tys, line, col)
+      }
+    }
+    _ -> st1
+  }
+}
+
+fn column_types(st: InferState, scruts: [Expr]): (InferState, [Ty]) / Console + File + Mutable =
+  match scruts {
+    [] -> (st, [])
+    [s, ...rest] -> {
+      let r = w_synth(st, s)
+      let (st1, tys) = column_types(r.st, rest)
+      (st1, [apply_ty(r.st.sub, r.ty), ...tys])
+    }
+  }
+
+# The rows with their constructors resolved against the column types.
+fn typed_rows(
+  st: InferState,
+  arms: [Arm],
+  tys: [Ty],
+  done: [ColRow]
+): (InferState, Option[[ColRow]]) / Console + File + Mutable = match arms {
+  [] -> (st, Some(list.reverse(done)))
+  [Arm(p, g, _), ...rest] -> match p.pkind {
+    PList(cols, _) -> {
+      let (st1, pats) = typed_columns(st, cols, tys)
+      let row = ColRow { pats, guarded: is_some(g), line: p.line, col: p.col }
+      typed_rows(st1, rest, tys, [row, ...done])
+    }
+    _ -> (st, None)
+  }
+}
+
+# A `Vec` column's list patterns have their own typing, so it stays as written.
+fn typed_columns(
+  st: InferState,
+  cols: [Pattern],
+  tys: [Ty]
+): (InferState, [Pattern]) / Console + File + Mutable = match (cols, tys) {
+  ([p, ...pr], [t, ...tr]) -> {
+    let (st1, typed) = if ty_is_vec_head(t) or ty_is_fixed_vec(t) {
+      (st, p)
+    } else {
+      let pc = check_pattern_stamped(st, p, t)
+      (pc.st, pc.pat)
+    }
+    let (st2, others) = typed_columns(st1, pr, tr)
+    (st2, [typed, ...others])
+  }
+  _ -> (st, [])
+}
+
+fn check_rows_reachable(
+  st: InferState,
+  rows: [ColRow],
+  seen: [[ColHead]],
+  saw_all: Bool
+): InferState / Console + File =
+  match rows {
+    [] -> st
+    [r, ...rest] ->
+      if r.guarded {
+        check_rows_reachable(st, rest, seen, saw_all)
+      } else if saw_all {
+        check_rows_reachable(unreachable_row(st, r), rest, seen, saw_all)
+      } else {
+        match row_heads(r.pats) {
+          None -> check_rows_reachable(st, rest, seen, saw_all)
+          Some(hs) -> if all(hs, h => head_is_any(h)) {
+            check_rows_reachable(st, rest, seen, true)
+          } else if any(seen, s => heads_eq(s, hs)) {
+            check_rows_reachable(repeated_row(st, r, hs), rest, seen, saw_all)
+          } else {
+            check_rows_reachable(st, rest, [hs, ...seen], saw_all)
+          }
+        }
+      }
+  }
+
+fn row_heads(pats: [Pattern]): Option[[ColHead]] = match pats {
+  [] -> Some([])
+  [p, ...rest] -> match column_head(p) {
+    None -> None
+    Some(h) -> row_heads(rest) | (hs => [h, ...hs])
+  }
+}
+
+fn column_head(p: Pattern): Option[ColHead] = match arm_head_of(p) {
+  AhCatchAll -> Some(ChAny)
+  AhUnclassified -> arm_open_ctor(p) | (c => ChCtor(c))
+  lit -> Some(ChLit(lit))
+}
+
+fn head_is_any(h: ColHead): Bool = match h {
+  ChAny -> true
+  _ -> false
+}
+
+fn heads_eq(a: [ColHead], b: [ColHead]): Bool = match (a, b) {
+  ([], []) -> true
+  ([x, ...xs], [y, ...ys]) -> head_eq(x, y) and heads_eq(xs, ys)
+  _ -> false
+}
+
+fn head_eq(a: ColHead, b: ColHead): Bool = match (a, b) {
+  (ChAny, ChAny) -> true
+  (ChLit(x), ChLit(y)) -> arm_head_eq(x, y)
+  (ChCtor(x), ChCtor(y)) -> sym_same(x, y)
+  _ -> false
+}
+
+fn head_spelling(st: InferState, h: ColHead): String = match h {
+  ChAny -> "_"
+  ChLit(AhLitInt(n)) -> "#{n}"
+  ChLit(AhLitBool(b)) -> if b { "true" } else { "false" }
+  ChLit(AhLitChar(c)) -> "'#{c}'"
+  ChLit(AhLitStr(s)) -> s
+  ChLit(_) -> "_"
+  ChCtor(c) -> written_text(decl_name(st.env.tab, c))
+}
+
+fn unreachable_row(st: InferState, r: ColRow): InferState / Console + File {
+  let d = mk_diag(
+    SevError,
+    st.file,
+    r.line,
+    r.col,
+    "unreachable match arm: previous arm matched every value",
+    []
+  )
+  st_bump_err(
+    st_help(
+      st_note(
+        st_push_diag(st, d),
+        "an earlier unguarded `_` or bare binding already covers this case"
+      ),
+      "remove this arm, or move it before the catch-all"
+    )
+  )
+}
+
+fn repeated_row(st: InferState, r: ColRow, hs: [ColHead]): InferState / Console + File {
+  let shown = string.join(map(hs, h => head_spelling(st, h)), ", ")
+  let d = mk_diag(
+    SevError,
+    st.file,
+    r.line,
+    r.col,
+    "duplicate match arm: `#{shown}` is already matched above",
+    []
+  )
+  st_bump_err(st_help(st_push_diag(st, d), "remove this arm, or distinguish it with a guard"))
+}
+
+fn check_rows_cover(
+  st: InferState,
+  rows: [ColRow],
+  tys: [Ty],
+  line: Int,
+  col: Int
+): InferState / Console + File {
+  let open = flat_map(rows, r => if r.guarded { [] } else { [r.pats] })
+  let ctors = XCtors(c => column_ctor_entry(st, c, tys))
+  match x_columns_verdict(open, list.length(tys), ctors) {
+    XMissing(ws) ->
+      report_uncovered(
+        st,
+        if all(ws, w => w == "_") { "_" } else { string.join(ws, ", ") },
+        line,
+        col
+      )
+    _ -> st
+  }
+}
+
+# The columns do not say which one a constructor sits in, so any column's
+# type may place it.
+fn column_ctor_entry(st: InferState, c: SymId, tys: [Ty]): Option[[XSib]] = match tys {
+  [] -> None
+  [t, ...rest] -> match x_ctor_entry(st, c, t) {
+    Some(sibs) -> Some(sibs)
+    None -> column_ctor_entry(st, c, rest)
+  }
+}

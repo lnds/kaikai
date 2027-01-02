@@ -287,6 +287,11 @@ on its own, so `Some(x) if x > 0` still needs a `Some(_)` arm after it.
 Only `true` and `false` exhaust a literal type: a match over `Int`,
 `Char`, `String` or `Real` literals needs a catch-all.
 
+A match over several scrutinees, and clauses over several parameters, are
+held to the same rules row by row: the witness names one value per column
+(``no arm covers `None, _` ``), and a row that repeats an earlier one, or
+follows a row of catch-alls, is rejected.
+
 ```kaikai
 fn sign(o: Option[Int]): Int = match o {
   Some(x) if x > 0 -> 1
