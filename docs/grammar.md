@@ -725,7 +725,8 @@ form documented under §4.4 — pipe-RHS only.)
 ```
 record_lit  ::= IDENT ('{' field_init_list? '}')
 field_init_list ::= spread_inits | named_inits | pun_inits | positional_inits
-spread_inits ::= '...' expr (',' named_init)* ','?     (* spread *)
+spread_inits ::= '...' expr (',' update_init)* ','?    (* spread *)
+update_init ::= named_init | IDENT ':'                 (* `x:` is `x: x` *)
 named_inits ::= named_init (',' named_init)* ','?
 named_init  ::= IDENT ':' expr
 pun_inits   ::= IDENT (',' IDENT)* ','?
@@ -842,7 +843,7 @@ not a function call. Trailing-lambda sugar does not apply to it.
 ### 2.7 Patterns
 
 ```
-pattern     ::= single_pattern ('|' NEWLINE* single_pattern)*   (* or-pattern *)
+pattern     ::= single_pattern (NEWLINE* '|' NEWLINE* single_pattern)*   (* or-pattern *)
 single_pattern ::= '_'                                 (* wildcard *)
               | literal_pattern
               | hole_pattern
@@ -1138,8 +1139,8 @@ T { ...src, x: 10 }     ≡  { let s = src; T { f1: s.f1, x: 10, ..., fn: s.fn }
 ```
 
 The spread MUST be the first element of the literal. Only named
-overrides may follow; positional and pun fields cannot mix with
-spread. A second `...` is rejected. The expansion fills unnamed
+overrides and the `x:` pun may follow; positional and bare-pun fields
+cannot mix with spread. A second `...` is rejected. The expansion fills unnamed
 declared fields from `src` and applies the named overrides. Grammar
 spec lives in §2.6 *Record literals*.
 

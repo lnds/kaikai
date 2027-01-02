@@ -5,6 +5,7 @@ import compiler.ast
 import compiler.ast_ids
 import compiler.ast_map
 import compiler.index_coll
+import compiler.infer_apply
 import compiler.infer_arms_vec
 import compiler.infer_env
 import compiler.ast_build
@@ -33,22 +34,219 @@ pub fn synth_vec_write(
   v: Expr,
   line: Int,
   col: Int
-): Inferred / Console + File + Mutable = match base.write {
-  Some(write) -> {
-    # The read is typed on its own and spliced back, as an index read types its collection.
-    let probe = w_synth(st, base.read)
-    let bound = env_bind_local(probe.st.env, binder_minted(ixc_name()), mono(probe.ty))
-    let ph = ixc_ref(base.read)
-    let next = mk_expr(ECall(builtin_mk(CbVecSet, line, col), [ph, i, v]), line, col)
-    let r = w_synth(st_set_env(probe.st, bound), storing(write, next))
-    mk_inferred(st_restore_entries(probe.st, r.st), r.ty, ixc_splice(r.expr, probe.expr))
+): Inferred / Console + File + Mutable = match base.read.kind {
+  EField(_, _) -> synth_path_write(st, base, i, v, line, col)
+  EIndex(_, _) -> synth_path_write(st, base, i, v, line, col)
+  _ -> match base.write {
+    Some(write) -> synth_cell_vec_write(st, base.read, write, i, v, line, col)
+    None -> refused_write(st, line, col)
   }
-  None -> {
-    let msg =
-      "`v[i] := e` rebinds a `var` holding a `Vec` — declare `v` with `var`, or take the new vector: `vec.set(v, i, e)`"
-    let perr = mk_diag(SevError, st.file, line, col, msg, [])
-    mk_inferred(st_bump_err(st_push_diag(st, perr)), TyUnit, mk_expr(EUnit, line, col))
+}
+
+fn synth_cell_vec_write(
+  st: InferState,
+  read: Expr,
+  write: Expr,
+  i: Expr,
+  v: Expr,
+  line: Int,
+  col: Int
+): Inferred / Console + File + Mutable {
+  # The read is typed on its own and spliced back, as an index read types its collection.
+  let probe = w_synth(st, read)
+  let bound = env_bind_local(probe.st.env, binder_minted(ixc_name()), mono(probe.ty))
+  let ph = ixc_ref(read)
+  let next = mk_expr(ECall(builtin_mk(CbVecSet, line, col), [ph, i, v]), line, col)
+  let r = w_synth(st_set_env(probe.st, bound), storing(write, next))
+  mk_inferred(st_restore_entries(probe.st, r.st), r.ty, ixc_splice(r.expr, probe.expr))
+}
+
+fn refused_write(st: InferState, line: Int, col: Int): Inferred / Console + File + Mutable {
+  let msg =
+    "`v[i] := e` rebinds a `var` holding a `Vec` — declare `v` with `var`, or take the new vector: `vec.set(v, i, e)`"
+  let perr = mk_diag(SevError, st.file, line, col, msg, [])
+  mk_inferred(st_bump_err(st_push_diag(st, perr)), TyUnit, mk_expr(EUnit, line, col))
+}
+
+# A write through fields and elements: each `Vec` or record on the way is rebuilt
+# into the one holding it, up to an `Array` slot or the `var` at the root. The
+# indexes and the value are bound first, so each is evaluated once.
+fn synth_path_write(
+  st: InferState,
+  base: IndexBase,
+  i: Expr,
+  v: Expr,
+  line: Int,
+  col: Int
+): Inferred / Console + File + Mutable {
+  let at = At { line, col }
+  let typed = typed_path(st, base.read)
+  let path = hoist_indexes(typed.expr, at, 0)
+  let ix = hoisted(i, at, path.next)
+  let value = hoisted(v, at, ix.next)
+  let lets = path.lets ++ ix.lets ++ value.lets
+  match taken_out(path.expr, base.write, ix.expr, value.expr, at) {
+    Some(body) -> synth_write_block(typed.st, lets ++ body, at)
+    None -> {
+      let next = vec_set_call(path.expr, ix.expr, value.expr, at)
+      match stored(path.expr, next, base.write, at) {
+        Some(s) -> synth_write_block(typed.st, lets ++ [discard(s, at)], at)
+        None -> refused_write(st, line, col)
+      }
+    }
   }
+}
+
+type At = { line: Int, col: Int }
+
+type Typed = { st: InferState, expr: Expr }
+
+# `e` with the type of each node of its path, which says how the node is
+# written. The state is threaded on, so no type variable is minted twice.
+fn typed_path(st: InferState, e: Expr): Typed / Console + File + Mutable {
+  let inner = match e.kind {
+    EField(base, f) -> {
+      let t = typed_path(st, base)
+      Typed { st: t.st, expr: Expr { ...e, kind: EField(t.expr, f) } }
+    }
+    EIndex(base, k) -> {
+      let t = typed_path(st, base)
+      Typed { st: t.st, expr: Expr { ...e, kind: EIndex(t.expr, k) } }
+    }
+    _ -> Typed { st, expr: e }
+  }
+  let probe = w_synth(inner.st, e)
+  Typed {
+    st: probe.st,
+    expr: Expr { ...inner.expr, ty: Some(apply_ty(probe.st.sub, probe.ty)) }
+  }
+}
+
+# `expr` with its indexes replaced by the locals `lets` binds.
+type Hoisted = { expr: Expr, lets: [Stmt], next: Int }
+
+fn hoist_indexes(e: Expr, at: At, n: Int): Hoisted = match e.kind {
+  EField(base, f) -> {
+    let h = hoist_indexes(base, at, n)
+    Hoisted { ...h, expr: Expr { ...e, kind: EField(h.expr, f) } }
+  }
+  EIndex(base, k) -> {
+    let h = hoist_indexes(base, at, n)
+    let ix = hoisted(k, at, h.next)
+    Hoisted {
+      expr: Expr { ...e, kind: EIndex(h.expr, ix.expr) },
+      lets: h.lets ++ ix.lets,
+      next: ix.next
+    }
+  }
+  _ -> Hoisted { expr: e, lets: [], next: n }
+}
+
+fn hoisted(e: Expr, at: At, n: Int): Hoisted = match e.kind {
+  EInt(_, _) -> Hoisted { expr: e, lets: [], next: n }
+  ELocal(_) -> Hoisted { expr: e, lets: [], next: n }
+  _ -> {
+    let key = write_temp(at, n)
+    Hoisted { expr: mk_local(local_minted(key), e.line, e.col), lets: [bind(key, e)], next: n + 1 }
+  }
+}
+
+fn write_temp(at: At, n: Int): String = "__write_#{at.line}_#{at.col}_#{n}"
+
+fn bind(key: String, e: Expr): Stmt =
+  SLet(mk_pat(PBind(binder_minted(key)), e.line, e.col), None, e)
+
+fn discard(e: Expr, at: At): Stmt = SLet(mk_pat(PWild, at.line, at.col), None, e)
+
+fn vec_set_call(v: Expr, i: Expr, x: Expr, at: At): Expr =
+  mk_expr(ECall(builtin_mk(CbVecSet, at.line, at.col), [v, i, x]), at.line, at.col)
+
+# The write that leaves `path` holding `x`, or `None` when nothing on the way can be written.
+fn stored(
+  path: Expr,
+  x: Expr,
+  root: Option[Expr],
+  at: At
+): Option[Expr] = match path.kind {
+  EField(base, f) -> {
+    let spread = mk_field_spread(base)
+    let lit = mk_expr(ERecordLit(ref_written(""), [spread, FI(f, x)]), at.line, at.col)
+    stored(base, lit, root, at)
+  }
+  EIndex(coll, k) ->
+    if holds_vec(coll) {
+      stored(coll, vec_set_call(coll, k, x, at), root, at)
+    } else {
+      let write = builtin_mk(CbArraySet, at.line, at.col)
+      Some(mk_expr(ECall(write, [coll, k, x]), at.line, at.col))
+    }
+  _ -> map(root, w => storing(w, x))
+}
+
+# A `Vec` held by a field, an element or a slot is moved out before it is written,
+# so the write finds it unshared.
+fn taken_out(
+  path: Expr,
+  root: Option[Expr],
+  i: Expr,
+  v: Expr,
+  at: At
+): Option[[Stmt]] =
+  if not holds_vec(path) {
+    None
+  } else {
+    let key = write_temp(at, -1)
+    let held = mk_local(local_minted(key), at.line, at.col)
+    let next = vec_set_call(held, i, v, at)
+    match path.kind {
+      EField(_, _) -> swapped_out(path, root, key, next, at)
+      EIndex(coll, k) ->
+        if holds_vec(coll) {
+          swapped_out(path, root, key, next, at)
+        } else {
+          let take = mk_expr(
+            ECall(builtin_mk(CbArrayTake, at.line, at.col), [coll, k]),
+            at.line,
+            at.col
+          )
+          map(stored(path, next, root, at), (back) => [bind(key, take), discard(back, at)])
+        }
+      _ -> None
+    }
+  }
+
+# An empty vector stands in the place of the one moved out.
+fn swapped_out(
+  path: Expr,
+  root: Option[Expr],
+  key: String,
+  next: Expr,
+  at: At
+): Option[[Stmt]] {
+  let none = mk_expr(EList([]), at.line, at.col)
+  let empty = mk_expr(ECall(builtin_mk(CbVecFromList, at.line, at.col), [none]), at.line, at.col)
+  match (stored(path, empty, root, at), stored(path, next, root, at)) {
+    (Some(out), Some(back)) -> Some([bind(key, path), discard(out, at), discard(back, at)])
+    _ -> None
+  }
+}
+
+fn holds_vec(e: Expr): Bool = match e.ty {
+  Some(t) -> match t {
+    TyCon(s, _) -> core_ty_is(s, CtVec)
+    TyDimT(TyCon(s, _), _) -> core_ty_is(s, CtVec)
+    _ -> false
+  }
+  None -> false
+}
+
+fn synth_write_block(
+  st: InferState,
+  stmts: [Stmt],
+  at: At
+): Inferred / Console + File + Mutable {
+  let unit = mk_expr(EUnit, at.line, at.col)
+  w_synth(st, mk_expr(EBlock(stmts, Some(unit)), at.line, at.col))
 }
 
 # The cell's write with `value` where the resolver left the stored value open, however the cell was lowered since.

@@ -25,7 +25,7 @@ keeps the packages `kai install` put in the prefix. Then:
 
 ```sh
 export PATH="$HOME/.kaikai/bin:$PATH"   # this shell now; profile persists it
-kai --version
+kai --version            # or `kai version`
 ```
 
 Set `KAIKAI_HOME` to install somewhere other than `~/.kaikai`. Like
