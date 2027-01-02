@@ -556,6 +556,17 @@ static KAI_RC_NOINLINE KaiValue *kai_str_from_bytes(const char *bytes, size_t le
     return v;
 }
 
+/* A literal in emitted C: one immortal cell in the program's image. Nothing
+ * writes it, and evaluating it neither allocates nor counts. The native backend
+ * builds the same cell itself. */
+#define KAI_STR_LIT(bytes_, len_) \
+    ({ static const KaiValue lit_ = { .rc = INT32_MAX, .tag = KAI_STR, \
+                                      .as = { .s = { (size_t) (len_), (char *) (bytes_) } } }; \
+       (KaiValue *) &lit_; })
+#define KAI_REAL_LIT(r_) \
+    ({ static const KaiValue lit_ = { .rc = INT32_MAX, .tag = KAI_REAL, .as = { .r = (r_) } }; \
+       (KaiValue *) &lit_; })
+
 /* The only ways from a String to a C string. A String may hold any byte and any
  * length, so both refuse a text the callee would read as another one. */
 
