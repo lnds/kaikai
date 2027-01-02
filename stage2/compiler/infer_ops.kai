@@ -91,12 +91,13 @@ fn with_stage_param(
   }
 
 pub(pkg) fn synth_pipe(
-  st: InferState,
+  st0: InferState,
   lhs: Expr,
   rhs: Expr,
   line: Int,
   col: Int
 ): Inferred / Console + File + Mutable {
+  let st = st_chain_seen(st0, lhs)
   match rhs.kind {
     ECall(f, pa) ->
       if typed_as_direct_call(st, f, pa) {
@@ -153,8 +154,51 @@ fn synth_pipe_callee(st: InferState, f: Expr, lhs_ty: Ty): Inferred / Console + 
         }
       }
     }
+    ESym(s, _) -> synth_settled_callee(st, f, s, lhs_ty)
     _ -> w_synth(st, f)
   }
+
+# An imported function shadows a core one of the same name. When its first
+# parameter cannot take the piped value, the function of the module owning
+# that value's type is meant.
+fn synth_settled_callee(
+  st: InferState,
+  f: Expr,
+  s: SymId,
+  lhs_ty: Ty
+): Inferred / Console + File + Mutable {
+  let own = w_synth(st, f)
+  let recv = apply_ty(st.sub, lhs_ty)
+  match shadowed_candidate(own.st, s, own.ty, ty_head_sym(recv)) {
+    None -> own
+    Some(c) -> match pick_by_first_arg(st, [c], recv, f.line, f.col) {
+      FaOne(pick) -> mk_inferred(
+        pick_inst(pick, f.line, f.col),
+        pick.inst_ty,
+        with_ty(pick_ref(pick, f.line, f.col), pick.inst_ty)
+      )
+      _ -> own
+    }
+  }
+}
+
+fn shadowed_candidate(st: InferState, s: SymId, fn_ty: Ty, recv: SymId): Option[TyCandidate] {
+  let want = match fn_param_tys(st, fn_ty) {
+    [p, ..._] -> ty_head_sym(apply_ty(st.sub, p))
+    [] -> sym_none()
+  }
+  if sym_raw(recv) < 0 or sym_raw(want) < 0 or sym_same(want, recv) {
+    None
+  } else {
+    match find_head_owner(st.env, recv) {
+      HLNone -> None
+      HLOk(m) -> find(
+        ty_env_collect_candidates(st.env, written_text(sym_name(st.env.tab, s))),
+        c => sym_same(sym_owner(st.env.tab, c.sym), m)
+      )
+    }
+  }
+}
 
 fn synth_pipe_plain(
   st: InferState,
@@ -280,7 +324,7 @@ pub(pkg) fn synth_pipe_dispatch(
   line: Int,
   col: Int
 ): Inferred / Console + File + Mutable {
-  let rl = w_synth(st, lhs)
+  let rl = w_synth(st_chain_seen(st, lhs), lhs)
   let lhs_ty = apply_ty(rl.st.sub, rl.ty)
   match inf_ty_head_name(rl.st.env.tab, lhs_ty) {
     None -> pipe_error(rl, pop, rhs, pipe_unresolved_head_msg(pipe_op_core_fn(pop)), line, col)
@@ -492,14 +536,13 @@ fn pipe_apply(
     apply_ty(st2.sub, ret)
   ) {
     RefCall(st3, ty) -> {
-      let fused = try_fuse_map_pipe(st3, cf, rc.expr, rl.expr, rf.expr, ty, line, col)
-      mk_inferred(fused.st, ty, fused.root)
+      mk_inferred(st3, ty, with_ty(mk_expr(ECall(rc.expr, [rl.expr, rf.expr]), line, col), ty))
     }
   }
 }
 
-# A pure `map`-into-`foldl` chain rewrites to `map_foldl` / `range_map_foldl`,
-# which materialises no intermediate list.
+# A pure `map` chain into the `foldl` of a container with its own rewrites
+# to one `foldl` of the container, which builds no mapped structure.
 fn try_fuse_terminal_fold(
   st: InferState,
   lhs: Expr,
@@ -508,22 +551,25 @@ fn try_fuse_terminal_fold(
   col: Int
 ): FuseAttempt / Console + File + Mutable {
   let rhs = if pipe_fusion_head(lhs) { terminal_settled(st, rhs0) } else { rhs0 }
-  match pipe_fusion_as_terminal_fold(st.protos.ids, lhs, rhs) {
-    None -> FuseAttempt { st, fused: None }
-    Some(ff) -> fuse_gated(st, ff, rhs, line, col)
+  match (
+    pipe_fusion_as_terminal_fold(st.protos.ids, lhs, rhs),
+    pipe_fusion_proto_foldl(st.protos.ids, rhs)
+  ) {
+    (Some(ff), Some(foldl)) -> fuse_gated(st, ff, foldl, line, col)
+    _ -> FuseAttempt { st, fused: None }
   }
 }
 
 fn fuse_gated(
   st: InferState,
   ff: FusedFold,
-  rhs: Expr,
+  foldl: ExprKind,
   line: Int,
   col: Int
 ): FuseAttempt / Console + File + Mutable {
-  let g = fuse_terminal_gate(st, ff)
+  let g = fuse_all_raw(st, [...ff.stages, ff.combine])
   if g.ok {
-    fuse_rewrite(st, g.st, ff, rhs, line, col)
+    fuse_rewrite(g.st, ff, foldl, line, col)
   } else {
     FuseAttempt { st: g.st, fused: None }
   }
@@ -534,26 +580,17 @@ fn fuse_gated(
 # would mint the peek's already-bound ids again.
 fn fuse_rewrite(
   st: InferState,
-  st_gate: InferState,
   ff: FusedFold,
-  rhs: Expr,
+  foldl: ExprKind,
   line: Int,
   col: Int
 ): FuseAttempt / Console + File + Mutable =
-  match fuse_source_peek(st_gate, ff.source) {
-    FSP(st_after, is_seq, of_chars) -> {
-      let proto_foldl = pipe_fusion_proto_foldl(st.protos.ids, rhs)
-      if of_chars or fuse_owner_mismatch(ff, proto_foldl, is_seq) {
-        FuseAttempt { st: st_after, fused: None }
-      } else {
-        let rewrite = match (is_seq, ff.term) {
-          (true, TermFoldl(init, combine)) ->
-            pipe_fusion_generic_fold_rewrite(ff, init, combine, proto_foldl, line, col)
-          _ -> pipe_fusion_fold_rewrite(ff, line, col)
-        }
-        FuseAttempt { st: st_after, fused: Some(w_synth(st_after, rewrite)) }
-      }
+  match fuse_source_peek(st, ff.source) {
+    FSP(st_after, true, false) -> {
+      let rewrite = pipe_fusion_generic_fold_rewrite(ff, foldl, line, col)
+      FuseAttempt { st: st_after, fused: Some(w_synth(st_after, rewrite)) }
     }
+    FSP(st_after, _, _) -> FuseAttempt { st: st_after, fused: None }
   }
 
 # Peeking synths the source, which advances the fresh counter: the returned
@@ -571,30 +608,15 @@ pub(pkg) fn fuse_source_peek(
   FSP(st_restore_deferred_fields(r.st, st.deferred_fields, st.deferred_homs), head_ok, of_chars)
 }
 
-# An explicit `foldl` keeps the Mutable-masked purity gate — its stage
-# and combine still run, only reordered. An implicit terminal (`sum`,
-# `product`, `length`) rewrites to a target with a row-less stage
-# parameter — and `length` drops the stages — so it demands strictly
-# empty labels.
-fn fuse_terminal_gate(st: InferState, ff: FusedFold): FuseGate / Console + File + Mutable =
-  match ff.term {
-    TermFoldl(_, combine) -> {
-      let g = fuse_all_raw(st, ff.stages, false)
-      if g.ok { fuse_raw(g.st, combine, false) } else { g }
-    }
-    _ -> fuse_all_raw(st, ff.stages, true)
-  }
-
 pub(pkg) fn fuse_all_raw(
   st: InferState,
-  closures: [Expr],
-  strict: Bool
+  closures: [Expr]
 ): FuseGate / Console + File + Mutable =
   match closures {
     [] -> FuseGate { st, ok: true }
     [c, ...rest] -> {
-      let g = fuse_raw(st, c, strict)
-      if g.ok { fuse_all_raw(g.st, rest, strict) } else { g }
+      let g = fuse_raw(st, c)
+      if g.ok { fuse_all_raw(g.st, rest) } else { g }
     }
   }
 
@@ -607,13 +629,9 @@ pub(pkg) fn fuse_all_raw(
 # type). Left in the worklist, that orphan receiver drains to a spurious
 # "annotation needed". The fresh-tvar counter and substitution still ride
 # forward — rewinding those would re-mint ids the probe already bound.
-fn fuse_raw(st: InferState, closure: Expr, strict: Bool): FuseGate / Console + File + Mutable {
+fn fuse_raw(st: InferState, closure: Expr): FuseGate / Console + File + Mutable {
   let r = w_synth(st, closure)
-  let ok = if strict {
-    fuse_row_strict(r.st.sub, r.expr)
-  } else {
-    fuse_stage_pure(r.st.sub, r.expr)
-  }
+  let ok = fuse_row_strict(r.st.sub, r.expr)
   FuseGate { st: st_restore_deferred_fields(r.st, st.deferred_fields, st.deferred_homs), ok }
 }
 
