@@ -190,8 +190,9 @@ panics. Both backends implement it identically; on
   from C that is not a scalar value is undefined at the type level —
   validate on the C side, or route through `int_to_char` (which panics
   on a non-scalar-value argument).
-- `String` → `const char *` (NUL-terminated, kaikai-allocated;
-  caller-side lifetime, do not free from C)
+- `String` → `const char *` (NUL-terminated, owned by kaikai;
+  caller-side lifetime, do not free or write from C — the bytes of a
+  literal are in the program's read-only image)
 - `Unit` → `void` (return only)
 
 #### Calling conventions

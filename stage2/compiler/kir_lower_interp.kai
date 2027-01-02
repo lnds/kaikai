@@ -1,0 +1,103 @@
+## KIR lowering of `string_concat_all` over a list literal, which is what an interpolated string is: the parts go straight into one `KpInterp`, with no list and no String for a scalar part.
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.core_refs
+import compiler.kir
+import compiler.kir_lower
+import compiler.kir_lower_reuse
+import compiler.kir_lower_sig
+import compiler.kir_lower_walk
+import compiler.symtab
+
+## The parts of `cargs` when it is one list literal with no spread.
+pub fn interp_parts(cargs: [Expr]): Option[[Expr]] = match cargs {
+  [x] -> match x.kind {
+    EList(elems) -> plain_elems(elems, [])
+    _ -> None
+  }
+  _ -> None
+}
+
+fn plain_elems(elems: [ListElem], acc: [Expr]): Option[[Expr]] = match elems {
+  [] -> Some(list.reverse(acc))
+  [ElPlain(x), ...rest] -> plain_elems(rest, [x, ...acc])
+  [ElSpread(_), ..._] -> None
+}
+
+## The parts of the list lowered left to right and written into one String.
+pub fn lower_interp(x: Expr, parts: [Expr], st: LowerSt): LRes / Console =
+  lower_parts(x, parts, st, st, "", [], false)
+
+## As `lower_interp`, but the parts go to stdout and a newline, with no String built.
+pub fn lower_interp_print(x: Expr, parts: [Expr], st: LowerSt): LRes / Console =
+  lower_parts(x, parts, st, st, "", [], true)
+
+## Whether `s` is the runtime's `print`, or `println`, which only calls it.
+pub fn is_core_print(s: SymId): Bool =
+  sym_same(s, sym_derive(NCFn, "println", "io"))
+    or sym_same(s, sym_derive(NCFn, "print", "effects"))
+
+# A part's kind is one letter of `kinds`: `s` a String, which the op releases,
+# or a scalar it formats from the raw word: `i` Int, `r` Real, `b` Bool, `c` Char.
+# A trailing `>` prints the text instead of answering it.
+fn lower_parts(
+  x: Expr,
+  parts: [Expr],
+  entry: LowerSt,
+  st: LowerSt,
+  kinds: String,
+  acc: [KVal],
+  printed: Bool
+): LRes / Console =
+  match parts {
+    [] -> bind_op(
+      lower_flight_end(entry, st),
+      KPrim(KpInterp, [KStrV(if printed { kinds ++ ">" } else { kinds }), ...list.reverse(acc)]),
+      kpos_of(x)
+    )
+    [part, ...rest] -> match shown_scalar(part, st) {
+      Some((arg, kind, slot)) -> match lower_expr_raw_at(arg, slot, st) {
+        LRes(v, st1) -> lower_parts(x, rest, entry, st1, kinds ++ kind, [v, ...acc], printed)
+      }
+      None -> match lower_expr(part, st) {
+        LRes(v, st1) ->
+          lower_parts(x, rest, entry, lower_flight_add(part, v, st1), kinds ++ "s", [v, ...acc], printed)
+      }
+    }
+  }
+
+# The scalar behind `show(x)` when the `Show` is the core one, whose text the
+# runtime formats itself.
+fn shown_scalar(part: Expr, st: LowerSt): Option[(Expr, String, KSlot)] = match part.kind {
+  ECall(f, [arg]) -> match f.kind {
+    ESym(s, _) ->
+      if is_core_show(s, "__pimpl_Show_Int_show") {
+        plain_scalar(arg, "i", SInt64)
+      } else if is_core_show(s, "__pimpl_Show_Real_show") {
+        plain_scalar(arg, "r", SReal)
+      } else if is_core_show(s, "__pimpl_Show_Bool_show") {
+        plain_scalar(arg, "b", SBool)
+      } else if is_core_show(s, "__pimpl_Show_Char_show") {
+        plain_scalar(arg, "c", SChar)
+      } else {
+        None
+      }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn is_core_show(s: SymId, impl_name: String): Bool =
+  sym_same(s, sym_derive(NCFn, impl_name, core_module_name(CmProtocols)))
+
+# A dimensioned number shares the name of the plain `Show` and renders its
+# unit, so only a value of the bare type is formatted here.
+fn plain_scalar(arg: Expr, kind: String, slot: KSlot): Option[(Expr, String, KSlot)] =
+  match (arg.ty, kind) {
+    (Some(TyInt), "i") -> Some((arg, kind, slot))
+    (Some(TyReal), "r") -> Some((arg, kind, slot))
+    (Some(TyBool), "b") -> Some((arg, kind, slot))
+    (Some(TyChar), "c") -> Some((arg, kind, slot))
+    _ -> None
+  }

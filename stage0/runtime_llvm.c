@@ -443,6 +443,7 @@ KAIX_CORE_THUNK1(int_to_char)
 KAIX_CORE_THUNK1(char_to_string)
 KAIX_CORE_THUNK1(int_to_byte_string)
 KAIX_CORE_THUNK2(string_byte_at_int)
+KAIX_CORE_THUNK2(string_byte_opt)
 KAIX_CORE_THUNK2(string_cp_at)
 KAIX_CORE_THUNK2(string_cp_len)
 KAIX_CORE_THUNK1(string_reverse)
@@ -1153,6 +1154,7 @@ KaiValue *kaix_core_int_to_char(KaiValue *i)                { return kai_core_in
 KaiValue *kaix_core_char_to_string(KaiValue *c)             { return kai_core_char_to_string(c); }
 KaiValue *kaix_core_int_to_byte_string(KaiValue *i)         { return kai_core_int_to_byte_string(i); }
 KaiValue *kaix_core_string_byte_at_int(KaiValue *s, KaiValue *i) { return kai_core_string_byte_at_int(s, i); }
+KaiValue *kaix_core_string_byte_opt(KaiValue *s, KaiValue *i) { return kai_core_string_byte_opt(s, i); }
 int64_t kaix_core_string_byte_at_int_raw(KaiValue *s, int64_t i) { return kai_core_string_byte_at_int_raw(s, i); }
 KaiValue *kaix_core_string_cp_at(KaiValue *s, KaiValue *off)  { return kai_core_string_cp_at(s, off); }
 KaiValue *kaix_core_string_cp_len(KaiValue *s, KaiValue *off) { return kai_core_string_cp_len(s, off); }
@@ -1204,6 +1206,7 @@ __attribute__((always_inline)) int64_t kaix_vec_field_i64(KaiValue *v, int64_t i
 __attribute__((always_inline)) double kaix_vec_field_f64(KaiValue *v, int64_t i, int32_t fidx, int32_t n, int32_t owned) { return kai_vec_field_f64(v, i, fidx, n, owned); }
 __attribute__((always_inline)) int64_t kaix_vec_get_i64(KaiValue *v, int64_t i, int32_t owned) { return kai_vec_get_i64(v, i, owned); }
 __attribute__((always_inline)) double kaix_vec_get_f64(KaiValue *v, int64_t i, int32_t owned) { return kai_vec_get_f64(v, i, owned); }
+KaiValue *kaix_interp(int64_t n, const int64_t *w, const char *kinds) { return kai_interp(n, w, kinds); }
 __attribute__((always_inline)) KaiValue *kaix_vec_push_rec_bits(KaiValue *v, int64_t n, const int64_t *bits, const char *kinds, const char **names, int32_t mask) { return kai_vec_push_rec_bits(v, n, bits, kinds, names, (uint32_t) mask); }
 __attribute__((always_inline)) KaiValue *kaix_vec_set_rec_bits(KaiValue *v, int64_t i, int64_t n, const int64_t *bits, const char *kinds) { return kai_vec_set_rec_bits(v, i, n, bits, kinds); }
 __attribute__((always_inline)) KaiValue *kaix_vec_push_i64(KaiValue *v, int64_t x) { return kai_vec_push_bits(v, x, KAI_INT); }
@@ -1285,6 +1288,9 @@ KaiValue *kaix_core_int128_to_int(KaiValue *v)     { return kai_core_int128_to_i
 KaiValue *kaix_core_ref_make(KaiValue *init)                          { return kai_core_ref_make(init); }
 KaiValue *kaix_core_ref_get(KaiValue *r)                              { return kai_core_ref_get(r); }
 KaiValue *kaix_const_once(KaiValue **slot, KaiValue *init)             { return kai_const_once(slot, init); }
+KaiValue *kaix_const_seed(KaiValue **slot, KaiValue *v)                 { return kai_const_seed(slot, v); }
+KaiValue *kaix_lit_has(KaiValue **slot) { return kai_bool(__atomic_load_n(slot, __ATOMIC_ACQUIRE) != NULL); }
+KaiValue *kaix_lit_get(KaiValue **slot) { return __atomic_load_n(slot, __ATOMIC_ACQUIRE); }
 KaiValue *kaix_core_ref_set(KaiValue *r, KaiValue *v)                 { return kai_core_ref_set(r, v); }
 KaiValue *kaix_core_ref_take(KaiValue *r)                             { return kai_core_ref_take(r); }
 KaiValue *kaix_core_ref_take_ok(void)                                 { return kai_core_ref_take_ok(); }

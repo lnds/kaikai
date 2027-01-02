@@ -806,10 +806,17 @@ static void kai_pin_undo(KaiPinLog *log) {
  * later read returns that immortal value. No lock is held while `init`
  * runs, so an initialiser may read other constants; readers racing the first
  * one each build a value and the loser's is released. `init` is borrowed. */
+static KaiValue *kai_const_seed(KaiValue **slot, KaiValue *v);
+
 static KaiValue *kai_const_once(KaiValue **slot, KaiValue *init) {
     KaiValue *v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (v != NULL) return v;
-    v = kai_apply_borrow(init, 0, NULL);
+    return kai_const_seed(slot, kai_apply_borrow(init, 0, NULL));
+}
+
+/* Make `v`, which the caller owns, the immortal value of `slot`, unless a
+ * racing thread already filled it. */
+static KaiValue *kai_const_seed(KaiValue **slot, KaiValue *v) {
     KaiPinLog log = { NULL, 0, 0 };
     kai_pin_walk(v, &log);
     KaiValue *none = NULL;
