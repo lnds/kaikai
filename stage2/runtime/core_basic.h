@@ -1091,7 +1091,45 @@ static KaiValue *kai_unit_product(KaiValue *factors) {
     return v;
 }
 
+/* A String an append has grown has `sub` set: its byte block holds at least
+ * `kai_str_room(len)` bytes, so the capacity needs no field of its own. */
+#define KAI_STR_ROOMY 1
+static inline size_t kai_str_room(size_t len) {
+    return len < 32 ? 32 : (size_t) 1 << (64 - __builtin_clzll((unsigned long long) len));
+}
+
+/* Append `b` to `a`, which the caller holds the only reference to: in place
+ * while the block has room, else in a block twice as large, so a run of
+ * appends copies each byte a bounded number of times. */
+static KaiValue *kai_string_append_unique(KaiValue *a, const char *b, size_t lb) {
+    size_t la = a->as.s.len, n = la + lb;
+    if (kai_str_is_inline(a)) {
+        if (n >= KAI_STR_INLINE_CAP) {
+            char *bytes = (char *) kai_heap_malloc(kai_str_room(n));
+            memcpy(bytes, a->as.s.bytes, la);
+            a->as.s.bytes = bytes;
+            a->sub = KAI_STR_ROOMY;
+        }
+    } else {
+        size_t held = a->sub == KAI_STR_ROOMY ? kai_str_room(la) : la + 1;
+        if (a->sub != KAI_STR_ROOMY || n + 1 > held) {
+            a->as.s.bytes = (char *) kai_heap_realloc(a->as.s.bytes, held, kai_str_room(n));
+            a->sub = KAI_STR_ROOMY;
+        }
+    }
+    memcpy(a->as.s.bytes + la, b, lb);
+    a->as.s.bytes[n] = '\0';
+    a->as.s.len = n;
+    return a;
+}
+
 KAI_RT_SHARED KaiValue *kai_core_string_concat(KaiValue *a, KaiValue *b) {
+    if (a && b && a != b && kai_check_unique(a) && a->tag == KAI_STR &&
+        kai_is_ptr(b) && b->tag == KAI_STR) {
+        KaiValue *r = kai_string_append_unique(a, b->as.s.bytes, b->as.s.len);
+        kai_decref(b);
+        return r;
+    }
     KaiValue *r = kai_string_concat(a, b);
     if (a) kai_decref(a);
     if (b) kai_decref(b);
