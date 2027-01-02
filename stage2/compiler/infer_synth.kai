@@ -1,6 +1,7 @@
 ## The recursive core of type inference: `synth` and `check` over expressions, statements and handlers, and the walker the other inference modules reach it through.
 
 import compiler.infer_vec_write
+import compiler.index_coll
 import compiler.infer_patterns
 import compiler.infer_refine_coerce
 import compiler.util
@@ -11,6 +12,7 @@ import compiler.ast_ids
 import compiler.default_wrappers
 import compiler.written
 import compiler.kinds
+import compiler.scope_view
 import compiler.symtab
 import compiler.vec_surface
 import compiler.infer_env
@@ -195,6 +197,8 @@ fn check_negated_against(
 ): Inferred / Console + File + Mutable =
   match x.kind {
     EIntLit(_) -> mint_textual_against(st, e, expected, line, col)
+    EInt(_, _) -> check_literal_against(st, e, expected, line, col)
+    EReal(_, _) -> check_literal_against(st, e, expected, line, col)
     _ -> w_synth(st, e)
   }
 
@@ -746,15 +750,28 @@ fn synth_mod_call(
   match settle_name(st, Some(m), fname, TyAny, value_classes()) {
     SetOne(s) -> synth_sym_read(st, s, Expr { ...e, kind: ESym(s, spec_none()) })
     SetTie(ss) -> inferred_leaf(report_name_tie(st, fname, ss, false, e.line, e.col), TyAny, e)
-    _ -> synth_misplaced(
-      st,
-      e,
-      if qualifier_names_type(written_text(m)) {
-        "type `#{m}` has no variant `#{fname}`"
-      } else {
-        "module '#{m}' does not export '#{fname}'"
+    _ -> {
+      let qual = written_text(m)
+      let shown = "#{qual}.#{written_text(fname)}"
+      match qualified_type_or_effect(st.env.tab, qual, written_text(fname)) {
+        SvSym(s) -> inferred_leaf(report_unvalued(st, shown, [s], e.line, e.col), TyAny, e)
+        _ -> synth_misplaced(
+          st,
+          e,
+          if qualifier_names_type(qual) {
+            "type `#{m}` has no variant `#{fname}`"
+          } else {
+            "module '#{m}' does not export '#{fname}'"
+          }
+        )
       }
-    )
+    }
+  }
+
+fn qualified_type_or_effect(tab: SymTab, m: String, name: String): SvRes =
+  match sv_qualified_type(tab, m, name) {
+    SvNone -> sv_qualified(tab, NCEffect, m, name)
+    r -> r
   }
 
 # type-check `handle { body } with Eff [as alias] {
@@ -1329,9 +1346,13 @@ fn synth_index_assign(
       }
     }
     _ -> {
-      let rc =
-        synth(st, mk_expr(ECall(builtin_mk(CbArraySet, line, col), [base.read, i, v]), line, col))
-      OneStmt { st: rc.st, stmt: SExprStmt(rc.expr) }
+      # The base is typed once: a second walk from `st` would reuse its type variables.
+      let bound = env_bind_local(probe.st.env, binder_minted(ixc_name()), mono(probe.ty))
+      let write = builtin_mk(CbArraySet, line, col)
+      let call = mk_expr(ECall(write, [ixc_ref(base.read), i, v]), line, col)
+      let rc = synth(st_set_env(probe.st, bound), call)
+      let typed = ixc_splice(rc.expr, probe.expr)
+      OneStmt { st: st_restore_entries(probe.st, rc.st), stmt: SExprStmt(typed) }
     }
   }
 }

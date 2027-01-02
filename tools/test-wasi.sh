@@ -27,6 +27,11 @@ for f in examples/wasi/*.kai; do
   n="$(basename "$f" .kai)"
   [ -f "examples/wasi/$n.out.expected" ] || continue
   [ "$n" = wasi_fibers ] && continue
+  # Kept continuations are linked with binaryen's wasm-merge, as fibers are.
+  if [ "$n" = wasi_kept_continuation ] && ! command -v wasm-merge >/dev/null; then
+    say "skip: $n (wasm-merge not on PATH)"
+    continue
+  fi
   if KAI_WASI_DIRS=.:/tmp "$KAI" run --target=wasm32-wasi "$f" >"$TMP/$n.out" 2>"$TMP/$n.err" \
     && diff -q "examples/wasi/$n.out.expected" "$TMP/$n.out" >/dev/null; then
     ok "$n"

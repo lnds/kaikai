@@ -22,7 +22,7 @@ type UbBind = UbBind(LocalId, Binder)
 
 # `dups` holds the ids bound at more than one site; `ord` is the body's
 # counter of renumbered binders.
-type UbCx = { env: [UbBind], dups: [LocalId], ord: Array[Int], salt: String }
+type UbCx = { env: [UbBind], fixed: [UbBind], dups: [LocalId], ord: Array[Int], salt: String }
 
 ## Renumber the binders of every function, test, bench and check body so no two binding sites share an id.
 pub fn unique_binders_decls(ds: [Decl]): [Decl] / Mutable = ub_decls(ds, [])
@@ -50,7 +50,13 @@ fn ub_body(body: Expr, params: [Binder]): Expr / Mutable {
   } else {
     ub_expr(
       body,
-      UbCx { env: map(params, b => UbBind(b.id, b)), dups, ord: array_make(1, 0), salt: "" }
+      UbCx {
+        env: map(params, b => UbBind(b.id, b)),
+        fixed: [],
+        dups,
+        ord: array_make(1, 0),
+        salt: ""
+      }
     )
   }
 }
@@ -68,6 +74,30 @@ fn ub_repeated_ids(ids: [LocalId], seen: [LocalId], acc: [LocalId]): [LocalId] =
 fn ub_has_id(ids: [LocalId], l: LocalId): Bool = match ids {
   [] -> false
   [h, ...rest] -> local_eq(h, l) or ub_has_id(rest, l)
+}
+
+# ---- retargeting ----
+
+## The binders `p` declares.
+pub(pkg) fn pattern_binder_sites(p: Pattern): [Binder] = ub_pat_binders(p, [])
+
+## The binders the binding sites under `e` declare, in an order that depends only on the shape of `e`.
+pub(pkg) fn body_binder_sites(e: Expr): [Binder] = ub_binders(e, [])
+
+## `e` with each binder of `from` replaced, where it is declared and where it is read, by the one at the same position of `to`.
+pub(pkg) fn retarget_binders(e: Expr, from: [Binder], to: [Binder]): Expr {
+  let fixed = ub_pairs(from, to)
+  ub_expr(e, UbCx { env: fixed, fixed, dups: [], ord: array_make(1, 0), salt: "" })
+}
+
+fn ub_pairs(from: [Binder], to: [Binder]): [UbBind] = match (from, to) {
+  ([f, ...fr], [t, ...tr]) -> [UbBind(f.id, t), ...ub_pairs(fr, tr)]
+  _ -> []
+}
+
+fn ub_is_for(b: UbBind, l: LocalId): Bool {
+  let UbBind(id, _) = b
+  local_eq(id, l)
 }
 
 # ---- pre-scans ----
@@ -148,6 +178,7 @@ fn ub_expr(e: Expr, cx: UbCx): Expr =
 fn ub_kind(k: ExprKind, cx: UbCx): ExprKind = match k {
   ELocal(l) -> ELocal(ub_lookup_id(cx.env, l))
   EOp(r) -> EOp(OpRef { eff: r.eff, op: r.op, via: ub_via(r.via, cx.env) })
+  EMark(MkLamTake(taken)) -> EMark(MkLamTake(map(taken, l => ub_lookup_id(cx.env, l))))
   EIntrinsic(inm, xs) -> EIntrinsic(inm, map(xs, c => ub_expr(c, cx)))
   ELambda(ps, b) -> {
     let ps1 = map(ps, p => ub_param(p, cx))
@@ -191,7 +222,10 @@ fn ub_rebound(b: Binder, cx: UbCx): Binder / Mutable =
   if ub_has_id(cx.dups, b.id) {
     Binder { id: ub_site_id(b.id, cx), name: b.name }
   } else {
-    b
+    match find(cx.fixed, f => ub_is_for(f, b.id)) {
+      Some(UbBind(_, to)) -> to
+      None -> b
+    }
   }
 
 # A fresh id for one of the sites `l` is bound at.
@@ -341,7 +375,7 @@ fn ub_refield(fs: [PField], ps: [Pattern]): [PField] = match fs {
 }
 
 fn refresh_cx(ids: [LocalId], salt: String): UbCx / Mutable =
-  UbCx { env: [], dups: ids, ord: array_make(1, 0), salt }
+  UbCx { env: [], fixed: [], dups: ids, ord: array_make(1, 0), salt }
 
 ## `c` with every binder it declares renumbered, the clause's own parameters included, from `salt`: a clause cloned into another handle shares no binder id with its source or its other clones.
 pub(pkg) fn refresh_clause(c: HClause, salt: String): HClause = match c {

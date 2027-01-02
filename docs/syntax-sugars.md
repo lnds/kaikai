@@ -1297,6 +1297,8 @@ parameters; the desugar reuses the existing multi-arg `match a, b { p, q -> ... 
 mirroring issue #129. The N=4 cap matches `parse_match`. Each arm is
 lowered once: it tests one refutable column as a pattern and the others
 in its guard, so the arms after it are reached through a single edge.
+The chain's catch-all edges say nothing about coverage, so exhaustiveness
+and redundancy are decided on the rows as written.
 
 ### Why `case` keyword
 

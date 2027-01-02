@@ -1,0 +1,412 @@
+## `kai migrate` for the two retired names whose replacement is not a rename: `char_at`, whose
+## result changes type, and `string_split`, whose replacement refuses an empty separator.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.escapes
+import compiler.expr_positions
+import compiler.lex
+import compiler.migrate_calls
+import compiler.migrate_spans
+import compiler.parse_state
+import compiler.written
+
+# ---- where the `match char_at(..)` are ----
+
+## A `match` on a `char_at` call: the position of the call, then of each arm's pattern.
+pub(pkg) type CharMatch = CharMatch(Int, Int, [(Int, Int)])
+
+## Every `match char_at(..)` of a program.
+pub(pkg) fn char_matches(ds: [Decl]): [CharMatch] =
+  ds |> list.flat_map(bodies_of) |> list.flat_map(matches_in)
+
+fn bodies_of(d: Decl): [Expr] = match d {
+  DFn(_, _, _, _, _, _, body, _, _, _, _, _) -> [body]
+  DTest(_, body, _, _, _) -> [body]
+  DBench(_, body, _, _, _) -> [body]
+  DCheck(_, _, body, _, _, _) -> [body]
+  DConst(_, _, _, body, _, _, _, _, _) -> [body]
+  DImpl(_, _, _, ms, _, _, _, _) -> list.flat_map(ms, bodies_of)
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> bodies_of(inner)
+    None -> []
+  }
+}
+
+fn matches_in(e: Expr): [CharMatch] =
+  own_match(e)
+    ++ list.flat_map(
+      xp_positions(e),
+      x => match x {
+        XP(_, child) -> matches_in(child)
+      }
+    )
+
+fn own_match(e: Expr): [CharMatch] = match e.kind {
+  EMatch(scrut, arms) -> match scrut.kind {
+    ECall(callee, _) -> match callee.kind {
+      EName(w) -> if written_text(w) == "char_at" {
+        [CharMatch(callee.line, callee.col, list.map(arms, arm_at))]
+      } else {
+        []
+      }
+      _ -> []
+    }
+    _ -> []
+  }
+  _ -> []
+}
+
+fn arm_at(a: Arm): (Int, Int) = match a {
+  Arm(p, _, _) -> (p.line, p.col)
+}
+
+# ---- `char_at` ----
+
+## The edits that turn the `char_at` at `t` into `string.byte_at`, spelled `callee`, with the
+## same behaviour; `None` when what is done with the `Char` is not something a `Byte` can say.
+pub(pkg) fn byte_edits(
+  cx: Cx,
+  matches: [CharMatch],
+  callee: String,
+  prev: [Token],
+  t: Token,
+  c: Call
+): Option[[Edit]] {
+  let rest = code(c.after)
+  let uses =
+    match rest {
+      [op, ...more] if is_equality(text_of(cx, op)) and before(cx, prev) != "|>" ->
+        code_comparison(cx, t, c, more)
+      [brace, ...more] if text_of(cx, brace) == "{" and before(cx, prev) == "match" ->
+        match_edits(cx, matches, t, more)
+      _ -> None
+    }
+  uses | (es => [Edit(t.start, t.length, callee), ...es])
+}
+
+# The edits in the arms of the `match` on the call at `t`, `rest` starting inside its braces.
+fn match_edits(cx: Cx, matches: [CharMatch], t: Token, rest: [Token]): Option[[Edit]] =
+  option.and_then(
+    arms_of(matches, t.line, t.col),
+    starts => arm_edits(cx, split_arms(cx, rest, starts, 0, [], []), list.length(starts))
+  )
+
+fn code(ts: [Token]): [Token] = list.filter(ts, k => not is_break(k))
+
+fn is_equality(s: String): Bool = s == "==" or s == "!="
+
+fn is_comparison(s: String): Bool =
+  is_equality(s) or s == "<" or s == "<=" or s == ">" or s == ">="
+
+# `== Some('x')` compares codes: `(string.byte_at(s, i) | byte_to_int) == Some(120)`.
+fn code_comparison(cx: Cx, t: Token, c: Call, ts: [Token]): Option[[Edit]] = match ts {
+  [some, open, lit, close, ..._] -> if text_of(cx, some) == "Some"
+    and text_of(cx, open) == "("
+    and text_of(cx, close) == ")"
+    and (not list.contains(cx.bound, "byte_to_int")) {
+    ascii_code(text_of(cx, lit))
+      | (n => [
+        Edit(t.start, 0, "("),
+        Edit(c.close.start + 1, 0, " | byte_to_int)"),
+        Edit(lit.start, lit.length, "#{n}")
+      ])
+  } else {
+    None
+  }
+  _ -> None
+}
+
+fn byte_literal(t: Token, n: Int): Edit = Edit(t.start, t.length, "#{n}u8")
+
+# The byte a one-byte char literal denotes; `None` for anything else.
+fn ascii_code(lit: String): Option[Int] =
+  if (not string.starts_with(lit, "'")) or (not string.ends_with(lit, "'")) {
+    None
+  } else if string.length(lit) == 3 {
+    let n = string_byte_at_int(lit, 1)
+    if n < 128 { Some(n) } else { None }
+  } else {
+    match lit {
+      "'\\n'" -> Some(10)
+      "'\\t'" -> Some(9)
+      "'\\r'" -> Some(13)
+      "'\\0'" -> Some(0)
+      "'\\\\'" -> Some(92)
+      "'\\''" -> Some(39)
+      "'\\\"'" -> Some(34)
+      _ -> None
+    }
+  }
+
+fn arms_of(matches: [CharMatch], line: Int, col: Int): Option[[(Int, Int)]] =
+  list.find_map(
+    matches,
+    m => match m {
+      CharMatch(l, c, starts) -> if l == line and c == col { Some(starts) } else { None }
+    }
+  )
+
+# The code tokens of each arm, up to the brace that closes the `match`.
+fn split_arms(
+  cx: Cx,
+  rest: [Token],
+  starts: [(Int, Int)],
+  depth: Int,
+  arm: [Token],
+  done: [[Token]]
+): [[Token]] = match rest {
+  [] -> []
+  [t, ...more] -> {
+    let s = text_of(cx, t)
+    if depth == 0 and s == "}" {
+      list.reverse(closed(arm, done))
+    } else if is_break(t) {
+      split_arms(cx, more, starts, depth, arm, done)
+    } else if depth == 0 and list.any(starts, p => p.fst == t.line and p.snd == t.col) {
+      split_arms(cx, more, starts, depth + nesting(s), [t], closed(arm, done))
+    } else {
+      split_arms(cx, more, starts, depth + nesting(s), [t, ...arm], done)
+    }
+  }
+}
+
+fn closed(arm: [Token], done: [[Token]]): [[Token]] =
+  if list.is_empty(arm) { done } else { [list.reverse(arm), ...done] }
+
+# Every arm has to be found and rewritable, or none is touched.
+fn arm_edits(cx: Cx, arms: [[Token]], expected: Int): Option[[Edit]] =
+  if list.length(arms) == expected { each_arm(cx, arms, []) } else { None }
+
+fn each_arm(cx: Cx, arms: [[Token]], acc: [Edit]): Option[[Edit]] = match arms {
+  [] -> Some(acc)
+  [a, ...rest] -> match one_arm(cx, a) {
+    Some(es) -> each_arm(cx, rest, es ++ acc)
+    None -> None
+  }
+}
+
+# The tokens of a pattern, and what follows it: its guard and body.
+fn cut_pattern(cx: Cx, ts: [Token], depth: Int, pat: [Token]): ([Token], [Token]) = match ts {
+  [] -> (list.reverse(pat), [])
+  [t, ...more] -> {
+    let s = text_of(cx, t)
+    if depth == 0 and (s == "->" or s == "if") {
+      (list.reverse(pat), more)
+    } else {
+      cut_pattern(cx, more, depth + nesting(s), [t, ...pat])
+    }
+  }
+}
+
+fn one_arm(cx: Cx, arm: [Token]): Option[[Edit]] {
+  let (pat, body) = cut_pattern(cx, arm, 0, [])
+  match pattern_edits(cx, pat, [], []) {
+    None -> None
+    Some((lits, binders)) -> binder_edits(cx, binders, body) | (uses => lits ++ uses)
+  }
+}
+
+# The literal respellings of a pattern and the names it binds to the byte.
+fn pattern_edits(cx: Cx, pat: [Token], lits: [Edit], binders: [String]): Option[
+  ([Edit], [String])
+] {
+  let texts = list.map(list.take(pat, 4), k => text_of(cx, k))
+  let one =
+    match texts {
+      ["None", ..._] -> Some((1, None, None))
+      ["_", ..._] -> Some((1, None, None))
+      ["Some", "(", x, ")"] -> payload(cx, pat, x)
+      _ -> None
+    }
+  match one {
+    None -> None
+    Some((n, lit, binder)) -> {
+      let lits = lits ++ option_list(lit)
+      let binders = binders ++ option_list(binder)
+      match list.drop(pat, n) {
+        [] -> Some((lits, binders))
+        [bar, ...more] ->
+          if text_of(cx, bar) == "|" { pattern_edits(cx, more, lits, binders) } else { None }
+      }
+    }
+  }
+}
+
+fn option_list(o: Option[a]): [a] = match o {
+  Some(x) -> [x]
+  None -> []
+}
+
+fn payload(cx: Cx, pat: [Token], x: String): Option[(Int, Option[Edit], Option[String])] =
+  match list.drop(pat, 2) {
+    [t, ..._] -> if x == "_" {
+      Some((4, None, None))
+    } else if string.starts_with(x, "'") {
+      ascii_code(x) | (n => (4, Some(byte_literal(t, n)), None))
+    } else if is_name(x) {
+      Some((4, None, Some(x)))
+    } else {
+      None
+    }
+    [] -> None
+  }
+
+fn is_name(s: String): Bool {
+  let n = string_byte_at_int(s, 0)
+  (n >= 97 and n <= 122) or n == 95
+}
+
+fn binder_edits(cx: Cx, binders: [String], body: [Token]): Option[[Edit]] = match binders {
+  [] -> Some([])
+  [b] -> uses_of(cx, b, [], body, [])
+  _ -> None
+}
+
+# Each use of the byte `name` is either its code or a comparison with an ASCII literal.
+fn uses_of(
+  cx: Cx,
+  name: String,
+  prev: [Token],
+  rest: [Token],
+  acc: [Edit]
+): Option[[Edit]] = match rest {
+  [] -> Some(acc)
+  [t, ...more] -> {
+    let s = text_of(cx, t)
+    let found =
+      if string.starts_with(s, "\"") {
+        if literal_mentions(s, name) { None } else { Some([]) }
+      } else if s != name or before(cx, prev) == "." {
+        Some([])
+      } else {
+        one_use(cx, prev, more)
+      }
+    match found {
+      Some(es) -> uses_of(cx, name, [t, ...prev], more, es ++ acc)
+      None -> None
+    }
+  }
+}
+
+fn one_use(cx: Cx, prev: [Token], more: [Token]): Option[[Edit]] {
+  match (prev, more) {
+    ([open, f, ..._], [close, ..._]) if text_of(cx, open) == "("
+      and text_of(cx, f) == "char_to_int"
+      and text_of(cx, close) == ")" ->
+      if list.contains(cx.bound, "byte_to_int") {
+        None
+      } else {
+        Some([Edit(f.start, f.length, "byte_to_int")])
+      }
+    ([op, lit, ..._], _) if is_comparison(text_of(cx, op)) -> literal_edit(cx, lit)
+    (_, [op, lit, ..._]) if is_comparison(text_of(cx, op)) -> literal_edit(cx, lit)
+    _ -> None
+  }
+}
+
+fn literal_edit(cx: Cx, lit: Token): Option[[Edit]] =
+  ascii_code(text_of(cx, lit)) | (n => [byte_literal(lit, n)])
+
+fn literal_mentions(lit: String, name: String): Bool {
+  let triple = string.starts_with(lit, "\"\"\"")
+  span_interpolates(lit, triple)
+    and list.any(
+      interp_parts(lit, triple),
+      p => match p {
+        IpExp(body) -> list.any(tokenize(body), k => tok_source(body, k) == name)
+        _ -> false
+      }
+    )
+}
+
+## What to write for a `char_at` no rule can respell, `callee` being how `string.byte_at` is spelled here.
+pub(pkg) fn char_at_advice(cx: Cx, callee: String, call: Option[Call]): String {
+  let written =
+    match call {
+      Some(c) ->
+        "#{callee}#{string.byte_slice(cx.src, c.open.start, c.close.start + 1 - c.open.start) ?? "(s, i)"}"
+      None -> "#{callee}(s, i)"
+    }
+  "`char_at` reads one byte as a `Char`: write `#{written}` and compare the `Byte` with a `u8` literal, or keep the `Char` with `#{written} | (b => int_to_char(byte_to_int(b)))`"
+}
+
+# ---- `string_split` ----
+
+## The names a file binds once, to a non-empty string literal, by `const` or `let`.
+pub(pkg) fn literal_names(cx: Cx, ts: [Token]): [String] =
+  list.filter(named_literals(cx, ts, []), n => list.length(list.filter(cx.bound, b => b == n)) == 1)
+
+fn named_literals(cx: Cx, ts: [Token], acc: [String]): [String] = match ts {
+  [] -> acc
+  [t, ...more] -> {
+    let s = text_of(cx, t)
+    let here =
+      match (s, code(list.take(more, 6))) {
+        ("let", [n, eq, lit, ..._]) if text_of(cx, eq) == "=" -> bound_literal(cx, n, lit)
+        ("const", [n, _, _, eq, lit, ..._]) if text_of(cx, eq) == "=" -> bound_literal(cx, n, lit)
+        _ -> []
+      }
+    named_literals(cx, more, here ++ acc)
+  }
+}
+
+fn bound_literal(cx: Cx, name: Token, lit: Token): [String] =
+  if non_empty_literal(text_of(cx, lit)) { [text_of(cx, name)] } else { [] }
+
+# A literal is non-empty when some of its text is not inside an interpolation.
+fn non_empty_literal(s: String): Bool =
+  if (not string.starts_with(s, "\"")) or s == "\"\"" or s == "\"\"\"\"\"\"" {
+    false
+  } else {
+    let triple = string.starts_with(s, "\"\"\"")
+    (not span_interpolates(s, triple))
+      or list.any(
+        interp_parts(s, triple),
+        p => match p {
+          IpLit(text, _) -> not string.is_empty(text)
+          _ -> false
+        }
+      )
+  }
+
+## True when the separator of the `string_split` call cannot be empty: a non-empty literal,
+## a concatenation holding one, or a name bound to one.
+pub(pkg) fn safe_separator(cx: Cx, seps: [String], call: Option[Call]): Bool = match call {
+  None -> false
+  Some(c) -> {
+    let from =
+      match list.last(c.commas) {
+        Some(k) -> k.start + 1
+        None -> c.open.start + 1
+      }
+    let arg = string.trim(string.byte_slice(cx.src, from, c.close.start - from) ?? "")
+    let ts = tokenize(arg) |> list.filter(k => (not is_break(k)) and k.length > 0)
+    match ts {
+      [one] -> non_empty_literal(tok_source(arg, one)) or list.contains(seps, tok_source(arg, one))
+      _ -> concatenates_literal(arg, ts)
+    }
+  }
+}
+
+# `a ++ "x" ++ b`: nothing but `++` between single tokens, one of them a non-empty literal.
+fn concatenates_literal(arg: String, ts: [Token]): Bool = match ts {
+  [a, op, ...rest] -> tok_source(arg, op) == "++"
+    and (non_empty_literal(tok_source(arg, a))
+      or (match rest {
+        [b] -> non_empty_literal(tok_source(arg, b))
+        _ -> concatenates_literal(arg, rest)
+      }))
+  _ -> false
+}
+
+## What to write for a `string_split` whose separator may be empty, `callee` being how `string.split` is spelled here.
+pub(pkg) fn split_advice(cx: Cx, callee: String, call: Option[Call]): String {
+  let args =
+    match call {
+      Some(c) ->
+        string.byte_slice(cx.src, c.open.start, c.close.start + 1 - c.open.start) ?? "(s, sep)"
+      None -> "(s, sep)"
+    }
+  "`string.split` panics on an empty separator, where `string_split` gave the whole string: write `#{callee}#{args}` if the separator is never empty, else test it for `\"\"` first and give `[s]`"
+}

@@ -11,6 +11,8 @@
 #                       elsewhere; must parse (as a file, or as a fn body).
 #   ```kaikai-minimal   the stage 1 dialect; not checked here.
 #   ```text ```sh ...   ignored.
+# A program that declares `extern "C"` symbols of a library the host cannot
+# link is type-checked alone and reported as SKIP.
 # A ```kai fence, or an untagged fence whose lines start like kaikai
 # declarations, fails: every kaikai block must say which check it gets.
 #
@@ -28,6 +30,18 @@ EXCLUDE='/lane-|audit|followups|phase0|retro|nocturnal-report|investigation-|tie
 
 parses() {
   "$KAIC2" --path "$ROOT/stdlib" --ast "$1" > /dev/null 2>&1
+}
+
+# Whether the link of `$2` failed only for symbols the block `$1` declares
+# `extern "C"`: a library the host does not have. The macOS linker asks for
+# them even when nothing calls the declaration.
+lacks_library() {
+  grep -q 'extern "C"' "$1" || return 1
+  syms="$(sed -n 's/^ *"_\([A-Za-z0-9_]*\)", referenced from:.*/\1/p' "$2")"
+  [ -n "$syms" ] || return 1
+  for sym in $syms; do
+    grep -qw "$sym" "$1" || return 1
+  done
 }
 
 check_one() {
@@ -79,6 +93,9 @@ check_one() {
   else
     if [ "$tag" = kaikai-neg ]; then
       echo OK
+    elif lacks_library "$src" "$log" &&
+      "$KAIC2" --edition "$(cat "$ROOT/EDITION")" --path "$ROOT/stdlib" --check "$src" > /dev/null 2>&1; then
+      echo "SKIP [$where]: type-checked, not linked: this host lacks the C library"
     else
       echo "FAIL [$where, tag=$tag]:"
       echo "---- source:"; cat "$src"
@@ -168,4 +185,6 @@ if [ "$fails" -gt 0 ]; then
   grep -v '^OK$' "$results" >&2
   exit 1
 fi
-echo "test-doc-blocks: OK — $ok/$total blocks"
+grep '^SKIP ' "$results" || true
+skips=$(grep -c '^SKIP ' "$results" 2>/dev/null || true)
+echo "test-doc-blocks: OK — $ok/$total blocks, $skips not linked"
