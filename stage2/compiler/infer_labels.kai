@@ -15,6 +15,8 @@ import compiler.infer_state
 import compiler.infer_clause_holes
 import compiler.infer_call_labels
 import compiler.infer_instantiate
+import compiler.infer_tparam_escape
+import compiler.infer_apply
 
 ## Which slot each written argument fills. `slots[i]` is the declared position
 ## of the `i`-th written value; `errs` is empty when every position is filled
@@ -262,8 +264,14 @@ fn position_value(
         position_by(st, callee, values, labels, [], op_names(st.env.sources, eff, op), line, col)
       _ -> unlabelable(st, callee, values, line, col)
     }
+    ELocal(l) ->
+      position_by(st, callee, values, labels, [], local_fn_names(st, l), line, col)
     _ -> position_named(st, callee, values, labels, callee_syms(st, callee), line, col)
   }
+
+# The parameter names of the local `fn` bound to `l`; None when `l` holds any other value.
+fn local_fn_names(st: InferState, l: LocalId): Option[[String]] =
+  find(st.local_fns, f => local_eq(f.fst, l)) | .snd
 
 # The declarations a callee may denote.
 fn callee_syms(st: InferState, callee: Expr): [SymId] / Console + File + Mutable =
@@ -284,7 +292,8 @@ fn settled_syms(s: Settled): [SymId] = match s {
 }
 
 # A contested name goes on when every declaration accepting the labels puts
-# the arguments in the same order; the ordinary dispatch then picks one.
+# the arguments in the same order, and the ordinary dispatch then picks one;
+# otherwise the value each takes first picks.
 fn position_named(
   st: InferState,
   callee: Expr,
@@ -340,18 +349,137 @@ fn position_named(
               col
             )
           } else {
-            failed(
-              st,
-              callee,
-              values,
-              ["the declarations of #{what} order these labels differently; qualify the call"],
-              line,
-              col
-            )
+            position_by_first(st, callee, values, labels, fitting, line, col)
           }
         }
       }
     }
+  }
+}
+
+# A declaration the labels fit, and the slots its names give the written values.
+type Fit = { sym: SymId, names: [String], slots: [Int] }
+
+type Probes = { st: InferState, fits: [Fit] }
+
+# Declarations ordering the labels differently are told apart as a positional
+# call tells them apart: by the type of the value each takes first.
+fn position_by_first(
+  st: InferState,
+  callee: Expr,
+  values: [Expr],
+  labels: [ArgLabel],
+  fitting: [(SymId, [String])],
+  line: Int,
+  col: Int
+): Positioned / Console + File + Mutable {
+  let what = callee_text(st, callee)
+  let fits = map(
+    fitting,
+    k => Fit {
+      sym: k.fst,
+      names: k.snd,
+      slots: arrange(k.snd, list.length(values), labels, what, false).slots
+    }
+  )
+  let candidates = match callee.kind {
+    EName(w) -> bare_fn_candidates(st, w)
+    _ -> []
+  }
+  let probed = probe_fits(st, candidates, values, fits, [])
+  match one_fit(probed, candidates, values, line, col) {
+    Some(f) -> {
+      let chosen = mk_sym(f.sym, callee.line, callee.col)
+      position_by(probed.st, chosen, values, labels, [], Some(f.names), line, col)
+    }
+    None -> {
+      let msg = "the declarations of #{what} order these labels differently; qualify the call"
+      failed(probed.st, callee, values, [msg], line, col)
+    }
+  }
+}
+
+fn probe_fits(
+  st: InferState,
+  candidates: [TyCandidate],
+  values: [Expr],
+  fits: [Fit],
+  kept: [Fit]
+): Probes / Console + File + Mutable = match fits {
+  [] -> Probes { st, fits: list.reverse(kept) }
+  [f, ...rest] -> {
+    let own = filter(candidates, c => sym_same(c.sym, f.sym))
+    match first_value(values, f.slots) {
+      Some(v) -> if list_is_empty(own) or is_lambda(v) {
+        probe_fits(st, candidates, values, rest, kept)
+      } else {
+        let typed = w_synth(st, v)
+        let past = st_past(st, typed.st)
+        match pick_by_first_arg(past, own, apply_ty(typed.st.sub, typed.ty), v.line, v.col) {
+          FaOne(p) -> probe_fits(st_past(past, p.st), candidates, values, rest, [f, ...kept])
+          _ -> probe_fits(past, candidates, values, rest, kept)
+        }
+      }
+      None -> probe_fits(st, candidates, values, rest, kept)
+    }
+  }
+}
+
+# The declaration left standing; several that take the same value first are
+# picked among as a positional call picks.
+fn one_fit(
+  probed: Probes,
+  candidates: [TyCandidate],
+  values: [Expr],
+  line: Int,
+  col: Int
+): Option[Fit] / Console + File + Mutable = match probed.fits {
+  [] -> None
+  [f] -> Some(f)
+  [f, ...rest] -> {
+    let at = written_first(f.slots, 0)
+    if not all(rest, g => written_first(g.slots, 0) == at) {
+      None
+    } else {
+      let pool = filter(candidates, c => any(probed.fits, g => sym_same(c.sym, g.sym)))
+      option.and_then(
+        first_value(values, f.slots),
+        v => {
+          let typed = w_synth(probed.st, v)
+          let ty = apply_ty(typed.st.sub, typed.ty)
+          match pick_by_first_arg(st_past(probed.st, typed.st), pool, ty, line, col) {
+            FaOne(p) -> match p.target {
+              PtDecl(s) -> find(probed.fits, g => sym_same(g.sym, s))
+              PtOp(_) -> None
+            }
+            _ -> None
+          }
+        }
+      )
+    }
+  }
+}
+
+# `st` past the type variables a discarded probe made, with none of its reports.
+fn st_past(st: InferState, probe: InferState): InferState =
+  InferState { ...st, env: TyEnv { ...st.env, fresh: probe.env.fresh }, sub: probe.sub }
+
+fn is_lambda(e: Expr): Bool = match e.kind {
+  ELambda(_, _) -> true
+  _ -> false
+}
+
+# The index of the written value filling the first slot.
+fn written_first(slots: [Int], i: Int): Int = match slots {
+  [] -> -1
+  [s, ...rest] -> if s == 0 { i } else { written_first(rest, i + 1) }
+}
+
+fn first_value(values: [Expr], slots: [Int]): Option[Expr] = match values {
+  [] -> None
+  [v, ...rest] -> match slots {
+    [] -> None
+    [s, ...more] -> if s == 0 { Some(v) } else { first_value(rest, more) }
   }
 }
 
@@ -393,6 +521,7 @@ fn callee_text(st: InferState, callee: Expr): String = match callee.kind {
   ESym(s, _) -> "`#{written_text(decl_name(st.env.tab, s))}`"
   EModCall(m, n) -> "`#{written_text(m)}.#{written_text(n)}`"
   EField(_, op) -> "`#{op}`"
+  ELocal(l) -> "`#{written_text(local_name_in(st.env, l))}`"
   _ -> "this call"
 }
 

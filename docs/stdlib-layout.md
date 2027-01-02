@@ -255,7 +255,7 @@ stdlib/
     real.kai     (libm bindings; `math.float` does not exist)
     bits.kai     (intrinsic bit ops)
     numeric.kai
-    complex.kai  (Complex record; + - * / through the operator protocols)
+    complex.kai  (Complex record; + - * / through the operator protocols; Show renders `a + bi`)
     linalg.kai   (shape-indexed `Vec[t]<n>` ops + `Matrix[t]<m, n>` over the `Dim` kind)
     bigint.kai   (arbitrary-precision integers; internal helper modules bigint_limbs, _karatsuba, _division, _shift, _pow10, _parse, _render)
   decimal.kai    pure (fixed-scale decimal)
@@ -286,7 +286,7 @@ stdlib/
     args.kai
     process.kai  (start, wait, kill, exit, the pipe family, process groups, uid)
   time.kai       effect Clock
-  date.kai       pure civil calendar; `today()` rides Clock
+  date.kai       pure civil calendar (Show renders `YYYY-MM-DD`); `today()` rides Clock
   date/
     rfc3339.kai  (format, parse: RFC 3339 `date-time` text for `WallTime`)
   random.kai     effect Random

@@ -356,7 +356,7 @@ writing the op name out would stand out:
 - `a[i]`       ≡ `Mutable.array_get(a, i)`  — read
 - `a[i] := v`  ≡ `Mutable.array_set(a, i, v)` — write
 
-Both require `a : Array[t]`; a write needs `Mutable` in the effect
+Both require `a : Array[t]` (held by a `let`, a parameter or a `var`); a write needs `Mutable` in the effect
 row when the caller can observe it (§`Mutable` *Observable-effects
 discipline*). `Ref[t]` has sigils of its own: prefix `&` makes a
 cell, prefix `@` reads it, and `r := v` writes it (`kai info syntax`

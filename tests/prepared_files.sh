@@ -128,8 +128,6 @@ printf '\nint kai_other_version(void) { return 7; }\n' >> "$Q/share/kaikai/inclu
 CC_LOG=/dev/null "$Q/bin/kai" __prepare > "$W/other.log" 2>&1 &
 other=$!
 
-# A debug build keys its core objects by where the standard library is, so it
-# takes only the runtime from a set that was moved.
 all used with-default one.kai --optimized \; used with-debug one.kai \; used with-release one.kai --release \; \
   used with-c one.kai --backend=c --optimized \; used with-package pkg/main.kai --optimized \; \
   used with-c-debug one.kai --backend=c \;
@@ -139,6 +137,8 @@ OURS="$(cd "$PREP" && ls -S ./*.o | grep -v runtime- | while read -r o; do
 [ -n "$OURS" ] || fail "an optimized build did not link the prepared core object"
 # Its own module and what joins the program; the package has one module more.
 units_made with-default 2
+# A debug build too: its units name the library apart from where it lies.
+units_made with-debug 2
 units_made with-c 2
 units_made with-release 2
 units_made with-package 3

@@ -24,6 +24,12 @@ An operator on a non-primitive type calls the matching impl: `a + b` is
 `Add.add`, and unary `-x` is `Neg.neg`. A type with no impl is a compile
 error at the operator.
 
+`Show` covers the primitives (a `Byte` shows as its decimal value), lists,
+`Array`, `Vec`, tuples, `Option`, `Result`, maps, sets, the numeric
+carriers (`BigInt`, `Rational`, `Decimal`, `DecimalBig`), `Date`, and
+`Complex`, which shows as `a + bi` or `a - bi` with each part written as
+its `Real` shows (`1 - 2i`).
+
 Most user code never declares a new protocol. Implementing the
 stdlib ones for your types is the common case.
 
@@ -161,6 +167,10 @@ fn main(): Unit / Stdout {
 Derivable: Show, Eq, Ord, Hash, BinSerialize (partial — see
 `docs/binserialize-collections-design.md`), Layout (records of
 `U<N><be|le>` fields — `kai info kinds`), Json.
+
+A derived `Show` writes a record as `Point { x: 3, y: 4 }` and a variant
+as `Name(1, 2)`; a variant with named payloads shows their names,
+`Rect(w: 3, h: 4)`.
 
 A derive of Show, Eq or Hash needs the protocol on every type a field
 reaches, including through a list, an Option or a tuple:

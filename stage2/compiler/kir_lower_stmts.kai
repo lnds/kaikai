@@ -13,6 +13,7 @@ import compiler.kir_lower_arms
 import compiler.kir_lower_bind
 import compiler.kir_lower_exits
 import compiler.kir_lower_match
+import compiler.kir_lower_or
 import compiler.kir_lower_raw
 import compiler.kir_lower_reuse
 import compiler.kir_lower_scalar
@@ -388,6 +389,19 @@ fn lower_else_into_slot(
 # Lower one MATCH arm body into the join register and branch to the
 # continuation; a raw join takes the body raw.
 fn lower_branch_into(e: Expr, join: String, lcont: String, st: LowerSt): LowerSt / Console =
+  if st.or_spots == [] {
+    lower_own_branch(e, join, lcont, st)
+  } else {
+    lower_alt_branch(e, join, lcont, st)
+  }
+
+fn lower_alt_branch(e: Expr, join: String, lcont: String, st: LowerSt): LowerSt / Console =
+  match or_branch(e, join, st) {
+    OrDone(label, st1) -> ls_seal(st1, KBr(label, kpos_of(e)), lcont)
+    OrLower(st1) -> lower_own_branch(e, join, lcont, st1)
+  }
+
+fn lower_own_branch(e: Expr, join: String, lcont: String, st: LowerSt): LowerSt / Console =
   match if any(st.rjoins, j => j == join) { lower_arm_raw(e, st) } else { lower_expr(e, st) } {
     LRes(v, st1) ->
       ls_seal(ls_emit(st1, KStore(join, v, kpos_of(e))), KBr(lcont, kpos_of(e)), lcont)
@@ -437,7 +451,7 @@ pub(pkg) fn lower_bang(x: Expr, inner: Expr, st: LowerSt): LRes / Console =
 # Whatever an arm binds or publishes is scoped to the match: the last arm
 # lowered must not leak it to the rest of an enclosing arm.
 pub(pkg) fn lower_match(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Console =
-  match lower_match_scoped(x, scr, arms, st) {
+  match lower_match_scoped(x, scr, arms, or_enter_match(st, arms)) {
     LRes(v, st1) -> LRes(v, ls_leave_match(st1, st))
   }
 
@@ -445,7 +459,7 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Cons
   let owned = not match_scr_is_borrowed(scr)
   # Evaluating the scrutinee may consume enclosing ledger binders — refine
   # before any arm seeds on top of the pending set.
-  match lower_expr(scr, tcp_after(st, scr)) {
+  match hold_lit_scr(scr, lower_expr(scr, tcp_after(st, scr))) {
     LRes(scrv, st1) ->
       # Each specialised path runs `match_preamble`, which mints a FRESH
       # `<join>$sd` exit-drop binder, and plants its OWN `match_finish` with
@@ -497,6 +511,12 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Cons
         }
       }
   }
+}
+
+# A boxed literal atom builds a new value wherever it is read, and a match reads
+# its scrutinee several times but releases it once.
+fn hold_lit_scr(scr: Expr, r: LRes): LRes / Console = match r {
+  LRes(v, st) -> if kle_lit_is_boxed(v) { bind_op(st, KLitOp(v), kpos_of(scr)) } else { r }
 }
 
 # `match scr { [list patterns] }`: a fail-chain decision tree mirroring the

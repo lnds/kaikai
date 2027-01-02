@@ -12,11 +12,13 @@ import compiler.typed_fold
 import compiler.front_units
 import compiler.infer_must_use
 import compiler.diag_file
+import compiler.lint_deprecated
 import compiler.lint_doc
 import compiler.lint_idiom
 import compiler.lint_quadratic
 import compiler.lint_redundant
 import compiler.lint_tuple
+import compiler.resolve_deprecated
 import compiler.lint_forms
 import compiler.lint_scope
 import compiler.call_site_check
@@ -353,7 +355,7 @@ fn lint_checked(
   src: [Decl],
   written: [Decl],
   tin: TyperIn
-): Result[[FileFinding], Int] / Console + File + Mutable {
+): Result[([FileFinding], [String]), Int] / Console + File + Mutable {
   let tab = tin.tab
   let r = infer_program(file, units, tin, false)
   if r.errs != 0 {
@@ -368,13 +370,12 @@ fn lint_checked(
       let files =
         owned_files(written, tin.df, root_module_name(file), owned_mods, [df_root(tin.df)])
       let scoped = scoped_findings(tin, owned_mods, r.decls, written, files)
-      Ok(
-        concat([
-          without_must_use_discards(typed, r.diags),
-          scoped,
-          dangling_docs_in(files, [])
-        ])
-      )
+      let found = concat([
+        without_must_use_discards(typed, r.diags),
+        scoped,
+        dangling_docs_in(files, [])
+      ])
+      Ok((found, files))
     }
   }
 }
@@ -459,12 +460,17 @@ pub(pkg) fn run_lint(
   units: [FrontUnit],
   src: [Decl],
   written: [Decl],
-  tin: TyperIn
+  tin: TyperIn,
+  warned: [Diagnostic]
 ): Int / Console + File + Mutable =
   match lint_checked(file, owned_mods, units, src, written, tin) {
-    Err(n) -> n
-    Ok(findings) -> {
+    Err(n) -> {
+      warned |? is_deprecation |! render_diag(.)
+      n
+    }
+    Ok((findings, files)) -> {
       lint_report_text(findings)
+      deprecations_in(warned, files) |! print(deprecation_text(.))
       0
     }
   }
@@ -506,26 +512,38 @@ pub(pkg) fn run_lint_json(
   units: [FrontUnit],
   src: [Decl],
   written: [Decl],
-  tin: TyperIn
+  tin: TyperIn,
+  warned: [Diagnostic]
 ): Int / Console + File + Mutable =
   match lint_checked(file, owned_mods, units, src, written, tin) {
-    Err(n) -> n
-    Ok(findings) -> {
-      print(concat_all(["[", lint_json_body(findings), "]"]))
+    Err(n) -> {
+      warned |? is_deprecation |! render_diag(.)
+      n
+    }
+    Ok((findings, files)) -> {
+      let deprecated = deprecations_in(warned, files) |> list.map(deprecation_json)
+      let found = lint_json_objects(findings) ++ deprecated
+      print("[#{string.join(found, ", ")}]")
       0
     }
   }
 
-fn lint_json_body(findings: [FileFinding]): String =
-  string.join(
-    map(
-      findings,
-      ff => match ff {
-        FF(file, f) -> lint_finding_json(file, f)
-      }
-    ),
-    ", "
-  )
+fn lint_json_objects(findings: [FileFinding]): [String] = map(
+  findings,
+  ff => match ff {
+    FF(file, f) -> lint_finding_json(file, f)
+  }
+)
+
+fn deprecation_text(d: Deprecation): String =
+  lint_finding_text(d.file, LF(deprecated_rule(), d.line, d.col, d.msg))
+
+# The object of a finding, with the replacement as one more member when there is one.
+fn deprecation_json(d: Deprecation): String {
+  let base = lint_finding_json(d.file, LF(deprecated_rule(), d.line, d.col, d.msg))
+  let Some(fix) = d.fix else base
+  "#{string.drop_suffix(base, "}") ?? base}, \"fix\": #{json_quote(fix)}}"
+}
 
 fn lint_finding_json(file: String, f: LintFinding): String {
   match f {

@@ -425,8 +425,10 @@ block, not only in test bodies.
 
 Eight declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
-`#[must_use]`, `#[deprecated("use `x`")]` (before a `fn` or `const`:
-every use warns with the message), `#[specialize]` (before a generic `fn`, see
+`#[must_use]`, `#[deprecated]` or `#[deprecated("use `x`")]` (before a
+`fn`, `const`, `type`, `effect` or `protocol`: every use warns, with the
+message when there is one, and a deprecated type's constructors warn
+with it), `#[specialize]` (before a generic `fn`, see
 `kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
 see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
@@ -611,6 +613,8 @@ fn main(): Unit / Stdout = report("sum=#{sum_to(3)} ")
 - The name shadows an outer one as a `let` does, and is not visible
   before its declaration, so two local functions cannot call each
   other.
+- A call takes labelled arguments by the parameter names; another name
+  bound to the function does not.
 - No type parameters (the enclosing function's are in scope), no
   contracts, no attributes, no `^` borrows.
 - A function that calls itself cannot reach a handler alias
@@ -1197,6 +1201,10 @@ parameter mints `5` to `Byte`, and `double_byte(256)` is a range error. The latt
 `DecimalBig` — `let n: Int = 0.2` (or `3.0`) is an error, never a
 truncation.
 
+A negated literal is minted like a plain one, in the same positions: `-1`
+under `Int128` is an `Int128`, and under `Byte`, `UInt32` or `UInt64` it is
+a compile error.
+
 Minting fires ONLY when the context type is concrete. Passed to a type
 variable, an integer defaults to `Int` and a point literal to `Real`,
 then unifies as usual: `f(5)` where `fn f[a](x: a)` sends `5` in as
@@ -1473,8 +1481,8 @@ A bare `Point(x, y)` is positional, never a pun. When the type has a
 
 ## Labelled arguments
 
-A call to a declared function, record, variant, effect operation or
-protocol operation may name its arguments after the parameter or field
+A call to a declared function (a local `fn` included), record, variant,
+effect operation or protocol operation may name its arguments after the parameter or field
 names. Labels go in any order; positional arguments come first, then
 labelled ones; a trailing block takes the free parameter. A pipe passes
 its left side as the first argument. There are no default values, so
@@ -1494,8 +1502,15 @@ fn main(): Int =
 
 A variant names all of its payloads or none; one that names none takes no
 labels. Names do not add field access: read a payload with a pattern. A
-function *value* (a local `fn` included) takes no labels.
-Arguments are evaluated in the order written.
+function *value* (a local `fn` bound to another name included) takes no
+labels. Arguments are evaluated in the order written.
+
+When several functions of one name order the labels differently, the value
+each takes first picks the one, as the first argument of a positional call
+does; when that leaves none or more than one, qualify the call.
+
+`x |> T(..)` builds a record, or calls a `#[constructor]` or a variant,
+with `x` first: `1 |> Point(2)` is `Point(1, 2)`.
 
 A variant (or function) whose single argument is `Unit` may be called
 with none: `Ok()` is `Ok(())`, as an expression and as a pattern.
@@ -1751,6 +1766,10 @@ fn main(): Unit / Stdout {
   Stdout.print("arr[0]=#{n}")
 }
 ```
+
+An `Array` index write goes into the array itself, so every name for that
+array sees it, whether the array is held by a `let` or a `var`. It does not
+rebind the `var`, unlike the write on a `Vec`.
 
 `==` on two arrays compares their contents, like every other container; `array.same(a, b)` tests identity.
 
