@@ -54,8 +54,8 @@ env:
 # A single `build` job bootstraps the C-only kaic2 ONCE and publishes it as
 # an artifact; tier0, the tier1 shards, tier1-asan and tier1-tsan consume it
 # (download + a dependency-ordered mtime touch so `make` rebuilds nothing).
-# The source-only audits (`make fast-gates`) ride `selfhost-fixed-point`, which
-# nothing waits for. Artifacts do not cross workflows, which is why
+# The source-only audits (`make fast-gates`) run in `preflight`, beside the
+# build, and the fan-out waits for both. Artifacts do not cross workflows, which is why
 # the sanitizer gates live here. The `tier1` aggregator job gates on every
 # shard; `tier1-tsan` is a separate REQUIRED check reported by its own job.
 jobs:
@@ -243,6 +243,85 @@ jobs:
             echo "M:N surface touched:"; echo "$MATCHED"
           fi
 
+  # The checks that need no compiler of this tree, so they report within
+  # minutes of a push. The fan-out needs this job: red here, no shard starts.
+  preflight:
+    needs: changes
+    if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Workflow syntax (actionlint)
+        run: |
+          cd "$RUNNER_TEMP"
+          tgz=actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -shellcheck= -ignore 'label "ubuntu-26.04" is unknown'
+      # On a pull request HEAD is the merge commit, so its first parent is the base.
+      - name: Format of the changed files (release formatter)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: tools/ci-fmt-changed.sh "$(git rev-parse --verify -q HEAD^2 >/dev/null && git rev-parse HEAD^1 || echo "${{ github.event.pull_request.base.sha }}")"
+      - name: Install toolchain
+        if: ${{ !cancelled() }}
+        run: ./tools/ci-install-toolchain.sh
+      # Source-only audits: no compiler runs.
+      # `km` (the kimun crate) backs the differential quality bar in
+      # tools/km-new-files-gate.sh. Pinned: a kimun release changes grades,
+      # and a PR that touched no code must not go red for that. Keep the
+      # version in step with KIMUN_VERSION in the gate script.
+      - name: Cache kimun
+        id: cache-kimun
+        if: ${{ !cancelled() }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/km
+          key: kimun-0.53.0-${{ runner.os }}
+      - name: Install kimun
+        if: ${{ !cancelled() && steps.cache-kimun.outputs.cache-hit != 'true' }}
+        run: |
+          base=https://github.com/lnds/kimun/releases/download/v0.53.0
+          tgz=km-x86_64-unknown-linux-gnu.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "$tgz" "$base/$tgz" -o checksums-sha256.txt "$base/checksums-sha256.txt"
+          grep "  $tgz\$" checksums-sha256.txt | sha256sum -c -
+          mkdir -p ~/.cargo/bin
+          tar -xzf "$tgz" -C ~/.cargo/bin km
+      - name: fast gates (audits, ledgers, wiring, hermetic script tests)
+        if: ${{ !cancelled() }}
+        run: make CC=clang fast-gates
+      - name: Working tree clean check
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree dirty after preflight"; git status; exit 1
+          fi
+
+  # A red preflight stops the sibling workflows of the same push. A fork's
+  # token cannot cancel; their own gates then run to the end.
+  preflight-cancel:
+    needs: preflight
+    if: ${{ always() && needs.preflight.result == 'failure' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel tier1-native and tier1-macos-mn
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for workflow in tier1-native.yml tier1-macos-mn.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$SHA&event=pull_request" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id' |
+              while read -r id; do gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true; done
+          done
+
   # Build the C-only kaic2 once and publish the bootstrap chain. Every
   # consuming job downloads this instead of paying the bootstrap again.
   # Runs for doc-only PRs too: their sources match main's, so the exact-key
@@ -356,7 +435,7 @@ jobs:
   # measure the compiler itself start from it. `selfhost-fixed-point` below
   # proves the one-hop artifact and this one are the same compiler.
   bootstrap:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true'
     env:
       KAIC_BOOT_HOPS: 2
@@ -472,8 +551,7 @@ jobs:
 
   # The compiler built by the two-hop chain compiles itself twice and the
   # two emissions must be byte-identical. Required: it is what lets the
-  # shards run on the one-hop artifact. It also carries the fast gates, which
-  # read only sources.
+  # shards run on the one-hop artifact.
   selfhost-fixed-point:
     needs: [changes, bootstrap]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
@@ -498,31 +576,6 @@ jobs:
       # hop is. The compared C does not depend on how its emitter was compiled.
       - name: Self-host determinism (kaic2b.c == kaic2c.c)
         run: make CC=clang -C stage2 selfhost SELFHOST_ONCE=1
-      # Source-only audits: no compiler runs, and nothing waits for this job.
-      # `km` (the kimun crate) backs the differential quality bar in
-      # tools/km-new-files-gate.sh. Pinned: a kimun release changes grades,
-      # and a PR that touched no code must not go red for that. Keep the
-      # version in step with KIMUN_VERSION in the gate script.
-      - name: Cache kimun
-        id: cache-kimun
-        if: ${{ !cancelled() }}
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/km
-          key: kimun-0.53.0-${{ runner.os }}
-      - name: Install kimun
-        if: ${{ !cancelled() && steps.cache-kimun.outputs.cache-hit != 'true' }}
-        run: |
-          base=https://github.com/lnds/kimun/releases/download/v0.53.0
-          tgz=km-x86_64-unknown-linux-gnu.tar.gz
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o "$tgz" "$base/$tgz" -o checksums-sha256.txt "$base/checksums-sha256.txt"
-          grep "  $tgz\$" checksums-sha256.txt | sha256sum -c -
-          mkdir -p ~/.cargo/bin
-          tar -xzf "$tgz" -C ~/.cargo/bin km
-      - name: fast gates (audits, ledgers, wiring, hermetic script tests)
-        if: ${{ !cancelled() }}
-        run: make CC=clang fast-gates
       - name: Working tree clean check
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -556,7 +609,7 @@ jobs:
   # Consumes the shared kaic2 (selfhost re-runs the binary twice and diffs —
   # determinism coverage is unchanged by sharing the build).
   tier0:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
@@ -609,7 +662,7 @@ jobs:
           fi
 
   tier1-shard-1:
-    needs: [changes, bootstrap]
+    needs: [changes, bootstrap, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
@@ -640,7 +693,7 @@ jobs:
           fi
 
   tier1-shard-2:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     # Same headroom as shard-1: the tier1 slices run near the ceiling and a
@@ -669,7 +722,7 @@ jobs:
           fi
 
   tier1-shard-3:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     # Same headroom as the other tier1 slices, which run near the ceiling.
@@ -704,7 +757,7 @@ jobs:
   # shard-4 `skipped`, the aggregator requires `success`, and the required check
   # would hang red.
   tier1-shard-4:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     # Twice killed at its ceiling by 2x-slow runners while every test passed;
@@ -755,7 +808,7 @@ jobs:
 
   # Shard 6 — fmt meaning-preservation 2/3 + a light slice.
   tier1-shard-6:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     # Runner speed varies twofold; headroom is free on a healthy runner.
@@ -784,7 +837,7 @@ jobs:
 
   # Shard 5 — fmt fixtures, packages, editions, kai info + a light slice.
   tier1-shard-5:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -824,7 +877,7 @@ jobs:
   # when nobody touched the formatter. The aggregator's view of this job is
   # green only when both shards are.
   tier1-shard-7:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
@@ -858,7 +911,7 @@ jobs:
   # The long phases that do not share a runner well, one per runner
   # (TIER1_PARTS in the Makefile).
   tier1-part:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
@@ -897,7 +950,7 @@ jobs:
   # where `KC_MUSTTAIL` is not empty: the fixtures and the compiler's own
   # modular C must compile.
   tier1-gcc15:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.gcc15 == 'true' && needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
     timeout-minutes: 40
@@ -918,7 +971,7 @@ jobs:
         run: ./tools/ci-bounded-step.sh 1800 "tier1-gcc15" make test-musttail-gcc
 
   tier1-asan:
-    needs: [changes, build]
+    needs: [changes, build, preflight]
     if: needs.changes.outputs.doc-only != 'true' && needs.changes.outputs.asan == 'true' && needs.changes.outputs.scope == 'full'
     strategy:
       # A red shard keeps its siblings running: their legs are diagnostic
@@ -1300,19 +1353,19 @@ jobs:
           fi
           exit $rc
 
-  # Aggregator: the REQUIRED check. Green iff doc-blocks, tier0, the two-hop
+  # Aggregator: the REQUIRED check. Green iff preflight, doc-blocks, tier0, the two-hop
   # bootstrap, the self-host fixed point, every shard, tier1-gcc15 and, when the
   # diff reaches its paths, tier1-asan are green: a job left out of `needs` runs
   # without blocking anything. Keeping the name `tier1` means branch protection
   # needs no edit. A doc-only PR reaches here via the skipped jobs and succeeds
   # once doc-blocks is green.
   tier1:
-    needs: [changes, doc-blocks, tier0, bootstrap, selfhost-fixed-point, tier1-shard-1, tier1-shard-2, tier1-shard-3, tier1-shard-4, tier1-shard-5, tier1-shard-6, tier1-shard-7, tier1-part, tier1-asan, tier1-gcc15]
+    needs: [changes, preflight, doc-blocks, tier0, bootstrap, selfhost-fixed-point, tier1-shard-1, tier1-shard-2, tier1-shard-3, tier1-shard-4, tier1-shard-5, tier1-shard-6, tier1-shard-7, tier1-part, tier1-asan, tier1-gcc15]
     if: always() && needs.changes.outputs.scope != 'caches' && needs.changes.outputs.scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Gate on doc-blocks, tier0, the bootstrap, all shards and tier1-asan
+      - name: Gate on preflight, doc-blocks, tier0, the bootstrap, all shards and tier1-asan
         run: |
           if [ "${{ needs.changes.result }}" != "success" ]; then
             echo "::error::tier1 FAIL — the changes job did not succeed (see its log)"; exit 1
@@ -1322,6 +1375,10 @@ jobs:
           fi
           if [ "${{ needs.changes.outputs.doc-only }}" = "true" ]; then
             echo "tier1 OK — doc-only PR: doc blocks green, shards skipped"; exit 0
+          fi
+          rf='${{ needs.preflight.result }}'
+          if [ "$rf" != "success" ]; then
+            echo "::error::tier1 FAIL — preflight (format, workflow syntax or fast gates) did not succeed"; exit 1
           fi
           r0='${{ needs.tier0.result }}'
           rb='${{ needs.bootstrap.result }}'
@@ -1336,7 +1393,7 @@ jobs:
           rp='${{ needs.tier1-part.result }}'
           ra='${{ needs.tier1-asan.result }}'
           asan='${{ needs.changes.outputs.asan }}'
-          echo "results: tier0=$r0 bootstrap=$rb fixed-point=$rx shards 1=$r1 2=$r2 3=$r3 4=$r4 5=$r5 6=$r6 7=$r7 parts=$rp asan=$ra (in scope: $asan)"
+          echo "results: preflight=$rf tier0=$r0 bootstrap=$rb fixed-point=$rx shards 1=$r1 2=$r2 3=$r3 4=$r4 5=$r5 6=$r6 7=$r7 parts=$rp asan=$ra (in scope: $asan)"
           if [ "$r0" != "success" ]; then
             echo "::error::tier1 FAIL — tier0 did not succeed"; exit 1
           fi
@@ -1352,4 +1409,4 @@ jobs:
           if [ "${{ needs.changes.outputs.gcc15 }}" = "true" ] && [ "${{ needs.tier1-gcc15.result }}" != "success" ]; then
             echo "::error::tier1 FAIL — tier1-gcc15 did not succeed"; exit 1
           fi
-          echo "tier1 OK — tier0, bootstrap, fast-gates, all shards, and tier1-gcc15 and tier1-asan when in scope, green"
+          echo "tier1 OK — preflight, tier0, bootstrap, all shards, and tier1-gcc15 and tier1-asan when in scope, green"
