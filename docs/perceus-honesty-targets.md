@@ -531,6 +531,8 @@ rewrite, so its own loops are constant-stack too.
 A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
 in a fold-shaped consumer or a collected result, allocates only its
 result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
-stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+stages (`enumerate`, `zip`), `max` / `min` / `find`
 over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
+`foreach` and `each` walk a range without building a cell
+(`test-perceus-range-foreach-cells`).
