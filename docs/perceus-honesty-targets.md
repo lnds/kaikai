@@ -235,6 +235,14 @@ Parameter borrow inference reaches little of the compiler (about 1% of its
 boxed parameters). The limit is the shape of the code, not the escape rule:
 see `docs/borrow-design.md` §What inference reaches.
 
+### `a ++ b` appends in place when `a` is unshared
+
+`kai_core_string_concat` takes both arguments. When it holds the only
+reference to `a`, it writes `b` after it: in the same byte block while there
+is room, else in a block twice as large, so a run of appends is linear. A
+String anything else holds is copied, as before. Fixture:
+`examples/perceus/string_append_in_place.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is
