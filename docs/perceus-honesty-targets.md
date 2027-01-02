@@ -497,7 +497,7 @@ doesn't accidentally get pulled into a 1.0-scoped lane.
 | **Scalar replacement of records** | A record or tuple that never leaves its function is not built: its fields stay in registers, loop variables and landing pads included. A record that replaces one dying next to it is written into that cell when nothing else holds it, so a record updated on every turn of a loop allocates nothing. Both run with inlining, so the debug profile keeps the cells. |
 | **Raw integer conversions** | `int_to_int32`, `int_to_uint32`, `int_to_uint64`, `int_to_int128`, their inverses and `byte_to_int` are instructions when the operand is already a raw register, so fixed-width arithmetic between them allocates nothing. A boxed operand (a pattern binder, a generic result) still takes the runtime call. |
 | **Raw scalars inside a function** | A `Real`, `Int` or fixed-width value boxed only to be copied, converted between `Int` and `Real`, computed on and unboxed again is never boxed, so a tuple or local record of `Real`s costs what one of `Int`s does. A `Real` constructor or record field is written from the raw value. A `Real` read from a variant payload by a pattern is still boxed. |
-| **Numbers in generic containers** | A `Real`, or an `Int` beyond 2^62, held by a list or `Array` costs one box. Arithmetic between an element and a raw value unboxes the element and computes on registers. Two elements combined before they meet a raw value (`acc + h * h`) still box the intermediate. |
+| **Numbers in generic containers** | A `Real`, or an `Int` beyond 2^62, held by a list costs one box. An `Array[Real]` filled by `array_make` or `array_grow` holds raw doubles, so a read or write where the element is written `Real` boxes nothing (`test-perceus-flat-real-array`). The first read by code generic in the element turns that array back into boxes, once. `Array` of `Int32`, `UInt32`, `UInt64` or a `Char` above 127 holds one box per element. Arithmetic between an element and a raw value unboxes the element and computes on registers. Two elements combined before they meet a raw value (`acc + h * h`) still box the intermediate. |
 | **Value-immediate `Int`** | Landed (see *Unboxing* above). |
 | **Drop specialisation** | Investigated 2026-05-01 — closed doc-only: end-to-end working (selfhost byte-identical, tier1 green) but −1.7% wall at `-O2`, +5.4% at `-O0`. Phase 2 unboxing already absorbed the addressable overhead. Re-evaluate after the alloc-mix shift from reuse stabilises. Retro: `docs/lane-experience-drop-specialisation.md`. |
 | **Opt-in regions** | Arena allocation for parser scratch / lexer state. Power-user feature; only where RC demonstrably costs more than an arena reset. |
@@ -531,6 +531,8 @@ rewrite, so its own loops are constant-stack too.
 A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
 in a fold-shaped consumer or a collected result, allocates only its
 result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
-stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+stages (`enumerate`, `zip`), `max` / `min` / `find`
 over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
+`foreach` and `each` walk a range without building a cell
+(`test-perceus-range-foreach-cells`).

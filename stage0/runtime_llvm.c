@@ -1238,6 +1238,8 @@ __attribute__((always_inline)) KaiValue *kaix_vec_push_i64(KaiValue *v, int64_t 
 __attribute__((always_inline)) KaiValue *kaix_vec_push_f64(KaiValue *v, double x) { return kai_vec_push_bits(v, kai_real_bits(x), KAI_REAL); }
 __attribute__((always_inline)) KaiValue *kaix_vec_set_i64(KaiValue *v, int64_t i, int64_t x) { return kai_vec_set_bits(v, i, x, KAI_INT); }
 __attribute__((always_inline)) KaiValue *kaix_vec_set_f64(KaiValue *v, int64_t i, double x) { return kai_vec_set_bits(v, i, kai_real_bits(x), KAI_REAL); }
+__attribute__((always_inline)) double kaix_array_get_f64(KaiValue *a, int64_t i, int32_t owned) { return kai_array_get_f64(a, i, owned); }
+__attribute__((always_inline)) KaiValue *kaix_array_set_f64(KaiValue *a, int64_t i, double x) { return kai_array_set_f64(a, i, x); }
 /* Issue #364: `impl Rem for Real` in stdlib/protocols.kai delegates
  * to this libm fmod binding. Listed in the LLVM core table so the
  * monomorphised __pimpl_Rem_Real_rem body resolves a real symbol. */
