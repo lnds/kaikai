@@ -24,6 +24,7 @@
 #   llvm             skip unless the compiler was built with the native backend (KAI_LLVM=1)
 #   strict           asan only: -fno-sanitize-recover=all on the make CFLAGS
 #   nocellpool       asan only: build with -DKAI_NO_CELL_POOL
+#   release          native only: build with --release
 #   bound=K<N        (implies KAI_TRACE_RC=1) the `K=` counter of the RC report is below N
 #   bound=K>N        ... above N
 #   bound=free-eq-alloc    every allocation was freed
@@ -99,6 +100,7 @@ run_row() {
       llvm) skip_c_only=1 ;;
       strict) strict=1 ;;
       nocellpool) cellpool=0 ;;
+      release) profile=--release ;;
       bound=*) bounds="$bounds ${o#bound=}" ;;
       *) echo "fixture-gate: $target: unknown option $o" >&2; exit 2 ;;
     esac
