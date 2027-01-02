@@ -579,6 +579,12 @@ static inline KaiValue *kaix_res_unbox(KaiValue *v);
 KaiValue *kaix_resume_frame_push(KaiValue *clo);
 void kaix_resume_frames_drop(KaiEvidence *node);
 KaiValue *kaix_resume_frames_run(KaiEvidence *node, KaiValue *v);
+static inline KaiValue *kaix_ret_get1(void);
+static inline KaiValue *kaix_ret_get2(void);
+static inline KaiValue *kaix_ret_get3(void);
+static inline void kaix_ret_put1(KaiValue *v);
+static inline void kaix_ret_put2(KaiValue *v);
+static inline void kaix_ret_put3(KaiValue *v);
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t ctor);
 static inline __attribute__((always_inline)) int32_t kaix_reuse_fits(KaiValue *at, int32_t n);
 static inline void kaix_reuse_free(KaiReuse at);
@@ -956,6 +962,12 @@ static inline KaiValue *kaix_res_payload(KaiValue *w) {return kai_res_payload(w)
 static inline int32_t kaix_res_tag(KaiValue *w) {return 2 + kai_res_is_err(w); }
 static inline void kaix_res_take(KaiValue *w) {kai_res_take(w); }
 static inline KaiValue *kaix_res_unbox(KaiValue *v) {return kai_res_unbox(v); }
+static inline KaiValue *kaix_ret_get1(void) {return kai_ret_load(0); }
+static inline KaiValue *kaix_ret_get2(void) {return kai_ret_load(1); }
+static inline KaiValue *kaix_ret_get3(void) {return kai_ret_load(2); }
+static inline void kaix_ret_put1(KaiValue *v) {kai_ret_store(0, v); }
+static inline void kaix_ret_put2(KaiValue *v) {kai_ret_store(1, v); }
+static inline void kaix_ret_put3(KaiValue *v) {kai_ret_store(2, v); }
 static inline __attribute__((always_inline)) KaiValue *kaix_reuse_commit(KaiValue *at, int32_t ctor) {
   kai_ctor_set(at, ctor);
   at->rc = 1;
