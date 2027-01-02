@@ -11066,8 +11066,11 @@ test-core-typed-cut: $(TARGET)
 	@../tools/core-typed-cut-gate.sh
 
 # The compiler's output is the same at every thread count.
-test-check-threads: $(TARGET) build
-	@../tools/check-threads-gate.sh
+test-check-threads-emit: $(TARGET) build
+	@../tools/check-threads-gate.sh emit
+
+test-check-threads-units: $(TARGET) build
+	@../tools/check-threads-gate.sh units
 
 # Each core and library function, front-ended and resolved on its own, equals
 # the stream's: the check a body produced late depends on.
