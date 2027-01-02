@@ -9345,7 +9345,7 @@ endif
 
 # Pipe chains built and run by both backends in both profiles: a fused chain
 # over a string's characters calls decoders the program does not spell.
-PIPE_FUSION_BUILDS := pipe_fusion_chars_bare pipe_fusion_chars_scan pipe_vec_import
+PIPE_FUSION_BUILDS := pipe_fusion_chars_bare pipe_fusion_chars_scan pipe_vec_import pipe_fusion_kept
 
 define pipe_fusion_build_run
 	@set -e; \

@@ -189,8 +189,8 @@ Non-List head dispatch is gated on edition `hanga-roa` or later.
 A chain over a list, `string.chars(s)` or a range of `Int` compiles to one loop with no
 intermediate list when its stages are `|`, `|?`, `map`, `filter`,
 `take` or `drop`, it ends in `sum`, `product`, `length`, `count`,
-`foldl`, `any`, `all`, `max`, `min`, `find` or nothing (the last three
-over `Int`), and no function in it performs an effect (`Mutable` included;
+`foldl`, `any`, `all`, `max`, `min` (over `Int`, `Real` or `Char`), `find`
+(those and `String`) or nothing, and no function in it performs an effect (`Mutable` included;
 a row variable of the enclosing function counts as one). A range source
 is never built. Anything else runs list by list, in written order.
 
@@ -203,7 +203,9 @@ fn main(): Unit / Stdout {
 ```
 
 The same holds over a `Vec` written with `vec.map`, `vec.filter` and
-`vec.foldl`, and `|> vec.from` collects a chain without a list.
+`vec.foldl`, and `|> vec.from` collects a chain without a list. `|` and `|?` on a
+`Vec` yield a `Vec`. With `collections.vec` imported, a bare combinator
+piped a list still means the list's own.
 
 `nth` and `++` inside a loop are not helped by fusion: each walks the
 list. Build with `[x, ...acc]` and `list.reverse` once, or use a `Vec`.
