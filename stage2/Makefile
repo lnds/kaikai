@@ -10974,7 +10974,7 @@ test-light-partition:
 	  [ -z "$$bad" ] || { echo "test-light-partition FAIL: registry rows with an unknown pool: $$bad"; exit 1; }
 	@TIER1_SELFHOSTS=1 sh $(TIER1_LIGHT_PLAN) --check $(SHARDS) $(TEST_LIGHT_TARGETS)
 	@TIER1_SELFHOSTS=0 sh $(TIER1_LIGHT_PLAN) --check $(SHARDS) $(TEST_LIGHT_TARGETS)
-	@$(NATIVE_WRAPPER_PLAN) --check 2 $(TEST_NATIVE_WRAPPER_TARGETS)
+	@$(NATIVE_WRAPPER_PLAN) --check 3 $(TEST_NATIVE_WRAPPER_TARGETS)
 
 test: $(TARGET) build
 	@$(MAKE) test-costly-parallel

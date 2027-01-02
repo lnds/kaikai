@@ -28,7 +28,7 @@ time.
 > their light slices took 3-6: the fmt meaning-preservation thirds (6-10 min
 > each), the kai CLI scripts (12 min) and the rebuild scripts (6 min) set the
 > wall clock. Those phases now run in twelve `tier1-part` jobs of their own
-> (`TIER1_PARTS` in the Makefile): the fmt corpus in five parts, the kai CLI
+> (`TIER1_PARTS` in the Makefile): the fmt corpus in parts (three since the sweep reuses the results of unchanged files), the kai CLI
 > scripts in three groups, the two halves of the RC leak ledger, the fmt
 > fixtures with packages, and the linearity gates; the eight field-types
 > parts ride four of them. Six shards carry a light slice alone, and the

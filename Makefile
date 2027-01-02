@@ -681,7 +681,7 @@ tier1: test rc-leak-gate test-partition-linearity test-derive-linearity test-bin
 #
 # The phases that are long and do not share a runner well run apart, one
 # `tier1-part-<name>` target per runner (TIER1_PARTS): the fmt
-# meaning-preservation corpus in five parts, the kai CLI scripts in three
+# meaning-preservation corpus in three parts, the kai CLI scripts in three
 # groups, the Perceus RC leak ledger in two halves, the fmt fixtures with
 # packages and editions, and the linearity gates with the rebuild scripts.
 # The eight parts of the field-types gate ride the shorter ones. The demos
@@ -806,11 +806,23 @@ tier1-shard-11: kaic2
 	$(call tier1-shard-wall,11)
 	@echo "tier1-shard-11 OK — light slice 11/$(TIER1_LIGHT_SLICES)"
 
-TIER1_PARTS := fmt-property-1 fmt-property-2 fmt-property-3 fmt-property-4 fmt-property-5 kai-cli-1 kai-cli-2 kai-cli-3 rc-leak-1 rc-leak-2 fmt-suite linearity
+TIER1_PARTS := fmt-property-1 fmt-property-2 fmt-property-3 kai-cli-1 kai-cli-2 kai-cli-3 rc-leak-1 rc-leak-2 fmt-suite linearity
 tier1-field-types = $(foreach i,$(1),$(MAKE) test-field-types FIELD_TYPES_SHARD=$(i)/8 &&) true
 
-tier1-part-fmt-property-%: kaic2
-	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=$*/5
+tier1-fmt-property = $(MAKE) test-fmt-property FMT_PROPERTY_SHARD=$(1)/3
+
+tier1-part-fmt-property-1: kaic2
+	$(call tier1-fmt-property,1)
+	$(call tier1-field-types,5 6)
+
+tier1-part-fmt-property-2: kaic2
+	$(call tier1-fmt-property,2)
+	$(call tier1-field-types,7 8)
+
+tier1-part-fmt-property-3: kaic2
+	$(call tier1-fmt-property,3)
+	@tests/run_memo.sh
+	@tests/c_opt.sh
 
 tier1-part-kai-cli-1: kaic2
 	$(MAKE) test-kai-cli-part-1
@@ -820,8 +832,6 @@ tier1-part-kai-cli-2: kaic2
 
 tier1-part-kai-cli-3: kaic2
 	$(MAKE) test-kai-cli-part-3
-	@tests/run_memo.sh
-	@tests/c_opt.sh
 
 tier1-part-rc-leak-1: kaic2
 	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
@@ -833,15 +843,12 @@ tier1-part-rc-leak-2: kaic2
 
 tier1-part-fmt-suite: kaic2
 	$(MAKE) test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-independence-oracle test-packages test-editions test-info
-	$(call tier1-field-types,5 6)
 
 tier1-part-linearity: kaic2
 	$(MAKE) test-partition-linearity test-derive-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
 	@tests/native_cache_edits.sh
-	$(call tier1-field-types,7 8)
 
-# The fmt-property parts come from a pattern rule, which a phony name would bypass.
-.PHONY: $(addprefix tier1-part-,$(filter-out fmt-property-%,$(TIER1_PARTS)))
+.PHONY: $(addprefix tier1-part-,$(TIER1_PARTS))
 
 # `kai info` smoke (shell + awk + python3 for JSON validation). Guards against
 # deleted .md, broken cmd_info dispatcher, JSON-escape regressions in the awk
