@@ -1,0 +1,108 @@
+## `Option` and `Result` in one word, inside one body.
+##
+## A function declared to return one returns the word (`runtime/sum_word.h`),
+## and a caller of the boxed value builds the cell from it. Two places take the
+## word as it is: a value returned or joined on the way to a return, and the
+## scrutinee of a `match`, whose tests, payload read and releases are rewritten
+## here as they are emitted.
+
+import compiler.kir
+import compiler.kir_lin_model
+import compiler.ctor_num
+import compiler.ast
+
+## A register holding a word, and whether the word is a `Result`.
+pub(pkg) type KwReg = { reg: String, res: Bool }
+
+## The definition of a register, taken back off the open block, and the block without it.
+pub(pkg) type KwDef = { op: KOp, pos: KPos, rest: [KStmt] }
+
+## The definition of `v` among the statements `ss`, newest first, when nothing after it reads `v`.
+pub(pkg) fn kw_take_def(ss: [KStmt], v: String): Option[KwDef] = match ss {
+  [] -> None
+  [s, ...rest] -> match s {
+    KLet(x, _, op, pos) if x == v -> Some(KwDef { op, pos, rest })
+    _ -> if any(klc_stmt_reads(s), r => r == v) {
+      None
+    } else {
+      map(kw_take_def(rest, v), d => KwDef { ...d, rest: [s, ...d.rest] })
+    }
+  }
+}
+
+## True when a `match` with these arm patterns can test a word: it binds the payload and never the whole value.
+pub(pkg) fn kw_arms_read_word(arms: [Arm]): Bool = all(
+  arms,
+  a => match a {
+    Arm(p, _, _) -> match p.pkind {
+      PWild -> true
+      PVariant(_, _) -> true
+      PVariantRecord(_, _) -> true
+      _ -> false
+    }
+  }
+)
+
+## The statement `s` as it is emitted while the registers `words` hold words, and the registers that hold one after it.
+pub(pkg) type KwOut = { words: [KwReg], stmt: KStmt }
+
+fn kw_find(words: [KwReg], r: String): Option[KwReg] = find(words, w => w.reg == r)
+
+fn kw_same(words: [KwReg], s: KStmt): KwOut = KwOut { words, stmt: s }
+
+## `s` rewritten for the words it touches.
+pub(pkg) fn kw_stmt(words: [KwReg], s: KStmt): KwOut = match s {
+  KLet(a, _, KLitOp(KVar(b)), pos) -> match kw_find(words, b) {
+    Some(w) -> KwOut {
+      words: [KwReg { reg: a, res: w.res }, ...words],
+      stmt: KLet(a, kslot_word(w.res), KLitOp(KVar(b)), pos)
+    }
+    None -> kw_same(words, s)
+  }
+  KLet(x, _, KTagOf(KVar(r), _), pos) ->
+    kw_on(words, s, r, w => KLet(x, SInt32, KPrim(KpSum(SuTag, w.res), [KVar(r)]), pos))
+  KLet(x, sl, KPrim(KpCtorIs, [KVar(r), KCtorV(num)]), pos) -> kw_on(
+    words,
+    s,
+    r,
+    w => KLet(x, sl, KPrim(KpSum(SuIs, w.res), [KVar(r), KIntV(cnum_place(num))]), pos)
+  )
+  KLet(x, sl, KPrim(KpPlaceIs, [KVar(r), place]), pos) ->
+    kw_on(words, s, r, w => KLet(x, sl, KPrim(KpSum(SuAt, w.res), [KVar(r), place]), pos))
+  KLet(x, sl, KProj(KVar(r), 0), pos) ->
+    kw_on(words, s, r, w => KLet(x, sl, KPrim(KpSum(SuPayload, w.res), [KVar(r)]), pos))
+  KLet(x, sl, KProjBorrow(KVar(r), 0), pos) ->
+    kw_on(words, s, r, w => KLet(x, sl, KPrim(KpSum(SuPayload, w.res), [KVar(r)]), pos))
+  # An `Option` word is counted as its payload is; a `Result` word may carry tag bits.
+  KRC(KDup(KVar(r)), pos) -> kw_on(
+    words,
+    s,
+    r,
+    w => if w.res { KDo(KPrim(KpSum(SuDup, true), [KVar(r)]), pos) } else { s }
+  )
+  KRC(KDrop(KVar(r)), pos) -> kw_on(
+    words,
+    s,
+    r,
+    w => if w.res { KDo(KPrim(KpSum(SuDrop, true), [KVar(r)]), pos) } else { s }
+  )
+  KRC(KArmTake(KVar(r), binds, _, mask), pos) -> kw_on(
+    words,
+    s,
+    r,
+    w => if mask == 0 {
+      KDo(KPrim(KpSum(SuTake, w.res), [KVar(r), ...binds]), pos)
+    } else if w.res {
+      KDo(KPrim(KpSum(SuDrop, true), [KVar(r)]), pos)
+    } else {
+      KRC(KDrop(KVar(r)), pos)
+    }
+  )
+  _ -> kw_same(words, s)
+}
+
+fn kw_on(words: [KwReg], s: KStmt, r: String, rewrite: (KwReg) -> KStmt): KwOut =
+  match kw_find(words, r) {
+    Some(w) -> KwOut { words, stmt: rewrite(w) }
+    None -> kw_same(words, s)
+  }
