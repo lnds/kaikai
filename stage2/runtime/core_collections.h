@@ -306,12 +306,23 @@ KAI_RT_SHARED KaiValue *kai_core_list_reverse(KaiValue *xs) {
         kai_decref(xs);
         return r;
     }
+    /* A cell nothing else holds is relinked instead of copied. */
     KaiValue *acc = kai_nil();
-    KaiSeqIt it;
-    kai_seq_it_init(&it, xs);
-    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it))
-        acc = kai_cons(x, acc);
-    if (xs) kai_decref(xs);
+    KaiValue *node = kai_seq_norm(xs);
+    while (kai_is_ptr(node) && node->tag == KAI_CONS) {
+        KaiValue *next;
+        if (kai_check_unique(node)) {
+            next = node->as.cons.tail;
+            node->as.cons.tail = acc;
+            acc = node;
+        } else {
+            next = kai_incref(node->as.cons.tail);
+            acc = kai_cons(kai_incref(node->as.cons.head), acc);
+            kai_decref(node);
+        }
+        node = kai_seq_norm(next);
+    }
+    if (node) kai_decref(node);
     return acc;
 }
 
@@ -322,33 +333,18 @@ KAI_RT_SHARED KaiValue *kai_core_list_reverse(KaiValue *xs) {
  * newest first, in a one-slot array. A cursor remembers where the last
  * indexed read of one list ended. */
 
-/* `front` followed by `rev` read back to front; consumes both. A cell of
- * `rev` nothing else holds is relinked instead of copied. */
+/* `front` followed by `rev` read back to front; consumes both. */
 KAI_RT_SHARED KaiValue *kai_core_list_append_reversed(KaiValue *front, KaiValue *rev) {
-    KaiValue *acc = kai_nil();
     rev = kai_seq_norm(rev);
     if (kai_is_ptr(rev) && rev->tag == KAI_NIL) return front;
-    while (kai_is_ptr(rev) && rev->tag == KAI_CONS) {
-        KaiValue *next;
-        if (kai_check_unique(rev)) {
-            next = rev->as.cons.tail;
-            rev->as.cons.tail = acc;
-            acc = rev;
-        } else {
-            next = kai_incref(rev->as.cons.tail);
-            acc = kai_cons(kai_incref(rev->as.cons.head), acc);
-            kai_decref(rev);
-        }
-        rev = kai_seq_norm(next);
-    }
-    if (rev) kai_decref(rev);
+    KaiValue *back = kai_core_list_reverse(rev);
     if (kai_is_ptr(front) && front->tag == KAI_NIL) {
         kai_decref(front);
-        return acc;
+        return back;
     }
-    KaiValue *r = kai_list_append_borrow(front, acc);
+    KaiValue *r = kai_list_append_borrow(front, back);
     if (front) kai_decref(front);
-    kai_decref(acc);
+    kai_decref(back);
     return r;
 }
 
