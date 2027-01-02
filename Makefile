@@ -656,7 +656,7 @@ bench-mn-throughput: kaic2
 # Tier 1: pre-PR gate. ~2-4 min. Run before opening / merging a PR.
 # PR description should include the trailing line of this output (or
 # a CI link) — without it, the merge does not happen.
-tier1: test rc-leak-gate test-partition-linearity test-derive-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
+tier1: test test-check-threads rc-leak-gate test-partition-linearity test-derive-linearity test-binserialize-linearity demos-no-regression test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-fmt-property test-field-types test-migrate test-bench test-check test-typecheck test-check-parity test-library-mode test-lsp test-diagnostics-collected test-native-diag-path test-watch-survives-error test-negative test-stdlib-modules test-stdlib-values test-core-text test-http-redirects test-independence-oracle test-packages test-editions test-modular-selfhost test-perceus-1131-modular-escape test-private-type-shadow-audit test-private-record-shadow-audit test-runtime-global-audit test-mn-determinism test-info test-doc-blocks test-doc test-upgrade-resolver test-cli-flags test-kai-cli test-kai-cli-rebuilds
 	@echo "tier1 OK — full make test + demos baseline + fmt fixtures + fmt self-hosting ratchet (issue #786) + bench smoke + check smoke + library-mode probes + diagnostics-collected fixtures + negative-space fixtures + stdlib modules compile clean + independence oracle (#962 soundness gate) + package-mode harness (issue #569) + whole-compiler c-modular link (issue #1012) + private-type shadow audit + private-record shadow audit + M:N determinism (N=1==N=4) + kai info smoke + kai doc smoke + Perceus RC leak ledger"
 
 # CI sharding (docs/ci-time-analysis.md §7). The tier1 work is split across
@@ -806,32 +806,41 @@ tier1-shard-11: kaic2
 	$(call tier1-shard-wall,11)
 	@echo "tier1-shard-11 OK — light slice 11/$(TIER1_LIGHT_SLICES)"
 
-TIER1_PARTS := fmt-property-1 fmt-property-2 fmt-property-3 kai-cli-1 kai-cli-2 kai-cli-3 rc-leak-1 rc-leak-2 fmt-suite linearity
+TIER1_PARTS := fmt-property-1 fmt-property-2 fmt-property-3 check-threads kai-cli-1 kai-cli-2 kai-cli-3 rc-leak-1 rc-leak-2 fmt-suite linearity
 tier1-field-types = $(foreach i,$(1),$(MAKE) test-field-types FIELD_TYPES_SHARD=$(i)/8 &&) true
 
 tier1-fmt-property = $(MAKE) test-fmt-property FMT_PROPERTY_SHARD=$(1)/3
 
+# A PR runs the fmt-property and check-threads parts only when it changes
+# their own files (the `changes` job of tier1.yml); the scheduled runs of main
+# always do. Nothing else may ride them.
 tier1-part-fmt-property-1: kaic2
 	$(call tier1-fmt-property,1)
-	$(call tier1-field-types,5 6)
 
 tier1-part-fmt-property-2: kaic2
 	$(call tier1-fmt-property,2)
-	$(call tier1-field-types,7 8)
 
 tier1-part-fmt-property-3: kaic2
 	$(call tier1-fmt-property,3)
-	@tests/run_memo.sh
-	@tests/c_opt.sh
+
+tier1-part-check-threads: kaic2
+	$(MAKE) test-check-threads
+
+test-check-threads: kaic2
+	$(MAKE) -C stage2 test-check-threads-emit
+	$(MAKE) -C stage2 test-check-threads-units
 
 tier1-part-kai-cli-1: kaic2
 	$(MAKE) test-kai-cli-part-1
 
 tier1-part-kai-cli-2: kaic2
 	$(MAKE) test-kai-cli-part-2
+	$(call tier1-field-types,5 6)
 
 tier1-part-kai-cli-3: kaic2
 	$(MAKE) test-kai-cli-part-3
+	@tests/run_memo.sh
+	@tests/c_opt.sh
 
 tier1-part-rc-leak-1: kaic2
 	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
@@ -847,8 +856,9 @@ tier1-part-fmt-suite: kaic2
 tier1-part-linearity: kaic2
 	$(MAKE) test-partition-linearity test-derive-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
 	@tests/native_cache_edits.sh
+	$(call tier1-field-types,7 8)
 
-.PHONY: $(addprefix tier1-part-,$(TIER1_PARTS))
+.PHONY: $(addprefix tier1-part-,$(TIER1_PARTS)) test-check-threads
 
 # `kai info` smoke (shell + awk + python3 for JSON validation). Guards against
 # deleted .md, broken cmd_info dispatcher, JSON-escape regressions in the awk
