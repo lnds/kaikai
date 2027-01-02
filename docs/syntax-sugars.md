@@ -1452,7 +1452,7 @@ doc. A declaration with both spellings is an error.
 The lexer still reads `##` as a comment. The parser looks at the lines
 above each top-level declaration, so no token and no lookahead is added.
 `kai fmt` prints a run as the comment it is, and
-`kai fmt --doc-comments` rewrites `#[doc]` attributes into runs.
+`kai fmt` rewrites `#[doc]` attributes into runs.
 
 ## 15. Answer clauses and chained handlers
 

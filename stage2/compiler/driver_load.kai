@@ -1,7 +1,5 @@
-#[doc("Compile stages that open a request: the lex and parse, and the import and core loading that follow.")]
+## Compile stages that open a request: the lex and parse, and the import and core loading that follow.
 
-import compiler.driver_ast_dump
-import compiler.fmt_canon
 import compiler.ast_ids
 import compiler.core_reach
 import compiler.infer_index
@@ -41,6 +39,8 @@ import compiler.protos_check
 import compiler.core_cut
 import compiler.doc_attr
 import compiler.fmt_docs
+import compiler.fmt_canon
+import compiler.driver_ast_dump
 import compiler.driver_policy
 import compiler.driver_modes
 import compiler.driver_core_load
@@ -117,7 +117,7 @@ pub(pkg) type TablesRun = {
   tablesrun: TablesRunOut
 }
 
-pub(pkg) fn stage_open(req: Req) : Flow[Opened] / Console + File + Mutable {
+pub(pkg) fn stage_open(req: Req): Flow[Opened] / Console + File + Mutable {
   let path = req.path
   let mode = req.mode
   let src = req.src
@@ -164,9 +164,9 @@ pub(pkg) fn stage_open(req: Req) : Flow[Opened] / Console + File + Mutable {
               let w = default_wrapper_decls(raw_decls, parsed.names)
               Go(Opened {
                 opened: OpenedOut {
-                  tokens: tokens,
-                  json: json,
-                  roots: roots,
+                  tokens,
+                  json,
+                  roots,
                   parsed: PParser { ...parsed, names: w.rows },
                   own_tab: st_of_entries(w.rows),
                   own_decls: w.decls
@@ -179,11 +179,10 @@ pub(pkg) fn stage_open(req: Req) : Flow[Opened] / Console + File + Mutable {
   }
 }
 
-fn is_early_mode(mode: Mode, own_decls: [Decl]) : Bool = match mode {
+fn is_early_mode(mode: Mode, own_decls: [Decl]): Bool = match mode {
   MFmt(_) -> true
   MFmtCheck(_) -> true
-  MFmtDocs(_, _) -> true
-  MFmtRewrite(_) -> true
+  MFmtPlain(_) -> true
   MAstCanon -> true
   MMutateList -> true
   MMutateListJson -> true
@@ -195,67 +194,36 @@ fn is_early_mode(mode: Mode, own_decls: [Decl]) : Bool = match mode {
   _ -> false
 }
 
-fn decl_is_impl(d: Decl) : Bool = match decl_unwrap(d) {
+fn decl_is_impl(d: Decl): Bool = match decl_unwrap(d) {
   DImpl(_, _, _, _, _, _, _, _) -> true
   _ -> false
 }
 
-# `kai fmt --doc-comments`: the format with `#[doc]` attributes rewritten as `##` runs, refused
-# when what it prints would not carry the same docs.
-fn run_fmt_docs(
-  req: Req,
-  tokens: [Token],
-  own_decls: [Decl],
-  own_tab: SymTab,
-  width: Int,
-  verify: Bool
-) : Int / Console + File + Mutable {
-  let path = req.path
-  let src = req.src
-  let printed = docs_to_runs(drop_doc_runs(own_decls))
-  let out = fmt_lay_out(printed, own_tab, collect_comments(src, tokens), tokens, src, width, false)
-  let reparsed = parse_program(path, out, tokenize(out), module_name_of_path(path))
-  let kept = match reparsed.decls {
-    Some(ds) -> doc_marks(ds) == doc_marks(docs_to_runs(own_decls))
-    None -> false
-  }
-  if not kept {
-    eprint("#{path}: rewriting `#[doc]` as `##` would change the file's docs; left as it is")
-    1
-  } else if not verify {
-    print(out)
-    0
-  } else if string.join([out, "\n"], "") == src {
-    0
-  } else {
-    print(out)
-    1
-  }
-}
-
+# The text `kai fmt` prints: the rewrites applied, and `#[doc]` attributes as `##` runs unless
+# the printed runs would not carry the same docs.
 fn formatted_text(
   req: Req,
   tokens: [Token],
   own_decls: [Decl],
   own_tab: SymTab,
   width: Int
-) : String / Console + File + Mutable {
+): String / Console + File + Mutable {
   let path = req.path
   let src = req.src
   let canon = canon_program(own_decls, tokens, src)
   let cmts = collect_comments(src, tokens)
   let runs = docs_to_runs(canon)
   if doc_marks(runs) == [] {
-    fmt_lay_out(drop_doc_runs(canon), own_tab, cmts, tokens, src, width, true)
+    fmt_program(canon, own_tab, cmts, tokens, src, width)
   } else {
     let out =
-      fmt_lay_out(docs_to_runs(drop_doc_runs(canon)), own_tab, cmts, tokens, src, width, true)
+      fmt_lay_out(docs_to_runs(drop_doc_runs(canon)), own_tab, cmts, tokens, src, width)
     let reparsed = parse_program(path, out, tokenize(out), module_name_of_path(path))
     if (reparsed.decls | doc_marks) == Some(doc_marks(runs)) {
       out
     } else {
       eprint("#{path}: rewriting `#[doc]` as `##` would change the file's docs; kept as written")
-      fmt_lay_out(drop_doc_runs(canon), own_tab, cmts, tokens, src, width, true)
+      fmt_program(canon, own_tab, cmts, tokens, src, width)
     }
   }
 }
@@ -267,7 +235,7 @@ fn run_early_mode(
   own_decls: [Decl],
   own_rows: [NEnt],
   own_tab: SymTab
-) : Int / Console + File + Mutable {
+): Int / Console + File + Mutable {
   let path = req.path
   let src = req.src
   let search_paths = req.search_paths
@@ -279,16 +247,14 @@ fn run_early_mode(
     # circuit before the heavy semantic pipeline. MFmt prints
     # to stdout; MFmtCheck prints iff different and exits 1.
     MFmt(width) -> {
-      let cmts = collect_comments(src, tokens)
-      print(fmt_program(own_decls, own_tab, cmts, tokens, src, width))
+      print(formatted_text(req, tokens, own_decls, own_tab, width))
       0
     }
     MFmtCheck(width) -> {
-      let cmts = collect_comments(src, tokens)
-      let formatted = fmt_program(own_decls, own_tab, cmts, tokens, src, width)
-      # fmt_program strips the final newline (MFmt relies on
-      # print to re-add it); compare against the canonical
-      # on-disk shape, which carries exactly one.
+      let formatted = formatted_text(req, tokens, own_decls, own_tab, width)
+      # The printer strips the final newline (MFmt relies on print to
+      # re-add it); compare against the canonical on-disk shape, which
+      # carries exactly one.
       if string.join([formatted, "\n"], "") == src {
         0
       } else {
@@ -296,9 +262,8 @@ fn run_early_mode(
         1
       }
     }
-    MFmtDocs(width, verify) -> run_fmt_docs(req, tokens, own_decls, own_tab, width, verify)
-    MFmtRewrite(width) -> {
-      print(formatted_text(req, tokens, own_decls, own_tab, width))
+    MFmtPlain(width) -> {
+      print(fmt_program(own_decls, own_tab, collect_comments(src, tokens), tokens, src, width))
       0
     }
     MAstCanon -> {
@@ -353,7 +318,7 @@ pub(pkg) fn stage_load(
   req: Req,
   cx: Opened,
   lean: Bool
-) : Loaded / Console + File + Mutable + PassClock + Env {
+): Loaded / Console + File + Mutable + PassClock + Env {
   let core_cache = req.core_cache
   let core_mods = req.core_mods
   let core_rows = req.core_rows
@@ -458,18 +423,18 @@ pub(pkg) fn stage_load(
   Loaded {
     opened: cx.opened,
     loaded: LoadedOut {
-      docs: docs,
-      doc_errs: doc_errs,
-      doc_decls: doc_decls,
-      import_hole_vd: import_hole_vd,
-      expanded: expanded,
-      surface_decls: surface_decls,
-      tab0: tab0
+      docs,
+      doc_errs,
+      doc_decls,
+      import_hole_vd,
+      expanded,
+      surface_decls,
+      tab0
     }
   }
 }
 
-#[doc("The declarations of a program as its passes read them, and the plan that left some without their code. `expanded` is the program they come from, and `unread` names the functions left out.")]
+## The declarations of a program as its passes read them, and the plan that left some without their code. `expanded` is the program they come from, and `unread` names the functions left out.
 pub(pkg) type PlanCut = {
   plan: Option[UnitPlan],
   core: [Decl],
@@ -481,7 +446,7 @@ pub(pkg) type PlanCut = {
 
 # The files the debug info of `req` names. The loader writes the files of
 # `mods` canonical; resolving one asks the system for each of its parts.
-fn debug_files(req: Req, cx: LoadedOut) : DebugFiles = match cx.expanded {
+fn debug_files(req: Req, cx: LoadedOut): DebugFiles = match cx.expanded {
   EP_Mod(_, mods, _, _, _, _, _, _, _, _) -> if req.core_cache.debug_src == "" {
     debug_files_none()
   } else {
@@ -509,7 +474,7 @@ pub(pkg) fn stage_precut(
   req: Req,
   cx: Loaded,
   read: PlanCut
-) : CutRun / Console + File + Mutable {
+): CutRun / Console + File + Mutable {
   let core_cache = req.core_cache
   let core_decls = read.core
   let core_segs = read.core_segs
@@ -575,24 +540,24 @@ pub(pkg) fn stage_precut(
     opened: cx.opened,
     loaded: LoadedOut { ...cx.loaded, expanded: expanded },
     cutrun: CutRunOut {
-      prunes: prunes,
-      core_decls_whole: core_decls_whole,
-      surface_decls_whole: surface_decls_whole,
-      lib_mods: lib_mods,
-      pcut: pcut,
-      emptied: emptied,
+      prunes,
+      core_decls_whole,
+      surface_decls_whole,
+      lib_mods,
+      pcut,
+      emptied,
       gone: gone.syms,
       unread: read.unread,
-      core_decls: core_decls,
-      surface_decls: surface_decls,
-      core_segs: core_segs,
+      core_decls,
+      surface_decls,
+      core_segs,
       plan: read.plan,
       files: debug_files(req, cx.loaded)
     }
   }
 }
 
-pub(pkg) fn stage_tables(req: Req, cx: CutRun) : TablesRun / Console + File + Mutable {
+pub(pkg) fn stage_tables(req: Req, cx: CutRun): TablesRun / Console + File + Mutable {
   let core_decls = cx.cutrun.core_decls
   let core_mods = req.core_mods
   let entry = entry_id(root_module_name(req.path), runs_blocks(req.mode))
@@ -724,34 +689,34 @@ pub(pkg) fn stage_tables(req: Req, cx: CutRun) : TablesRun / Console + File + Mu
     loaded: cx.loaded,
     cutrun: cx.cutrun,
     tablesrun: TablesRunOut {
-      stripped_laws: stripped_laws,
-      expanded_decls_raw: expanded_decls_raw,
-      n_imports_raw: n_imports_raw,
-      import_resolve_vd: import_resolve_vd,
-      expanded_decls: expanded_decls,
-      module_table: module_table,
-      diag_ctx: diag_ctx,
-      seg_marks: seg_marks,
-      mod_tabs: mod_tabs,
-      mod_imps: mod_imps,
-      core_decls_l: core_decls_l,
-      sel_imports: sel_imports,
-      pkg_picks: pkg_picks,
-      sym_views: sym_views,
-      cover: cover
+      stripped_laws,
+      expanded_decls_raw,
+      n_imports_raw,
+      import_resolve_vd,
+      expanded_decls,
+      module_table,
+      diag_ctx,
+      seg_marks,
+      mod_tabs,
+      mod_imps,
+      core_decls_l,
+      sel_imports,
+      pkg_picks,
+      sym_views,
+      cover
     }
   }
 }
 
-#[doc("Whether the run is `kai migrate`, which reads a source of an older edition.")]
-pub(pkg) fn is_migrate(mode: Mode) : Bool = match mode {
+## Whether the run is `kai migrate`, which reads a source of an older edition.
+pub(pkg) fn is_migrate(mode: Mode): Bool = match mode {
   MMigrate -> true
   _ -> false
 }
 
 # `--path` may bring the standard library from somewhere other than where this compiler was
 # built: any search directory holding the core is one.
-fn stdlib_roots(search_paths: [String]) : [String] / File = [
+fn stdlib_roots(search_paths: [String]): [String] / File = [
   abspath(stdlib_path()),
   ...flat_map(
     search_paths,
