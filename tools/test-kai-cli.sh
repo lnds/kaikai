@@ -119,11 +119,11 @@ mkdir -p "$TMP/initpkg"
 ( cd "$TMP/initpkg" && "$KAI" init demo > /dev/null )
 if [ -f "$TMP/initpkg/main.kai" ]; then ok "init: writes main.kai"; else fail "init: no main.kai"; fi
 expect_line "info --list" 0 "$(ls "$ROOT/docs/info" | sed -n 's/\.md$//p' | LC_ALL=C sort | sed -n 1p)" "$KAI" info --list
-expect "fmt --stdin" 0 "fn main() : Int = 0" sh -c 'printf "fn main()   :  Int = 0\n" | "$1" fmt --stdin' _ "$KAI"
+expect "fmt --stdin" 0 "fn main(): Int = 0" sh -c 'printf "fn main()   :  Int = 0\n" | "$1" fmt --stdin' _ "$KAI"
 expect "fmt --stdin --check: unformatted is exit 1, nothing printed" 1 "" \
   sh -c 'printf "fn main()   :  Int = 0\n" | "$1" fmt --stdin --check' _ "$KAI"
 expect "fmt --stdin --check: formatted is exit 0" 0 "" \
-  sh -c 'printf "fn main() : Int = 0\n" | "$1" fmt --stdin --check' _ "$KAI"
+  sh -c 'printf "fn main(): Int = 0\n" | "$1" fmt --stdin --check' _ "$KAI"
 expect_line "no command: usage, exit 2" 2 " _      _ _      _" "$KAI"
 
 # build/run through the binary.
