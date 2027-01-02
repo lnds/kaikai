@@ -82,7 +82,7 @@ fn sr_block_cands(f: KFn, ss: [KStmt], acc: [SrCand]): [SrCand] = match ss {
     sr_block_cands(
       f,
       rest,
-      if sr_fields_ok(fs) and sr_single_def(f, n) {
+      if sr_fields_ok(f, fs) and sr_single_def(f, n) {
         [sr_cand(f, n, fs, pos), ...acc]
       } else {
         acc
@@ -91,17 +91,31 @@ fn sr_block_cands(f: KFn, ss: [KStmt], acc: [SrCand]): [SrCand] = match ss {
   [_, ...rest] -> sr_block_cands(f, rest, acc)
 }
 
-fn sr_fields_ok(fs: [KFieldInit]): Bool = match fs {
+fn sr_fields_ok(f: KFn, fs: [KFieldInit]): Bool = match fs {
   [] -> true
-  [KFI(_, si), ...rest] -> sr_init_ok(si) and sr_fields_ok(rest)
+  [KFI(_, si), ...rest] -> sr_init_ok(f, si) and sr_fields_ok(f, rest)
 }
 
 # A field must be a register, or a literal that is no box.
-fn sr_init_ok(si: KSlotInit): Bool = match si {
+fn sr_init_ok(f: KFn, si: KSlotInit): Bool = match si {
   SIBoxed(v) -> sr_atom_ok(v, false)
   SIInt64(v) -> sr_atom_ok(v, true)
+  SIReal(KVar(x)) -> sr_real_reg(f, x)
+  SIReal(KRealV(_)) -> true
   _ -> false
 }
+
+fn sr_real_reg(f: KFn, n: String): Bool = any(f.params, p => p.name == n and p.slot == SReal)
+  or any(
+    f.blocks,
+    b => any(
+      b.stmts,
+      s => match s {
+        KLet(m, SReal, _, _) -> m == n
+        _ -> false
+      }
+    )
+  )
 
 fn sr_atom_ok(v: KVal, raw: Bool): Bool = match v {
   KVar(_) -> true
@@ -129,6 +143,10 @@ fn sr_pin(f: KFn, n: String, i: Int, fi: KFieldInit, pos: KPos): (KFieldInit, [K
     KFI(fname, SIInt64(KVar(x))) if not sr_stable(f, x) -> {
       let copy = sr_copy_name(n, i)
       (KFI(fname, SIInt64(KVar(copy))), [KLet(copy, SInt64, KLitOp(KVar(x)), pos)])
+    }
+    KFI(fname, SIReal(KVar(x))) if not sr_stable(f, x) -> {
+      let copy = sr_copy_name(n, i)
+      (KFI(fname, SIReal(KVar(copy))), [KLet(copy, SReal, KLitOp(KVar(x)), pos)])
     }
     KFI(fname, SIBoxed(KVar(x))) if not sr_stable(f, x) -> {
       let copy = sr_copy_name(n, i)
@@ -359,6 +377,7 @@ fn sr_nth(fs: [KFieldInit], i: Int): Option[KSlotInit] = match fs {
 fn sr_read_boxed(m: String, sl: KSlot, f: Option[KSlotInit], pos: KPos): SrOut = match f {
   Some(SIBoxed(v)) -> SrSub(sr_dup_atom(v, pos) ++ [KLet(m, sl, KLitOp(v), pos)])
   Some(SIInt64(v)) -> SrSub([KLet(m, sl, KPrim(KpBox(RwInt), [v]), pos)])
+  Some(SIReal(v)) -> SrSub([KLet(m, sl, KPrim(KpBox(RwReal), [v]), pos)])
   _ -> SrBad
 }
 
@@ -368,14 +387,8 @@ fn sr_read_borrowed(m: String, sl: KSlot, f: Option[KSlotInit], pos: KPos): SrOu
 }
 
 fn sr_read_raw(m: String, sl: KSlot, f: Option[KSlotInit], k: Int, pos: KPos): SrOut = match f {
-  Some(SIInt64(v)) -> if k == 1 {
-    match sl {
-      SInt64 -> SrSub([KLet(m, sl, KLitOp(v), pos)])
-      _ -> SrSub([KLet(m, sl, KPrim(KpBox(RwInt), [v]), pos)])
-    }
-  } else {
-    SrBad
-  }
+  Some(SIInt64(v)) -> if k == 1 { sr_raw_word(m, sl, SInt64, RwInt, v, pos) } else { SrBad }
+  Some(SIReal(v)) -> if k == 2 { sr_raw_word(m, sl, SReal, RwReal, v, pos) } else { SrBad }
   _ -> SrBad
 }
 
@@ -403,6 +416,21 @@ fn sr_untake(c: SrCand, i: Int, pos: KPos): [KStmt] = match sr_nth(c.fields, i) 
     if c.shared { [] } else { [KRC(KDrop(KVar(x)), pos), KStore(x, KUnitV, pos)] }
   _ -> []
 }
+
+# A typed slot read into a register of its own kind, or boxed into any other.
+fn sr_raw_word(
+  m: String,
+  sl: KSlot,
+  own: KSlot,
+  sc: RawScalar,
+  v: KVal,
+  pos: KPos
+): SrOut =
+  if sl == own {
+    SrSub([KLet(m, sl, KLitOp(v), pos)])
+  } else {
+    SrSub([KLet(m, sl, KPrim(KpBox(sc), [v]), pos)])
+  }
 
 fn sr_dup_atom(v: KVal, pos: KPos): [KStmt] = match v {
   KVar(_) -> [KRC(KDup(v), pos)]
