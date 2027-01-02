@@ -91,25 +91,36 @@ fn ks_fn(f: KFn, nm: KNames, sums: SumIx): [KFn] {
   }
 }
 
-fn ks_plain(f: KFn, sums: SumIx): KFn =
-  if ks_has_handlers(f.blocks) or (not ks_touches(f.blocks, sums)) {
+# A function that tests no tag gains nothing unless it returns the word.
+fn ks_plain(f: KFn, sums: SumIx): KFn {
+  let tested = ks_tested(f.blocks)
+  if list_is_empty(tested) or ks_has_handlers(f.blocks) {
     f
   } else {
-    let out = ks_rewrite(f, "", None, sums)
-    if out.gained { kfn_with_blocks(f, out.blocks) } else { f }
+    let seeds = ks_seeds(f.blocks, sums)
+    if list_is_empty(seeds) {
+      f
+    } else {
+      let out = ks_rewrite(f, None, ks_edges(f.blocks), tested, seeds, sums)
+      if out.gained { kfn_with_blocks(f, out.blocks) } else { f }
+    }
   }
+}
 
 # The largest body copied to keep both forms.
-fn ks_copy_cap(): Int = 64
+fn ks_copy_cap(): Int = 16
 
-fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] =
-  if not ks_splittable(f) {
+fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] {
+  let seeds = if ks_splittable(f) { ks_seeds(f.blocks, sums) } else { [] }
+  if list_is_empty(seeds) {
     [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
   } else {
-    let out = ks_rewrite(f, sym, Some(res), sums)
-    if out.opaque_tail or (not out.gained) {
+    let edges = ks_edges(f.blocks)
+    let tested = ks_tested(f.blocks)
+    let out = ks_rewrite(f, Some(res), edges, tested, seeds, sums)
+    if (not out.gained) or ks_result_calls(f, sym, edges, tested, ks_opaque_call(sums)) {
       [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
-    } else if not out.forwards {
+    } else if not ks_result_calls(f, sym, edges, tested, ks_forwards_call(sums)) {
       [ks_box_stub(f, sym, res), ks_word_form(f, out.blocks)]
     } else if ks_stmt_count(f.blocks) <= ks_copy_cap() {
       [ks_plain(f, sums), ks_word_form(f, out.blocks)]
@@ -117,6 +128,7 @@ fn ks_split(f: KFn, sym: String, res: Bool, sums: SumIx): [KFn] =
       [ks_plain(f, sums), ks_unpack_form(f, sym, res)]
     }
   }
+}
 
 fn ks_splittable(f: KFn): Bool =
   (not f.entry)
@@ -145,9 +157,6 @@ fn ks_is_handler_stmt(s: KStmt): Bool = match s {
   KBindSelfState(_, _) -> true
   _ -> false
 }
-
-fn ks_touches(bs: [KBlock], sums: SumIx): Bool =
-  any(bs, b => any(b.stmts, s => is_some(ks_seed(s, sums))))
 
 # ---- the forms -------------------------------------------------------------
 
@@ -440,50 +449,58 @@ fn ks_is_marker(p: PrimOp): Bool = match p {
 
 # ---- one function ----------------------------------------------------------
 
-## The blocks with the held values as words, whether any value is held, whether a result comes from another function's word form, and whether one comes from a call with none.
-type KsOut = { blocks: [KBlock], gained: Bool, forwards: Bool, opaque_tail: Bool }
+## The blocks with the held values as words, and whether any value is held.
+type KsOut = { blocks: [KBlock], gained: Bool }
 
 fn ks_tested(bs: [KBlock]): [String] =
-  flat_map(bs, b => flat_map(b.stmts, ks_tested_in))
+  foldl(bs, [], (acc, b) => foldl(b.stmts, acc, ks_add_tested))
 
-fn ks_tested_in(s: KStmt): [String] = match s {
-  KLet(_, _, KTagOf(KVar(r), _), _) -> [r]
-  KLet(_, _, KPrim(KpCtorIs, [KVar(r), _]), _) -> [r]
-  _ -> []
+fn ks_add_tested(acc: [String], s: KStmt): [String] = match s {
+  KLet(_, _, KTagOf(KVar(r), _), _) -> [r, ...acc]
+  KLet(_, _, KPrim(KpCtorIs, [KVar(r), _]), _) -> [r, ...acc]
+  _ -> acc
 }
 
 fn ks_seeds(bs: [KBlock], sums: SumIx): [(String, Bool)] =
-  flat_map(bs, b => flat_map(b.stmts, s => ks_seed_list(s, sums)))
+  foldl(bs, [], (acc, b) => foldl(b.stmts, acc, (found, s) => ks_add_seed(found, s, sums)))
 
-fn ks_seed_list(s: KStmt, sums: SumIx): [(String, Bool)] = match ks_seed(s, sums) {
-  Some(seed) -> [seed]
-  None -> []
-}
+fn ks_add_seed(acc: [(String, Bool)], s: KStmt, sums: SumIx): [(String, Bool)] =
+  match ks_seed(s, sums) {
+    Some(seed) -> [seed, ...acc]
+    None -> acc
+  }
 
 # `ret` is the shape of the results when the blocks are the word form.
-fn ks_rewrite(f: KFn, sym: String, ret: Option[Bool], sums: SumIx): KsOut {
-  let edges = ks_edges(f.blocks)
-  let tested = ks_tested(f.blocks)
+fn ks_rewrite(
+  f: KFn,
+  ret: Option[Bool],
+  edges: NameIndex[(String, String)],
+  tested: [String],
+  seeds: [(String, Bool)],
+  sums: SumIx
+): KsOut {
   let none = KsWebs { mem: idx_empty(), bad: [], used: [], next: 0 }
-  let grown = foldl(ks_seeds(f.blocks, sums), none, (w, seed) => ks_grow(w, edges, seed))
+  let grown = foldl(seeds, none, (w, seed) => ks_grow(w, edges, seed))
   let params = ks_spoil_regs(grown, map(f.params, .name))
-  let used = foldl(
-    tested,
-    params,
-    (w, r) => match ks_mem(w, r) {
-      Some(m) -> ks_use(w, m.web)
-      None -> w
+  # Only a value that is tested, or returned by a word form, is worth a word.
+  let read = tested ++ (if is_some(ret) { flat_map(f.blocks, ks_result_reg) } else { [] })
+  let used = foldl(read, params, ks_use_reg)
+  if not any(used.used, u => not any(used.bad, b => b == u)) {
+    KsOut { blocks: f.blocks, gained: false }
+  } else {
+    let live = foldl(ks_unused(used), used, ks_spoil)
+    let webs = foldl(f.blocks, live, (acc, b) => ks_check_block(acc, b, ret, tested, sums))
+    if not ks_gained(webs, seeds) {
+      KsOut { blocks: f.blocks, gained: false }
+    } else {
+      KsOut { blocks: map(f.blocks, b => ks_block(b, webs, ret, sums)), gained: true }
     }
-  )
-  let checked = foldl(f.blocks, used, (w, b) => ks_check_block(w, b, ret, tested, sums))
-  let webs = foldl(ks_unused(checked), checked, ks_spoil)
-  let blocks = map(f.blocks, b => ks_block(b, webs, ret, sums))
-  KsOut {
-    blocks,
-    gained: ks_gained(webs, ks_seeds(f.blocks, sums)),
-    forwards: ks_result_calls(f, sym, edges, tested, ks_forwards_call(sums)),
-    opaque_tail: ks_result_calls(f, sym, edges, tested, ks_opaque_call(sums))
   }
+}
+
+fn ks_use_reg(w: KsWebs, r: String): KsWebs = match ks_mem(w, r) {
+  Some(m) -> ks_use(w, m.web)
+  None -> w
 }
 
 fn ks_unused(w: KsWebs): [Int] =
