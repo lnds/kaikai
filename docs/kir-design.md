@@ -338,6 +338,24 @@ the separation rather than forcing unification.
 - Perceus drops. Already marked by perceus; the lowering translates them to
   `KDrop`/`KDropReuse` in position. Tail-position care (§6) is resolved here, once.
 
+### Or-patterns: one body, and when each alternative keeps its own
+The alternatives of an or-pattern arrive as arms of their own over copies of one
+body. Each tests and binds for itself, then moves what it bound into the first
+one's registers and jumps to its block (`compiler.kir_lower_or`). A copy is
+lowered in full, not shared, in these cases:
+- **The arm reuses its scrutinee's cell.** The token is taken from the cell that
+  alternative matched, sized for its constructor, and the construction in the
+  body writes into it. A shared block would need one token register and one cell
+  size across the alternatives.
+- **A binder sits in a different slot kind.** The shared block reads each
+  register at one representation; moving a value between a raw and a boxed slot
+  at the jump would change who owns it.
+- **The pending releases differ.** The releases a body runs are part of its code.
+- **A guard** is evaluated by every alternative. Each alternative is an arm, and a
+  guard that fails falls through to the next arm, which may be the next
+  alternative matching the same value (`Fwd(a, _) | Fwd(_, a) if ..`), so the
+  target of a failed guard differs per alternative.
+
 ### Dumb KIR→C / KIR→LLVM translators (target syntax only)
 Each KIR node has **one** print rule per target. Examples:
 - `KSwitch` → C `switch (tag) { case N: goto L; ... }` / LLVM `switch i32 %t, ...`.
