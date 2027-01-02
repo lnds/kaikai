@@ -472,8 +472,8 @@ static size_t kai_main_fiber_stack_size(void) {
 }
 
 /* SIGSEGV / SIGBUS handler for fiber stack overflow. A fault on the active
- * fiber's guard page (PROT_NONE) prints a diagnostic and ends the process
- * with the original signal; every other fault belongs to whoever installed a
+ * fiber's guard page (PROT_NONE), or just under it where a large frame stepped
+ * over the guard, prints a diagnostic and exits 1; every other fault belongs to whoever installed a
  * handler before us (a JIT, a managed runtime, a sanitizer) and is chained to
  * it. The handler runs on a sigaltstack so the overflowed stack is never used,
  * and it calls only async-signal-safe functions. */
@@ -509,22 +509,26 @@ static void kai_write_stack_overflow(void *fiber) {
         buf[n + (size_t) i] = "0123456789abcdef"[(v >> (4 * (digits - 1 - i))) & 0xf];
     }
     n += (size_t) digits;
-    buf[n++] = '\n';
     ssize_t w = write(2, buf, n);
+    static const char how[] =
+        "; for deeper recursion raise KAI_MAIN_STACK_SIZE (main) or "
+        "KAI_FIBER_STACK_SIZE (spawned fibers), in bytes\n";
+    w = write(2, how, sizeof how - 1);
     (void) w;
 }
+
+/* How far under a guard page a fault still counts as that stack's overflow. */
+#define KAI_STACK_OVERSHOOT ((uintptr_t) 1 << 20)
 
 static void kai_fiber_sigsegv_handler(int sig, siginfo_t *info, void *ucp) {
     KaiFiber *f = kai_worker_here()->active;
     if (f && f->stack_base && info && info->si_addr) {
-        char *guard_lo = (char *) f->stack_base;
-        char *guard_hi = guard_lo + kai_page_size();
-        char *addr     = (char *) info->si_addr;
-        if (addr >= guard_lo && addr < guard_hi) {
+        uintptr_t guard_lo = (uintptr_t) f->stack_base;
+        uintptr_t guard_hi = guard_lo + kai_page_size();
+        uintptr_t addr     = (uintptr_t) info->si_addr;
+        if (addr >= guard_lo - KAI_STACK_OVERSHOOT && addr < guard_hi) {
             kai_write_stack_overflow(f);
-            signal(sig, SIG_DFL);
-            raise(sig);
-            return;
+            _exit(1);
         }
     }
     const struct sigaction *prev = sig == SIGBUS ? &kai_prev_bus : &kai_prev_segv;

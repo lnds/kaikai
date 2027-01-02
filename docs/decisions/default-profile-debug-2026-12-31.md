@@ -32,13 +32,14 @@ in a build. To ship, pass `--release`, which is unchanged.
 
 ## Stack depth
 
-Unoptimised frames are several times larger, so a debug build reserves a main
-stack of 128 MiB (32 MiB otherwise), reserved and not committed. A recursive
-list walk reached about 590 000 frames in a debug build, against 510 000
-(native) and 410 000 (C) optimised with 32 MiB. Spawned fibers keep 8 MiB, so
-recursion inside a fiber reaches less far in a debug build. A function LLVM
-turns into a loop only when optimising (`1 + count(n - 1)`) has bounded depth
-in a debug build.
+Every profile reserves a main stack of 128 MiB, reserved and not committed.
+The debug profile needs it because unoptimised frames are larger; giving the
+optimised profiles less would let a recursion complete in the edit loop and
+overflow in the shipped program, so the budget is one. An optimised build
+then reaches at least as far as a debug one wherever its frames are no
+larger. Spawned fibers keep 8 MiB, so recursion inside a fiber reaches less
+far in a debug build. A function LLVM turns into a loop only when optimising
+(`1 + count(n - 1)`) has bounded depth in a debug build.
 
 ## Cost, compiling
 

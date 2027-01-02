@@ -91,7 +91,7 @@ for n in 1 8; do
   for name in fiber_stack_sized_overflow fiber_stack_sized_handle_overflow; do
     rc=0
     (KAI_THREADS=$n "$work/$name" > /dev/null 2> "$work/overflow.err") 2> /dev/null || rc=$?
-    [ "$rc" -ne 0 ] && grep -q "fiber stack overflow" "$work/overflow.err" \
+    [ "$rc" -eq 1 ] && grep -q "fiber stack overflow" "$work/overflow.err" \
       || { echo "fiber-stack FAIL ($backend, KAI_THREADS=$n: $name not diagnosed, exit=$rc)"; cat "$work/overflow.err"; exit 1; }
   done
 done
