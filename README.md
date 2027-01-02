@@ -197,9 +197,10 @@ kai build examples/phase4/euler1.kai -o euler1
 ```
 
 `kai build` and `kai run` make a debug build, the fast-to-compile profile, which
-keeps source-level stack traces. `--release` is the fast-to-run one: a debug
-program typically takes 1.2 to 4 times as long, and far more where the optimiser
-folds a loop of small calls away. Time and ship `--release`;
+keeps source-level stack traces. `--release` is the fast-to-run one: half of
+the programs measured take under twice as long in a debug build, but the range
+runs from no difference (output, string building) to about 60 times (a loop
+`--release` removes altogether). Time and ship `--release`;
 `--optimized` gives an optimised build that keeps its symbols
 (`kai info install`).
 
