@@ -39,6 +39,9 @@ static inline void kai_incref_if_shared(KaiValue *donor, KaiValue *child) {
 static KaiValue *kai_reuse_or_alloc_record_s(KaiValue *_scr, int n, uint32_t mask,
                                              const KaiVarSlot *slots, const char **names,
                                              uint64_t kept_mask) {
+    /* Bit 62 of a kept_mask over fewer than 62 slots hands the donor's
+     * reference over: the rebuild returns it, or releases it. */
+    int consumes = n < 62 && (kept_mask & ((uint64_t)1 << 62)) != 0;
     if (_scr != NULL && _scr->tag == KAI_RECORD &&
         kai_rec_n(_scr) == n && kai_check_unique(_scr)) {
         uint32_t old_mask = _scr->as.rec.slot_mask;
@@ -68,9 +71,11 @@ static KaiValue *kai_reuse_or_alloc_record_s(KaiValue *_scr, int n, uint32_t mas
          * unless its own site stamps it. */
         _scr->as.rec.head_type_tag = 0;
         kai_rc_count_reuse();
-        return kai_incref(_scr);
+        return consumes ? _scr : kai_incref(_scr);
     }
-    return kai_record_masked(n, names, mask, slots);
+    KaiValue *fresh = kai_record_masked(n, names, mask, slots);
+    if (consumes && _scr != NULL) kai_decref(_scr);
+    return fresh;
 }
 
 static KAI_RC_NOINLINE KaiValue *kai_reuse_or_alloc_record_site(KaiValue *scr, int n, uint32_t mask,
