@@ -84,6 +84,25 @@ fn main(): Unit / Stdout {
 }
 ```
 
+The base may be a path of fields and indexes, `m[i][j] := x` or
+`s.rows[i].cells[j] := x`. Each `Vec` or record on the way is rebuilt
+into the one holding it, up to an `Array` slot or the `var`; the indexes
+and the value are evaluated once, first. A `Vec` held by a field, by
+another `Vec` or by an `Array` is moved out while it is written, so an
+unshared one is updated in place.
+
+```kaikai
+import collections.vec
+
+type Board = { grid: Vec[Vec[Int]] }
+
+fn main(): Unit / Stdout {
+  var b := Board { grid: vec.make(3, vec.make(3, 0)) }
+  b.grid[1][2] := 7
+  println("#{b.grid[1][2]} #{b.grid[0][2]}")
+}
+```
+
 ## Slices — O(1) views
 
 `xs[i]` reads an element; `xs[a..b]` (inclusive, like the range

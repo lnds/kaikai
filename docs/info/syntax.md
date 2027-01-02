@@ -1754,7 +1754,8 @@ fn main(): Int / Stdout {
 
 `:=` is the single mark of mutability: `var x := init` declares the
 cell, `x := v` writes it, and a bare `x` reads it. On a `var` holding a
-`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`. A naked cell read
+`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`, and the base may be a path
+(`m[i][j] := x`, `s.cells[i] := x`; see `kai info vec`). A naked cell read
 flows through string interpolation (`"#{tally}"`) like any other name.
 
 Array indexing — `a[i]` reads, `a[i] := v` writes:
