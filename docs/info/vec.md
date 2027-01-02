@@ -114,8 +114,9 @@ Slice semantics, by design:
 - once the last slice dies, in-place writes on the source resume.
 
 Vec match arms support `[]`, `[a, b, ...rest]` with simple binders,
-and a catch-all. Guards and nested element patterns are not supported
-on Vec arms — bind the element and match it in the arm body:
+and a catch-all. A guard is read after the arm's names are bound, and a
+guarded arm covers no length on its own. Nested element patterns are not
+supported on Vec arms — bind the element and match it in the arm body:
 
 ```kaikai-neg
 fn f(v: Vec[Int]): Int =

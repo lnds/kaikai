@@ -1,6 +1,7 @@
 import compiler.ast
 import compiler.ast_build
 import compiler.ast_ids
+import compiler.handler_alias
 import compiler.core_builtins
 import compiler.util
 import compiler.kinds
@@ -198,8 +199,74 @@ fn vec_pats_bind(pats: [Pattern], l: LocalId): Bool =
 fn vm_chain(arms: [Arm], vn: LocalId, line: Int, col: Int): Expr =
   match list.reverse(arms) {
     [] -> mk_expr(EUnit, line, col)
-    [last, ...before] -> vm_chain_wrap(before, vn, vm_arm_body(last, vn))
+    [last, ...before] ->
+      if vec_arm_guarded(last) {
+        vm_chain_wrap(arms_reversed(last, before), vn, vs_unmatched(line, col))
+      } else {
+        vm_chain_wrap(before, vn, vm_arm_body(last, vn, vk_of(last)))
+      }
   }
+
+fn arms_reversed(last: Arm, before: [Arm]): [Arm] = [last, ...before]
+
+fn vs_unmatched(line: Int, col: Int): Expr = mk_expr(ETodo("non-exhaustive match"), line, col)
+
+## True when a guard narrows what the arm covers.
+pub(pkg) fn vec_arm_guarded(a: Arm): Bool = match a {
+  Arm(_, guard, _) -> match guard {
+    Some(g) -> match g.kind {
+      EBool(true) -> false
+      _ -> true
+    }
+    None -> false
+  }
+}
+
+# Which of an arm's binds a copy makes. The binders a guard alone reads stay
+# out of the body's copy, and a guard's copy binds only what the guard reads,
+# so each is used once.
+type VecKeep = VkBody(Option[Expr], Expr) | VkGuard(Expr)
+
+fn vk_of(a: Arm): VecKeep = match a {
+  Arm(_, g, body) -> VkBody(g, body)
+}
+
+fn vk_keeps(k: VecKeep, b: Binder): Bool = match k {
+  VkGuard(g) -> expr_reads_local(b.id, g)
+  VkBody(g, body) -> expr_reads_local(b.id, body)
+    or (match g {
+      Some(e) -> not expr_reads_local(b.id, e)
+      None -> true
+    })
+}
+
+fn vk_filter(k: VecKeep, binds: [Stmt]): [Stmt] = filter(
+  binds,
+  s => match s {
+    SLet(p, _, _) -> match p.pkind {
+      PBind(b) -> vk_keeps(k, b)
+      _ -> true
+    }
+    _ -> true
+  }
+)
+
+# A guard reads the arm's binders, so it runs under a copy of them, at
+# positions of their own.
+fn vm_guard_pattern(p: Pattern): Pattern =
+  Pattern { pkind: p.pkind, line: p.line, col: p.col + 100000 }
+
+fn vm_cond(a: Arm, vn: LocalId): Expr = match a {
+  Arm(p, Some(g), _) if vec_arm_guarded(a) -> {
+    let q = vm_guard_pattern(p)
+    let guarded = vm_arm_body(Arm(q, None, g), vn, VkGuard(g))
+    match vec_arm_kind(p) {
+      VArmCatch(_) -> guarded
+      _ -> mk_expr(EBinop(BoAnd, vm_test(p, vn), guarded), p.line, p.col)
+    }
+  }
+  Arm(p, _, _) -> vm_test(p, vn)
+}
 
 fn vm_chain_wrap(before: [Arm], vn: LocalId, alt: Expr): Expr =
   match before {
@@ -209,7 +276,7 @@ fn vm_chain_wrap(before: [Arm], vn: LocalId, alt: Expr): Expr =
         vm_chain_wrap(
           rest,
           vn,
-          mk_expr(EIf(vm_test(p, vn), vm_arm_body(a, vn), Some(alt)), p.line, p.col)
+          mk_expr(EIf(vm_cond(a, vn), vm_arm_body(a, vn, vk_of(a)), Some(alt)), p.line, p.col)
         )
     }
   }
@@ -239,16 +306,16 @@ fn vm_scr_use(vn: LocalId, p: Pattern, off: Int): Expr =
 # One arm's body: element binds (`vec_get`), the rest slice
 # (`vec_tail_from` — the scrutinee's LAST use on this path, so a moved
 # unique view re-slices in place), then the user body.
-fn vm_arm_body(a: Arm, vn: LocalId): Expr =
+fn vm_arm_body(a: Arm, vn: LocalId, k: VecKeep): Expr =
   match a {
     Arm(p, _, body) -> match vec_arm_kind(p) {
-      VArmList(pats, rest) -> vm_block(vm_binds(pats, rest, vn, p), body, p)
+      VArmList(pats, rest) -> vm_block(vk_filter(k, vm_binds(pats, rest, vn, p)), body, p)
       VArmAs(nm, pats, rest) -> {
         let as_bind = vs_let(nm, vm_scr_use(vn, p, 1), p.line, p.col)
-        vm_block([as_bind, ...vm_binds(pats, rest, vn, p)], body, p)
+        vm_block(vk_filter(k, [as_bind, ...vm_binds(pats, rest, vn, p)]), body, p)
       }
       VArmCatch(Some(nm)) ->
-        vm_block([vs_let(nm, vm_scr_use(vn, p, 1), p.line, p.col)], body, p)
+        vm_block(vk_filter(k, [vs_let(nm, vm_scr_use(vn, p, 1), p.line, p.col)]), body, p)
       VArmCatch(None) -> body
       VArmUnsupported -> body
     }
@@ -287,11 +354,6 @@ fn vm_head_binds(pats: [Pattern], i: Int, vn: LocalId, arm_p: Pattern): [Stmt] =
   }
 
 ## The arm a fixed-width `Vec` of length `n` selects, or `None` when no arm covers it.
-pub(pkg) fn fixed_vec_match_arm(arms: [Arm], n: Int): Option[Arm] = match arms {
-  [] -> None
-  [a, ...rest] -> if fixed_vec_arm_matches(a, n) { Some(a) } else { fixed_vec_match_arm(rest, n) }
-}
-
 fn fixed_vec_arm_matches(a: Arm, n: Int): Bool = match a {
   Arm(p, _, _) -> match vec_arm_kind(p) {
     VArmList(pats, rest) -> fixed_vec_len_ok(list.length(pats), rest, n)
@@ -307,25 +369,46 @@ fn fixed_vec_len_ok(k: Int, rest: Option[Binder], n: Int): Bool =
     Some(_) -> k <= n
   }
 
-## Build the body of the one arm a fixed `Vec[e]<n>` selects: element binds as literal-index reads, a rest binder as the trailing fixed-vec literal. A scrutinee that is not already a binder is evaluated once, ahead of them.
-pub(pkg) fn fixed_vec_arm_build(a: Arm, scr: Expr, vty: Ty): Expr = match scr.kind {
-  ELocal(_) -> fvm_arm_body(a, scr, vty)
-  _ -> {
-    let held = binder_minted(
-      string.join(["__fvec_scr_", "#{scr.line}", "_", "#{scr.col}", "__"], "")
-    )
-    let bind = SLet(mk_pat(PBind(held), scr.line, scr.col), None, scr)
-    let body = fvm_arm_body(a, mk_local(held.id, scr.line, scr.col), vty)
-    mk_expr(EBlock([bind], Some(body)), scr.line, scr.col)
+## Build what a fixed `Vec[e]<n>` match selects: element binds as literal-index reads, a rest binder as the trailing fixed-vec literal, and the arms of that length tried in order while they carry a guard. `None` when no arm is sure to match. A scrutinee that is not already a binder is evaluated once, ahead of them.
+pub(pkg) fn fixed_vec_match_build(arms: [Arm], n: Int, scr: Expr, vty: Ty): Option[Expr] =
+  match scr.kind {
+    ELocal(_) -> fvm_chain(arms, n, scr, vty)
+    _ -> {
+      let held = binder_minted(
+        string.join(["__fvec_scr_", "#{scr.line}", "_", "#{scr.col}", "__"], "")
+      )
+      let bind = SLet(mk_pat(PBind(held), scr.line, scr.col), None, scr)
+      fvm_chain(arms, n, mk_local(held.id, scr.line, scr.col), vty)
+        | (body => mk_expr(EBlock([bind], Some(body)), scr.line, scr.col))
+    }
   }
+
+fn fvm_chain(arms: [Arm], n: Int, scr: Expr, vty: Ty): Option[Expr] = match arms {
+  [] -> None
+  [a, ...rest] ->
+    if not fixed_vec_arm_matches(a, n) {
+      fvm_chain(rest, n, scr, vty)
+    } else if not vec_arm_guarded(a) {
+      Some(fvm_arm_body(a, scr, vty, vk_of(a)))
+    } else {
+      fvm_chain(rest, n, scr, vty) | (alt => fvm_guarded(a, scr, vty, alt))
+    }
 }
 
-fn fvm_arm_body(a: Arm, scr: Expr, vty: Ty): Expr = match a {
+fn fvm_guarded(a: Arm, scr: Expr, vty: Ty, alt: Expr): Expr = match a {
+  Arm(p, Some(g), _) -> {
+    let cond = fvm_arm_body(Arm(vm_guard_pattern(p), None, g), scr, vty, VkGuard(g))
+    mk_expr(EIf(cond, fvm_arm_body(a, scr, vty, vk_of(a)), Some(alt)), p.line, p.col)
+  }
+  Arm(_, None, _) -> alt
+}
+
+fn fvm_arm_body(a: Arm, scr: Expr, vty: Ty, k: VecKeep): Expr = match a {
   Arm(p, _, body) -> match vec_arm_kind(p) {
-    VArmList(pats, rest) -> fvm_block(fvm_binds(pats, rest, scr, vty, p), body, p)
+    VArmList(pats, rest) -> fvm_block(vk_filter(k, fvm_binds(pats, rest, scr, vty, p)), body, p)
     VArmAs(nm, pats, rest) ->
-      fvm_block([fvm_let(nm, scr, p), ...fvm_binds(pats, rest, scr, vty, p)], body, p)
-    VArmCatch(Some(nm)) -> fvm_block([fvm_let(nm, scr, p)], body, p)
+      fvm_block(vk_filter(k, [fvm_let(nm, scr, p), ...fvm_binds(pats, rest, scr, vty, p)]), body, p)
+    VArmCatch(Some(nm)) -> fvm_block(vk_filter(k, [fvm_let(nm, scr, p)]), body, p)
     VArmCatch(None) -> body
     VArmUnsupported -> body
   }
