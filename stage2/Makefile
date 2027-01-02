@@ -23,7 +23,7 @@ export KAI_PROFILE ?= optimized
 # Debug builds skip the LLVM module verifier; the suites keep it.
 export KAI_NATIVE_VERIFY ?= 1
 
-# User programs get a 32 MiB main stack from the runtime itself (host.h); a
+# User programs get a 128 MiB main stack from the runtime itself (host.h); a
 # test that needs a tighter one sets KAI_MAIN_STACK_SIZE at run time.
 
 # `timeout(1)` is GNU coreutils: present on Linux, absent from a stock macOS
@@ -2478,7 +2478,7 @@ test-mn-sigaltstack-asan: $(TARGET) build
 	         diff ../examples/effects/$$name.out.expected build/$$name-asan.out; exit 1; }; \
 	done
 
-# `main` has one stack budget (32 MiB unless a build defines KAI_MAIN_STACK_SIZE)
+# `main` has one stack budget (128 MiB unless a build defines KAI_MAIN_STACK_SIZE)
 # at every thread count, whatever `ulimit -s` says: a recursion past 1 MiB
 # completes, and one past the budget gets the guard-page diagnostic, at N=1 too.
 test-main-stack-sized: $(TARGET) bin-kai
@@ -4559,8 +4559,8 @@ test-effects-m8_fiber_stack_overflow: $(TARGET) build core-cache-warm
 	    || { echo "effects FAIL $$name (C compile failed)"; exit 1; }; \
 	  for n in 1 4 8 16; do \
 	    rc=0; KAI_THREADS=$$n ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.stderr || rc=$$?; \
-	    if [ $$rc -eq 0 ]; then \
-	      echo "effects FAIL $$name (KAI_THREADS=$$n: expected non-zero exit from guard-page SIGSEGV, got 0)"; \
+	    if [ $$rc -ne 1 ]; then \
+	      echo "effects FAIL $$name (KAI_THREADS=$$n: expected exit 1 from the guard page, got $$rc)"; \
 	      cat build/s2-$$name.out; exit 1; \
 	    fi; \
 	    grep -q "fiber stack overflow" build/s2-$$name.stderr \

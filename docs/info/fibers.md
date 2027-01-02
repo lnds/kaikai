@@ -200,11 +200,12 @@ KAI_TIME_SCALE=100 ./my_program   # a 5 s receive_timeout lasts 50 ms
 ## `main`'s stack — `KAI_MAIN_STACK_SIZE`
 
 `main` has one stack budget at every `KAI_THREADS`, on every host,
-whatever `ulimit -s` says: 32 MiB, or 128 MiB in a debug build (the
-default), whose unoptimised frames are several times larger. It is a reserved, guard-paged stack
-the runtime allocates itself, so overflowing it prints `fiber stack
-overflow` and exits non-zero at any thread count. Set
-`KAI_MAIN_STACK_SIZE` (bytes, at least 1 MiB) to override it at run time:
+whatever `ulimit -s` says: 128 MiB, in every build profile. It is a
+reserved, guard-paged stack the runtime allocates itself, and only the pages
+a program touches are committed. Overflowing it, or a spawned fiber's stack,
+prints `kai: fiber stack overflow` with the variable that raises the limit
+and exits 1, at any thread count. Set `KAI_MAIN_STACK_SIZE` (bytes, at least
+1 MiB) to override it at run time:
 
 ```sh
 KAI_MAIN_STACK_SIZE=8388608 ./my_program

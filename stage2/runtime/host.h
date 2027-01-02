@@ -87,13 +87,9 @@
 #  error "KAI_HOST_SOCKETS, KAI_HOST_PROCESS and KAI_HOST_SIGNALS need KAI_HOST_REACTOR: their waits park on it"
 #endif
 #if KAI_HOST_FIBERS && !defined(__wasm__) && !defined(KAI_MAIN_STACK_SIZE)
-/* Unoptimised code spends several times the stack per call, so a debug build
- * reserves more to reach the recursion depth of an optimised one. */
-#  ifdef KAI_DEEP_MAIN_STACK
-#    define KAI_MAIN_STACK_SIZE (128 * 1024 * 1024)
-#  else
-#    define KAI_MAIN_STACK_SIZE (32 * 1024 * 1024)
-#  endif
+/* One budget in every profile, so a recursion that completes in a debug build
+ * completes in the shipped one. */
+#  define KAI_MAIN_STACK_SIZE (128 * 1024 * 1024)
 #endif
 #if defined(KAI_MAIN_STACK_SIZE) && !KAI_HOST_FIBERS
 #  error "KAI_MAIN_STACK_SIZE needs KAI_HOST_FIBERS: main moves to its stack by a context switch"
