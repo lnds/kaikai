@@ -23,6 +23,17 @@ The addendum on overlapping PRs has what was changed for that case. The addenda 
 the layout got here; their per-phase numbers describe the layout of their
 time.
 
+> **Addendum (2027-01-01).** A shard ran its fixed work and its light slice
+> one after the other, so the three slowest tier1 jobs took 15-17 min while
+> their light slices took 3-6: the fmt meaning-preservation thirds (6-10 min
+> each), the kai CLI scripts (12 min) and the rebuild scripts (6 min) set the
+> wall clock. Those phases now run in twelve `tier1-part` jobs of their own
+> (`TIER1_PARTS` in the Makefile): the fmt corpus in five parts, the kai CLI
+> scripts in three groups, the two halves of the RC leak ledger, the fmt
+> fixtures with packages, and the linearity gates; the eight field-types
+> parts ride four of them. Six shards carry a light slice alone, and the
+> plan puts every shard near 5.5 min.
+
 > **Addendum (2026-07-19).** The baseline below drifted: by mid-July the PR
 > critical path had degraded from ~20 to ~36-40 min, and the required checks
 > are now `tier1` AND `tier1-native` (five workflows total, plus path-gated

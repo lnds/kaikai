@@ -93,7 +93,7 @@ A stdlib function is tested by a `test` block in
 `tests/stdlib/<module>_test.kai` that asserts on the value it returns.
 `make test-stdlib-values` runs them all. `tests/stdlib` is a package, so
 its files build as one binary and a new `*_test.kai` runs with nothing to
-register. The target runs on the C backend in `tier1-shard-3` and on the
+register. The target runs on the C backend in `tier1-part (linearity)` and on the
 native one in `native-shard-2`, which is why a check on values needs no
 golden program to cover both backends.
 
@@ -566,20 +566,18 @@ be fixed or excused against an open, numbered issue.
 
 Cost is four `kaic2` invocations per file, ~18 minutes serial, so the
 script fans out over `$(nproc)` workers (`FMT_PROPERTY_JOBS` overrides) —
-the work is per-file independent. It rides `tier1-shard-3`, `tier1-shard-6`
-and `tier1-shard-8`, a third of the corpus each, and the placement took
-several corrections worth recording. It must run unconditionally: the
-work under a shard's `TIER1_SELFHOSTS` guard is skipped on a PR that changes
-no compiler source, and a formatter gate that went quiet with it would be
-silently inert exactly when nobody touched the formatter — the corpus it
-checks can still regress from a stdlib or fixture change. Nor does the
-whole sweep fit one job: it is one CPU-bound `xargs` fan-out with no serial
-section, and on a 4-vCPU runner it took 16–26 minutes for the same corpus depending on the host.
-So the three shards pass `FMT_PROPERTY_SHARD=1/3`, `2/3` and `3/3`:
-`FMT_PROPERTY_SHARD=I/N` keeps the sorted corpus lines whose number is
-congruent to I mod N — disjoint and total by construction, with the kept
-count asserted. A third takes five to nine minutes depending on the host,
-so each of the three shards also carries other tier1 work and a light slice. Unset, the script sweeps the whole corpus. Note the harness passes
+the work is per-file independent. It runs in five `tier1-part` jobs of
+`tier1.yml`, a fifth of the corpus each, on runners that carry nothing
+else. It must run unconditionally: the work under a shard's
+`TIER1_SELFHOSTS` guard is skipped on a PR that changes no compiler source,
+and a formatter gate that went quiet with it would be silently inert exactly
+when nobody touched the formatter — the corpus it checks can still regress
+from a stdlib or fixture change. Nor does the whole sweep fit one job: it is
+one CPU-bound `xargs` fan-out with no serial section, and on a 4-vCPU runner
+it took 16–26 minutes for the same corpus depending on the host. So the
+parts pass `FMT_PROPERTY_SHARD=1/5` to `5/5`: `FMT_PROPERTY_SHARD=I/N` keeps
+the sorted corpus lines whose number is congruent to I mod N — disjoint and
+total by construction, with the kept count asserted. Unset, the script sweeps the whole corpus. Note the harness passes
 `--path stdlib`: without it most of the corpus fails to resolve its
 imports and is silently dropped as unparseable, which costs about a
 quarter of the coverage.
@@ -587,7 +585,7 @@ quarter of the coverage.
 The field-types gate (`tools/field-types-gate.sh`) typechecks the same
 kind of corpus, one `kaic2` per file, and took about ten minutes on a
 CI runner. In tier0 it sat on the critical path after the build, so
-it runs as eight parts instead: shard N passes `FIELD_TYPES_SHARD=N/8`,
+it runs as eight parts instead, two on each of four `tier1-part` jobs: part N passes `FIELD_TYPES_SHARD=N/8`,
 with the same congruence rule and kept-count assertion.
 
 (c) compares `kaic2 --ast` output with `@line:col` suffixes stripped;
