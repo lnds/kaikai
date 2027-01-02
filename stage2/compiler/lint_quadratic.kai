@@ -1,0 +1,159 @@
+## Lints for list idioms that walk the list once per turn of a loop.
+##
+## A loop here is a function that calls itself, whose varying parameters are
+## those a self-call changes, or a lambda, whose parameters all count.
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.trmc_self_call
+import compiler.symtab
+import compiler.core_refs
+import compiler.expr_positions
+import compiler.lint_idiom
+
+# The function linted and the locals that vary from turn to turn.
+type QCx = { me: SymId, arity: Int, params: [LocalId], loops: [LocalId], tab: SymTab }
+
+## The findings of one fn: `append_in_loop` and `nth_in_loop`.
+pub(pkg) fn quadratic_findings(
+  fid: FnId,
+  params: [Param],
+  body: Expr,
+  tab: SymTab
+): [LintFinding] {
+  let me = fnid_sym(fid)
+  let ids = map(params, .binder.id)
+  let n = list.length(params)
+  let loops = q_varying(body, SelfRef(fid), ids, [])
+  q_walk(body, SelfRef(fid), QCx { me, arity: n, params: ids, loops, tab }, [])
+}
+
+# The parameters some self-call passes a different value for.
+fn q_varying(e: Expr, self: SelfRef, params: [LocalId], acc: [LocalId]): [LocalId] {
+  let here = match e.kind {
+    ECall(callee, args) ->
+      if tcrec_callee_is_self(callee, self) { q_changed(args, params, acc) } else { acc }
+    _ -> acc
+  }
+  foldl(xp_children(e), here, (a, x) => q_varying(x, self, params, a))
+}
+
+fn q_changed(args: [Expr], params: [LocalId], acc: [LocalId]): [LocalId] =
+  match (args, params) {
+    ([a, ...rest], [p, ...more]) -> q_changed(
+      rest,
+      more,
+      if reads_local(a, p) { acc } else { [p, ...acc] }
+    )
+    _ -> acc
+  }
+
+fn q_walk(e: Expr, self: SelfRef, cx: QCx, acc: [LintFinding]): [LintFinding] =
+  match e.kind {
+    ECall(callee, args) -> {
+      let a1 = q_nth(e, callee, args, cx, q_self_args(callee, args, self, cx, acc))
+      let a2 = q_fold(callee, args, cx, a1)
+      q_kids(e, self, cx, a2)
+    }
+    ELambda(ps, body) -> q_walk(
+      body,
+      self,
+      QCx { ...cx, loops: map(ps, .binder.id) ++ cx.loops },
+      acc
+    )
+    _ -> q_kids(e, self, cx, acc)
+  }
+
+fn q_kids(e: Expr, self: SelfRef, cx: QCx, acc: [LintFinding]): [LintFinding] =
+  foldl(xp_children(e), acc, (a, x) => q_walk(x, self, cx, a))
+
+# A self-call that hands a parameter back with elements appended.
+fn q_self_args(
+  callee: Expr,
+  args: [Expr],
+  self: SelfRef,
+  cx: QCx,
+  acc: [LintFinding]
+): [LintFinding] =
+  if tcrec_callee_is_self(callee, self) {
+    q_appends(args, cx.params, acc)
+  } else {
+    acc
+  }
+
+fn q_appends(args: [Expr], params: [LocalId], acc: [LintFinding]): [LintFinding] =
+  match (args, params) {
+    ([a, ...rest], [p, ...more]) -> match appends_to(a, p) {
+      true -> q_appends(rest, more, [append_finding(a), ...acc])
+      false -> q_appends(rest, more, acc)
+    }
+    _ -> acc
+  }
+
+# `p ++ more` over lists: the whole of `p` is copied.
+fn appends_to(e: Expr, p: LocalId): Bool = match e.kind {
+  EBinop(BoConcat, l, _) -> is_list(e) and reads_local(l, p)
+  _ -> false
+}
+
+fn is_list(e: Expr): Bool = match e.ty {
+  Some(TyListT(_)) -> true
+  _ -> false
+}
+
+fn reads_local(e: Expr, p: LocalId): Bool = match e.kind {
+  ELocal(l) -> local_eq(l, p)
+  _ -> false
+}
+
+# `foldl(xs, init, (acc, x) => acc ++ [x])`.
+fn q_fold(callee: Expr, args: [Expr], cx: QCx, acc: [LintFinding]): [LintFinding] =
+  match args {
+    [_, _, f] -> match f.kind {
+      ELambda([a, ..._], body) ->
+        if calls_list_fn(callee, "foldl") and appends_to(body, a.binder.id) {
+          [append_finding(body), ...acc]
+        } else {
+          acc
+        }
+      _ -> acc
+    }
+    _ -> acc
+  }
+
+fn calls_list_fn(callee: Expr, name: String): Bool = match callee.kind {
+  ESym(s, _) -> sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmList)))
+  _ -> false
+}
+
+fn q_nth(e: Expr, callee: Expr, args: [Expr], cx: QCx, acc: [LintFinding]): [LintFinding] =
+  match args {
+    [_, i] ->
+      if calls_list_fn(callee, "nth") and mentions(i, cx.loops) {
+        [nth_finding(e), ...acc]
+      } else {
+        acc
+      }
+    _ -> acc
+  }
+
+fn mentions(e: Expr, ids: [LocalId]): Bool = match e.kind {
+  ELocal(l) -> any(ids, p => local_eq(l, p))
+  _ -> any(xp_children(e), x => mentions(x, ids))
+}
+
+fn append_finding(e: Expr): LintFinding =
+  LF(
+    "append_in_loop",
+    e.line,
+    e.col,
+    "`++` copies the whole list on every turn, so the loop is quadratic; help: prepend with `[x, ...acc]` and `list.reverse` once at the end, or push into a `Vec`"
+  )
+
+fn nth_finding(e: Expr): LintFinding =
+  LF(
+    "nth_in_loop",
+    e.line,
+    e.col,
+    "`nth` walks the list from its head on every turn, so the loop is quadratic; help: match `[h, ...t]` and recurse on the tail, or keep the elements in a `Vec`"
+  )

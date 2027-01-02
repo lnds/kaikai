@@ -243,8 +243,12 @@ with `KAI_STR_LIT` / `KAI_REAL_LIT`, and the native backend replaces each
 constant `kaix_str_n` / `kaix_real` call by the same cell before the runtime
 is linked in (`kai_llvm_static_literals`). A String `const` that repeats its
 literal is the same. The cell and its bytes are read-only: nothing mutates a
-cell whose count is saturated. A list or record literal is still built at each
-evaluation. Fixture: `examples/perceus/static_literals.kai`.
+cell whose count is saturated. Fixture: `examples/perceus/static_literals.kai`.
+
+A list or record made only of literals is built the first time it is reached,
+pinned immortal and read from a cell of the program afterwards, as a computed
+`const` is (`compiler/kir_lower_static.kai`). Inside a region it is built each
+time. Fixture: `examples/perceus/static_aggregates.kai`.
 
 ### An interpolated string is one cell
 
@@ -255,12 +259,18 @@ instead of into a String of its own. A hole of any other type calls its
 `Show` once and copies the result. Fixture:
 `examples/perceus/interp_one_alloc.kai`.
 
+`println` and `print` of an interpolated string build none: the parts are
+written to stdout under one lock. `Stdout.print`, which a handler can
+intercept, still builds the String. Fixture:
+`examples/perceus/print_interp_no_alloc.kai`.
+
 ### `string.byte_at` allocates nothing
 
 A `Byte` is an immortal cell and so is the `Some` of each one
 (`kai_some_byte_cache`), so a byte read that answers `Option[Byte]` allocates
-nothing. `string.chars` and `string.bytes` still build a list, one cell per
-element. Fixture: `examples/perceus/byte_at_no_alloc.kai`.
+nothing, and so does `char_at` on an ASCII character. `string.chars` and
+`string.bytes` still build a list, one cell per element. Fixtures:
+`examples/perceus/byte_at_no_alloc.kai`, `char_at_no_alloc.kai`.
 
 ### `a ++ b` appends in place when `a` is unshared
 

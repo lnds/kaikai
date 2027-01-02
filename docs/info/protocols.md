@@ -64,6 +64,9 @@ and the functions it is used with, which makes a loop over `Int` as fast as
 one written for `Int`. Each function pays for the copies it runs with a
 budget of its own size — more under `--release`, less in a debug build (the default) — and
 a call it cannot pay for runs the shared code, with the same result.
+A debug build does not paste a lambda into a copy of a generic of another module:
+its body would sit in that module's file, and a stack trace would name the wrong
+lines. The generic is still copied for its types and for named functions.
 
 `kai build --explain` notes each call left on the shared copy, the size of
 the copy it did not get and the budget there was. `#[specialize]` before the
