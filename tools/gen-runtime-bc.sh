@@ -60,6 +60,19 @@ TRIM_BIN="$ROOT/stage2/build/runtime-bc-trim"
 
 mode="${1:-}"
 
+# Homebrew keeps LLVM off PATH and its libraries (zstd, which static libLLVM
+# links) off the linker's search path.
+if [ -z "${LLVM_CONFIG:-}" ] && [ "$(uname -s)" = Darwin ] && ! command -v llvm-config >/dev/null 2>&1; then
+  for brew in /opt/homebrew /usr/local; do
+    if [ -x "$brew/opt/llvm/bin/llvm-config" ]; then
+      PATH="$brew/opt/llvm/bin:$PATH"
+      LIBRARY_PATH="$brew/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+      export PATH LIBRARY_PATH
+      break
+    fi
+  done
+fi
+
 # The staleness key hashes the runtime sources, stage2/llvm/*.h, this script,
 # the trimmer source and the clang identity, so a stale .bc is regenerated
 # rather than silently linking an old runtime.
