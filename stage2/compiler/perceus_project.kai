@@ -1,0 +1,209 @@
+## Element projection: `let p = v[i]` whose every use is a scalar field `p.f` reads those fields at the `let` instead, so no element is built.
+
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.core_builtins
+import compiler.expr_positions
+import compiler.unbox
+
+# A scalar field of the bound element, as one of its reads carries it.
+type PrjField = PrjField(String, Expr)
+
+## `decls` with the elements their functions only project bound field by field.
+pub(pkg) fn prj_project_decls(decls: [Decl]): [Decl] = map(decls, prj_project_decl)
+
+fn prj_project_decl(d: Decl): Decl = match d {
+  DFn(is_pub, f, tps, ps, ret, row, body, l, c, nl, nc, mo) ->
+    DFn(is_pub, f, tps, ps, ret, row, prj_project_elements(body), l, c, nl, nc, mo)
+  _ -> d
+}
+
+## `body` with each element that is only projected bound field by field. The first field read traps where the element read did.
+fn prj_project_elements(body: Expr): Expr =
+  if xp_exists(body, false, prj_binds_element) { prj_walk(body) } else { body }
+
+fn prj_binds_element(e: Expr): Bool = match e.kind {
+  EBlock(stmts, _) -> any(stmts, s => is_some(prj_element_let(s)))
+  _ -> false
+}
+
+# The binder and read of a `let` of a vector element at an index that costs
+# nothing to evaluate again.
+fn prj_element_let(s: Stmt): Option[(Binder, Expr)] = match s {
+  SLet(pat, _, rhs) -> match pat.pkind {
+    PBind(b) -> if prj_is_element_read(rhs) { Some((b, rhs)) } else { None }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn prj_is_element_read(e: Expr): Bool = match e.kind {
+  ECall(f, [v, i]) ->
+    (is_builtin_ref(f, CbVecGet) or is_builtin_ref(f, CbVecGetBorrow))
+      and prj_is_name(v)
+      and prj_is_index(i)
+  _ -> false
+}
+
+fn prj_is_name(e: Expr): Bool = match e.kind {
+  ELocal(_) -> true
+  _ -> false
+}
+
+fn prj_is_index(e: Expr): Bool = match e.kind {
+  ELocal(_) -> true
+  EInt(_, _) -> true
+  _ -> false
+}
+
+fn prj_walk(e: Expr): Expr {
+  let e1 = Expr { ...e, kind: prc_map_expr_kind(e.kind, c => prj_walk(c)) }
+  match e1.kind {
+    EBlock(stmts, tail) -> Expr { ...e1, kind: prj_block(stmts, tail, []) }
+    _ -> e1
+  }
+}
+
+fn prj_block(stmts: [Stmt], tail: Option[Expr], done: [Stmt]): ExprKind = match stmts {
+  [] -> EBlock(list.reverse(done), tail)
+  [s, ...rest] -> match prj_element_let(s) {
+    Some((b, read)) ->
+      if prj_rest_projects(rest, tail, b.id) {
+        let fields = prj_rest_fields(rest, tail, b.id)
+        if fields == [] {
+          prj_block(rest, tail, [s, ...done])
+        } else {
+          let lets = prj_field_lets(fields, read, 0)
+          prj_block(
+            map(rest, r => prj_stmt(r, b.id, read)),
+            tail | (t => prj_replace(t, b.id, read)),
+            list.reverse(lets) ++ done
+          )
+        }
+      } else {
+        prj_block(rest, tail, [s, ...done])
+      }
+    None -> prj_block(rest, tail, [s, ...done])
+  }
+}
+
+# The expressions that follow a statement in its block.
+fn prj_following(stmts: [Stmt], tail: Option[Expr]): [Expr] {
+  let block = mk_expr(EBlock(stmts, tail), 0, 0)
+  map(
+    xp_positions(block),
+    p => match p {
+      XP(_, c) -> c
+    }
+  )
+}
+
+fn prj_rest_projects(stmts: [Stmt], tail: Option[Expr], p: LocalId): Bool =
+  all(prj_following(stmts, tail), e => prj_only_projects(e, p))
+
+# True when every read of `p` in `e` is a projection of a scalar field.
+fn prj_only_projects(e: Expr, p: LocalId): Bool = match e.kind {
+  ELocal(l) -> not local_eq(l, p)
+  EField(b, _) -> if prj_reads(b, p) {
+    ty_is_unboxable(e.ty)
+  } else {
+    prj_only_projects(b, p)
+  }
+  _ -> all(
+    xp_positions(e),
+    x => match x {
+      XP(_, c) -> prj_only_projects(c, p)
+    }
+  )
+}
+
+fn prj_reads(e: Expr, p: LocalId): Bool = match e.kind {
+  ELocal(l) -> local_eq(l, p)
+  _ -> false
+}
+
+fn prj_rest_fields(stmts: [Stmt], tail: Option[Expr], p: LocalId): [PrjField] =
+  foldl(prj_following(stmts, tail), [], (acc, e) => prj_fields(e, p, acc))
+
+fn prj_fields(e: Expr, p: LocalId, acc: [PrjField]): [PrjField] = match e.kind {
+  EField(b, name) ->
+    if not prj_reads(b, p) {
+      prj_fields(b, p, acc)
+    } else if any(
+      acc,
+      f => match f {
+        PrjField(n, _) -> n == name
+      }
+    ) {
+      acc
+    } else {
+      acc ++ [PrjField(name, e)]
+    }
+  _ -> foldl(
+    xp_positions(e),
+    acc,
+    (a, x) => match x {
+      XP(_, c) -> prj_fields(c, p, a)
+    }
+  )
+}
+
+# One entry per field, carrying a raw read of it when there is one: the binding
+# takes its representation from it.
+fn prj_add_field(acc: [PrjField], name: String, e: Expr): [PrjField] = match acc {
+  [] -> [PrjField(name, e)]
+  [PrjField(n, use_), ...rest] ->
+    if n != name {
+      [PrjField(n, use_), ...prj_add_field(rest, name, e)]
+    } else if prj_is_raw(use_) {
+      acc
+    } else {
+      [PrjField(n, e), ...rest]
+    }
+}
+
+fn prj_is_raw(e: Expr): Bool = match e.mode {
+  MUnboxed -> true
+  _ -> false
+}
+
+fn prj_temp(read: Expr, name: String): String = "__prj_#{read.line}_#{read.col}_#{name}"
+
+# Each copy of the read sits at a position of its own: the reads of one local
+# are told apart by where they sit.
+fn prj_field_lets(fields: [PrjField], read: Expr, k: Int): [Stmt] = match fields {
+  [] -> []
+  [PrjField(name, use_), ...rest] -> {
+    let copy = prj_moved(read, (k + 1) * 100000)
+    let rhs = Expr { ...use_, kind: EField(copy, name), line: read.line, col: read.col }
+    let binder = binder_minted(prj_temp(read, name))
+    [
+      SLet(mk_pat(PBind(binder), read.line, read.col), None, rhs),
+      ...prj_field_lets(rest, read, k + 1)
+    ]
+  }
+}
+
+fn prj_moved(e: Expr, by: Int): Expr =
+  Expr { ...e, col: e.col + by, kind: prc_map_expr_kind(e.kind, c => prj_moved(c, by)) }
+
+fn prj_replace(e: Expr, p: LocalId, read: Expr): Expr = match e.kind {
+  EField(b, name) ->
+    if prj_reads(b, p) {
+      Expr { ...e, kind: ELocal(local_minted(prj_temp(read, name))) }
+    } else {
+      Expr { ...e, kind: EField(prj_replace(b, p, read), name) }
+    }
+  _ -> Expr { ...e, kind: prc_map_expr_kind(e.kind, c => prj_replace(c, p, read)) }
+}
+
+fn prj_stmt(s: Stmt, p: LocalId, read: Expr): Stmt {
+  let block = mk_expr(EBlock([s], None), 0, 0)
+  match prj_replace(block, p, read).kind {
+    EBlock([s1], _) -> s1
+    _ -> s
+  }
+}
