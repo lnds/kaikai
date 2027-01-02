@@ -31,7 +31,7 @@ pub(pkg) fn grows(ls: ListSyms, e: Expr, own: LocalId): Bool = match e.kind {
       None -> false
     })
   EMatch(_, arms) -> any(arms, a => grows(ls, arm_body(a), own))
-  EBlock(stmts, Some(tail)) -> grows(ls, unaliased(stmts, tail, own).tail, own)
+  EBlock(stmts, Some(tail)) -> grows(ls, unaliased(stmts, tail, own, []).tail, own)
   _ -> false
 }
 
@@ -54,20 +54,19 @@ pub(pkg) fn guards_free(arms: [Arm], ids: [LocalId]): Bool = all(
 type Unaliased = { stmts: [Stmt], tail: Expr }
 
 # `let b = own` only renames the list: the tail reads `own` instead.
-fn unaliased(stmts: [Stmt], tail: Expr, own: LocalId): Unaliased = match stmts {
-  [] -> Unaliased { stmts: [], tail }
-  [s, ...rest] -> match alias_of(s, own) {
-    Some(b) -> unaliased(
-      map(rest, x => rename_stmt(x, b, own)),
-      rename_reads(tail, b, own),
-      own
-    )
-    None -> {
-      let u = unaliased(rest, tail, own)
-      Unaliased { stmts: [s, ...u.stmts], tail: u.tail }
+fn unaliased(stmts: [Stmt], tail: Expr, own: LocalId, kept: [Stmt]): Unaliased =
+  match stmts {
+    [] -> Unaliased { stmts: list.reverse(kept), tail }
+    [s, ...rest] -> match alias_of(s, own) {
+      Some(b) -> unaliased(
+        map(rest, x => rename_stmt(x, b, own)),
+        rename_reads(tail, b, own),
+        own,
+        kept
+      )
+      None -> unaliased(rest, tail, own, [s, ...kept])
     }
   }
-}
 
 fn alias_of(s: Stmt, own: LocalId): Option[LocalId] = match s {
   SLet(pat, _, value) -> match pat.pkind {
@@ -100,10 +99,7 @@ pub(pkg) fn step_of(cx: Step, e: Expr): Option[Expr] = match e.kind {
 
 fn step_push(cx: Step, l: Expr, r: Expr): Option[Expr] =
   if free_of(r, cx.banned) {
-    match step_of(Step { ...cx, key: cx.key ++ "l" }, l) {
-      Some(rev) -> Some(push_reversed(rev, r, cx.key))
-      None -> None
-    }
+    option.map(step_of(Step { ...cx, key: cx.key ++ "l" }, l), rev => push_reversed(rev, r, cx.key))
   } else {
     None
   }
@@ -126,10 +122,7 @@ fn step_if(cx: Step, e: Expr, c: Expr, t: Expr, f: Expr): Option[Expr] =
 
 fn step_match(cx: Step, e: Expr, scr: Expr, arms: [Arm]): Option[Expr] =
   if free_of(scr, cx.banned) and guards_free(arms, cx.banned) {
-    match step_arms(cx, arms, 0, []) {
-      Some(done) -> Some(with_kind(e, EMatch(scr, done)))
-      None -> None
-    }
+    option.map(step_arms(cx, arms, 0, []), done => with_kind(e, EMatch(scr, done)))
   } else {
     None
   }
@@ -144,12 +137,12 @@ fn step_arms(cx: Step, arms: [Arm], i: Int, done: [Arm]): Option[[Arm]] = match 
 }
 
 fn step_block(cx: Step, e: Expr, stmts: [Stmt], tail: Expr): Option[Expr] {
-  let u = unaliased(stmts, tail, cx.own)
+  let u = unaliased(stmts, tail, cx.own, [])
   if free_of(with_kind(e, EBlock(u.stmts, None)), cx.banned) {
-    match step_of(Step { ...cx, key: cx.key ++ "b" }, u.tail) {
-      Some(t) -> Some(with_kind(e, EBlock(u.stmts, Some(t))))
-      None -> None
-    }
+    option.map(
+      step_of(Step { ...cx, key: cx.key ++ "b" }, u.tail),
+      t => with_kind(e, EBlock(u.stmts, Some(t)))
+    )
   } else {
     None
   }

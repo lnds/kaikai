@@ -62,10 +62,7 @@ fn through(t: Through, e: Expr): Expr = match e.kind {
   ELambda(_, _) -> e
   # A clause can run on the fiber that performs, which is not the cursor's.
   EHandle(inner, eff, targs, init, b, clauses, ret) -> {
-    let i = match init {
-      Some(x) -> Some(through(t, x))
-      None -> None
-    }
+    let i = option.map(init, x => through(t, x))
     with_kind(e, EHandle(through(t, inner), eff, targs, i, b, clauses, ret))
   }
   ECall(callee, args) -> call_through(t, e, callee, args)
@@ -140,7 +137,7 @@ fn is_lambda(a: Expr): Bool = match a.kind {
 
 fn descend(ls: ListSyms, e: Expr, scope: [LocalId]): Expr = match e.kind {
   ELambda(ps, b) ->
-    with_kind(e, ELambda(ps, cursor_loops(ls, b, map(ps, p => p.binder.id) ++ scope)))
+    with_kind(e, ELambda(ps, cursor_loops(ls, b, map(ps, .binder.id) ++ scope)))
   EBlock(stmts, tail) -> block_loops(ls, e, stmts, tail, scope, [])
   _ -> with_kind(e, prc_map_expr_kind(e.kind, x => cursor_loops(ls, x, scope)))
 }
@@ -155,10 +152,7 @@ fn block_loops(
 ): Expr =
   match stmts {
     [] -> {
-      let last = match tail {
-        Some(t) -> Some(cursor_loops(ls, t, scope))
-        None -> None
-      }
+      let last = option.map(tail, t => cursor_loops(ls, t, scope))
       with_kind(e, EBlock(list.reverse(done), last))
     }
     [SLet(p, ty, v), ...rest] -> {
@@ -184,25 +178,28 @@ type Wrapped = { binds: [Stmt], node: Expr, rest: [LocalId] }
 
 # One cursor for each list of `scope` the loop `e` indexes.
 fn loop_here(ls: ListSyms, e: Expr, scope: [LocalId]): Expr {
-  let w = cursors(ls, e, scope, 0)
+  let w = cursors(ls, e, scope, 0, [], [])
   let inner = descend(ls, w.node, w.rest)
   if list_is_empty(w.binds) { inner } else { block_of(w.binds, inner) }
 }
 
-fn cursors(ls: ListSyms, e: Expr, scope: [LocalId], i: Int): Wrapped =
+fn cursors(
+  ls: ListSyms,
+  e: Expr,
+  scope: [LocalId],
+  i: Int,
+  binds: [Stmt],
+  rest: [LocalId]
+): Wrapped =
   match scope {
-    [] -> Wrapped { binds: [], node: e, rest: [] }
+    [] -> Wrapped { binds: list.reverse(binds), node: e, rest: list.reverse(rest) }
     [xs, ...more] -> match indexed(ls, e, xs) {
       Some(read) -> {
         let b = cursor_binder(e, i)
         let t = Through { ls, xs, cursor: read_at(e, b.id, TyAny) }
-        let w = cursors(ls, through(t, e), more, i + 1)
-        Wrapped { binds: [let_of(b, new_cursor(read)), ...w.binds], node: w.node, rest: w.rest }
+        cursors(ls, through(t, e), more, i + 1, [let_of(b, new_cursor(read)), ...binds], rest)
       }
-      None -> {
-        let w = cursors(ls, e, more, i)
-        Wrapped { binds: w.binds, node: w.node, rest: [xs, ...w.rest] }
-      }
+      None -> cursors(ls, e, more, i, binds, [xs, ...rest])
     }
   }
 
@@ -227,7 +224,7 @@ pub(pkg) fn split_indexed(
 ): Option[Indexed] =
   if holds_self_call(body, me) and stays(ls, body, me) {
     let calls = self_calls(body, me, [])
-    match held(ls, body, params, calls, 0) {
+    match held(ls, body, params, calls, 0, []) {
       [] -> None
       hs -> match calls {
         [call, ..._] -> Some(split(ls, me, next, call, params, body, hs))
@@ -254,20 +251,23 @@ fn held(
   body: Expr,
   params: [Param],
   calls: [Expr],
-  i: Int
+  i: Int,
+  acc: [Held]
 ): [Held] =
   match params {
-    [] -> []
+    [] -> list.reverse(acc)
     [p, ...rest] -> {
-      let more = held(ls, body, rest, calls, i + 1)
       let xs = p.binder.id
       if all(calls, c => passes(c, i, xs)) {
         match indexed(ls, body, xs) {
-          Some(read) -> [Held { binder: p.binder, read, cursor: cursor_binder(body, i) }, ...more]
-          None -> more
+          Some(read) -> {
+            let one = Held { binder: p.binder, read, cursor: cursor_binder(body, i) }
+            held(ls, body, rest, calls, i + 1, [one, ...acc])
+          }
+          None -> held(ls, body, rest, calls, i + 1, acc)
         }
       } else {
-        more
+        held(ls, body, rest, calls, i + 1, acc)
       }
     }
   }

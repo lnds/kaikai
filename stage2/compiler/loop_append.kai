@@ -44,7 +44,7 @@ pub(pkg) fn split_appends(
 ## The positions of the parameters of `me` whose appends are made linear.
 pub(pkg) fn linear_appends(ls: ListSyms, me: FnId, params: [Param], body: Expr): [Int] =
   if tail_only(body, me) {
-    candidates(ls, params, self_calls(body, me, []), 0)
+    candidates(ls, params, self_calls(body, me, []), 0, [])
   } else {
     []
   }
@@ -80,13 +80,20 @@ fn arm_tail_only(a: Arm, me: FnId): Bool = match a {
 }
 
 # The positions some self-call extends.
-fn candidates(ls: ListSyms, params: [Param], calls: [Expr], i: Int): [Int] = match params {
-  [] -> []
-  [p, ...rest] -> {
-    let more = candidates(ls, rest, calls, i + 1)
-    if any(calls, c => extends(ls, c, i, p.binder.id)) { [i, ...more] } else { more }
+fn candidates(
+  ls: ListSyms,
+  params: [Param],
+  calls: [Expr],
+  i: Int,
+  acc: [Int]
+): [Int] =
+  match params {
+    [] -> list.reverse(acc)
+    [p, ...rest] -> {
+      let here = any(calls, c => extends(ls, c, i, p.binder.id))
+      candidates(ls, rest, calls, i + 1, if here { [i, ...acc] } else { acc })
+    }
   }
-}
 
 fn extends(ls: ListSyms, call: Expr, i: Int, p: LocalId): Bool = match call.kind {
   ECall(_, args) -> match list.nth(args, i) {
@@ -186,7 +193,7 @@ fn loop_call(cx: Cx, at: Expr, args: [Expr], ret: Ty, fx: Option[Row]): Expr {
 
 # --- the loop body -------------------------------------------------------
 
-fn live_ids(accs: [Acc]): [LocalId] = map(filter(accs, a => a.live), a => a.own)
+fn live_ids(accs: [Acc]): [LocalId] = map(filter(accs, .live), .own)
 
 # `e` in tail position. A part that reads an accumulator joins it first.
 fn tail(cx: Cx, e: Expr, accs: [Acc], path: String): Expr = match e.kind {
@@ -198,10 +205,7 @@ fn tail(cx: Cx, e: Expr, accs: [Acc], path: String): Expr = match e.kind {
     }
   EIf(c, t, eo) ->
     if free_of(c, live_ids(accs)) {
-      let f = match eo {
-        Some(x) -> Some(tail(cx, x, accs, path ++ "f"))
-        None -> None
-      }
+      let f = option.map(eo, x => tail(cx, x, accs, path ++ "f"))
       with_kind(e, EIf(c, tail(cx, t, accs, path ++ "t"), f))
     } else {
       join(cx, e, accs, path)
@@ -240,31 +244,42 @@ type Joined = { lets: [Stmt], node: Expr, accs: [Acc] }
 
 # Bind the whole list of each accumulator `e` reads, then rewrite `e` over it.
 fn join(cx: Cx, e: Expr, accs: [Acc], path: String): Expr {
-  let j = joined(accs, e, path)
+  let j = joined(accs, e, path, [], [])
   block_of(j.lets, tail(cx, j.node, j.accs, path ++ "j"))
 }
 
-fn joined(accs: [Acc], e: Expr, path: String): Joined = match accs {
-  [] -> Joined { lets: [], node: e, accs: [] }
-  [a, ...rest] ->
-    if a.live and mentions(e, a.own) {
-      let b = binder_minted(concat_all([path, "_q", "#{a.at}"]))
-      let t = type_of(a.front)
-      let whole = list_call(e, "list_append_reversed", [a.front, a.rev], t)
-      let j = joined(rest, rename_reads(e, a.own, b.id), path)
-      let done = Acc {
-        at: a.at,
-        own: b.id,
-        front: read_at(e, b.id, t),
-        rev: nil_of(e, t),
-        live: false
+fn joined(
+  accs: [Acc],
+  e: Expr,
+  path: String,
+  lets: [Stmt],
+  done: [Acc]
+): Joined =
+  match accs {
+    [] -> Joined { lets: list.reverse(lets), node: e, accs: list.reverse(done) }
+    [a, ...rest] ->
+      if a.live and mentions(e, a.own) {
+        let b = binder_minted(concat_all([path, "_q", "#{a.at}"]))
+        let t = type_of(a.front)
+        let whole = list_call(e, "list_append_reversed", [a.front, a.rev], t)
+        let closed = Acc {
+          at: a.at,
+          own: b.id,
+          front: read_at(e, b.id, t),
+          rev: nil_of(e, t),
+          live: false
+        }
+        joined(
+          rest,
+          rename_reads(e, a.own, b.id),
+          path,
+          [let_of(b, whole), ...lets],
+          [closed, ...done]
+        )
+      } else {
+        joined(rest, e, path, lets, [a, ...done])
       }
-      Joined { lets: [let_of(b, whole), ...j.lets], node: j.node, accs: [done, ...j.accs] }
-    } else {
-      let j = joined(rest, e, path)
-      Joined { lets: j.lets, node: j.node, accs: [a, ...j.accs] }
-    }
-}
+  }
 
 # The next turn. An argument that appends passes the front on untouched and
 # pushes; any other value becomes the new front.
@@ -276,7 +291,7 @@ fn again(
   accs: [Acc],
   path: String
 ): Expr =
-  match turn_args(cx, args, accs, path, 0) {
+  match turn_args(cx, args, accs, path, 0, []) {
     Some(out) -> {
       let fx = match callee.ty {
         Some(TyFnT(_, _, r)) -> Some(r)
@@ -294,31 +309,36 @@ fn turn_args(
   args: [Expr],
   accs: [Acc],
   path: String,
-  i: Int
+  i: Int,
+  done: [Expr]
 ): Option[[Expr]] =
   match args {
-    [] -> Some([])
-    [x, ...rest] -> match turn_args(cx, rest, accs, path, i + 1) {
-      None -> None
-      Some(more) -> match acc_at(accs, i) {
-        Some(a) -> turn_acc(cx, x, a, accs, concat_all([path, "p", "#{i}"]), more)
-        None -> if free_of(x, live_ids(accs)) { Some([x, ...more]) } else { None }
+    [] -> Some(list.reverse(done))
+    [x, ...rest] -> {
+      let turned = match acc_at(accs, i) {
+        Some(a) -> turn_acc(cx, x, a, accs, concat_all([path, "p", "#{i}"]), done)
+        None -> if free_of(x, live_ids(accs)) { Some([x, ...done]) } else { None }
+      }
+      match turned {
+        Some(next) -> turn_args(cx, rest, accs, path, i + 1, next)
+        None -> None
       }
     }
   }
 
+# `done` and the result are newest first.
 fn turn_acc(
   cx: Cx,
   x: Expr,
   a: Acc,
   accs: [Acc],
   key: String,
-  more: [Expr]
+  done: [Expr]
 ): Option[[Expr]] {
   let banned = live_ids(accs)
   match step_of(Step { ls: cx.ls, own: a.own, rev: a.rev, banned, key }, x) {
-    Some(rev) -> Some([a.front, rev, ...more])
-    None -> if free_of(x, banned) { Some([x, nil_of(x, type_of(x)), ...more]) } else { None }
+    Some(rev) -> Some([rev, a.front, ...done])
+    None -> if free_of(x, banned) { Some([nil_of(x, type_of(x)), x, ...done]) } else { None }
   }
 }
 
