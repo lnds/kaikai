@@ -7,7 +7,6 @@ import compiler.ast_map
 import compiler.expr_positions
 import compiler.marks
 import compiler.perceus_reads
-import compiler.ret_slots
 import compiler.unbox
 
 # One read of an owned local: the local, where it sits, the field it
@@ -35,7 +34,7 @@ pub(pkg) fn ptk_hoist_rereads(body: Expr, owned: [Binder]): Expr = match owned {
   [] -> body
   _ ->
     if xp_exists(body, false, e => is_some(ptk_reread_upto(e, owned))) {
-      ptk_hoist(body, owned)
+      ptk_hoist(body, owned, 0)
     } else {
       body
     }
@@ -85,16 +84,19 @@ fn ptk_reads_field(e: Expr, l: LocalId, name: String): Bool = match e.kind {
   _ -> false
 }
 
-fn ptk_hoist(e: Expr, owned: [Binder]): Expr {
-  let e1 = Expr { ...e, kind: prc_map_expr_kind(e.kind, c => ptk_hoist(c, owned)) }
+# `depth` counts the nodes above `e`: a hoisted call inside the arguments of
+# another must not bind the names the outer one is still holding.
+fn ptk_hoist(e: Expr, owned: [Binder], depth: Int): Expr {
+  let e1 = Expr { ...e, kind: prc_map_expr_kind(e.kind, c => ptk_hoist(c, owned, depth + 1)) }
   match ptk_reread_upto(e1, owned) {
     Some(n) -> match e1.kind {
       ECall(f, [a, ...rest]) -> {
         let front = list.take(rest, n)
-        let slots = map_indexed(front, 0, (x, i) => ptk_hoisted_read(x, i))
+        let stem = "__pcs_hoist_#{e1.line}_#{e1.col}_#{depth}_"
+        let slots = map_indexed(front, 0, (x, i) => ptk_hoisted_read(x, "#{stem}#{i}"))
         let args = [a, ...slots ++ list.drop(rest, n)]
         let call = Expr { ...e1, kind: ECall(f, args) }
-        Expr { ...e1, kind: EBlock(ptk_hoisted_lets(front, 0), Some(call)) }
+        Expr { ...e1, kind: EBlock(ptk_hoisted_lets(front, stem, 0), Some(call)) }
       }
       _ -> e1
     }
@@ -111,26 +113,21 @@ fn ptk_stays(x: Expr): Bool = match x.kind {
   _ -> false
 }
 
-fn ptk_hoisted_lets(xs: [Expr], i: Int): [Stmt] = match xs {
+fn ptk_hoisted_lets(xs: [Expr], stem: String, i: Int): [Stmt] = match xs {
   [] -> []
   [x, ...rest] ->
     if ptk_stays(x) {
-      ptk_hoisted_lets(rest, i + 1)
+      ptk_hoisted_lets(rest, stem, i + 1)
     } else {
-      let slot = ret_slot_tail_arg(x, i)
       [
-        SLet(mk_pat(PBind(ret_slot_binder(slot)), x.line, x.col), None, x),
-        ...ptk_hoisted_lets(rest, i + 1)
+        SLet(mk_pat(PBind(binder_minted("#{stem}#{i}")), x.line, x.col), None, x),
+        ...ptk_hoisted_lets(rest, stem, i + 1)
       ]
     }
 }
 
-fn ptk_hoisted_read(x: Expr, i: Int): Expr =
-  if ptk_stays(x) {
-    x
-  } else {
-    Expr { ...x, kind: ELocal(ret_slot_local(ret_slot_tail_arg(x, i))) }
-  }
+fn ptk_hoisted_read(x: Expr, key: String): Expr =
+  if ptk_stays(x) { x } else { Expr { ...x, kind: ELocal(local_minted(key)) } }
 
 fn map_indexed(xs: [Expr], i: Int, f: (Expr, Int) -> Expr): [Expr] = match xs {
   [] -> []
