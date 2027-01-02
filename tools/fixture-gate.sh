@@ -19,6 +19,7 @@
 #   stderr-match=R   stderr has a line matching the extended regex R, `~` standing for a space
 #   threads=A,B,..   run once per KAI_THREADS value, each run diffed
 #   stack            run on an 8 MiB main stack
+#   release          native only: build with --release
 #   nogold           skip the golden diff (a fixture whose property is its trap)
 #   llvm             skip unless the compiler was built with the native backend (KAI_LLVM=1)
 #   strict           asan only: -fno-sanitize-recover=all on the make CFLAGS

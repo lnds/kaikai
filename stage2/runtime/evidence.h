@@ -354,13 +354,23 @@ static void kai_unw_release_named(KaiFiber *f, KaiUnwEntry e) {
     else kai_const_abandon(f, (KaiValue *) e.base);
 }
 
+/* A slot may hold a tagged `Result` word; every cell is 8-byte aligned, and
+ * low bits 110 mark an `Err` of an immediate, which owns nothing. */
+static inline void kai_unw_decref(KaiValue *v) {
+    if (v != NULL && !kai_is_value(v)) {
+        if (((uintptr_t) v & 6) == 6) return;
+        v = (KaiValue *) ((uintptr_t) v & ~(uintptr_t) 7);
+    }
+    if (v != NULL) kai_decref(v);
+}
+
 /* Release every slot above `mark`, innermost frame first. */
 KAI_RT_SHARED void kai_unw_release_to(KaiFiber *f, uint32_t mark) {
     while (f->unw_top > mark) {
         KaiUnwEntry e = f->unw_buf[--f->unw_top];
         if (e.n < 0) kai_unw_release_named(f, e);
         for (intptr_t i = 0; i < e.n; i++) {
-            if (e.base[i] != NULL) kai_decref(e.base[i]);
+            kai_unw_decref(e.base[i]);
         }
     }
 }
