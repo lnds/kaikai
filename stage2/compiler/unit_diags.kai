@@ -3,41 +3,118 @@
 import compiler.diag
 import compiler.infer_index
 import compiler.unit_surface
+import core.string.{to_byte_array}
 
-## The warnings of a unit, a list for each pass that finds them in its code. A record names a file by its module.
-#[derive(BinSerialize)]
-pub(pkg) type UnitDiags = {
+## The warnings a build finds, a list for each pass that finds them in the code of a unit.
+pub(pkg) type Found = {
   scope: [Diagnostic],
   resolve: [Diagnostic],
   brand: [Diagnostic],
   typed: [Diagnostic]
 }
 
+# The uses of one deprecation message in a unit: how many, and the first encoded.
+#[derive(BinSerialize)]
+pub(pkg) type Uses = { message: String, count: Int, first: String }
+
+## The warnings a unit's record keeps, naming a file by its module. What prints needs no more than the first use of each deprecation message and how many there are, so `resolve` leaves the uses out and `every`, decoded only for a report of all diagnostics, holds the resolver's whole list when it has some.
+#[derive(BinSerialize)]
+pub(pkg) type UnitDiags = {
+  scope: [Diagnostic],
+  resolve: [Diagnostic],
+  brand: [Diagnostic],
+  typed: [Diagnostic],
+  deprecated: [Uses],
+  every: String
+}
+
+#[derive(BinSerialize)]
+type Stored = { diags: [Diagnostic] }
+
+fn encoded(ds: [Diagnostic]): String {
+  let bytes = to_bytes(Stored { diags: ds })
+  bytes_get_string(bytes, 0, array_length(bytes))
+}
+
+fn decoded(text: String): [Diagnostic] = match stored_from_bytes(to_byte_array(text), 0) {
+  Ok(c) -> c.value.diags
+  Err(e) -> panic("units: unreadable warnings in a record: #{e}")
+}
+
 ## The files of the modules of a unit, and its warnings when its code is not read.
 pub(pkg) type DiagUnit = { srcs: [SurfaceSrc], kept: Option[UnitDiags] }
+
+# A unit and the warnings it gives when its code is not read.
+type Slot = { srcs: [SurfaceSrc], kept: Option[[Diagnostic]] }
 
 ## `fresh`, the diagnostics of a pass, by unit in the order of `units`: a unit whose code is not read gives the warnings `pick` takes of those kept, in place of any found in what was read of it. Errors stay.
 pub(pkg) fn replayed(
   units: [DiagUnit],
   pick: (UnitDiags) -> [Diagnostic],
   fresh: [Diagnostic]
-): [Diagnostic] = match (units, fresh) {
+): [Diagnostic] =
+  placed_in(map(units, u => Slot { srcs: u.srcs, kept: map(u.kept, pick) }), fresh)
+
+## The resolver's diagnostics with the kept warnings in them, and for each deprecation message the uses they stand for without listing.
+pub(pkg) type Resolved = { diags: [Diagnostic], hidden: [(String, Int)] }
+
+## `replayed` for the resolver. With `every` each kept use is listed, as a report of all diagnostics needs; without it a message is listed by its first use among the units not read and the others are counted.
+pub(pkg) fn replayed_resolve(units: [DiagUnit], every: Bool, fresh: [Diagnostic]): Resolved =
+  if every {
+    Resolved { diags: replayed(units, whole, fresh), hidden: [] }
+  } else {
+    let (slots, hidden) = foldl(units, ([], []), (acc, u) => {
+      let (done, counted) = acc
+      match u.kept {
+        Some(k) -> {
+          let (firsts, counted) = counted_in(k.deprecated, counted, [])
+          ([Slot { srcs: u.srcs, kept: Some(k.resolve ++ firsts) }, ...done], counted)
+        }
+        None -> ([Slot { srcs: u.srcs, kept: None }, ...done], counted)
+      }
+    })
+    Resolved { diags: placed_in(list.reverse(slots), fresh), hidden }
+  }
+
+fn whole(k: UnitDiags): [Diagnostic] = if k.every == "" { k.resolve } else { decoded(k.every) }
+
+# The uses of a unit added to `counted`; the first use of a message not counted yet is listed.
+fn counted_in(
+  uses: [Uses],
+  counted: [(String, Int)],
+  firsts: [Diagnostic]
+): ([Diagnostic], [(String, Int)]) = match uses {
+  [] -> (list.reverse(firsts), counted)
+  [u, ...rest] ->
+    if any(counted, c => c.fst == u.message) {
+      counted_in(rest, added(counted, u.message, u.count), firsts)
+    } else {
+      counted_in(
+        rest,
+        [(u.message, u.count - 1), ...counted],
+        list.reverse(decoded(u.first)) ++ firsts
+      )
+    }
+}
+
+fn added(counted: [(String, Int)], message: String, n: Int): [(String, Int)] = map(
+  counted,
+  c => if c.fst == message { (message, c.snd + n) } else { c }
+)
+
+fn placed_in(units: [Slot], fresh: [Diagnostic]): [Diagnostic] = match (units, fresh) {
   ([], _) -> fresh
   (_, []) -> flat_map(
     units,
     u => match u.kept {
-      Some(k) -> restored(pick(k), u.srcs)
+      Some(k) -> restored(k, u.srcs)
       None -> []
     }
   )
-  _ -> merged(units, pick, fresh)
+  _ -> merged(units, fresh)
 }
 
-fn merged(
-  units: [DiagUnit],
-  pick: (UnitDiags) -> [Diagnostic],
-  fresh: [Diagnostic]
-): [Diagnostic] {
+fn merged(units: [Slot], fresh: [Diagnostic]): [Diagnostic] {
   let placed = enumerate(units)
   let places = foldl(
     placed,
@@ -49,7 +126,7 @@ fn merged(
   let grouped = flat_map(placed, u => {
     let own = chained(by_place, "#{u.fst}")
     match u.snd.kept {
-      Some(k) -> restored(pick(k), u.snd.srcs) ++ filter(own, diag_is_error)
+      Some(k) -> restored(k, u.snd.srcs) ++ filter(own, diag_is_error)
       None -> own
     }
   })
@@ -129,7 +206,7 @@ pub(pkg) type DiagIndex = {
 }
 
 ## The index of the warnings among `all`.
-pub(pkg) fn diag_index(all: UnitDiags): DiagIndex = DiagIndex {
+pub(pkg) fn diag_index(all: Found): DiagIndex = DiagIndex {
   scope: by_file(all.scope),
   resolve: by_file(all.resolve),
   brand: by_file(all.brand),
@@ -151,10 +228,24 @@ pub(pkg) fn kept_of(ix: DiagIndex, srcs: [SurfaceSrc]): UnitDiags {
       d => if diag_file(d) == s.file { [renamed(d, _file => s.mod)] } else { [] }
     )
   )
+  let resolve = of(ix.resolve)
+  let (uses, others) = partition(resolve, is_deprecation)
   UnitDiags {
     scope: of(ix.scope),
-    resolve: of(ix.resolve),
+    resolve: others,
     brand: of(ix.brand),
-    typed: of(ix.typed)
+    typed: of(ix.typed),
+    deprecated: foldl(uses, [], used),
+    every: if uses == [] { "" } else { encoded(resolve) }
   }
+}
+
+# `acc` with one more use: `d` is the first of its message when none is counted.
+fn used(acc: [Uses], d: Diagnostic): [Uses] = match d {
+  D(_, _, _, _, message, _, _) ->
+    if any(acc, u => u.message == message) {
+      map(acc, u => if u.message == message { Uses { ...u, count: u.count + 1 } } else { u })
+    } else {
+      acc ++ [Uses { message, count: 1, first: encoded([d]) }]
+    }
 }
