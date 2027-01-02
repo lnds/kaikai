@@ -15,7 +15,11 @@ set -u
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 KAIC2="$ROOT/stage2/kaic2"
-WORK="$ROOT/stage2/build/check-threads"
+# `emit` checks the emitted C, the diagnostics and the holes; `units` the unit
+# texts; no argument runs both. Each is several whole-compiler compiles.
+PART="${1:-all}"
+case "$PART" in all|emit|units) ;; *) echo "check-threads: unknown part '$PART'" >&2; exit 2 ;; esac
+WORK="$ROOT/stage2/build/check-threads-$PART"
 FIXTURE=examples/check_threads
 EDITION="$(cat EDITION)"
 THREADS="4 16"
@@ -61,10 +65,7 @@ widen() {
   echo 'fn main() { print("wide") }' >> "$dir/main.kai"
 }
 
-widen shapes
-widen holes
-for t in 1 $THREADS; do self "$t" & done
-wait
+if [ "$PART" != emit ]; then
 for t in 1 $THREADS; do units "$t"; done
 for t in 1 $THREADS; do
   if [ -e "$WORK/units-failed.$t" ] || [ ! -s "$WORK/units.$t" ]; then
@@ -73,6 +74,17 @@ for t in 1 $THREADS; do
     exit 1
   fi
 done
+for what in units units-err; do same "$what"; done
+fi
+if [ "$PART" = units ]; then
+  [ "$fail" -eq 0 ] || exit 1
+  echo "check-threads OK (1, $(echo $THREADS | sed 's/ /, /g') threads: unit texts are identical)"
+  exit 0
+fi
+widen shapes
+widen holes
+for t in 1 $THREADS; do self "$t" & done
+wait
 for t in 1 $THREADS; do
   if [ -e "$WORK/self-failed.$t" ] || [ ! -s "$WORK/self.$t" ]; then
     echo "check-threads: FAIL — the compiler does not compile at $t threads"
@@ -86,7 +98,7 @@ for t in 1 $THREADS; do
   diags "$t" wide-json "$WORK/wide-shapes/main.kai" --diags-json
   diags "$t" wide-holes "$WORK/wide-holes/main.kai" --holes-json-scope
 done
-for what in self self-err units units-err text json holes wide-text wide-json wide-holes; do same "$what"; done
+for what in self self-err text json holes wide-text wide-json wide-holes; do same "$what"; done
 
 # expect <what> <pattern> <count>: the program still has what it is here to order.
 expect() {
@@ -101,4 +113,4 @@ diff -u "$FIXTURE/main.err.expected" "$WORK/text.shown" \
   || { echo "check-threads: FAIL — the diagnostics of $FIXTURE changed"; fail=1; }
 
 [ "$fail" -eq 0 ] || exit 1
-echo "check-threads OK (1, $(echo $THREADS | sed 's/ /, /g') threads: emitted C, unit texts, diagnostics and holes are identical)"
+echo "check-threads OK (1, $(echo $THREADS | sed 's/ /, /g') threads: emitted C, diagnostics and holes are identical)"
