@@ -602,7 +602,7 @@ test-modules: $(TARGET) build
 # `record_projection` is the no-op smoke test — no imports, so
 # rqc has an empty module table and every EField stays a
 # record-field projection.
-QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns op_two_protocols_shared constructor_qualified constructor_unmarked
+QUALIFIED_DIRS := basic alias selective local_shadow two_modules two_modules_same_name record_projection qualified_type_in_signature qualified_constructor_disambig alias_consumer_clash alias_consumer_clash_renamed private_type_alias_scope protocol_home_scope protocol_dispatch_home pub_unit_scope const_home_scope interp_const_scope qualified_record_variant_pattern const_interp_homonyms const_block_homonyms const_initialiser refine_predicate effect_alias_qualified_label core_homonym_type alias_body_home cspec_homonym_named_fns op_two_protocols_shared constructor_qualified constructor_unmarked generic_dict_link
 QUALIFIED_NEG_DIRS := unknown_export qualified_type_negative protocol_private_foreign protocol_dispatch_private pub_unit_bare_ambiguous pub_unit_cross_module qualified_record_variant_unknown const_unknown_export refine_predicate_unknown alias_body_home_neg type_as_value record_type_as_value
 
 test-modules-qualified: $(TARGET) build
@@ -6271,7 +6271,7 @@ test-perceus-1135-vec-value: $(TARGET) build
 # shows the buffers stayed unique (vec_cow=0) within the allocation bound.
 test-perceus-flat-collections: $(TARGET) build
 	@set -e; \
-	for name in sort_flat_buffer; do \
+	for name in sort_flat_buffer map_unique_in_place hashmap_unique_in_place; do \
 	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
 	    || { echo "perceus-flat-collections FAIL ($$name kaic2 errored)"; exit 1; }; \
