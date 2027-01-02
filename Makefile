@@ -674,22 +674,19 @@ tier1: test rc-leak-gate test-partition-linearity test-derive-linearity test-bin
 #
 #  shard 1 — the 4 GB self-compiles + stateful caches (memory-bound).
 #  shard 2 — the C axes of the namespace-collision corpus.
-#  shard 3 — partition + BinSerialize linearity, core text, HTTP redirects,
-#            fmt meaning-preservation corpus part 1/3.
-#  shard 4 — the whole-compiler modular self-host with the modular-escape
-#            gate, and the first half of the Perceus RC leak ledger.
-#  shard 5 — fmt fixtures + fmt self-hosting, packages, editions, kai info,
-#            and the second half of the Perceus RC leak ledger.
-#  shard 6 — fmt meaning-preservation part 2/3.
+#  shard 4 — the whole-compiler modular self-host with the modular-escape gate.
 #  shard 7 — the CLI/tooling tail and the two C-modular axes of the namespace-collision corpus.
-#  shard 8 — fmt meaning-preservation part 3/3.
-#  shard 9  — the kai CLI scripts (`test-kai-cli`).
 #  shard 10 — the self-compile cache identity gate.
-#  shard 11 — the kai CLI rebuild scripts (`test-kai-cli-rebuilds`).
+#  shards 3, 5, 6, 8, 9 and 11 — the light slice alone.
 #
-# The Perceus RC leak ledger is split in two (KAI_LEAK_SHARD): shard 4 runs
-# the first half, shard 5 the second. The demos baseline is a tier0 gate, so
-# no shard repeats it; `tier1-unsharded` carries it for the daily run.
+# The phases that are long and do not share a runner well run apart, one
+# `tier1-part-<name>` target per runner (TIER1_PARTS): the fmt
+# meaning-preservation corpus in five parts, the kai CLI scripts in three
+# groups, the Perceus RC leak ledger in two halves, the fmt fixtures with
+# packages and editions, and the linearity gates with the rebuild scripts.
+# The eight parts of the field-types gate ride the shorter ones. The demos
+# baseline is a tier0 gate, so no shard repeats it; `tier1-unsharded` carries
+# it for the daily run.
 #
 # The modular self-host (shard 4) and the cache identity gate (shard 10) only
 # detect regressions in the sources they compile, so CI passes
@@ -698,7 +695,7 @@ tier1: test rc-leak-gate test-partition-linearity test-derive-linearity test-bin
 # less fixed work without their self-compiles), so CI passes the same value to
 # every shard: shards that saw different values would compute different slices.
 #
-# Adding a phase to `tier1` means adding it to a shard. `test-doc-blocks` is the
+# Adding a phase to `tier1` means adding it to a shard or to a part. `test-doc-blocks` is the
 # exception: it runs in its own tier1.yml job so doc-only PRs run it too. The
 # light slices union to TEST_LIGHT_TARGETS, asserted by `test-light-partition`
 # in tier0.
@@ -710,7 +707,7 @@ TIER1_SELFHOSTS ?= 1
 TIER1_LIGHT_OPT ?= -O0
 # The same holds for every fixture a gate builds through bin/kai: its C
 # compile defaults to this level (KAI_C_OPT) unless the caller already set one.
-tier0 tier1 tier1-shard-%: export KAI_C_OPT ?= 0
+tier0 tier1 tier1-shard-% tier1-part-%: export KAI_C_OPT ?= 0
 tier1-light-slice = $(MAKE) -C stage2 test-light-shard SHARD=$(1) SHARDS=$(TIER1_LIGHT_SLICES) TIER1_SELFHOSTS=$(TIER1_SELFHOSTS) LIGHT_OPT=$(TIER1_LIGHT_OPT)
 tier1-shard-start = @date +%s > stage2/build/tier1-shard.start
 tier1-shard-wall = @echo "tier1-shard-wall $(1) $$(( $$(date +%s) - $$(cat stage2/build/tier1-shard.start) )) selfhosts=$(TIER1_SELFHOSTS)"
@@ -742,17 +739,14 @@ tier1-shard-2: kaic2
 	$(MAKE) -C stage2 test-namespace-collisions-c-axes-1 LIGHT_OPT=$(TIER1_LIGHT_OPT)
 	$(MAKE) -C stage2 test-namespace-collisions-c-axes-2 LIGHT_OPT=$(TIER1_LIGHT_OPT)
 	$(MAKE) test-namespace-matrix
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=2/8
 	$(call tier1-shard-wall,2)
 	@echo "tier1-shard-2 OK — light slice 2/$(TIER1_LIGHT_SLICES) + namespace-collision corpus (C axes) under ratchet"
 
 tier1-shard-3: kaic2
 	$(tier1-shard-start)
 	$(call tier1-light-slice,3)
-	$(MAKE) test-partition-linearity test-derive-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
-	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=1/3
 	$(call tier1-shard-wall,3)
-	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES) + partition + BinSerialize linearity + stdlib test blocks + core text contracts + fmt meaning-preservation (corpus part 1/3)"
+	@echo "tier1-shard-3 OK — light slice 3/$(TIER1_LIGHT_SLICES)"
 
 # Both checks of the modular compiler are goals of one make: it is built once
 # per invocation.
@@ -761,52 +755,41 @@ tier1-shard-4: kaic2
 ifneq ($(TIER1_SELFHOSTS),0)
 	$(MAKE) -C stage2 test-modular-selfhost test-perceus-1131-modular-escape
 endif
-	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,4)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=1/8
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=4/8
 	$(call tier1-shard-wall,4)
-	@echo "tier1-shard-4 OK — whole-compiler c-modular link + modular-escape gate (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + Perceus RC leak ledger (first half) + light slice 4/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-4 OK — whole-compiler c-modular link + modular-escape gate (TIER1_SELFHOSTS=$(TIER1_SELFHOSTS)) + light slice 4/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-5: kaic2
 	$(tier1-shard-start)
-	$(MAKE) test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-independence-oracle test-packages test-editions test-info
-	KAI_LEAK_SHARD=2/2 $(MAKE) rc-leak-gate
 	$(call tier1-light-slice,5)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=5/8
 	$(call tier1-shard-wall,5)
-	@echo "tier1-shard-5 OK — fmt fixtures + fmt self-hosting + packages + editions + kai info + Perceus RC leak ledger (second half) + light slice 5/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-5 OK — light slice 5/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-6: kaic2
 	$(tier1-shard-start)
-	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=2/3
 	$(call tier1-light-slice,6)
 	$(call tier1-shard-wall,6)
-	@echo "tier1-shard-6 OK — fmt meaning-preservation (corpus part 2/3) + light slice 6/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-6 OK — light slice 6/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-7: kaic2
 	$(tier1-shard-start)
 	$(MAKE) $(TIER1_CLI_TAIL)
 	$(MAKE) -C stage2 test-namespace-collisions-modular-axes LIGHT_OPT=$(TIER1_LIGHT_OPT)
 	$(call tier1-light-slice,7)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=3/8
 	$(call tier1-shard-wall,7)
 	@echo "tier1-shard-7 OK — CLI/tooling tail + light slice 7/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-8: kaic2
 	$(tier1-shard-start)
-	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=3/3
 	$(call tier1-light-slice,8)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=8/8
 	$(call tier1-shard-wall,8)
-	@echo "tier1-shard-8 OK — fmt meaning-preservation (corpus part 3/3) + light slice 8/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-8 OK — light slice 8/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-9: kaic2
 	$(tier1-shard-start)
-	$(MAKE) test-kai-cli
 	$(call tier1-light-slice,9)
 	$(call tier1-shard-wall,9)
-	@echo "tier1-shard-9 OK — kai CLI scripts + light slice 9/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-9 OK — light slice 9/$(TIER1_LIGHT_SLICES)"
 
 tier1-shard-10: kaic2
 	$(tier1-shard-start)
@@ -819,12 +802,46 @@ endif
 
 tier1-shard-11: kaic2
 	$(tier1-shard-start)
-	$(MAKE) test-kai-cli-rebuilds
 	$(call tier1-light-slice,11)
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=6/8
-	$(MAKE) test-field-types FIELD_TYPES_SHARD=7/8
 	$(call tier1-shard-wall,11)
-	@echo "tier1-shard-11 OK — kai CLI rebuild scripts + light slice 11/$(TIER1_LIGHT_SLICES)"
+	@echo "tier1-shard-11 OK — light slice 11/$(TIER1_LIGHT_SLICES)"
+
+TIER1_PARTS := fmt-property-1 fmt-property-2 fmt-property-3 fmt-property-4 fmt-property-5 kai-cli-1 kai-cli-2 kai-cli-3 rc-leak-1 rc-leak-2 fmt-suite linearity
+tier1-field-types = $(foreach i,$(1),$(MAKE) test-field-types FIELD_TYPES_SHARD=$(i)/8 &&) true
+
+tier1-part-fmt-property-%: kaic2
+	$(MAKE) test-fmt-property FMT_PROPERTY_SHARD=$*/5
+
+tier1-part-kai-cli-1: kaic2
+	$(MAKE) test-kai-cli-part-1
+
+tier1-part-kai-cli-2: kaic2
+	$(MAKE) test-kai-cli-part-2
+
+tier1-part-kai-cli-3: kaic2
+	$(MAKE) test-kai-cli-part-3
+	@tests/run_memo.sh
+	@tests/c_opt.sh
+
+tier1-part-rc-leak-1: kaic2
+	KAI_LEAK_SHARD=1/2 $(MAKE) rc-leak-gate
+	$(call tier1-field-types,1 2)
+
+tier1-part-rc-leak-2: kaic2
+	KAI_LEAK_SHARD=2/2 $(MAKE) rc-leak-gate
+	$(call tier1-field-types,3 4)
+
+tier1-part-fmt-suite: kaic2
+	$(MAKE) test-fmt test-fmt-package test-fmt-paths test-migrate-paths test-fmt-width test-fmt-selfhost test-fmt-help-scope test-independence-oracle test-packages test-editions test-info
+	$(call tier1-field-types,5 6)
+
+tier1-part-linearity: kaic2
+	$(MAKE) test-partition-linearity test-derive-linearity test-binserialize-linearity test-stdlib-values test-core-text test-http-redirects
+	@tests/native_cache_edits.sh
+	$(call tier1-field-types,7 8)
+
+# The fmt-property parts come from a pattern rule, which a phony name would bypass.
+.PHONY: $(addprefix tier1-part-,$(filter-out fmt-property-%,$(TIER1_PARTS)))
 
 # `kai info` smoke (shell + awk + python3 for JSON validation). Guards against
 # deleted .md, broken cmd_info dispatcher, JSON-escape regressions in the awk
@@ -868,31 +885,16 @@ test-kai-cli-rebuilds: kaic2
 
 # The kai binary (tools/kai): `kai env`, dispatch of an unknown verb to a
 # `kai-<verb>` plugin on PATH, and prefix resolution in the installed layout.
+KAI_CLI_SCRIPTS_1 := tools/test-kai-cli.sh tests/kai_test_jobs.sh tests/kai_test_only.sh
+KAI_CLI_SCRIPTS_2 := tests/guard_memo.sh tests/guard_interfaces.sh tests/test_only_root.sh tests/own_blocks.sh tests/test_deps.sh tests/own_lint.sh tests/bin_memo.sh tests/cache_trim.sh tests/debug_map.sh tests/cache_limit.sh
+KAI_CLI_SCRIPTS_3 := tests/header_digest.sh tests/sha_nested.sh tests/src_entry.sh tests/build_memo.sh tests/ffi_header.sh tests/native_includes.sh tests/path_specs.sh tests/no_llvm_probe.sh tests/kai_cli_args.sh tests/kai_cli_writes.sh tests/kai_cli_stale.sh
+
 test-kai-cli: kaic2
-	@tools/test-kai-cli.sh
-	@tests/kai_test_jobs.sh
-	@tests/kai_test_only.sh
-	@tests/guard_memo.sh
-	@tests/guard_interfaces.sh
-	@tests/test_only_root.sh
-	@tests/own_blocks.sh
-	@tests/test_deps.sh
-	@tests/own_lint.sh
-	@tests/bin_memo.sh
-	@tests/cache_trim.sh
-	@tests/debug_map.sh
-	@tests/cache_limit.sh
-	@tests/header_digest.sh
-	@tests/sha_nested.sh
-	@tests/src_entry.sh
-	@tests/build_memo.sh
-	@tests/ffi_header.sh
-	@tests/native_includes.sh
-	@tests/path_specs.sh
-	@tests/no_llvm_probe.sh
-	@tests/kai_cli_args.sh
-	@tests/kai_cli_writes.sh
-	@tests/kai_cli_stale.sh
+	@set -e; for s in $(KAI_CLI_SCRIPTS_1) $(KAI_CLI_SCRIPTS_2) $(KAI_CLI_SCRIPTS_3); do $$s; done
+
+# One group of the kai CLI scripts, so CI runs each on its own runner.
+test-kai-cli-part-%: kaic2
+	@set -e; for s in $(KAI_CLI_SCRIPTS_$*); do $$s; done
 
 # Operand evaluation order under gcc on x86_64, which evaluates call
 # arguments right to left. The script refuses any other host.
