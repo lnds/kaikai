@@ -558,3 +558,14 @@ result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
 stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
 over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
+
+## Lists in loops
+
+An append to the accumulator of a self-tail-recursive function, of a
+`foldl` or of a list `var` pushes the new elements and joins them once,
+where the list is next read. A list a loop does not change is read by
+position through a cursor, so `list.nth` and `list.length` inside the loop
+do not walk it again; reading far behind the cursor builds an element table
+once. Both hold in every profile (`test-perceus-quad-loops`). A loop that
+reads its accumulator on every turn, and positional reads of a list held in
+a record field or a `var`, stay quadratic.

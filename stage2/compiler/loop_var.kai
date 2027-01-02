@@ -1,0 +1,347 @@
+## Appending to a list `var` in a loop, made linear. The appended elements
+## are kept in a builder beside the cell and joined into it where the
+## variable is next read, so every read sees what the appends wrote.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.expr_positions
+import compiler.written
+import compiler.loop_shape
+import compiler.loop_grow
+
+# The variable: its binder, and one read and one write of it to copy.
+type Cell = { ls: ListSyms, id: LocalId, get: Expr, set: Expr, builder: Expr }
+
+## `body` with every appended list `var` of it built through a builder.
+pub(pkg) fn var_appends(ls: ListSyms, body: Expr): Expr {
+  let e = with_kind(body, prc_map_expr_kind(body.kind, x => var_appends(ls, x)))
+  match e.kind {
+    EHandle(inner, eff, targs, init, Some(b), clauses, ret) ->
+      match built_var(ls, b.id, init, inner) {
+        Some(done) -> with_kind(e, EHandle(done, eff, targs, init, Some(b), clauses, ret))
+        None -> e
+      }
+    _ -> e
+  }
+}
+
+fn built_var(
+  ls: ListSyms,
+  id: LocalId,
+  init: Option[Expr],
+  inner: Expr
+): Option[Expr] =
+  match (init, cell_op(inner, id, "get"), cell_op(inner, id, "set")) {
+    (Some(i), Some(get), Some(set)) -> {
+      let b = binder_minted(concat_all(["__lv", "#{inner.line}", "_", "#{inner.col}"]))
+      let builder = read_at(inner, b.id, TyAny)
+      let c = Cell { ls, id, get, set, builder }
+      if is_list_typed(i)
+        and (not mentions(inner, id))
+        and appends_in(c, inner)
+        and stays_direct(c, inner) {
+        let make = list_call(inner, "list_builder", [], TyAny)
+        Some(block_of([let_of(b, make)], rewrite(c, inner)))
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+
+# The operation `name` of the variable `id`, when `e` is a call of it.
+fn op_of(e: Expr, id: LocalId): Option[String] = match e.kind {
+  ECall(callee, _) -> match callee.kind {
+    EOp(r) -> match r.via {
+      ViaAlias(a) -> if local_eq(a, id) { Some(written_text(r.op)) } else { None }
+      _ -> None
+    }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn is_op(e: Expr, id: LocalId, name: String): Bool = match op_of(e, id) {
+  Some(n) -> n == name
+  None -> false
+}
+
+fn cell_op(e: Expr, id: LocalId, name: String): Option[Expr] =
+  if is_op(e, id, name) { Some(e) } else { first_op(xp_children(e), id, name) }
+
+fn first_op(es: [Expr], id: LocalId, name: String): Option[Expr] = match es {
+  [] -> None
+  [e, ...rest] -> match cell_op(e, id, name) {
+    Some(found) -> Some(found)
+    None -> first_op(rest, id, name)
+  }
+}
+
+fn touches(e: Expr, id: LocalId): Bool = match op_of(e, id) {
+  Some(_) -> true
+  None -> any(xp_children(e), x => touches(x, id))
+}
+
+fn writes(e: Expr, id: LocalId): Bool =
+  is_op(e, id, "set") or any(xp_children(e), x => writes(x, id))
+
+# Some write appends to what the variable holds.
+fn appends_in(c: Cell, e: Expr): Bool = (match written_value(c, e) {
+  Some(v) -> appends(c, v)
+  None -> false
+})
+  or any(xp_children(e), x => appends_in(c, x))
+
+fn written_value(c: Cell, e: Expr): Option[Expr] = match e.kind {
+  ECall(_, [v]) -> if is_op(e, c.id, "set") { Some(v) } else { None }
+  _ -> None
+}
+
+# A function or a handler clause that reaches the variable can run in the
+# middle of an append: then the pushes would be seen early.
+fn stays_direct(c: Cell, e: Expr): Bool = match e.kind {
+  ELambda(_, _) -> not touches(e, c.id)
+  ECall(callee, args) ->
+    if runs_here(c.ls, callee) {
+      all(args, a => stays_direct(c, lambda_body(a)))
+    } else {
+      all(xp_children(e), x => stays_direct(c, x))
+    }
+  EIntrinsic(name, args) ->
+    if is_loop(name) {
+      all(args, a => stays_direct(c, lambda_body(a)))
+    } else {
+      all(xp_children(e), x => stays_direct(c, x))
+    }
+  EHandle(inner, _, _, init, _, clauses, _) -> (not any(
+    clauses,
+    cl => match cl {
+      HC(_, _, body, _, _) -> touches(body, c.id)
+    }
+  ))
+    and stays_direct(c, inner)
+    and (match init {
+      Some(i) -> stays_direct(c, i)
+      None -> true
+    })
+  _ -> all(xp_children(e), x => stays_direct(c, x))
+}
+
+## The body of a lambda argument, or the argument itself.
+pub(pkg) fn lambda_body(a: Expr): Expr = match a.kind {
+  ELambda(_, body) -> body
+  _ -> a
+}
+
+## True for the intrinsics that run their functions in place.
+pub(pkg) fn is_loop(name: Intrinsic): Bool = match name {
+  InLoopWhile -> true
+  InLoopUntil -> true
+  InLoopRepeat -> true
+  _ -> false
+}
+
+## True for the list functions that call their function argument before they
+## return, on the calling fiber.
+pub(pkg) fn runs_here(ls: ListSyms, callee: Expr): Bool =
+  calls_sym(callee, ls.map)
+    or calls_sym(callee, ls.filter)
+    or calls_sym(callee, ls.each)
+    or calls_sym(callee, ls.foldl)
+    or calls_sym(callee, ls.flat_map)
+    or calls_sym(callee, ls.any)
+    or calls_sym(callee, ls.all)
+    or calls_sym(callee, ls.count)
+    or calls_sym(callee, ls.find)
+    or calls_sym(callee, ls.filter_map)
+
+# --- the appending writes ------------------------------------------------
+
+# True when writing `v` only adds to the end on some path, and nothing on
+# any path reads the variable except as the list extended.
+fn appends(c: Cell, v: Expr): Bool = extends_cell(c, v) and quiet_append(c, v)
+
+fn extends_cell(c: Cell, v: Expr): Bool = match v.kind {
+  EIf(_, t, Some(f)) -> extends_cell(c, t) or extends_cell(c, f)
+  EMatch(_, arms) -> any(arms, a => extends_cell(c, arm_body(a)))
+  EBlock(_, Some(last)) -> extends_cell(c, last)
+  _ -> match split_chain(c, v) {
+    Some(_) -> true
+    None -> false
+  }
+}
+
+# One append of a chain: what is extended, and what goes at its end.
+type Link = { left: Expr, more: Expr }
+
+fn split_chain(c: Cell, v: Expr): Option[Link] = match v.kind {
+  EBinop(BoConcat, l, r) ->
+    if is_list_typed(v) { Some(Link { left: l, more: r }) } else { None }
+  ECall(callee, [l, r]) ->
+    if calls_sym(callee, c.ls.list_append) { Some(Link { left: l, more: r }) } else { None }
+  EList([ElSpread(x), e0, ...more]) ->
+    Some(Link { left: x, more: with_kind(v, EList([e0, ...more])) })
+  _ -> None
+}
+
+# The variable with appends on its right and nothing else, reading it nowhere
+# but at the left end: the values appended, in order.
+fn chain_of(c: Cell, v: Expr, after: [Expr]): Option[[Expr]] =
+  if is_op(v, c.id, "get") {
+    Some(after)
+  } else {
+    match split_chain(c, v) {
+      Some(k) ->
+        if touches(k.more, c.id) { None } else { chain_of(c, k.left, [k.more, ...after]) }
+      None -> None
+    }
+  }
+
+# The shape `pushes` can turn into statements.
+fn quiet_append(c: Cell, v: Expr): Bool = match v.kind {
+  EIf(cond, t, Some(f)) -> (not touches(cond, c.id))
+    and quiet_append(c, t)
+    and quiet_append(c, f)
+  EMatch(scr, arms) -> (not touches(scr, c.id)) and all(arms, a => quiet_arm(c, a))
+  EBlock(stmts, Some(last)) -> (not touches(with_kind(v, EBlock(stmts, None)), c.id))
+    and quiet_append(c, last)
+  _ -> is_some(chain_of(c, v, []))
+}
+
+fn quiet_arm(c: Cell, a: Arm): Bool = match a {
+  Arm(_, Some(g), body) -> (not touches(g, c.id)) and quiet_append(c, body)
+  Arm(_, None, body) -> quiet_append(c, body)
+}
+
+# `v`, an append on the variable, as pushes into the builder.
+fn pushes(c: Cell, v: Expr): Expr = match v.kind {
+  EIf(cond, t, Some(f)) ->
+    node_at(v, EIf(rewrite(c, cond), pushes(c, t), Some(pushes(c, f))), TyUnit)
+  EMatch(scr, arms) -> node_at(
+    v,
+    EMatch(
+      rewrite(c, scr),
+      map(
+        arms,
+        a => match a {
+          Arm(p, g, body) -> Arm(p, g, pushes(c, body))
+        }
+      )
+    ),
+    TyUnit
+  )
+  EBlock(stmts, Some(last)) -> match rewrite(c, with_kind(v, EBlock(stmts, None))).kind {
+    EBlock(done, _) -> node_at(v, EBlock(done, Some(pushes(c, last))), TyUnit)
+    _ -> unit_at(v)
+  }
+  _ -> match chain_of(c, v, []) {
+    Some(parts) -> push_parts(c, v, map_values(c, parts))
+    None -> unit_at(v)
+  }
+}
+
+fn unit_at(at: Expr): Expr = node_at(at, EUnit, TyUnit)
+
+# A value to append: one element, or a whole list.
+type Value = { value: Expr, whole: Bool }
+
+fn map_values(c: Cell, parts: [Expr]): [Value] = flat_map(
+  parts,
+  r => match r.kind {
+    EList(els) ->
+      if is_plain_literal(r) {
+        flat_map(
+          els,
+          el => match el {
+            ElPlain(x) -> [Value { value: rewrite(c, x), whole: false }]
+            ElSpread(_) -> []
+          }
+        )
+      } else {
+        [Value { value: rewrite(c, r), whole: true }]
+      }
+    _ -> [Value { value: rewrite(c, r), whole: true }]
+  }
+)
+
+# Every value is computed before the first push, so one that does not return
+# leaves the variable as it was.
+fn push_parts(c: Cell, at: Expr, values: [Value]): Expr = match values {
+  [] -> unit_at(at)
+  [v] -> push_value(c, v.value, v.whole)
+  _ -> bind_parts(c, at, values, 0, [], [])
+}
+
+fn bind_parts(
+  c: Cell,
+  at: Expr,
+  values: [Value],
+  i: Int,
+  binds: [Stmt],
+  calls: [Stmt]
+): Expr =
+  match values {
+    [] -> node_at(
+      at,
+      EBlock(list.reverse(binds) ++ list.reverse(calls), Some(unit_at(at))),
+      TyUnit
+    )
+    [v, ...rest] -> {
+      let b = binder_minted(
+        concat_all(["__lv_p", "#{at.line}", "_", "#{at.col}", "_", "#{i}"])
+      )
+      let read = read_at(v.value, b.id, type_of(v.value))
+      bind_parts(
+        c,
+        at,
+        rest,
+        i + 1,
+        [let_of(b, v.value), ...binds],
+        [SExprStmt(push_value(c, read, v.whole)), ...calls]
+      )
+    }
+  }
+
+fn push_value(c: Cell, x: Expr, whole: Bool): Expr =
+  list_call(
+    x,
+    if whole { "list_builder_extend" } else { "list_builder_push" },
+    [c.builder, x],
+    TyUnit
+  )
+
+# --- every other use -------------------------------------------------------
+
+# Writes that append push; other writes drop what was pushed; reads join
+# what was pushed into the cell first.
+fn rewrite(c: Cell, e: Expr): Expr =
+  match written_value(c, e) {
+    Some(v) -> if appends(c, v) { pushes(c, v) } else { replaced(c, e, v) }
+    None -> if is_op(e, c.id, "get") {
+      flushed(c, e)
+    } else {
+      with_kind(e, prc_map_expr_kind(e.kind, x => rewrite(c, x)))
+    }
+  }
+
+fn replaced(c: Cell, e: Expr, v: Expr): Expr {
+  let b = binder_minted(concat_all(["__lv_v", "#{e.line}", "_", "#{e.col}"]))
+  let value = rewrite(c, v)
+  let clear = list_call(e, "list_builder_clear", [c.builder], TyUnit)
+  block_of(
+    [let_of(b, value), SExprStmt(clear)],
+    write_of(c, read_at(value, b.id, type_of(value)))
+  )
+}
+
+fn write_of(c: Cell, v: Expr): Expr = match c.set.kind {
+  ECall(callee, _) -> with_kind(c.set, ECall(callee, [v]))
+  _ -> v
+}
+
+fn flushed(c: Cell, e: Expr): Expr {
+  let whole = list_call(e, "list_builder_flush", [c.builder, e], type_of(e))
+  block_of([SExprStmt(write_of(c, whole))], e)
+}

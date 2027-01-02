@@ -686,6 +686,15 @@ static KaiValue *_kai_core_ref_take_thunk(KaiValue *s, KaiValue **a, int n)     
 static KaiValue *_kai_core_ref_store_thunk(KaiValue *s, KaiValue **a, int n)     { (void) s; (void) n; return kai_core_ref_store(a[0], a[1]); }
 static KaiValue *_kai_core_list_length_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_list_length(a[0]); }
 static KaiValue *_kai_core_list_append_thunk(KaiValue *s, KaiValue **a, int n)    { (void) s; (void) n; return kai_core_list_append(a[0], a[1]); }
+static KaiValue *_kai_core_list_append_reversed_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_append_reversed(a[0], a[1]); }
+static KaiValue *_kai_core_list_builder_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_builder(); }
+static KaiValue *_kai_core_list_builder_push_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_builder_push(a[0], a[1]); }
+static KaiValue *_kai_core_list_builder_extend_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_builder_extend(a[0], a[1]); }
+static KaiValue *_kai_core_list_builder_flush_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_builder_flush(a[0], a[1]); }
+static KaiValue *_kai_core_list_builder_clear_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_builder_clear(a[0]); }
+static KaiValue *_kai_core_list_cursor_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_cursor(a[0]); }
+static KaiValue *_kai_core_list_cursor_nth_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_cursor_nth(a[0], a[1]); }
+static KaiValue *_kai_core_list_cursor_length_thunk(KaiValue *s, KaiValue **a, int n) { (void) s; (void) a; (void) n; return kai_core_list_cursor_length(a[0]); }
 static KaiValue *_kai_core_list_reverse_thunk(KaiValue *s, KaiValue **a, int n)   { (void) s; (void) n; return kai_core_list_reverse(a[0]); }
 static KaiValue *_kai_core_map_thunk(KaiValue *s, KaiValue **a, int n)            { (void) s; (void) n; return kai_core_map(a[0], a[1]); }
 static KaiValue *_kai_core_flat_map_thunk(KaiValue *s, KaiValue **a, int n)       { (void) s; (void) n; return kai_core_flat_map(a[0], a[1]); }

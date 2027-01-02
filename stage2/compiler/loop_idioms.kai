@@ -1,0 +1,227 @@
+## The loops that would walk a list once per turn, made linear: appending to
+## an accumulator, a fold or a `var`, and reading a list by position. Runs on
+## typed declarations after local functions are lifted, and leaves a
+## declaration with none of these shapes as it was.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.expr_positions
+import compiler.symtab
+import compiler.spec_names
+import compiler.written
+import compiler.loop_shape
+import compiler.loop_append
+import compiler.loop_var
+import compiler.loop_index
+
+## The declarations rewritten, with the table rows and specialised names of
+## the loops added.
+pub(pkg) type Looped = { decls: [Decl], rows: [NEnt], specs: [SpecName] }
+
+# What names the loops split out of a declaration: its module, its own
+# linked name and, for an instance, the name it is emitted under.
+type Host = { fid: FnId, name: String, spelled: String, mo: Option[String], root: String }
+
+type Flags = { append: Bool, index: Bool, cell: Bool }
+
+## The runtime functions of `core.list` a rewritten body calls.
+pub(pkg) fn loop_runtime_names(): [String] =
+  [
+    "list_reverse",
+    "list_append",
+    "list_append_reversed",
+    "list_builder",
+    "list_builder_push",
+    "list_builder_extend",
+    "list_builder_flush",
+    "list_builder_clear",
+    "list_cursor",
+    "list_cursor_nth",
+    "list_cursor_length"
+  ]
+
+## The symbols of those functions. Nothing a program writes names them, so
+## the typer is asked for them and the core cut keeps them.
+pub(pkg) fn loop_runtime_syms(): [SymId] = map(loop_runtime_names(), n => list_sym(n))
+
+## `decls` with their quadratic list loops rewritten.
+pub(pkg) fn loop_idioms(
+  decls: [Decl],
+  tab: SymTab,
+  specs: SpecNames,
+  root: String
+): Looped {
+  let ls = list_syms()
+  idioms_loop(ls, decls, tab, specs, root, Looped { decls: [], rows: [], specs: [] })
+}
+
+# `acc.decls` is held last first.
+fn idioms_loop(
+  ls: ListSyms,
+  ds: [Decl],
+  tab: SymTab,
+  specs: SpecNames,
+  root: String,
+  acc: Looped
+): Looped = match ds {
+  [] -> Looped { ...acc, decls: list.reverse(acc.decls) }
+  [d, ...rest] ->
+    idioms_loop(ls, rest, tab, specs, root, idioms_decl(ls, d, tab, specs, root, acc))
+}
+
+fn idioms_decl(
+  ls: ListSyms,
+  d: Decl,
+  tab: SymTab,
+  specs: SpecNames,
+  root: String,
+  acc: Looped
+): Looped = match d {
+  DFn(p, fid, tps, ps, ret, row, body, l, c, nl, nc, mo) -> {
+    let f = scan(ls, body, Flags { append: false, index: false, cell: false })
+    if f.append or f.index {
+      let host = host_of(fid, tab, specs, mo, root)
+      rewrite_fn(ls, d, host, f, acc)
+    } else {
+      Looped { ...acc, decls: [d, ...acc.decls] }
+    }
+  }
+  DTest(desc, body, l, c, mo) ->
+    Looped { ...acc, decls: [DTest(desc, block(ls, body), l, c, mo), ...acc.decls] }
+  DBench(desc, body, l, c, mo) ->
+    Looped { ...acc, decls: [DBench(desc, block(ls, body), l, c, mo), ...acc.decls] }
+  DCheck(desc, params, body, l, c, mo) ->
+    Looped { ...acc, decls: [DCheck(desc, params, block(ls, body), l, c, mo), ...acc.decls] }
+  _ -> Looped { ...acc, decls: [d, ...acc.decls] }
+}
+
+# A `test`, `bench` or `check` body: no function of its own to split.
+fn block(ls: ListSyms, body: Expr): Expr {
+  let f = scan(ls, body, Flags { append: false, index: false, cell: false })
+  let appended = if f.append { local_appends(ls, body, f) } else { body }
+  if f.index { cursor_loops(ls, appended, []) } else { appended }
+}
+
+fn local_appends(ls: ListSyms, body: Expr, f: Flags): Expr =
+  fold_appends(ls, if f.cell { var_appends(ls, body) } else { body })
+
+# Which of the shapes `e` may hold, in one walk.
+fn scan(ls: ListSyms, e: Expr, acc: Flags): Flags {
+  let here = match e.kind {
+    EBinop(BoConcat, _, _) -> if is_list_typed(e) { Flags { ...acc, append: true } } else { acc }
+    EList([ElSpread(_), _, ..._]) -> Flags { ...acc, append: true }
+    ECall(callee, [_, _]) -> if calls_sym(callee, ls.nth) {
+      Flags { ...acc, index: true }
+    } else if calls_sym(callee, ls.list_append) {
+      Flags { ...acc, append: true }
+    } else {
+      acc
+    }
+    EHandle(_, _, _, _, Some(_), _, _) -> Flags { ...acc, cell: true }
+    _ -> acc
+  }
+  foldl(xp_children(e), here, (a, x) => scan(ls, x, a))
+}
+
+fn host_of(
+  fid: FnId,
+  tab: SymTab,
+  specs: SpecNames,
+  mo: Option[String],
+  root: String
+): Host {
+  let name = concat_all([rt_name(tab, fnid_sym(fid)), "_", "#{sym_raw(fnid_sym(fid))}"])
+  let spelled = if fnid_inst(fid) == spec_none() {
+    name
+  } else {
+    written_text(spec_text(specs, fid))
+  }
+  Host { fid, name, spelled, mo, root }
+}
+
+type Loop = { fid: FnId, row: NEnt, spec: [SpecName], host: Host }
+
+# The identity of the loop `suffix` split out of `host`; the instances of one
+# function share the name and differ by instance.
+fn loop_of(host: Host, suffix: String): Loop {
+  let inst = fnid_inst(host.fid)
+  let base = if inst == spec_none() {
+    host.name
+  } else {
+    concat_all(["copy", "#{sym_raw(fnid_sym(host.fid))}"])
+  }
+  let row = NEnt(
+    NCFn,
+    concat_all(["__kai_loop_", base, suffix]),
+    host.mo ?? host.root,
+    false,
+    NmHelper
+  )
+  let fid = FnId(nent_sym(row), inst)
+  let spelled = host.spelled ++ suffix
+  let spec = if inst == spec_none() { [] } else { [SpecName(fid, written(spelled))] }
+  Loop {
+    fid,
+    row,
+    spec,
+    host: Host { ...host, fid: fid, name: base ++ suffix, spelled: spelled }
+  }
+}
+
+fn add_loop(acc: Looped, l: Loop): Looped =
+  Looped { ...acc, rows: [l.row, ...acc.rows], specs: l.spec ++ acc.specs }
+
+fn rewrite_fn(
+  ls: ListSyms,
+  d: Decl,
+  host: Host,
+  f: Flags,
+  acc: Looped
+): Looped = match d {
+  DFn(p, fid, tps, ps, ret, row, body, l, c, nl, nc, mo) -> {
+    let local = if f.append { local_appends(ls, body, f) } else { body }
+    let looping = loop_of(host, "__acc")
+    let split = if f.append { split_appends(ls, fid, looping.fid, ps, local) } else { None }
+    match split {
+      Some(s) -> {
+        let entry = DFn(p, fid, tps, ps, ret, row, s.entry, l, c, nl, nc, mo)
+        let next = DFn(false, looping.fid, tps, s.params, ret, row, s.body, l, c, nl, nc, mo)
+        let with_entry = indexed_fn(ls, entry, host, f, acc)
+        indexed_fn(ls, next, looping.host, f, add_loop(with_entry, looping))
+      }
+      None -> indexed_fn(ls, DFn(p, fid, tps, ps, ret, row, local, l, c, nl, nc, mo), host, f, acc)
+    }
+  }
+  _ -> Looped { ...acc, decls: [d, ...acc.decls] }
+}
+
+fn indexed_fn(
+  ls: ListSyms,
+  d: Decl,
+  host: Host,
+  f: Flags,
+  acc: Looped
+): Looped = match d {
+  DFn(p, fid, tps, ps, ret, row, body, l, c, nl, nc, mo) ->
+    if not f.index {
+      Looped { ...acc, decls: [d, ...acc.decls] }
+    } else {
+      let scope = map(ps, .binder.id)
+      let looping = loop_of(host, "__at")
+      match split_indexed(ls, fid, looping.fid, ps, body) {
+        Some(s) -> {
+          let entry = DFn(p, fid, tps, ps, ret, row, s.entry, l, c, nl, nc, mo)
+          let inner = cursor_loops(ls, s.body, map(s.params, .binder.id))
+          let next = DFn(false, looping.fid, tps, s.params, ret, row, inner, l, c, nl, nc, mo)
+          add_loop(Looped { ...acc, decls: [next, entry, ...acc.decls] }, looping)
+        }
+        None -> {
+          let done = DFn(p, fid, tps, ps, ret, row, cursor_loops(ls, body, scope), l, c, nl, nc, mo)
+          Looped { ...acc, decls: [done, ...acc.decls] }
+        }
+      }
+    }
+  _ -> Looped { ...acc, decls: [d, ...acc.decls] }
+}

@@ -306,13 +306,177 @@ KAI_RT_SHARED KaiValue *kai_core_list_reverse(KaiValue *xs) {
         kai_decref(xs);
         return r;
     }
+    /* A cell nothing else holds is relinked instead of copied. */
     KaiValue *acc = kai_nil();
+    KaiValue *node = kai_seq_norm(xs);
+    while (kai_is_ptr(node) && node->tag == KAI_CONS) {
+        KaiValue *next;
+        if (kai_check_unique(node)) {
+            next = node->as.cons.tail;
+            node->as.cons.tail = acc;
+            acc = node;
+        } else {
+            next = kai_incref(node->as.cons.tail);
+            acc = kai_cons(kai_incref(node->as.cons.head), acc);
+            kai_decref(node);
+        }
+        node = kai_seq_norm(next);
+    }
+    if (node) kai_decref(node);
+    return acc;
+}
+
+/* ---------- core: list builders and cursors ----------
+ *
+ * What the compiler writes in place of `xs ++ [x]` and `list.nth` inside a
+ * loop. A builder keeps the elements appended since the list was last read,
+ * newest first, in a one-slot array. A cursor remembers where the last
+ * indexed read of one list ended. */
+
+/* `front` followed by `rev` read back to front; consumes both. */
+KAI_RT_SHARED KaiValue *kai_core_list_append_reversed(KaiValue *front, KaiValue *rev) {
+    rev = kai_seq_norm(rev);
+    if (kai_is_ptr(rev) && rev->tag == KAI_NIL) return front;
+    KaiValue *back = kai_core_list_reverse(rev);
+    if (kai_is_ptr(front) && front->tag == KAI_NIL) {
+        kai_decref(front);
+        return back;
+    }
+    KaiValue *r = kai_list_append_borrow(front, back);
+    if (front) kai_decref(front);
+    kai_decref(back);
+    return r;
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_builder(void) {
+    return kai_array_make(1, kai_nil());
+}
+
+/* Moves the slot's reference into the new cell. */
+static inline void kai_list_builder_cons(KaiValue *b, KaiValue *x) {
+    b->as.arr.items[0] = kai_cons(x, b->as.arr.items[0]);
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_builder_push(KaiValue *b, KaiValue *x) {
+    kai_list_builder_cons(b, x);
+    kai_decref(b);
+    return kai_unit();
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_builder_extend(KaiValue *b, KaiValue *ys) {
+    KaiSeqIt it;
+    kai_seq_it_init(&it, ys);
+    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it))
+        kai_list_builder_cons(b, x);
+    if (ys) kai_decref(ys);
+    kai_decref(b);
+    return kai_unit();
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_builder_flush(KaiValue *b, KaiValue *front) {
+    KaiValue *rev = b->as.arr.items[0];
+    b->as.arr.items[0] = kai_nil();
+    kai_decref(b);
+    return kai_core_list_append_reversed(front, rev);
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_builder_clear(KaiValue *b) {
+    kai_decref(b->as.arr.items[0]);
+    b->as.arr.items[0] = kai_nil();
+    kai_decref(b);
+    return kai_unit();
+}
+
+/* Cursor slots. */
+enum {
+    KAI_CUR_LIST,   /* the list read */
+    KAI_CUR_NODE,   /* the cell at KAI_CUR_POS */
+    KAI_CUR_POS,
+    KAI_CUR_BACK,   /* cells walked again after reading behind the cursor */
+    KAI_CUR_TABLE,  /* every element, once reading behind has cost enough */
+    KAI_CUR_LEN,    /* -1 until asked for */
+    KAI_CUR_SLOTS
+};
+
+static inline void kai_cursor_set(KaiValue *c, int slot, KaiValue *v) {
+    KaiValue *old = c->as.arr.items[slot];
+    c->as.arr.items[slot] = v;
+    kai_decref(old);
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_cursor(KaiValue *xs) {
+    KaiValue *c = kai_array_make(KAI_CUR_SLOTS, kai_nil());
+    kai_cursor_set(c, KAI_CUR_NODE, kai_incref(xs));
+    kai_cursor_set(c, KAI_CUR_LIST, xs);
+    kai_cursor_set(c, KAI_CUR_POS, kai_int(0));
+    kai_cursor_set(c, KAI_CUR_BACK, kai_int(0));
+    kai_cursor_set(c, KAI_CUR_LEN, kai_int(-1));
+    return c;
+}
+
+static KaiValue *kai_cursor_table(KaiValue *c) {
+    KaiValue *xs = c->as.arr.items[KAI_CUR_LIST];
+    int64_t len = kai_list_len(xs);
+    KaiValue *t = kai_array_make(len, kai_nil());
     KaiSeqIt it;
     kai_seq_it_init(&it, xs);
-    for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it))
-        acc = kai_cons(x, acc);
-    if (xs) kai_decref(xs);
-    return acc;
+    for (int64_t i = 0; i < len; i++) t->as.arr.items[i] = kai_seq_it_next(&it);
+    kai_cursor_set(c, KAI_CUR_TABLE, t);
+    return t;
+}
+
+/* The element at `i` of the cursor's list, borrowed or owned owned; NULL past the end. */
+static KaiValue *kai_cursor_at(KaiValue *c, int64_t i) {
+    KaiValue *table = c->as.arr.items[KAI_CUR_TABLE];
+    if (table->tag == KAI_ARRAY)
+        return i < table->as.arr.len ? kai_incref(table->as.arr.items[i]) : NULL;
+    KaiValue *node = c->as.arr.items[KAI_CUR_NODE];
+    int64_t pos = kai_intf(c->as.arr.items[KAI_CUR_POS]);
+    if (i < pos) {
+        int64_t back = kai_intf(c->as.arr.items[KAI_CUR_BACK]) + i;
+        if (back > 64 + 4 * pos) {
+            kai_cursor_table(c);
+            return kai_cursor_at(c, i);
+        }
+        kai_cursor_set(c, KAI_CUR_BACK, kai_int(back));
+        node = c->as.arr.items[KAI_CUR_LIST];
+        pos = 0;
+    }
+    while (kai_is_ptr(node) && node->tag == KAI_CONS && pos < i) {
+        node = node->as.cons.tail;
+        pos++;
+    }
+    KaiValue *found = NULL;
+    if (kai_is_ptr(node) && node->tag == KAI_CONS) {
+        found = kai_incref(node->as.cons.head);
+    } else if (kai_is_ptr(node) && node->tag == KAI_RANGE) {
+        if (!kai_range_is_empty(node) && i - pos < kai_range_len(node))
+            found = kai_int((int64_t) ((uint64_t) node->as.range.from
+                                       + (uint64_t) (i - pos) * (uint64_t) node->as.range.step));
+    }
+    kai_cursor_set(c, KAI_CUR_NODE, kai_incref(node));
+    kai_cursor_set(c, KAI_CUR_POS, kai_int(pos));
+    return found;
+}
+
+/* `list.nth` through a cursor: consumes `c` and `i`. */
+KAI_RT_SHARED KaiValue *kai_core_list_cursor_nth(KaiValue *c, KaiValue *i) {
+    int64_t at = kai_intf(i);
+    kai_decref(i);
+    KaiValue *x = at < 0 ? NULL : kai_cursor_at(c, at);
+    kai_decref(c);
+    return x ? kai_variant_u(KAI_CTOR_SOME, 1, (KaiVarSlot[]){{.ptr = x}})
+             : kai_nullary(KAI_CTOR_NONE);
+}
+
+KAI_RT_SHARED KaiValue *kai_core_list_cursor_length(KaiValue *c) {
+    int64_t len = kai_intf(c->as.arr.items[KAI_CUR_LEN]);
+    if (len < 0) {
+        len = kai_list_len(c->as.arr.items[KAI_CUR_LIST]);
+        kai_cursor_set(c, KAI_CUR_LEN, kai_int(len));
+    }
+    kai_decref(c);
+    return kai_int(len);
 }
 
 /* ---------- core: higher order ---------- */
