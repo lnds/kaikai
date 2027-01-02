@@ -397,6 +397,22 @@ def cost_ab_refuses_trees_it_would_ignore(_tmp):
 
 
 @case
+def cost_ab_ignores_another_clones_leftovers(tmp):
+    tmpdir = os.path.join(tmp, "tmpdir")
+    t = Tree(ROOT)
+    left = []
+    for name, owner in (("cost-ab.unowned", None), ("cost-ab.foreign", "/another/clone/.git")):
+        left.append(os.path.join(tmpdir, name))
+        os.makedirs(os.path.join(left[-1], "tree-base"))
+        t.write(os.path.join(left[-1], "pid"), "999999999\n")
+        if owner:
+            t.write(os.path.join(left[-1], "owner"), owner + "\n")
+    result = t.run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent", TMPDIR=tmpdir)
+    fails(result, "dead runs of others in TMPDIR", "do not apply")
+    assert sorted(os.listdir(tmpdir)) == ["cost-ab.foreign", "cost-ab.unowned"], f"run dirs left: {os.listdir(tmpdir)}"
+
+
+@case
 def edit_cost_sees_a_cache_that_costs(tmp):
     def built(name, with_cache):
         t = Tree(f"{tmp}/{name}", "tools/edit-cost.py")

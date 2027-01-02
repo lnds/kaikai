@@ -96,24 +96,32 @@ if [ "$EXACT" = 1 ]; then
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cost-ab.XXXXXX")"
-echo $$ > "$WORK/pid"
 
-# A run dir holds its own worktrees, registered in $HERE's repository.
+# A run dir holds its own worktrees, registered in the repository named in its
+# owner file.
 drop_run() {
   local t
   for t in "$1"/tree-*; do
-    [ -d "$t" ] && git -C "$HERE" worktree remove --force "$t" >/dev/null 2>&1
+    [ -d "$t" ] && git -C "$HERE" worktree remove --force --force "$t" >/dev/null 2>&1 || true
   done
-  rm -rf "$1"
-  git -C "$HERE" worktree prune
+  rm -rf "$1" || true
+  git -C "$HERE" worktree prune >/dev/null 2>&1 || true
 }
 trap 'drop_run "$WORK"' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
-# Run dirs of killed runs: their pid is gone. A live run's dir is never touched.
+echo $$ > "$WORK/pid"
+REPO="$(git -C "$HERE" rev-parse --git-common-dir 2>/dev/null || true)"
+[ -z "$REPO" ] || REPO="$(cd "$HERE" && cd "$REPO" && pwd -P)"
+echo "$REPO" > "$WORK/owner"
+
+# Run dirs of this repository's killed runs: their pid is gone. A live run's
+# dir and another clone's are never touched.
 for d in "${TMPDIR:-/tmp}"/cost-ab.*/; do
-  [ -f "$d/pid" ] && [ "${d%/}" != "$WORK" ] || continue
-  kill -0 "$(cat "$d/pid")" 2>/dev/null || drop_run "${d%/}"
+  d="${d%/}"
+  [ "$d" != "$WORK" ] && [ -f "$d/pid" ] && [ -f "$d/owner" ] || continue
+  [ "$(cat "$d/owner" 2>/dev/null)" = "$REPO" ] || continue
+  kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null || drop_run "$d"
 done
 
 # A compiler built from a ref: two fast hops, so its source is compiled by a
