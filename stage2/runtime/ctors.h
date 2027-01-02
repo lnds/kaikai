@@ -183,7 +183,8 @@ void kai_free_one(KaiValue *v, int depth, KaiFreeStack *st) {
             if (v->as.clo.n_captures > 1) kai_caps_free(v->as.clo.captures, v->as.clo.n_captures);
             break;
         case KAI_ARRAY:
-            for (int64_t i = 0; i < v->as.arr.len; ++i) kai_drop_child(v->as.arr.items[i], depth, st);
+            for (int64_t i = 0; !v->sub && i < v->as.arr.len; ++i)
+                kai_drop_child(v->as.arr.items[i], depth, st);
             kai_heap_free(v->as.arr.items);
             break;
         case KAI_VEC: {

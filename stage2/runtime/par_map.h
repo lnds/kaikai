@@ -64,6 +64,7 @@ static void kai_freeze(KaiFreezeStack *st, KaiValue *root, KaiFreezeShared *shar
                 for (int i = 0; i < v->as.clo.n_captures; ++i) kai_freeze_push(st, v->as.clo.captures[i]);
                 break;
             case KAI_ARRAY:
+                if (v->sub) kai_array_box(v);  /* no rewrite once shared */
                 for (int64_t i = 0; i < v->as.arr.len; ++i) kai_freeze_push(st, v->as.arr.items[i]);
                 break;
             case KAI_VEC:

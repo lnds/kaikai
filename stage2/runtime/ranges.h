@@ -552,6 +552,12 @@ static KaiValue *kai_deep_copy(KaiValue *v, KaiCopyMode mode) {
             KaiValue *c = kai_alloc(KAI_ARRAY);
             c->as.arr.len = len;
             c->as.arr.cap = len > 0 ? len : 1;
+            if (v->sub) {
+                c->sub = v->sub;
+                c->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) c->as.arr.cap * sizeof(double));
+                memcpy(c->as.arr.items, v->as.arr.items, (size_t) len * sizeof(double));
+                return c;
+            }
             c->as.arr.items = (KaiValue **) kai_heap_malloc((size_t) c->as.arr.cap * sizeof(KaiValue *));
             for (int64_t i = 0; i < len; ++i)
                 c->as.arr.items[i] = kai_deep_copy(v->as.arr.items[i], mode);
