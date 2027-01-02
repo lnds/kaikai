@@ -186,7 +186,7 @@ Non-List head dispatch is gated on edition `hanga-roa` or later.
 
 ## Chains that fuse
 
-A chain over a list or a range of `Int` compiles to one loop with no
+A chain over a list, `string.chars(s)` or a range of `Int` compiles to one loop with no
 intermediate list when its stages are `|`, `|?`, `map`, `filter`,
 `take` or `drop`, it ends in `sum`, `product`, `length`, `count`,
 `foldl`, `any`, `all`, `max`, `min`, `find` or nothing (the last three

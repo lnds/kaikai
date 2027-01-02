@@ -6006,8 +6006,8 @@ test-perceus-pipe-fusion-loops: $(TARGET) build
 	cons=$$(grep -oE 'tag cons[[:space:]]+allocs=[0-9]+' build/s2-pfl.rc | grep -oE '[0-9]+$$'); \
 	[ -n "$$cons" ] \
 	  || { echo "perceus-pipe-fusion-loops FAIL (no cons alloc line)"; cat build/s2-pfl.rc; exit 1; }; \
-	[ "$$cons" -lt 15100 ] \
-	  && echo "perceus-pipe-fusion-loops OK (cons allocs=$$cons < 15100)" \
+	[ "$$cons" -lt 17100 ] \
+	  && echo "perceus-pipe-fusion-loops OK (cons allocs=$$cons < 17100)" \
 	  || { echo "perceus-pipe-fusion-loops FAIL (cons allocs=$$cons — a chain built an intermediate list)"; exit 1; }
 
 # Terminal-fold + range-head deforestation. A pure

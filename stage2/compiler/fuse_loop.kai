@@ -35,6 +35,7 @@ fn inner_first(c: FzChain, sub: Subst): FzChain =
     source: match c.source {
       FzList(e) -> FzList(fz_rewrite(e, sub))
       FzVec(e) -> FzVec(fz_rewrite(e, sub))
+      FzChars(e) -> FzChars(fz_rewrite(e, sub))
       FzRange(binds, a, b, step) -> FzRange(
         map(binds, s => inf_map_stmt_exprs(s, x => fz_rewrite(x, sub))),
         fz_rewrite(a, sub),
@@ -93,6 +94,7 @@ fn codomain(f: Expr): Ty = match ty_of(f) {
 
 fn elem_ty(source: FzSource): Ty = match source {
   FzRange(_, _, _, _) -> TyInt
+  FzChars(_) -> TyChar
   FzList(e) -> match ty_of(e) {
     TyListT(a) -> a
     _ -> TyAny
@@ -103,11 +105,11 @@ fn elem_ty(source: FzSource): Ty = match source {
   }
 }
 
-# A call of the `vec` function `name`.
-fn vec_call(at: At, name: String, args: [Expr], ret: Ty): Expr {
+# A call of the function `name` of the core module `m`.
+fn core_call(at: At, m: CoreModule, name: String, args: [Expr], ret: Ty): Expr {
   let f = node(
     at,
-    ESym(sym_derive(NCFn, name, core_module_name(CmVec)), spec_none()),
+    ESym(sym_derive(NCFn, name, core_module_name(m)), spec_none()),
     pure_fn_ty(map(args, x => ty_of(x)), ret)
   )
   node(at, ECall(f, args), ret)
@@ -145,7 +147,7 @@ fn consumer_slots(at: At, sink: FzSink, drains: Bool, result: Ty): [Slot] = matc
   FzMax -> found_slots(at)
   FzMin -> found_slots(at)
   FzCollect -> []
-  FzCollectVec -> [acc_slot(at, result, vec_call(at, "empty", [], result))]
+  FzCollectVec -> [acc_slot(at, result, core_call(at, CmVec, "empty", [], result))]
 }
 
 fn acc_slot(at: At, t: Ty, seed: Expr): Slot = Slot { binder: binder(at, "acc"), ty: t, seed }
@@ -207,6 +209,7 @@ fn build(c: FzChain, root: Expr): Expr {
   let walk = match c.source {
     FzList(e) -> list_walk(loop, staged.stages, e, elem_ty(c.source))
     FzVec(e) -> vec_walk(loop, staged.stages, e, elem_ty(c.source))
+    FzChars(e) -> chars_walk(loop, staged.stages, e)
     FzRange(binds, a, b, step) -> wrap(at, binds, range_walk(loop, staged.stages, a, b, step))
   }
   wrap(at, staged.binds, walk)
@@ -414,7 +417,7 @@ fn consume(l: Loop, x: Expr, next: Expr, cur: [Expr]): Expr {
     FzMax -> extreme(l, BoGt, x, next, cur)
     FzMin -> extreme(l, BoLt, x, next, cur)
     FzCollect -> node(l.at, EList([ElPlain(x), ElSpread(again(l, next, cur))]), l.result)
-    FzCollectVec -> again(l, next, put(cur, 0, vec_call(l.at, "push", [acc, x], l.result)))
+    FzCollectVec -> again(l, next, put(cur, 0, core_call(l.at, CmVec, "push", [acc, x], l.result)))
   }
 }
 
@@ -518,7 +521,7 @@ fn vec_walk(l: Loop, stages: [FzStage], source: Expr, a: Ty): Expr {
   let turn = let_in(
     l.at,
     x,
-    vec_call(l.at, "get", [vec, iv], a),
+    core_call(l.at, CmVec, "get", [vec, iv], a),
     element(
       l,
       stages,
@@ -531,7 +534,51 @@ fn vec_walk(l: Loop, stages: [FzStage], source: Expr, a: Ty): Expr {
   )
   let done = binop(l, BoGe, iv, read(l.at, n, TyInt), TyBool)
   let walk = looped(l, i, if_else(l, done, finish(l), turn), int_lit(l.at, 0))
-  let_in(l.at, v, source, let_in(l.at, n, vec_call(l.at, "length", [vec], TyInt), walk))
+  let_in(l.at, v, source, let_in(l.at, n, core_call(l.at, CmVec, "length", [vec], TyInt), walk))
+}
+
+# Decodes as `string.chars` does: a byte that starts no codepoint is one
+# element of its own.
+fn chars_walk(l: Loop, stages: [FzStage], source: Expr): Expr {
+  let str = binder(l.at, "s")
+  let n = binder(l.at, "len")
+  let off = binder(l.at, "off")
+  let cp = binder(l.at, "cp")
+  let w = binder(l.at, "w")
+  let text = read(l.at, str, TyString)
+  let at = read(l.at, off, TyInt)
+  let width = read(l.at, w, TyInt)
+  let step = node(
+    l.at,
+    EIf(binop(l, BoLe, width, int_lit(l.at, 0), TyBool), int_lit(l.at, 1), Some(width)),
+    TyInt
+  )
+  let x = binder(l.at, "x")
+  let next = binop(l, BoAdd, at, step, TyInt)
+  let turn = let_in(
+    l.at,
+    cp,
+    core_call(l.at, CmString, "string_cp_at", [text, at], TyInt),
+    let_in(
+      l.at,
+      w,
+      core_call(l.at, CmString, "string_cp_len", [text, at], TyInt),
+      let_in(
+        l.at,
+        x,
+        core_call(l.at, CmChar, "int_to_char", [read(l.at, cp, TyInt)], TyChar),
+        element(l, stages, read(l.at, x, TyChar), next, reads(l), 0, 0)
+      )
+    )
+  )
+  let done = binop(l, BoGe, at, read(l.at, n, TyInt), TyBool)
+  let walk = looped(l, off, if_else(l, done, finish(l), turn), int_lit(l.at, 0))
+  let_in(
+    l.at,
+    str,
+    source,
+    let_in(l.at, n, core_call(l.at, CmString, "string_length", [text], TyInt), walk)
+  )
 }
 
 # The bounds and the step are read once, in the order the range writes

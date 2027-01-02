@@ -1212,7 +1212,7 @@ builds no intermediate list.
 
 | part     | forms                                                          |
 |----------|----------------------------------------------------------------|
-| source   | a list value; a `Vec` (through `vec.map`, `vec.filter`, `vec.foldl` or `vec.to_list`); a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
+| source   | a list value; a `Vec` (through `vec.map`, `vec.filter`, `vec.foldl` or `vec.to_list`); `string.chars(s)`; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
 | stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`, `\|> take(n)`, `\|> drop(n)` |
 | consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max`, `min` and `find(p)` (`Int`), or none (the result is built once) |
 
@@ -1244,7 +1244,7 @@ with no list between.
 A `|` chain into the `foldl` of a container with its own `Sequence`
 instance rewrites to that `foldl`, and a `|` chain over a range annotated
 `Vec[t]` is collected into one pre-sized buffer. `lazy` sequences,
-`Array`, `Map`, `Set` and strings are not fused.
+`Array`, `Map`, `Set` and `string.bytes` are not fused.
 
 ## 12. Multi-clause function bodies — `case`-led arms
 
