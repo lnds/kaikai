@@ -113,7 +113,7 @@ fn sieve(xs: Seq[Int]): Seq[Int] = match xs {
 fn main(): Unit / Stdout {
   let primes = sieve(lazy [2..])
   primes |> take_while(p => p <= 30) |! Stdout.print("#{.}")
-  Stdout.print(int_to_string(primes |> nth(99)))
+  Stdout.print("#{primes |> nth(99)}")
 }
 ```
 
@@ -131,7 +131,7 @@ fn first_two(s: Seq[Int]): Int = match s {
   }
 }
 
-fn main(): Unit / Stdout = Stdout.print(int_to_string(first_two(lazy [3, 4, 5])))
+fn main(): Unit / Stdout = Stdout.print("#{first_two(lazy [3, 4, 5])}")
 ```
 
 ## Pipes and functions

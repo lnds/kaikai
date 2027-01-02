@@ -21,6 +21,7 @@ import compiler.resolve_names
 import compiler.pipe_fusion
 import compiler.resolve_use
 import compiler.resolve_cells
+import compiler.resolve_deprecated
 import compiler.loop_lower
 import compiler.desugar_cell_access
 import compiler.or_pattern
@@ -94,7 +95,7 @@ fn bind_pat_surface(e: Env, sp: PatSurface) : RPatKind / Console + File =
 
 fn bind_pats_loop(e: Env, ps: [Pattern], acc: [Pattern]) : RPats / Console + File {
   match ps {
-    [] -> RPats(e, list_reverse(acc))
+    [] -> RPats(e, list.reverse(acc))
     [p, ...rest] -> match bind_pat(e, p) {
       RPat(e1, p1) -> bind_pats_loop(e1, rest, [p1, ...acc])
     }
@@ -105,7 +106,7 @@ fn bind_pats_loop(e: Env, ps: [Pattern], acc: [Pattern]) : RPats / Console + Fil
 # equivalent of `{ x: x }` so bind_pat handles both cases uniformly.
 fn bind_pfields_loop(e: Env, fs: [PField], acc: [PField]) : RPFields / Console + File {
   match fs {
-    [] -> RPFields(e, list_reverse(acc))
+    [] -> RPFields(e, list.reverse(acc))
     [PField(n, sub, short), ...rest] -> match bind_pat(e, sub) {
       RPat(e1, s1) -> bind_pfields_loop(e1, rest, [PField(n, s1, short), ...acc])
     }
@@ -139,7 +140,9 @@ fn chk_kind(e: Env, x: Expr) : RKind / Console + File = match x.kind {
   ESym(_, _) -> rk_same(e, x.kind)
   ELocal(_) -> rk_same(e, x.kind)
   EOp(_) -> rk_same(e, x.kind)
-  EName(name) -> chk_var(e, written_text(name), x)
+  EName(name) -> match chk_var(e, written_text(name), x) {
+    RKind(e1, k) -> RKind(warn_deprecated(e1, x, k, written_text(name)), k)
+  }
   EMark(_) -> rk_same(chk_interp_mark(e, x), x.kind)
   ECall(f, xs) -> chk_call(chk_literal_import(e, x), x, f, xs, al_count(xs))
   EField(base, fname) -> chk_field(e, base, fname)
@@ -171,7 +174,10 @@ fn chk_kind(e: Env, x: Expr) : RKind / Console + File = match x.kind {
   # The TypeExpr is validated by the resolver (sum + nullary-only)
   # in a later pass, not here.
   EVariantsOf(_, _) -> rk_same(e, x.kind)
-  EModCall(m, f) -> RKind(e, chk_modcall(e, written_text(m), written_text(f), x.kind))
+  EModCall(m, f) -> {
+    let k = chk_modcall(e, written_text(m), written_text(f), x.kind)
+    RKind(warn_deprecated_member(e, x, k, written_text(m), written_text(f)), k)
+  }
   # intrinsic args are ordinary sub-expressions (a loop intrinsic
   # carries its original callee plus the loop's lambdas); walk them so
   # name-binding issues surface exactly as in the pre-lowering call.
@@ -434,11 +440,15 @@ fn chk_cell_op(
 # nothing fits, the name read as a value so the arity error names the
 # nearest binding.
 fn chk_callee(e: Env, name: String, x: Expr, n: Int) : RExpr / Console + File = match e.rs.opens {
-  [] -> chk_ladder_callee(e, name, x, n)
+  [] -> warned(chk_ladder_callee(e, name, x, n), x, name)
   _ -> match use_bare_op(e, name, x) {
     Some(u) -> RExpr(u.env, u.expr)
-    None -> chk_ladder_callee(e, name, x, n)
+    None -> warned(chk_ladder_callee(e, name, x, n), x, name)
   }
+}
+
+fn warned(r: RExpr, x: Expr, name: String) : RExpr = match r {
+  RExpr(e, out) -> RExpr(warn_deprecated(e, x, out.kind, name), out)
 }
 
 fn chk_ladder_callee(e: Env, name: String, x: Expr, n: Int) : RExpr / Console + File {
@@ -604,7 +614,7 @@ fn chk_clauses_loop(
   stateful: Bool,
   acc: [HClause]
 ) : RClauses / Console + File = match cs {
-  [] -> RClauses(e, list_reverse(acc))
+  [] -> RClauses(e, list.reverse(acc))
   [HC(nm, params, body, l, c), ...rest] -> {
     let e1 = env_push(e)
     let e1s = if stateful { bind_state_aliases(e1, e) } else { e1 }
@@ -635,7 +645,7 @@ fn chk_handler_return(e: Env, r: HReturn, stateful: Bool) : RRet / Console + Fil
 fn chk_exprs(e: Env, xs: [Expr]) : RExprs / Console + File = chk_exprs_loop(e, xs, [])
 
 fn chk_exprs_loop(e: Env, xs: [Expr], acc: [Expr]) : RExprs / Console + File = match xs {
-  [] -> RExprs(e, list_reverse(acc))
+  [] -> RExprs(e, list.reverse(acc))
   [h, ...rest] -> match chk_expr(e, h) {
     RExpr(e1, h1) -> chk_exprs_loop(e1, rest, [h1, ...acc])
   }
@@ -648,7 +658,7 @@ fn chk_field_inits(e: Env, fs: [FieldInit]) : RFields / Console + File =
 
 fn chk_fields_loop(e: Env, fs: [FieldInit], acc: [FieldInit]) : RFields / Console + File =
   match fs {
-    [] -> RFields(e, list_reverse(acc))
+    [] -> RFields(e, list.reverse(acc))
     [FI(n, val), ...rest] -> match chk_expr(e, val) {
       RExpr(e1, v1) -> chk_fields_loop(e1, rest, [FI(n, v1), ...acc])
     }
@@ -661,7 +671,7 @@ fn chk_list_elems(e: Env, es: [ListElem]) : RElems / Console + File =
 
 fn chk_elems_loop(e: Env, es: [ListElem], acc: [ListElem]) : RElems / Console + File =
   match es {
-    [] -> RElems(e, list_reverse(acc))
+    [] -> RElems(e, list.reverse(acc))
     [ElPlain(xp), ...rest] -> match chk_expr(e, xp) {
       RExpr(e1, x1) -> chk_elems_loop(e1, rest, [ElPlain(x1), ...acc])
     }
@@ -675,7 +685,7 @@ type RArms = RArms(Env, [Arm])
 fn chk_arms(e: Env, arms: [Arm]) : RArms / Console + File = chk_arms_loop(e, arms, [])
 
 fn chk_arms_loop(e: Env, arms: [Arm], acc: [Arm]) : RArms / Console + File = match arms {
-  [] -> RArms(e, list_reverse(acc))
+  [] -> RArms(e, list.reverse(acc))
   [Arm(pat, guard, body), ...rest] -> match bind_pat(env_push(e), alternative(pat, body, acc)) {
     RPat(e2, p1) ->
       match chk_opt_expr(chk_arm_names(chk_pat_repeats(e2, p1), p1, body, acc), guard) {
@@ -707,7 +717,7 @@ type RStmts = RStmts(Env, [Stmt])
 fn chk_stmts(e: Env, ss: [Stmt]) : RStmts / Console + File = chk_stmts_loop(e, ss, [])
 
 fn chk_stmts_loop(e: Env, ss: [Stmt], acc: [Stmt]) : RStmts / Console + File = match ss {
-  [] -> RStmts(e, list_reverse(acc))
+  [] -> RStmts(e, list.reverse(acc))
   [s, ...rest] -> match chk_stmt(e, s) {
     RStmt(e1, s1) -> match s1 {
       SUse(_, _, _) -> chk_stmts_loop(e1, rest, acc)
@@ -825,7 +835,7 @@ fn chk_tys(e: Env, ts: [TypeExpr]) : RTys / Console + File =
   }
 
 fn chk_preds(e: Env, ps: [Expr], acc: [Expr]) : RExprs / Console + File = match ps {
-  [] -> RExprs(e, list_reverse(acc))
+  [] -> RExprs(e, list.reverse(acc))
   [p, ...rest] -> match env_bind(env_push(e), pred_self_binder()) {
     RBinder(inner, _) -> match chk_expr(inner, p) {
       RExpr(e1, p1) -> chk_preds(env_pop(e1), rest, [p1, ...acc])
@@ -862,7 +872,7 @@ fn op_refined(op: EffectOp) : Bool = match op {
 
 # An operation's parameters are in scope of its own signature only.
 fn chk_effect_ops(e: Env, ops: [EffectOp], acc: [EffectOp]) : REffOps / Console + File = match ops {
-  [] -> REffOps(e, list_reverse(acc))
+  [] -> REffOps(e, list.reverse(acc))
   [op, ...rest] -> if not op_refined(op) {
     chk_effect_ops(e, rest, [op, ...acc])
   } else {

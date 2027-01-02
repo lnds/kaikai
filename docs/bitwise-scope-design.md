@@ -15,7 +15,7 @@ unreadable — a SHA-256 line in `stdlib/crypto/hash.kai`:
 fn word(b0: Int, b1: Int, b2: Int, b3: Int) : Int =
   bit_or(bit_or(bit_shl(b0, 24), bit_shl(b1, 16)), bit_or(bit_shl(b2, 8), b3))
 
-fn main() : Unit / Stdout = Stdout.print(int_to_string(word(1, 2, 3, 4)))
+fn main() : Unit / Stdout = Stdout.print("#{word(1, 2, 3, 4)}")
 ```
 
 is `(b0 << 24) | (b1 << 16) | (b2 << 8) | b3` everywhere else. `crypto/hash.kai` is

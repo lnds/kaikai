@@ -53,7 +53,7 @@ fn main(): Int / Stdout {
   let label = if n > 0 { "pos" } else { "non-pos" }
   Stdout.print(label)
 
-  Stdout.print(int_to_string(sum_loop([1, 2, 3, 4, 5], 0)))
+  Stdout.print("#{sum_loop([1, 2, 3, 4, 5], 0)}")
   0
 }
 ```

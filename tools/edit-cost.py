@@ -50,7 +50,7 @@ def module(i, functions):
     return (
         f"{head}#[derive(Eq, Show)]\npub type R{i} = {{ id: Int, name: String }}\n\n"
         f"pub type S{i} = Leaf{i}(Int) | Named{i}(String)\n\n"
-        f"pub fn mk{i}(n: Int) : R{i} = R{i} {{ id: n, name: int_to_string(n) }}\n\n"
+        f"pub fn mk{i}(n: Int) : R{i} = R{i} {{ id: n, name: \"#{{n}}\" }}\n\n"
         f"fn depth{i}(s: S{i}) : Int = match s {{\n  Leaf{i}(n) -> n\n"
         f"  Named{i}(t) -> string_length(t)\n}}\n\n"
         + "\n".join(function(i, k) for k in range(functions))
@@ -67,7 +67,7 @@ def generate(root, modules, functions):
     last = modules - 1
     with open(f"{root}/main.kai", "w") as f:
         f.write(f"import m{last}\n\nfn main() : Unit / Stdout = "
-                f"Stdout.print(int_to_string(m{last}.f{last}_{functions - 1}(3)))\n")
+                f"Stdout.print(\"#{{m{last}.f{last}_{functions - 1}(3)}}\")\n")
     return f"m{modules // 2}.kai"
 
 

@@ -1,0 +1,282 @@
+#[doc("The retired builtin calls whose replacement is not a rename: `++`, `string.join` and interpolation.")]
+
+import compiler.lex
+import compiler.migrate_spans
+import compiler.parse_state
+
+# ---- calls ----
+
+# The parentheses of a call: where its `(`, top-level commas and `)` are, and what follows.
+type Call = { open: Token, commas: [Token], close: Token, last: Option[Token], after: [Token] }
+
+fn call_at(cx: Cx, more: [Token]) : Option[Call] = match more {
+  [open, ...rest] -> if text_of(cx, open) == "(" {
+    call_close(cx, open, rest, 0, [], None)
+  } else {
+    None
+  }
+  [] -> None
+}
+
+fn call_close(
+  cx: Cx,
+  open: Token,
+  rest: [Token],
+  depth: Int,
+  commas: [Token],
+  last: Option[Token]
+) : Option[Call] = match rest {
+  [] -> None
+  [t, ...more] -> {
+    let s = text_of(cx, t)
+    if depth == 0 and s == ")" {
+      Some(
+        Call { open: open, commas: list.reverse(commas), close: t, last: last, after: more }
+      )
+    } else {
+      let seen = if depth == 0 and s == "," { [t, ...commas] } else { commas }
+      let code = if is_break(t) { last } else { Some(t) }
+      call_close(cx, open, more, depth + nesting(s), seen, code)
+    }
+  }
+}
+
+# A trailing comma separates nothing.
+fn separators(cx: Cx, c: Call) : [Token] =
+  c.commas
+    |> list.filter(
+      k => match c.last {
+        Some(l) -> l.start != k.start
+        None -> true
+      }
+    )
+
+fn call_span(cx: Cx, from: Token, c: Call) : String =
+  string.byte_slice(cx.src, from.start, c.close.start + 1 - from.start) ?? ""
+
+# ---- `string.split` ----
+
+#[doc("True when the call's last argument is a string literal that is not empty: the separators `string.split` cannot panic on.")]
+pub(pkg) fn literal_separator(cx: Cx, more: [Token]) : Bool = match call_at(cx, more) {
+  Some(c) -> match c.last {
+    Some(l) -> {
+      let s = text_of(cx, l)
+      tk_is(l.kind, TkString) and s != "\"\"" and (not string.contains(s, "#" ++ "{"))
+    }
+    None -> false
+  }
+  None -> false
+}
+
+# ---- `a ++ b` ----
+
+#[doc("`list_append` and `string_concat` as `a ++ b`.")]
+pub(pkg) fn concatenated(
+  cx: Cx,
+  prev: [Token],
+  t: Token,
+  more: [Token],
+  name: String,
+  acc: Acc
+) : Acc {
+  let why = "`#{name}` is not applied to two arguments here: write `a ++ b`"
+  match call_at(cx, more) {
+    None -> by_hand(acc, t, why)
+    Some(c) -> match separators(cx, c) {
+      [comma] -> if is_pipe(before(cx, prev)) or placeholder_in(cx, c, comma) {
+        by_hand(acc, t, why)
+      } else {
+        edited(acc, concat_edits(cx, prev, t, comma, c), 1)
+      }
+      _ -> by_hand(acc, t, why)
+    }
+  }
+}
+
+# A `_` standing alone as an argument makes the call a partial application.
+fn placeholder_in(cx: Cx, c: Call, comma: Token) : Bool {
+  let first = string.byte_slice(cx.src, c.open.start + 1, comma.start - c.open.start - 1) ?? ""
+  let second = string.byte_slice(cx.src, comma.start + 1, end_of_last(c) - comma.start - 1) ?? ""
+  string.trim(first) == "_" or string.trim(second) == "_"
+}
+
+# The call's parentheses stay only where `++` would bind differently without them.
+fn concat_edits(cx: Cx, prev: [Token], name: Token, comma: Token, c: Call) : [Edit] {
+  let multi = string.contains(call_span(cx, name, c), "\n")
+  let bare =
+    (not multi) and opens_operand(before(cx, prev)) and ends_operand(following(cx, c.after))
+  let first = loose(cx, c.open.start + 1, comma.start)
+  let second = loose(cx, comma.start + 1, end_of_last(c))
+  let head = "#{if bare { "" } else { "(" }}#{if first { "(" } else { "" }}"
+  let mid = "#{if first { ")" } else { "" }} ++"
+  let tail = "#{if second { ")" } else { "" }}#{if bare { "" } else { ")" }}"
+  let opening = [
+    Edit(name.start, c.open.start + 1 - name.start, head),
+    Edit(comma.start, 1, mid),
+    Edit(c.close.start, 1, tail)
+  ]
+  let wrapped = if second { [Edit(start_after(cx.src, comma.start + 1), 0, "(")] } else { [] }
+  opening ++ wrapped ++ trailing_comma(cx, comma, c)
+}
+
+fn trailing_comma(cx: Cx, comma: Token, c: Call) : [Edit] =
+  c.commas |> list.filter(k => k.start != comma.start) |> list.map(k => Edit(k.start, 1, ""))
+
+fn following(cx: Cx, rest: [Token]) : String = match rest {
+  [] -> ""
+  [t, ..._] -> if is_break(t) { "\n" } else { text_of(cx, t) }
+}
+
+fn opens_operand(s: String) : Bool =
+  list.contains(["", "(", "[", ",", "=", "->", "{", "}", ";", ":=", "=>", "++", "else"], s)
+
+fn ends_operand(s: String) : Bool =
+  list.contains(["", "\n", ")", "]", "}", ",", ";", "{", "++", "else"], s)
+
+# Whether the argument between `from` and `to` binds more loosely than `++` allows.
+fn loose(cx: Cx, from: Int, to: Int) : Bool {
+  let arg = string.byte_slice(cx.src, from, to - from) ?? ""
+  loose_tokens(arg, tokenize(arg), 0)
+}
+
+fn loose_tokens(arg: String, ts: [Token], depth: Int) : Bool = match ts {
+  [] -> false
+  [t, ...rest] -> {
+    let s = tok_source(arg, t)
+    if depth == 0 and is_loose(s) {
+      true
+    } else {
+      loose_tokens(arg, rest, depth + nesting(s))
+    }
+  }
+}
+
+fn is_loose(s: String) : Bool =
+  is_pipe(s)
+    or list.contains(
+      [
+        "or", "and", "not", "==", "!=", "<", ">", "<=", ">=", "??", "=>", "if", "match",
+        "+", "-", "*", "/"
+      ],
+      s
+    )
+
+# ---- `string.join(parts, "")` ----
+
+#[doc("`string_concat_all(xs)` as `string.join(xs, \"\")`.")]
+pub(pkg) fn joined(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc) : Acc {
+  let piped = before(cx, prev) == "|>"
+  if list.contains(cx.bound, "string") {
+    by_hand(acc, t, "`string` names a binding here, so `string.join` cannot be written")
+  } else {
+    let head = Edit(t.start, t.length, "string.join")
+    match call_at(cx, more) {
+      Some(c) -> {
+        let sep = match c.last {
+          None -> "\"\""
+          Some(l) -> if list.any(c.commas, k => k.start == l.start) { " \"\"" } else { ", \"\"" }
+        }
+        let at = match c.last {
+          None -> c.close.start
+          Some(l) -> l.start + l.length
+        }
+        edited(acc, [head, Edit(at, 0, sep)], 1)
+      }
+      None -> if piped {
+        edited(acc, [head, Edit(t.start + t.length, 0, "(\"\")")], 1)
+      } else {
+        by_hand(acc, t, "`string_concat_all` read as a value: write `string.join(parts, \"\")`")
+      }
+    }
+  }
+}
+
+# ---- `"#{n}"` ----
+
+#[doc("`int_to_string` and `real_to_string` as interpolation or `show`.")]
+pub(pkg) fn shown(cx: Cx, prev: [Token], t: Token, more: [Token], acc: Acc) : Acc {
+  let head = before(cx, prev)
+  match call_at(cx, more) {
+    Some(c) -> if c.last |> is_none() {
+      shown_value(cx, head, t, c.close.start + 1, acc)
+    } else {
+      shown_call(cx, prev, t, c, acc)
+    }
+    None -> shown_value(cx, head, t, t.start + t.length, acc)
+  }
+}
+
+# The function itself, not a call: a pipe stage or a value handed on.
+fn shown_value(cx: Cx, head: String, t: Token, end: Int, acc: Acc) : Acc {
+  let lambda = "((n) => \"" ++ hole_open() ++ "n}\")"
+  if head == "|>" {
+    if cx.nested or (not show_captured(cx)) {
+      as_show(cx, t, Edit(t.start, end - t.start, "show"), acc)
+    } else {
+      edited(acc, [Edit(t.start, end - t.start, lambda)], 1)
+    }
+  } else if head == "|" or head == "||" {
+    edited(acc, [Edit(t.start, end - t.start, "\"" ++ hole_open() ++ ".}\"")], 1)
+  } else {
+    edited(acc, [Edit(t.start, end - t.start, lambda)], 1)
+  }
+}
+
+# An import can bring its own `show`, which would take the bare name.
+fn show_captured(cx: Cx) : Bool = cx.imports or list.contains(cx.bound, "show")
+
+fn as_show(cx: Cx, t: Token, e: Edit, acc: Acc) : Acc =
+  if show_captured(cx) {
+    by_hand(acc, t, "`show` may name another function here: write the value in an interpolation")
+  } else {
+    edited(acc, [e], 1)
+  }
+
+fn shown_call(cx: Cx, prev: [Token], t: Token, c: Call, acc: Acc) : Acc {
+  let from = c.open.start + 1
+  let to = end_of_last(c)
+  let arg = string.byte_slice(cx.src, from, to - from) ?? ""
+  let whole = cx.nested and list.is_empty(prev) and closes_body(cx, c.after)
+  let head = Edit(t.start, start_after(cx.src, from) - t.start, "")
+  let tail = Edit(to, c.close.start + 1 - to, "")
+  if whole {
+    edited(acc, [head, tail], 1)
+  } else if cx.nested or (not quotable(arg)) {
+    as_show(cx, t, Edit(t.start, t.length, "show"), acc)
+  } else {
+    edited(
+      acc,
+      [
+        Edit(head_start(head), head_length(head), "\"" ++ hole_open()),
+        Edit(to, c.close.start + 1 - to, "}\"")
+      ],
+      1
+    )
+  }
+}
+
+fn head_start(e: Edit) : Int = match e {
+  Edit(at, _, _) -> at
+}
+
+fn head_length(e: Edit) : Int = match e {
+  Edit(_, n, _) -> n
+}
+
+# An interpolation body ends at its last token or at a format spec.
+fn closes_body(cx: Cx, after: [Token]) : Bool = match after {
+  [] -> true
+  [t, ..._] -> is_break(t) or t.length == 0
+}
+
+# Whether `arg` can be written between `#{` and `}` of a literal.
+fn quotable(arg: String) : Bool =
+  not list.any(
+    ["\"", "{", "}", "#", ":", "\\", "\n", "int_to_string", "real_to_string"],
+    bad => string.contains(arg, bad)
+  )
+
+fn end_of_last(c: Call) : Int = match c.last {
+  Some(l) -> if list.any(c.commas, k => k.start == l.start) { l.start } else { l.start + l.length }
+  None -> c.close.start
+}

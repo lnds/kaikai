@@ -323,7 +323,7 @@ parameter, reversing once at the end if order matters:
 
 ```kaikai
 pub fn join_acc(xs: [String], sep: String, acc: [String]): [String] = match xs {
-  []           -> list_reverse(acc)
+  []           -> list.reverse(acc)
   [x, ...rest] -> join_acc(rest, sep, [x, sep, ...acc])
 }
 
@@ -430,6 +430,14 @@ fn main(): Int = one()
 ```
 
 Move it directly above a declaration, or write `#`.
+
+### deprecated
+
+A use of a `#[deprecated("...")]` function or constant, or a retired
+surface form (`{ case ... }` function body, `name @ pattern`). The
+compiler reports it in every mode, not only under `kai lint`; the
+message names the replacement, and `kai migrate --write` rewrites what
+is mechanical.
 
 ### tuple_lambda_destructure
 

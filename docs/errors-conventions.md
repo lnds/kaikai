@@ -92,7 +92,7 @@ fn parse(s: String) : Result[Int, ParseError] =
 #                            value type  error type
 #                            (Ok slot)   (Err slot)
   if s == "" { Err(Empty) } else {
-    match string_to_int(s) { Some(n) -> Ok(n)  None -> Err(NotANumber(s)) }
+    match string.to_int(s) { Some(n) -> Ok(n)  None -> Err(NotANumber(s)) }
   }
 
 fn main() : Int = match parse("42") { Ok(n) -> n  Err(_) -> 1 }

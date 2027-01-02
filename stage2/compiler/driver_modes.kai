@@ -3,6 +3,7 @@ The driver's small modes: the token and builtin-doc listings, the guard
 listing, migrate, mutate, and the batch list.
 """)]
 
+import compiler.migrate_retired
 import compiler.ast_ids
 import compiler.ast_decl
 import compiler.util
@@ -62,12 +63,12 @@ fn builtins_doc_loop(
 ) : Int / Console + File {
   match rels {
     [] -> {
-      print(doc_builtins_json(list_reverse(acc)))
+      print(doc_builtins_json(list.reverse(acc)))
       0
     }
     [r, ...rrest] -> match paths {
       [] -> {
-        print(doc_builtins_json(list_reverse(acc)))
+        print(doc_builtins_json(list.reverse(acc)))
         0
       }
       [p, ...prest] -> match __file_read(p) {
@@ -87,7 +88,7 @@ fn builtins_doc_loop(
               Some(ds) -> {
                 let docs = doc_strip_all(p, src, ds)
                 # "core/list.kai" -> "core/list" for the module field.
-                let mod_name = string_slice(r, 0, string_length(r) - 4)
+                let mod_name = string_slice(r, 0, string.length(r) - 4)
                 builtins_doc_loop(
                   rrest,
                   prest,
@@ -189,6 +190,7 @@ fn run_migrate_scanned(
       1
     }
     Some(_) -> run_migrate_ok(
+      path,
       out,
       if as_written { Some(src) } else { None },
       reps,
@@ -198,20 +200,52 @@ fn run_migrate_scanned(
 }
 
 fn run_migrate_ok(
+  path: String,
   out: String,
   written: Option[String],
   reps: [MigRep],
   flips: Int
 ) : Int / Console {
-  print(match written {
-    Some(src) ->
-      if mig_count_renames(reps) + flips == 0 { mut_strip_final_newline(src) } else { out }
-    None -> out
-  })
-  let report = migrate_manual_report(reps)
-  if report != "" { eprint(report) } else { () }
-  eprint("migrate: #{int_to_string(mig_count_renames(reps) + flips)} automatic rewrite(s) applied")
-  0
+  let kept = if mig_count_renames(reps) + flips == 0 { written } else { None }
+  let chosen = kept ?? out
+  let retired = respell_retired(path, chosen)
+  let toks = tokenize(retired.src)
+  let checked = parse_program_legacy(path, retired.src, toks, module_name_of_path(path))
+  match checked.decls {
+    None -> {
+      eprint(
+        "migrate: internal error — rewritten source does not parse; aborting (no file written)"
+      )
+      1
+    }
+    Some(ds) -> {
+      # A formatted file is formatted again, so respelled lines keep the canonical layout.
+      let text =
+        if retired.count > 0 {
+          fmt_program(
+            ds,
+            st_of_entries(checked.names),
+            collect_comments(retired.src, toks),
+            toks,
+            retired.src,
+            fmt_default_width()
+          )
+        } else if is_some(kept) {
+          mut_strip_final_newline(retired.src)
+        } else {
+          retired.src
+        }
+      print(text)
+      # Pointers are read off the migrated source, which is what `--write` leaves.
+      let left = respell_retired(path, text).manual
+      let report =
+        migrate_manual_report(reps ++ list.map(left, m => MRManual(m)))
+      if report != "" { eprint(report) } else { () }
+      let total = mig_count_renames(reps) + flips + retired.count
+      eprint("migrate: #{total} automatic rewrite(s) applied")
+      0
+    }
+  }
 }
 
 #[doc("""
@@ -234,13 +268,13 @@ pub(pkg) fn run_mutate_apply(
   match mut_site_at(sites, i) {
     None -> {
       eprint(
-        "mutate: no site #{int_to_string(i)} (the file has #{int_to_string(list_length(sites))})"
+        "mutate: no site #{i} (the file has #{list.length(sites)})"
       )
       1
     }
     Some(site) -> match mut_apply(site, toks, src) {
       None -> {
-        eprint("mutate: site #{int_to_string(i)} does not resolve to a source span")
+        eprint("mutate: site #{i} does not resolve to a source span")
         1
       }
       Some(out) -> run_mutate_checked(path, out, i)
@@ -251,7 +285,7 @@ pub(pkg) fn run_mutate_apply(
 fn run_mutate_checked(path: String, out: String, i: Int) : Int / Console =
   match parse_program(path, out, tokenize(out), module_name_of_path(path)).decls {
     None -> {
-      eprint("mutate: site #{int_to_string(i)} produced source that does not parse")
+      eprint("mutate: site #{i} produced source that does not parse")
       1
     }
     Some(_) -> {
@@ -264,7 +298,7 @@ fn run_mutate_checked(path: String, out: String, i: Int) : Int / Console =
 # would otherwise gain a blank last line its parent does not have.
 #[doc("`out` without the one newline `print` adds back.")]
 pub(pkg) fn mut_strip_final_newline(out: String) : String {
-  let n = string_length(out)
+  let n = string.length(out)
   if n > 0 and string_slice(out, n - 1, 1) == "\n" { string_slice(out, 0, n - 1) } else { out }
 }
 
@@ -280,15 +314,15 @@ pub type BatchEntry = BE(String, String)
 
 #[doc("The entries of a batch list, one per non-blank line `<input>\\t<output>`, or the first line that has no tab.")]
 pub(pkg) fn parse_batch_entries(content: String) : Result[[BatchEntry], String] =
-  parse_batch_entries_loop(string_split(content, "\n"), [])
+  parse_batch_entries_loop(string.split(content, "\n"), [])
 
 fn parse_batch_entries_loop(
   lines: [String],
   acc: [BatchEntry]
 ) : Result[[BatchEntry], String] = match lines {
-  [] -> Ok(list_reverse(acc))
+  [] -> Ok(list.reverse(acc))
   ["", ...rest] -> parse_batch_entries_loop(rest, acc)
-  [ln, ...rest] -> match string_split(ln, "\t") {
+  [ln, ...rest] -> match string.split(ln, "\t") {
     [inp, outp, ..._] -> parse_batch_entries_loop(rest, [BE(inp, outp), ...acc])
     _ -> Err(ln)
   }
@@ -345,4 +379,4 @@ fn with_interface(memo: String, line: String) : String / Console + File =
 
 #[doc("Print the lines joined by newlines, or nothing when there are none.")]
 pub(pkg) fn print_lines(xs: [String]) : Unit / Console =
-  if xs != [] { print(string_join(xs, "\n")) }
+  if xs != [] { print(string.join(xs, "\n")) }

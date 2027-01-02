@@ -3286,7 +3286,7 @@ test-driver-holes: $(TARGET) bin-kai build
 	KAI=../bin/kai; \
 	pretty=../examples/typed_holes/hole_pretty.kai; \
 	$$KAI build --holes $$pretty > build/driver-hole-pretty.out; \
-	grep -q "hole_pretty.kai:3:23: type hole ?answer" build/driver-hole-pretty.out \
+	grep -q "hole_pretty.kai:3:11: type hole ?answer" build/driver-hole-pretty.out \
 	  || { echo "driver-holes FAIL hole_pretty (header missing)"; cat build/driver-hole-pretty.out; exit 1; }; \
 	grep -q "expected: String" build/driver-hole-pretty.out \
 	  || { echo "driver-holes FAIL hole_pretty (expected type missing)"; cat build/driver-hole-pretty.out; exit 1; }; \

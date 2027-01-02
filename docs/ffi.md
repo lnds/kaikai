@@ -131,7 +131,7 @@ extern "C"("puts") pub fn c_puts(s: String) : I32 / Ffi
 
 fn main() : Unit / Ffi + Stdout = {
   let r = cbrt(27.0)
-  Stdout.print("cbrt(27) = #{real_to_string(r)}")
+  Stdout.print("cbrt(27) = #{r}")
   let _ = c_puts("from C")
 }
 ```

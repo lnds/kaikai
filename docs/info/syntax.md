@@ -149,16 +149,16 @@ pub fn twice(^f: (Int) -> Int, x: Int): Int    # `^` borrows a param: the
                                                #   not on lambdas, not in fn
                                                #   types. `pub` states it (ABI).
 
-fn fib(n: Int): Int {                          # clause-block body:
-  case 0 -> 0                                  #   `case` arms dispatch
-  case 1 -> 1                                  #   on the parameter(s)
-  case _ -> fib(n - 1) + fib(n - 2)
+fn fib(n: Int): Int = match n {               # a function by cases is a
+  0 -> 0                                       #   `match` body
+  1 -> 1
+  _ -> fib(n - 1) + fib(n - 2)
 }
-fn classify(a: Int, b: Int): Int {             # multi-arg: comma-separated
-  case 0, y          -> y                      #   patterns per arm,
-  case x, y when x < 0 -> y                    #   `when` guard AFTER them
-  case x, y          -> x + y                  #   (not `if` — that is the
-}                                              #   plain-`match` guard kw)
+fn classify(a: Int, b: Int): Int = match a, b {
+  0, y          -> y                           # several parameters are
+  x, y if x < 0 -> y                           #   matched together
+  x, y          -> x + y
+}
 
 const MAX: Int = 100                           # module constant
 
@@ -253,12 +253,9 @@ signals failure to a shell, `set -e`, or a CI gate; any other return
 type exits 0. Buffered output is flushed on the way out, as it is by
 `os.process.exit(code)`, which then terminates via `_exit(2)`.
 
-The clause-block body (`{ case <pat> (when <guard>)? -> <body> ... }`)
-desugars to a `match` over the parameter(s) — it is the kaikai form
-for Elixir/Haskell-style multi-clause function heads. One parameter
-matches it directly; 2–4 parameters match a comma-separated tuple per
-arm. A clause-block holds ONLY `case` arms: mixing a `let`/statement
-with `case` is a parse error.
+The clause-block body (`{ case <pat> when <guard> -> <body> }`) is
+deprecated: it compiles with a warning, and `kai migrate --write`
+rewrites it to `= match x { ... }`.
 
 ### Contracts and refinements
 
@@ -426,15 +423,16 @@ block, not only in test bodies.
 
 ## Attributes
 
-Seven declaration-level `#[...]` meta-instructions exist —
+Eight declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
-`#[must_use]`, `#[specialize]` (before a generic `fn`, see
+`#[must_use]`, `#[deprecated("use `x`")]` (before a `fn` or `const`:
+every use warns with the message), `#[specialize]` (before a generic `fn`, see
 `kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
 see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
 field of an `extern "C"` struct that names its C type, see `kai info ffi`).
 Attributes come BEFORE `pub`. An unrecognised attribute parses and is
-silently discarded — `#[deprecated]` does nothing.
+silently discarded.
 
 The attributes of one declaration are a set: write them in any order
 (`kai fmt` keeps yours, one per line). Each must fit the declaration, and
@@ -572,7 +570,7 @@ block is worth when it does not (`kai info match`):
 
 ```kaikai
 fn double(text: String): Int {
-  let Some(n) = string_to_int(text) else 0      # `n` from here on
+  let Some(n) = string.to_int(text) else 0      # `n` from here on
   n * 2
 }
 
@@ -916,7 +914,7 @@ fn main(): Int / Stdout = handle {
   0
 } with Guard {
   initially { 7 }
-  finally   { Stdout.print("closed #{int_to_string(state)}") }
+  finally   { Stdout.print("closed #{state}") }
   step(resume) -> resume(())
   return(x)    -> x
 }
@@ -1554,10 +1552,9 @@ fn swap(pr: (Int, Int)): (Int, Int) = match pr {
 fn list_info(xs: [Int]): String = match xs {
   whole as [_, ...]  -> "non-empty len=#{whole |> length()}"
                                                 # `as` binds the entire
-                                                # scrutinee (`whole @ ...`
-                                                # is the legacy spelling;
-                                                # bare `...` ignores the
-                                                # tail without naming it)
+                                                # scrutinee; bare `...`
+                                                # ignores the tail without
+                                                # naming it
   []                 -> "empty"
 }
 
@@ -1613,8 +1610,7 @@ Literal patterns (`0`, `-1`, `"hi"`, `'c'`, `true`, and fixed-width
 forms like `0u8` / `42i32`), record patterns (`{ x: 0, y }`), and
 tuple patterns (`(a, b)`) all appear in `match` arms, `let` LHS, and
 fn parameters. A variant pattern may be module-qualified
-(`geo.Ctor(x)`). The guard keyword in a plain `match` arm is `if`;
-in a clause-block fn body it is `when`.
+(`geo.Ctor(x)`). The guard keyword of a `match` arm is `if`.
 
 Over a union type (`type QueryErr = IdentityError | AuthError`) an
 arm may NARROW by type — `ie : IdentityError -> ...` binds `ie` at
@@ -1655,7 +1651,7 @@ effects join the enclosing row, and `o ?? f()!` propagates from the
 enclosing function.
 
 ```kaikai
-fn parse(s: String): Option[Int] = string_to_int(s)
+fn parse(s: String): Option[Int] = string.to_int(s)
 
 fn main(): Unit / Stdout {
   let none: Option[Int] = None
@@ -1972,22 +1968,15 @@ pub fn documented(): Int = 1                   # (use `##` lines)
 ```
 
 ```kaikai-neg
-fn fib(0): Int = 0                             # no literal-in-signature
-fn fib(n: Int): Int = fib(n - 1)               #   multi-clause; use a
-                                               #   clause-block `{ case … }`
+fn fib(0): Int = 0                            # no literal-in-signature
+fn fib(n: Int): Int = fib(n - 1)              #   multi-clause; use a
+                                               #   `match` body
 ```
 
 ```kaikai-neg
 fn classify(n: Int) when n > 0 : String = "p"  # no `when` guard in the
                                                #   signature; guard lives
-                                               #   in a `case` arm
-```
-
-```kaikai-neg
-fn classify(n: Int): String {
-  case n if n < 0 -> "neg"                      # clause-block guard is
-  case _          -> "pos"                      #   `when`, not `if`
-}
+                                               #   in a `match` arm
 ```
 
 ```kaikai-neg
@@ -2025,8 +2014,9 @@ fn main(): Int {
 
 Use instead:
 
-- `fn f(0) = ...` / `fn f(n) when ... = ...` (Elixir multi-clause head) → a clause-block `fn f(n: Int): T { case 0 -> ...; case _ -> ... }`
-- `case n if cond ->` (clause-block guard) → `case n when cond ->` (`if` is the plain-`match` guard)
+- `fn f(0) = ...` / `fn f(n) when ... = ...` (Elixir multi-clause head) → `fn f(n: Int): T = match n { 0 -> ...; _ -> ... }`
+- `n when cond ->` (match guard) → `n if cond ->`
+- `whole @ pattern` → `whole as pattern`
 - `\x -> body` / `fn x -> body` → `x => body`
 - `(+ 1)` → `(x => x + 1)`
 - `[x*2 for x in xs]` → `xs | (x => x * 2)`

@@ -14,7 +14,7 @@ proc, send, recv = server.proc, server.send, server.recv
 bad = """fn double(x: Int) : Int = x * 2
 
 fn main() : Int / Console {
-  print(int_to_string(double("not an int")))
+  print("#{double(true)}")
   0
 }
 """

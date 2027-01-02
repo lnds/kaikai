@@ -110,7 +110,7 @@ pub fn planted(n: Int) : shapes.Tree {
 # Bodies that lend, take, trap, capture and rebuild otherwise, behind the same
 # signatures.
 REWRITTEN = [
-    ("  each(xs, x => { sum := sum + x })\n  sum\n", "  sum := foldl(xs, 1, (a, b) => a + b)\n  sum + list_length(xs)\n"),
+    ("  each(xs, x => { sum := sum + x })\n  sum\n", "  sum := foldl(xs, 1, (a, b) => a + b)\n  sum + list.length(xs)\n"),
     ("halvings(n / 2, (seen * 31", "halvings(n / 3, (seen * 37"),
     ("  Node(Red, l, k, r) -> Node(dark(k), l, k, r)", "  Node(Red, _, k, r) -> Node(dark(k / 2), r, k, Leaf)"),
     ("if n == 0 { Leaf } else { paint(Node(Red, grow(n - 1), n, Leaf)) }",

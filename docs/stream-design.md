@@ -273,7 +273,7 @@ import stream
 
 fn count_errors(path: String) : Int / File + ReadFault =
   stream.read_lines(path)
-    |? (l) => string_contains(l, "ERROR")
+    |? (l) => string.contains(l, "ERROR")
     |> stream.count
 
 fn main() : Int = 0
@@ -303,7 +303,7 @@ import stream
 
 fn first_matches(path: String, needle: String) : [String] / File + ReadFault =
   stream.read_lines(path)
-    |? (l) => string_contains(l, needle)
+    |? (l) => string.contains(l, needle)
     |> stream.take(10)
     |> stream.to_list
 
@@ -350,7 +350,7 @@ import stream
 
 fn count_errors(path: String) : Int / File + ReadFault =
   stream.read_lines(path)
-    |? (l) => string_contains(l, "ERROR")
+    |? (l) => string.contains(l, "ERROR")
     |> stream.count
 
 test "count_errors over a mocked file" {

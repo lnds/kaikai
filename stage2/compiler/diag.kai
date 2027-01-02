@@ -25,13 +25,16 @@
 # Sidesteps the O(n²) fold of string_concat(acc, ' '). 128 is the
 # widest line-number gutter we plausibly print; grow on demand.
 #[doc("Return a string of n spaces, allocated by slicing a shared 128-char pool.")]
+
+import compiler.util
+
 pub fn spaces(n: Int) : String {
   if n <= 0 {
     ""
   } else if n <= 128 {
     string_slice(spaces_pool(), 0, n)
   } else {
-    string_concat(spaces_pool(), spaces(n - 128))
+    spaces_pool() ++ spaces(n - 128)
   }
 }
 
@@ -46,7 +49,7 @@ pub fn nth_line(src: String, n: Int) : Option[String] {
   if n <= 0 {
     None
   } else {
-    let total = string_length(src)
+    let total = string.length(src)
     let start = nth_line_start(src, 0, total, 1, n)
     if start < 0 {
       None
@@ -65,7 +68,7 @@ fn nth_line_start(src: String, i: Int, total: Int, cur: Int, target: Int) : Int 
   } else if i >= total {
     -1
   } else {
-    match char_at(src, i) {
+    match byte_char(src, i) {
       None -> -1
       Some(c) -> {
         if c == '\n' {
@@ -82,7 +85,7 @@ fn scan_to_newline(src: String, i: Int, total: Int) : Int {
   if i >= total {
     total
   } else {
-    match char_at(src, i) {
+    match byte_char(src, i) {
       None -> total
       Some(c) -> if c == '\n' { i } else { scan_to_newline(src, i + 1, total) }
     }
@@ -93,8 +96,8 @@ fn scan_to_newline(src: String, i: Int, total: Int) : Int {
 # for imported modules we re-read on the fly (see emit_source_caret).
 #[doc("Print the three-line source-caret excerpt for (line, col) given the line's text.")]
 fn emit_src_snippet(line: Int, col: Int, src_line: String) : Unit / Console {
-  let num = int_to_string(line)
-  let margin = spaces(string_length(num))
+  let num = "#{line}"
+  let margin = spaces(string.length(num))
   eprint("  #{margin} |")
   eprint("  #{num} | #{src_line}")
   let caret_gap = if col > 1 { spaces(col - 1) } else { "" }
@@ -123,14 +126,14 @@ pub fn emit_source_caret(file: String, line: Int, col: Int) : Unit / File + Cons
 #[doc("Render a Rust-style error to stderr: `error:` line + arrow line + source-caret excerpt read from file.")]
 pub fn diag_error(file: String, line: Int, col: Int, msg: String) : Unit / Console + File {
   eprint("error: #{msg}")
-  eprint("  --> #{file}:#{int_to_string(line)}:#{int_to_string(col)}")
+  eprint("  --> #{file}:#{line}:#{col}")
   emit_source_caret(file, line, col)
 }
 
 #[doc("Render a Rust-style warning to stderr: `warning:` line + arrow line + source-caret excerpt read from file.")]
 pub fn diag_warning(file: String, line: Int, col: Int, msg: String) : Unit / Console + File {
   eprint("warning: #{msg}")
-  eprint("  --> #{file}:#{int_to_string(line)}:#{int_to_string(col)}")
+  eprint("  --> #{file}:#{line}:#{col}")
   emit_source_caret(file, line, col)
 }
 
@@ -181,6 +184,9 @@ pub fn severity_to_string(s: Severity) : String = match s {
 # Build a primary `Diagnostic` value. Used by the T1-T5 emit sites in
 # parallel with their existing `diag_error/note/help` calls — the stderr
 # stream is unchanged; only the in-memory collection is new.
+#[doc("The stable rule name a use of a retired form or a deprecated symbol reports under.")]
+pub fn deprecated_rule() : String = "deprecated"
+
 #[doc("Build a primary Diagnostic value from severity, location, message, and related-info list.")]
 pub fn mk_diag(
   sev: Severity,
@@ -206,11 +212,27 @@ pub fn mk_diag_rule(
 
 #[doc("Build a RelatedInfo carrying a `note:` follow-up at (file, line, col).")]
 pub fn ri_note(file: String, line: Int, col: Int, msg: String) : RelatedInfo =
-  DR(file, line, col, string_concat("note: ", msg))
+  DR(file, line, col, "note: " ++ msg)
 
 #[doc("Build a RelatedInfo carrying a `help:` follow-up at (file, line, col).")]
 pub fn ri_help(file: String, line: Int, col: Int, msg: String) : RelatedInfo =
-  DR(file, line, col, string_concat("help: ", msg))
+  DR(file, line, col, "help: " ++ msg)
+
+#[doc("The first diagnostic of each message in `ds`, noting how many more share it: what a compile prints for uses that all have one fix.")]
+pub fn first_of_each(ds: [Diagnostic]) : [Diagnostic] = match ds {
+  [] -> []
+  [D(sev, file, line, col, msg, related, rule), ...rest] -> {
+    let others = list.filter(rest, d => diag_message(d) != msg)
+    let more = list.length(rest) - list.length(others)
+    let help = ri_help(file, line, col, "#{more} more like this are not listed")
+    let noted = if more == 0 { related } else { related ++ [help] }
+    [D(sev, file, line, col, msg, noted, rule), ...first_of_each(others)]
+  }
+}
+
+fn diag_message(d: Diagnostic) : String = match d {
+  D(_, _, _, _, msg, _, _) -> msg
+}
 
 # `[Diagnostic]` accumulator helpers — push, finalize. Diagnostics are
 # stored in reverse insertion order inside the accumulator so a prepend
@@ -220,7 +242,7 @@ pub fn ri_help(file: String, line: Int, col: Int, msg: String) : RelatedInfo =
 pub fn push_diag(acc: [Diagnostic], d: Diagnostic) : [Diagnostic] = [d, ...acc]
 
 #[doc("Flip the reverse-order accumulator back to source order before exposing diagnostics.")]
-pub fn finalize_diags(acc: [Diagnostic]) : [Diagnostic] = list_reverse(acc)
+pub fn finalize_diags(acc: [Diagnostic]) : [Diagnostic] = list.reverse(acc)
 
 #[doc("Print a Diagnostic to stderr exactly as `diag_error` or `diag_warning` and their `note:` / `help:` lines do: the one renderer.")]
 pub fn render_diag(d: Diagnostic) : Unit / Console + File = match d {
@@ -277,16 +299,16 @@ fn int_range_list(lo: Int, hi: Int) : [Int] = int_range_list_loop(lo, hi, [])
 
 fn int_range_list_loop(i: Int, hi: Int, acc: [Int]) : [Int] {
   if i >= hi {
-    list_reverse(acc)
+    list.reverse(acc)
   } else {
     int_range_list_loop(i + 1, hi, [i, ...acc])
   }
 }
 
 fn char_eq_at(a: String, ai: Int, b: String, bi: Int) : Bool {
-  match char_at(a, ai) {
+  match byte_char(a, ai) {
     None -> false
-    Some(ac) -> match char_at(b, bi) {
+    Some(ac) -> match byte_char(b, bi) {
       None -> false
       Some(bc) -> ac == bc
     }
@@ -303,7 +325,7 @@ fn lev_row_loop(
   acc: [Int]
 ) : [Int] {
   if j > n {
-    list_reverse(acc)
+    list.reverse(acc)
   } else {
     let cost = if char_eq_at(a, i - 1, b, j - 1) { 0 } else { 1 }
     let above = row_at(prev, j)  # d[i-1][j]
@@ -327,8 +349,8 @@ fn lev_rows(a: String, b: String, m: Int, n: Int, i: Int, prev: [Int]) : Int {
 
 #[doc("Levenshtein edit distance between two strings. O(m*n) immutable DP over row lists.")]
 pub fn levenshtein(a: String, b: String) : Int {
-  let m = string_length(a)
-  let n = string_length(b)
+  let m = string.length(a)
+  let n = string.length(b)
   let row0 = int_range_list(0, n + 1)
   lev_rows(a, b, m, n, 1, row0)
 }
@@ -350,8 +372,8 @@ fn closest_name_loop(
   match cands {
     [] -> best
     [c, ...rest] -> {
-      let la = string_length(target)
-      let lb = string_length(c)
+      let la = string.length(target)
+      let lb = string.length(c)
       if abs_int(la - lb) > max_dist {
         closest_name_loop(target, rest, max_dist, best, best_d)
       } else {
@@ -382,13 +404,13 @@ pub fn diag_error_from_src(
   msg: String
 ) : Unit / Console {
   eprint("error: #{msg}")
-  eprint("  --> #{file}:#{int_to_string(line)}:#{int_to_string(col)}")
+  eprint("  --> #{file}:#{line}:#{col}")
   emit_source_caret_from_src(src, line, col)
 }
 
 #[doc("`ds` without the repetitions, those already in `seen` included.")]
 pub(pkg) fn dedup_diags(ds: [Diagnostic], seen: [Diagnostic]) : [Diagnostic] = match ds {
-  [] -> list_reverse(seen)
+  [] -> list.reverse(seen)
   [D(sev, f, l, c, m, rel, rule), ...rest] ->
     if any(
       seen,
