@@ -55,9 +55,10 @@ The design breaks if any of these is compromised.
      that makes such a call returns a boxed value (`kir_bounce`); the
      arity of the closure does not matter.
    - Compact representations: primitives unboxed inside each fiber,
-     heap boxing only for compound immutable values. An `Option` or
-     `Result` that its caller consumes travels in one word and has no
-     cell; it boxes when it is stored or passed on. A returned tuple that
+     heap boxing only for compound immutable values. A function
+     declared to return `Option` or `Result` returns one word, in every
+     build profile; the cell is built where the value is stored, captured
+     or passed on. A returned tuple that
      its caller takes apart travels as its components, in every build
      profile.
    - Effects compiled with one-shot continuations: low cost, not
