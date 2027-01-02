@@ -6394,7 +6394,7 @@ test-perceus-flat-collections: $(TARGET) build
 	    || { echo "perceus-flat-collections FAIL ($$name leaked or copied a buffer)"; \
 	         grep 'alloc_total\|vec_' build/s2-$$name.rc; exit 1; }; \
 	done; \
-	grep -q 'tag cons    allocs=20004$$' build/s2-sort_flat_buffer.rc \
+	grep -q 'tag cons    allocs=20003$$' build/s2-sort_flat_buffer.rc \
 	  || { echo "perceus-flat-collections FAIL (sort allocated beyond input + result cells)"; \
 	       grep 'tag ' build/s2-sort_flat_buffer.rc; exit 1; }; \
 	echo "perceus-flat-collections OK"

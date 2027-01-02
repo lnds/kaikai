@@ -139,7 +139,7 @@ impl_after() {
 variant_before() {
   entry variant
   printf 'import shapes\n\nfn main() : Unit / Stdout = Stdout.print(shapes.describe())\n' > main.kai
-  printf '#[derive(Eq)]\npub type Shape = Circle(Int) | Square(Int)\n\npub fn describe() : String = "#{[Circle(1)] == [Circle(1)]}"\n' > shapes.kai
+  printf '#[derive(Eq)]\npub type Shape = Circle(Int) | Square(Int)\n\npub fn describe() : String = "#{[Circle(1)] == [Circle(1)]} #{[Circle(2)] == [Circle(2)]} #{[Square(1)] == [Square(1)]}"\n' > shapes.kai
 }
 variant_after() {
   printf '#[derive(Eq)]\npub type Shape = Circle(Int) | Square(Int) | Blank | Tri(Int)\n\npub fn describe() : String = "#{[Tri(3), Blank] == [Tri(3), Blank]} #{[Tri(3)] == [Blank]}"\n' > shapes.kai
