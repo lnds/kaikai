@@ -235,6 +235,17 @@ Parameter borrow inference reaches little of the compiler (about 1% of its
 boxed parameters). The limit is the shape of the code, not the escape rule:
 see `docs/borrow-design.md` §What inference reaches.
 
+### Literals are static cells
+
+A String or Real literal is one immortal cell in the program's image, so
+evaluating it allocates nothing and counts nothing: the C backend emits it
+with `KAI_STR_LIT` / `KAI_REAL_LIT`, and the native backend replaces each
+constant `kaix_str_n` / `kaix_real` call by the same cell before the runtime
+is linked in (`kai_llvm_static_literals`). A String `const` that repeats its
+literal is the same. The cell and its bytes are read-only: nothing mutates a
+cell whose count is saturated. A list or record literal is still built at each
+evaluation. Fixture: `examples/perceus/static_literals.kai`.
+
 ### Lazy cells (`Seq`): a write no program can observe
 
 `stdlib/seq.kai` is the one place a pure value is written after it is
@@ -385,7 +396,8 @@ self-calls releases its binders on its value leaves too; a block-local
 whose only read sits in the block's tail gets its exit drop after the tail
 value is bound, the one position the block-exit pass cannot reach; the
 string-intern table no longer pins data-derived strings (number renders,
-paths, dir entries) immortal — interning is literal-only, so unique-value
+paths, dir entries) immortal — interning is for the runtime's own fixed
+texts only, so unique-value
 interpolation runs with a flat ledger; and a modulo-cons step, like the
 tcrec goto, releases what the enclosing match exits it jumps over would
 have, after the binder's last read even when that read sits in a raw argument

@@ -5996,6 +5996,23 @@ test-perceus-1134-pipe-fusion-terminal: $(TARGET) build
 	  && echo "perceus-1134-pipe-fusion-terminal OK (alloc_total=$$tot < 100; range + map + fold fused, nothing materialised)" \
 	  || { echo "perceus-1134-pipe-fusion-terminal FAIL (alloc_total=$$tot — range rematerialised, fusion regressed)"; exit 1; }
 
+# A String or Real literal is a static cell: the loop that reads them
+# allocates nothing. Gate: exact output + alloc_total < 100.
+test-perceus-static-literals: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/static_literals.kai; \
+	exp=../examples/perceus/static_literals.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-static-literals.c \
+	  || { echo "perceus-static-literals FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-static-literals.c -o build/s2-static-literals $(LDLIBS_M); \
+	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-static-literals > build/s2-static-literals.out 2> build/s2-static-literals.rc; \
+	diff -q $$exp build/s2-static-literals.out > /dev/null \
+	  || { echo "perceus-static-literals FAIL (output diff)"; diff $$exp build/s2-static-literals.out; exit 1; }; \
+	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-static-literals.rc | head -1 | cut -d= -f2); \
+	[ -n "$$tot" ] && [ "$$tot" -lt 100 ] \
+	  && echo "perceus-static-literals OK (alloc_total=$$tot < 100)" \
+	  || { echo "perceus-static-literals FAIL (alloc_total=$$tot — a literal allocates)"; exit 1; }
+
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element
