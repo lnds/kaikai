@@ -924,14 +924,22 @@ static KaiValue *kai_core_reduce(KaiValue *xs, KaiValue *init, KaiValue *f) {
 KAI_RT_SHARED KaiValue *kai_core_each(KaiValue *xs, KaiValue *f) {
     KaiValue *held[2] = { xs, f };
     KaiFiber *uf = kai_unw_push(held, 2);
+    /* A cell nothing else holds is released as the walk passes it. */
+    while (kai_check_unique(held[0]) && held[0]->tag == KAI_CONS) {
+        KaiValue *cell = held[0];
+        KaiValue *x = kai_incref(cell->as.cons.head);
+        held[0] = kai_incref(cell->as.cons.tail);
+        kai_decref(cell);
+        kai_decref(kai_apply_borrow(f, 1, &x));
+    }
     KaiSeqIt it;
-    kai_seq_it_init(&it, xs);
+    kai_seq_it_init(&it, held[0]);
     for (KaiValue *x = kai_seq_it_next(&it); x; x = kai_seq_it_next(&it)) {
         KaiValue *r = kai_apply_borrow(f, 1, &x);
         kai_decref(r);
     }
     kai_unw_pop(uf);
-    if (xs) kai_decref(xs);
+    if (held[0]) kai_decref(held[0]);
     if (f)  kai_decref(f);
     return kai_unit();
 }

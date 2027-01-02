@@ -11,7 +11,8 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAI="$ROOT/bin/kai"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
+trap 'settle; rm -rf "$work"' EXIT INT TERM
+cache="$work/xdg/kai"
 unset KAI_CACHE_TRIM KAI_CACHE_TRIM_DAYS || true
 
 xdg="$work/xdg"
@@ -47,15 +48,18 @@ age() {
 
 mtime() { perl -e 'print((stat $ARGV[0])[9])' "$1"; }
 
-# gone <path>: the path vanishes within a few seconds (the trim is detached).
-gone() {
-  i=0
-  while [ -e "$1" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-  [ ! -e "$1" ]
+# settle: wait for the detached trim to end. The command that started it
+# returned with `trim-lock` held, so taking the lock is the signal.
+settle() {
+  [ -f "$cache/trim-lock" ] || return 0
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die "$!\n"; flock($f, LOCK_EX) or die "$!\n"' "$cache/trim-lock"
 }
 
-# stays <path>: the path is still there after the trim had time to run.
-stays() { sleep 1.5; [ -e "$1" ]; }
+# gone <path>: the path is not there once the trim has ended.
+gone() { settle; [ ! -e "$1" ]; }
+
+# stays <path>: the path is still there once the trim has ended.
+stays() { settle; [ -e "$1" ]; }
 
 plant() {
   mkdir -p "$cache/units" "$cache/core/oldtid" "$cache/pkg/host/sha1"

@@ -1501,7 +1501,7 @@ test-ffi-cflags-shim: $(TARGET) bin-kai build
 # scheduler thread and at eight. A callback that suspends or leaves the call
 # panics; one that computes returns.
 FFI_NATIVE_STACK_OK := native_stack wide callback_computes
-FFI_NATIVE_STACK_TRAP := plain_aborts:stack~pointer~outside~the~thread~stack callback_suspends:cannot~suspend~or~escape callback_escapes:cannot~suspend~or~escape callback_traps:cannot~suspend~or~escape
+FFI_NATIVE_STACK_TRAP := plain_aborts:stack~pointer~outside~the~thread~stack overflow:thread~stack~overflow callback_suspends:cannot~suspend~or~escape callback_escapes:cannot~suspend~or~escape callback_traps:cannot~suspend~or~escape
 
 test-ffi-native-stack: $(TARGET) bin-kai build
 	@set -e; \
@@ -6510,7 +6510,7 @@ PERCEUS_VEC_LEND_FIXTURES := vec_lend_then_write:600:0 vec_lend_then_write_local
   vec_var_loop_write:470:0 vec_in_ctor_write:400:0 ref_vec_take_write:200:0 ref_vec_take_keeps_copy:0:4 var_captured_vec_write:200:0 var_captured_keeps_copy:0:4 \
   vec_own_record_fresh:20000:0 vec_own_record_spread:20000:0 vec_own_record_pattern:20000:0 \
   vec_own_tuple_let:20000:0 vec_own_var_module_set:20000:0 vec_own_handler_state:20000:0 vec_own_dead_closure:40000:0 vec_own_pattern_nested:60000:0 \
-  vec_module_handler_state:40000:0
+  vec_module_handler_state:40000:0 vec_own_wrapper_handler_state:20000:0
 
 test-perceus-vec-lend-write: $(TARGET) build
 	@set -e; \

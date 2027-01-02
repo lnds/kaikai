@@ -212,6 +212,17 @@ static void kai_llvm_stamp_host_features(LLVMModuleRef m) {
     }
 }
 
+/* A frame larger than the guard page must touch each page on its way down, or
+ * it lands in the stack mapped below without faulting. Only frames past the
+ * probe size (4 KiB, no larger than any host page) get the probe loop. */
+static void kai_llvm_probe_stacks(LLVMModuleRef m) {
+    LLVMAttributeRef probe = LLVMCreateStringAttribute(LLVMGetModuleContext(m),
+                                                       "probe-stack", 11, "inline-asm", 10);
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMIsDeclaration(f)) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, probe);
+    }
+}
+
 static void kai_llvm_init_targets_once(void) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -732,6 +743,7 @@ static int64_t kai_llvm_emit_object_impl(void *m, const char *out) {
      * on the linked module (donor present) and before the passes. */
     kai_llvm_stamp_host_features((LLVMModuleRef) m);
     if (kai_llvm_wasm_target()) kai_llvm_wasm_prepare((LLVMModuleRef) m);
+    else kai_llvm_probe_stacks((LLVMModuleRef) m);
 
     /* Optimise in process before codegen (see kai_llvm_pass_pipeline). A pass
      * error aborts before EmitToFile: no half-optimised object. */

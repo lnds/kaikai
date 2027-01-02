@@ -110,4 +110,13 @@ fi
 [ "$rss_kb" -lt 57344 ] \
   || { echo "fiber-stack FAIL ($backend: 2,000 released segments peak at ${rss_kb} KB RSS, limit 57344 KB)"; exit 1; }
 
-echo "fiber-stack OK ($backend: 20K deep completes on a fiber and in a kept-continuation handle, 50M deep diagnosed, at 1 and 8 threads; 20K live fibers at 1 and default; 100K where guards are VMA-free, a diagnosed failure past vm.max_map_count where not; released segment stacks return their pages)"
+# A frame larger than the guard page must not step over it into the stack below.
+"$ROOT/tools/gen-big-frame.sh" > "$work/big_frame.kai"
+"$ROOT/bin/kai" build --backend="$backend" "$work/big_frame.kai" -o "$work/big_frame" 2> "$work/build.err" \
+  || { echo "fiber-stack FAIL ($backend: build of the large-frame fixture failed)"; cat "$work/build.err"; exit 1; }
+rc=0
+(KAI_THREADS=1 "$work/big_frame" > /dev/null 2> "$work/overflow.err") 2> /dev/null || rc=$?
+[ "$rc" -eq 1 ] && grep -q "fiber stack overflow" "$work/overflow.err" \
+  || { echo "fiber-stack FAIL ($backend: a large frame stepped over the guard page, exit=$rc)"; cat "$work/overflow.err"; exit 1; }
+
+echo "fiber-stack OK ($backend: 20K deep completes on a fiber and in a kept-continuation handle, 50M deep diagnosed, at 1 and 8 threads; 20K live fibers at 1 and default; 100K where guards are VMA-free, a diagnosed failure past vm.max_map_count where not; released segment stacks return their pages; a frame larger than the guard is diagnosed)"

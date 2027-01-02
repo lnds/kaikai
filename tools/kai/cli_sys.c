@@ -406,6 +406,36 @@ static int shell_status(int st) {
     return -1;
 }
 
+/* Whether `argv0` names a program a build runs, rather than the user's own. */
+static int is_build_tool(const char *argv0) {
+    static const char *const names[] = { "kaic2", "cc", "clang", "gcc", "tcc", "ld", "lld",
+                                         "wasm-ld", "wasm-merge", "ar", "dsymutil" };
+    const char *base = strrchr(argv0, '/');
+    base = base ? base + 1 : argv0;
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        size_t n = strlen(names[i]);
+        if (strncmp(base, names[i], n) == 0 && (base[n] == '\0' || base[n] == '-')) return 1;
+    }
+    return 0;
+}
+
+/* A build tool that crashed, or failed without a word, must not leave the
+   command silent. `err` is the file its stderr went to, empty when inherited. */
+static void report_death(int st, const char *err) {
+    const char *argv0 = exec_argv.items[0];
+    if (!is_build_tool(argv0)) return;
+    int quiet = 0;
+    struct stat sb;
+    if (err && *err && strcmp(err, "&2") != 0) quiet = stat(err, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size == 0;
+    if (WIFSIGNALED(st)) {
+        int sig = WTERMSIG(st);
+        if (sig == SIGINT || sig == SIGPIPE) return;
+        dprintf(2, "kai: error: %s was killed by signal %d (%s)\n", argv0, sig, strsignal(sig));
+    } else if (WIFEXITED(st) && WEXITSTATUS(st) != 0 && (quiet || WEXITSTATUS(st) >= 128)) {
+        dprintf(2, "kai: error: %s exited with status %d without a message\n", argv0, WEXITSTATUS(st));
+    }
+}
+
 static void run_middleman(int report, const char *dir, const char *out, const char *err) {
     signal(SIGCHLD, SIG_DFL);
     signal(SIGINT, SIG_IGN);
@@ -418,6 +448,7 @@ static void run_middleman(int report, const char *dir, const char *out, const ch
     if (pid > 0) {
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         code = shell_status(st);
+        report_death(st, err);
     }
     ssize_t w = write(report, &code, sizeof(code));
     (void) w;
