@@ -1203,24 +1203,42 @@ them. `Option` rides all four (`|` maps `Some`, `||` is `and_then`);
 `Result` rides `|`, `||` and `|!` over `Ok`, and `|?` on a `Result` is
 an error. The full list is in `kai info pipes`.
 
-### Fusion (#1134)
+### Fusion
 
-Adjacent `|` stages fuse into one traversal when every stage closure is
-pure: `xs | f | g` lowers to `map(xs, x => g(f(x)))` — one result list,
-no intermediates. A `|`-chain into a terminal `foldl` fuses further, to a
-single accumulating loop that builds no list at all; and a range literal
-at the head (`[a..b] | f |> foldl(...)`) becomes a counting loop that
-never materialises the range. A stepped head (`[a, b..c]`) takes the
-counting loop when it walks upward: a positive literal step is known at
-compile time, any other step is tested where the range is built, and a
-range that descends is folded as the value it is. Fusion is invisible —
-it changes only time and allocation, never a value.
+A chain of list stages written with pipes compiles to one loop that
+builds no intermediate list.
 
-Purity is the license: fusion reorders stage execution per element, which
-is observable only if a stage has effects. The typer reads each stage's
-inferred effect row; a stage whose row is non-empty (beyond a masked
-`Mutable`) breaks the fused run at that point, so observable ordering is
-preserved byte-for-byte. No annotation controls this — the row decides.
+**What fuses.**
+
+| part     | forms                                                          |
+|----------|----------------------------------------------------------------|
+| source   | a list value; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
+| stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`                   |
+| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, or none (the result is built once) |
+
+A range source is walked as a counter: the range is never built. A chain
+with no consumer fuses when it has two stages or more, or one over a
+range. Any other function ends the fused part: what is before it fuses,
+and it runs over the result.
+
+**When.** Every stage and the consumer's function must perform no effect:
+no label in the row, not `Mutable` either, and no row variable that the
+enclosing function declares (`(a) -> b / e` may print). The consumer's
+seed must be a value (a literal, a name, a record or list of values, or a
+pure call on values). Otherwise the chain runs list by list, in the order
+it is written.
+
+**What is kept.** Values are the same. Each stage still runs on every
+element, so a stage that panics still panics: `any` and `all` stop early
+only when no stage stands between them and the source. The one difference
+fusion can make is which message is reported when two different stages
+would each panic, on different elements: the elements are taken one at a
+time, so the first element to fail decides.
+
+A `|` chain into the `foldl` of a container with its own `Sequence`
+instance rewrites to that `foldl`, and a `|` chain over a range annotated
+`Vec[t]` is collected into one pre-sized buffer. `lazy` sequences, `Vec`,
+`Array`, `Map`, `Set` and strings are not fused.
 
 ## 12. Multi-clause function bodies — `case`-led arms
 
