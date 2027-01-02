@@ -354,9 +354,13 @@ static void kai_unw_release_named(KaiFiber *f, KaiUnwEntry e) {
     else kai_const_abandon(f, (KaiValue *) e.base);
 }
 
-/* A slot may hold a tagged `Result` word; every cell is 8-byte aligned. */
+/* A slot may hold a tagged `Result` word; every cell is 8-byte aligned, and
+ * low bits 110 mark an `Err` of an immediate, which owns nothing. */
 static inline void kai_unw_decref(KaiValue *v) {
-    if (v != NULL && !kai_is_value(v)) v = (KaiValue *) ((uintptr_t) v & ~(uintptr_t) 7);
+    if (v != NULL && !kai_is_value(v)) {
+        if (((uintptr_t) v & 6) == 6) return;
+        v = (KaiValue *) ((uintptr_t) v & ~(uintptr_t) 7);
+    }
     if (v != NULL) kai_decref(v);
 }
 

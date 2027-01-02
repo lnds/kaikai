@@ -26,21 +26,41 @@ import compiler.kir_lin_model
 import compiler.kir_syms
 import compiler.util
 
-## The functions with a word form, by their symbol; true for those returning a `Result`.
-pub(pkg) type SumIx = { priv ix: NameIndex[(String, Bool)], priv any: Bool }
+## The functions with a word form: by symbol for the calls to them, by name for their bodies.
+pub(pkg) type SumIx = {
+  priv ix: NameIndex[(String, Bool)],
+  priv own: NameIndex[SumOwn],
+  priv any: Bool
+}
+
+# `shared` marks a function other units call: its word form is always emitted.
+type SumOwn = { fid: FnId, sym: String, res: Bool, shared: Bool }
 
 ## No function has a word form.
-pub(pkg) fn kir_sum_none(): SumIx = SumIx { ix: idx_empty(), any: false }
+pub(pkg) fn kir_sum_none(): SumIx = SumIx { ix: idx_empty(), own: idx_empty(), any: false }
 
-## `sums` with the functions of `decls` that return an `Option` or a `Result`.
+## `sums` with the public functions of `decls`, which any unit may call.
+pub(pkg) fn kir_sum_shared(sums: SumIx, decls: [Decl], nm: KNames): SumIx =
+  foldl(decls, sums, (acc, d) => if ks_is_pub(d) { ks_index(acc, d, nm) } else { acc })
+
+## `sums` with every function of `decls`, the declarations of the unit being compiled.
 pub(pkg) fn kir_sum_ix(sums: SumIx, decls: [Decl], nm: KNames): SumIx =
   foldl(decls, sums, (acc, d) => ks_index(acc, d, nm))
 
+fn ks_is_pub(d: Decl): Bool = match d {
+  DFn(is_pub, _, _, _, _, _, _, _, _, _, _, _) -> is_pub
+  _ -> false
+}
+
 fn ks_index(sums: SumIx, d: Decl, nm: KNames): SumIx = match d {
-  DFn(_, fid, _, _, _, _, body, _, _, _, _, _) -> match ks_shape_of(body) {
+  DFn(is_pub, fid, _, _, _, _, body, _, _, _, _, _) -> match ks_shape_of(body) {
     Some(res) -> {
       let sym = unit_sym(nm, EuFn(fid))
-      SumIx { ix: idx_prepend(sums.ix, sym, (sym, res)), any: true }
+      SumIx {
+        ix: idx_prepend(sums.ix, sym, (sym, res)),
+        own: idx_prepend_sym(sums.own, fnid_sym(fid), SumOwn { fid, sym, res, shared: is_pub }),
+        any: true
+      }
     }
     None -> sums
   }
@@ -73,39 +93,64 @@ pub(pkg) fn kir_sum_program(kp: KProgram, sums: SumIx): KProgram =
   if not sums.any {
     kp
   } else {
-    let nm = kp_names(kp)
-    KProgram { ...kp, fns: flat_map(kp.fns, f => ks_fn(f, nm, sums)) }
+    let wanted = foldl(kp.fns, idx_empty(), (acc, f) => ks_want(acc, f, sums))
+    KProgram { ...kp, fns: flat_map(kp.fns, f => ks_fn(f, sums, wanted)) }
   }
 
-fn ks_fn(f: KFn, nm: KNames, sums: SumIx): [KFn] {
-  let own = match (f.kind, f.unit) {
-    (KFnNormal, EuFn(_)) -> Some(kfn_sym(nm, f))
-    _ -> None
+fn ks_own(sums: SumIx, f: KFn): Option[SumOwn] = match (f.kind, f.unit) {
+  (KFnNormal, EuFn(fid)) ->
+    find(idx_chain_sym(sums.own, fnid_sym(fid)), o => fnid_eq(o.fid, fid))
+  _ -> None
+}
+
+# The callees whose word form a function of the unit may ask for: only one
+# that tests a tag, or returns a word itself, can.
+fn ks_want(wanted: NameIndex[String], f: KFn, sums: SumIx): NameIndex[String] =
+  if ks_has_test(f.blocks) or is_some(ks_own(sums, f)) {
+    foldl(f.blocks, wanted, (acc, b) => foldl(b.stmts, acc, (w, s) => ks_want_call(w, s, sums)))
+  } else {
+    wanted
   }
-  match own {
-    Some(sym) -> match ks_lookup(sums, sym) {
-      Some(res) -> ks_split(f, sym, res, sums)
-      None -> [ks_plain(f, sums)]
-    }
-    None -> [ks_plain(f, sums)]
+
+fn ks_want_call(wanted: NameIndex[String], s: KStmt, sums: SumIx): NameIndex[String] = match s {
+  KLet(_, _, KCall(sym, _), _) -> if is_some(ks_lookup(sums, sym)) {
+    idx_prepend(wanted, sym, sym)
+  } else {
+    wanted
   }
+  _ -> wanted
+}
+
+fn ks_fn(f: KFn, sums: SumIx, wanted: NameIndex[String]): [KFn] = match ks_own(sums, f) {
+  Some(o) -> if o.shared or any(idx_chain(wanted, o.sym), w => w == o.sym) {
+    ks_split(f, o.sym, o.res, sums)
+  } else {
+    [ks_plain(f, sums)]
+  }
+  None -> [ks_plain(f, sums)]
 }
 
 # A function that tests no tag gains nothing unless it returns the word.
-fn ks_plain(f: KFn, sums: SumIx): KFn {
-  let tested = ks_tested(f.blocks)
-  if list_is_empty(tested) or ks_has_handlers(f.blocks) {
+fn ks_plain(f: KFn, sums: SumIx): KFn =
+  if not ks_has_test(f.blocks) or not ks_has_seed(f.blocks, sums) or ks_has_handlers(f.blocks) {
     f
   } else {
     let seeds = ks_seeds(f.blocks, sums)
-    if list_is_empty(seeds) {
-      f
-    } else {
-      let out = ks_rewrite(f, None, ks_edges(f.blocks), tested, seeds, sums)
-      if out.gained { kfn_with_blocks(f, out.blocks) } else { f }
-    }
+    let out =
+      ks_rewrite(f, None, ks_edges(f.blocks), ks_tested(f.blocks), seeds, sums)
+    if out.gained { kfn_with_blocks(f, out.blocks) } else { f }
   }
+
+fn ks_has_test(bs: [KBlock]): Bool = any(bs, b => any(b.stmts, ks_is_test))
+
+fn ks_is_test(s: KStmt): Bool = match s {
+  KLet(_, _, KTagOf(_, _), _) -> true
+  KLet(_, _, KPrim(KpCtorIs, _), _) -> true
+  _ -> false
 }
+
+fn ks_has_seed(bs: [KBlock], sums: SumIx): Bool =
+  any(bs, b => any(b.stmts, s => is_some(ks_seed(s, sums))))
 
 # The largest body copied to keep both forms.
 fn ks_copy_cap(): Int = 16
