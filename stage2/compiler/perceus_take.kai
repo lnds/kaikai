@@ -1,11 +1,13 @@
 ## Field taking: a projection `s.f` of a record the reader owns, where nothing later reads `f` or `s` whole, takes the field out of the cell, so a unique cell hands it over and the projected value reaches its use unshared.
 
 import compiler.ast
+import compiler.ast_build
 import compiler.ast_ids
 import compiler.ast_map
 import compiler.expr_positions
 import compiler.marks
 import compiler.perceus_reads
+import compiler.ret_slots
 import compiler.unbox
 
 # One read of an owned local: the local, where it sits, the field it
@@ -24,6 +26,115 @@ pub(pkg) fn ptk_take_fields(body: Expr, owned: [Binder]): Expr = match owned {
     } else {
       body
     }
+}
+
+# ---- reads ahead of a projection ----
+
+## `body` with each call that takes `p.f` of an owned param first, and reads `p.f` again in a later argument, evaluating those arguments before it. The projection is then the field's last read and can be taken.
+pub(pkg) fn ptk_hoist_rereads(body: Expr, owned: [Binder]): Expr = match owned {
+  [] -> body
+  _ ->
+    if xp_exists(body, false, e => is_some(ptk_reread_upto(e, owned))) {
+      ptk_hoist(body, owned)
+    } else {
+      body
+    }
+}
+
+# For a call to hoist, how many of the arguments after the first reach the
+# last one reading the projected field.
+fn ptk_reread_upto(e: Expr, owned: [Binder]): Option[Int] = match e.kind {
+  ECall(f, [a, ...rest]) -> match f.kind {
+    EMark(_) -> None
+    _ -> match ptk_owned_field(a, owned) {
+      Some((l, name)) -> {
+        let n = ptk_last_reading(rest, l, name, 1, 0)
+        if n > 0 { Some(n) } else { None }
+      }
+      None -> None
+    }
+  }
+  _ -> None
+}
+
+fn ptk_owned_field(e: Expr, owned: [Binder]): Option[(LocalId, String)] = match e.kind {
+  EField(b, name) -> match b.kind {
+    ELocal(l) -> if pcs_has(owned, l) { Some((l, name)) } else { None }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn ptk_last_reading(xs: [Expr], l: LocalId, name: String, i: Int, best: Int): Int = match xs {
+  [] -> best
+  [x, ...rest] ->
+    ptk_last_reading(
+      rest,
+      l,
+      name,
+      i + 1,
+      if xp_exists(x, false, y => ptk_reads_field(y, l, name)) { i } else { best }
+    )
+}
+
+fn ptk_reads_field(e: Expr, l: LocalId, name: String): Bool = match e.kind {
+  EField(b, f) -> match b.kind {
+    ELocal(m) -> local_eq(m, l) and f == name
+    _ -> false
+  }
+  _ -> false
+}
+
+fn ptk_hoist(e: Expr, owned: [Binder]): Expr {
+  let e1 = Expr { ...e, kind: prc_map_expr_kind(e.kind, c => ptk_hoist(c, owned)) }
+  match ptk_reread_upto(e1, owned) {
+    Some(n) -> match e1.kind {
+      ECall(f, [a, ...rest]) -> {
+        let front = list.take(rest, n)
+        let slots = map_indexed(front, 0, (x, i) => ptk_hoisted_read(x, i))
+        let args = [a, ...slots ++ list.drop(rest, n)]
+        let call = Expr { ...e1, kind: ECall(f, args) }
+        Expr { ...e1, kind: EBlock(ptk_hoisted_lets(front, 0), Some(call)) }
+      }
+      _ -> e1
+    }
+    None -> e1
+  }
+}
+
+# An argument that is a name or a literal has nothing to evaluate early.
+fn ptk_stays(x: Expr): Bool = match x.kind {
+  ELocal(_) -> true
+  ESym(_, _) -> true
+  EInt(_, _) -> true
+  ELambda(_, _) -> true
+  _ -> false
+}
+
+fn ptk_hoisted_lets(xs: [Expr], i: Int): [Stmt] = match xs {
+  [] -> []
+  [x, ...rest] ->
+    if ptk_stays(x) {
+      ptk_hoisted_lets(rest, i + 1)
+    } else {
+      let slot = ret_slot_tail_arg(x, i)
+      [
+        SLet(mk_pat(PBind(ret_slot_binder(slot)), x.line, x.col), None, x),
+        ...ptk_hoisted_lets(rest, i + 1)
+      ]
+    }
+}
+
+fn ptk_hoisted_read(x: Expr, i: Int): Expr =
+  if ptk_stays(x) {
+    x
+  } else {
+    Expr { ...x, kind: ELocal(ret_slot_local(ret_slot_tail_arg(x, i))) }
+  }
+
+fn map_indexed(xs: [Expr], i: Int, f: (Expr, Int) -> Expr): [Expr] = match xs {
+  [] -> []
+  [x, ...rest] -> [f(x, i), ...map_indexed(rest, i + 1, f)]
 }
 
 fn ptk_is_dup_projection(e: Expr): Bool = match e.kind {
@@ -49,6 +160,10 @@ fn ptk_reads(e: Expr, owned: [Binder], in_lam: Bool, acc: [PtkRead]): [PtkRead] 
     }
     None -> ptk_reads(b, owned, in_lam, acc)
   }
+  EBlock(stmts, tail) -> {
+    let read = filter(stmts, s => not ptk_discards_name(s))
+    ptk_reads_all(xp_positions_kind(EBlock(read, tail)), owned, in_lam, acc)
+  }
   ECall(f, xs) -> match f.kind {
     EMark(m) ->
       if mark_is_drop(m) { acc } else { ptk_reads_all(xp_positions(e), owned, in_lam, acc) }
@@ -61,6 +176,16 @@ fn ptk_reads_all(ps: [XPos], owned: [Binder], in_lam: Bool, acc: [PtkRead]): [Pt
   [] -> acc
   [XP(r, c), ...rest] ->
     ptk_reads_all(rest, owned, in_lam, ptk_reads(c, owned, in_lam or (not xrole_inline(r)), acc))
+}
+
+# `let _ = x` keeps nothing of `x`: its dup and drop cancel, whatever fields
+# have left the record.
+fn ptk_discards_name(s: Stmt): Bool = match s {
+  SLet(pat, _, rhs) -> match pat.pkind {
+    PWild -> is_some(ptk_base(rhs))
+    _ -> false
+  }
+  _ -> false
 }
 
 # The local a projection reads, bare or behind a dup.
