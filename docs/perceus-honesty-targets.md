@@ -559,4 +559,6 @@ stages (`enumerate`, `zip`), `max` / `min` / `find`
 over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
 `foreach` and `each` walk a range without building a cell
-(`test-perceus-range-foreach-cells`).
+(`test-perceus-range-foreach-cells`). The walk is a runtime
+loop: like any kaikai loop it is cancelled at the effect operations of its
+body, not between them (`test-perceus-foreach-cancel`).
