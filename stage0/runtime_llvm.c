@@ -435,6 +435,7 @@ KAIX_CORE_THUNK1(read_bytes)
 KAIX_CORE_THUNK1(string_to_int)
 KAIX_CORE_THUNK1(string_to_real)
 KAIX_CORE_THUNK2(char_at)
+KaiValue *kaix_string_char_of_byte_thunk(KaiValue *s, KaiValue **a, int n) { return _kai_core_char_at_thunk(s, a, n); }
 KAIX_CORE_THUNK2(string_split)
 KAIX_CORE_THUNK2(string_contains)
 KAIX_CORE_THUNK3(string_slice)

@@ -64,6 +64,7 @@ static inline KaiValue *kaix_cctx_apply(KaiValue *res, KaiValue **hole, KaiValue
 static inline KaiValue *kaix_cctx_extend(KaiValue *res, KaiValue **hole, KaiValue *child);
 static inline KaiValue *kaix_char(uint32_t c);
 KaiValue *kaix_char_at_thunk(KaiValue *s, KaiValue **a, int n);
+KaiValue *kaix_string_char_of_byte_thunk(KaiValue *s, KaiValue **a, int n);
 static inline int32_t kaix_char_field(KaiValue *v);
 KaiValue *kaix_char_to_int_thunk(KaiValue *s, KaiValue **a, int n);
 KaiValue *kaix_char_to_string_thunk(KaiValue *s, KaiValue **a, int n);
