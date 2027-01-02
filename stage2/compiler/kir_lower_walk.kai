@@ -11,6 +11,8 @@ import compiler.util
 import compiler.fnreg
 import compiler.rec_stamp
 import compiler.kir
+import compiler.kir_word
+import compiler.ctor_num
 import compiler.kir_lower
 import compiler.unwind_pend
 import compiler.kir_lower_reuse
@@ -264,6 +266,79 @@ fn lower_intrinsic_boxed(x: Expr, inm: Intrinsic, iargs: [Expr], st: LowerSt): L
       _ -> lower_unhandled(x, st)
     }
     _ -> lower_unhandled(x, st)
+  }
+
+# --- `Option` and `Result` as one word -------------------------------------
+
+## Lower `x` to the word of its value, at the word slot `slot`.
+pub(pkg) fn lower_word(x: Expr, slot: KSlot, st: LowerSt): LRes / Console =
+  match unw_pad_of(st.unw, x) {
+    Some(ns) -> match lower_pad_begin(x, ns, st) {
+      PadB(outer, st1) -> match lower_word_unpadded(x, slot, st1) {
+        LRes(v, st2) -> LRes(v, lower_pad_end(x, outer, st2))
+      }
+    }
+    None -> lower_word_unpadded(x, slot, st)
+  }
+
+fn lower_word_unpadded(x: Expr, slot: KSlot, st: LowerSt): LRes / Console = match x.kind {
+  EBlock(stmts, tail) -> lower_plain_block_at(x, stmts, tail, slot, st)
+  EIf(c, t, e_opt) -> word_of(x, slot, lower_if(x, c, t, e_opt, LowerSt { ...st, jword: slot }))
+  EMatch(scr, arms) -> word_of(x, slot, lower_match(x, scr, arms, LowerSt { ...st, jword: slot }))
+  _ -> word_of(x, slot, lower_expr(x, st))
+}
+
+# The word of the lowered value `r`: a word join as it is, a call or a
+# constructor without the cell it was about to build, any other value taken
+# out of its cell.
+fn word_of(x: Expr, slot: KSlot, r: LRes): LRes / Console = match r {
+  LRes(v, st0) -> {
+    let st = LowerSt { ...st0, jword: SBoxed }
+    match v {
+      KVar(n) ->
+        if any(st.wjoins, j => j.fst == n) {
+          LRes(v, st)
+        } else {
+          match kw_take_def(st.ss, n) {
+            Some(d) -> word_from_def(x, v, slot, d, st)
+            None -> word_unbox(x, v, slot, st)
+          }
+        }
+      _ -> word_unbox(x, v, slot, st)
+    }
+  }
+}
+
+fn word_unbox(x: Expr, v: KVal, slot: KSlot, st: LowerSt): LRes =
+  bind_op_slot(st, KPrim(KpSum(SuUnbox, slot == SRes), [v]), slot, kpos_of(x))
+
+fn word_from_def(x: Expr, v: KVal, slot: KSlot, d: KwDef, st: LowerSt): LRes / Console {
+  let res = slot == SRes
+  let less = LowerSt { ...st, ss: d.rest }
+  match d.op {
+    KPrim(KpSum(SuBox, _), [w]) -> LRes(w, less)
+    KCon(_, CnFixed(1), _, [], false) ->
+      bind_op_slot(less, KPrim(KpSum(SuNone, false), []), slot, d.pos)
+    # `Some`, `Ok` and `Err` are the reserved numbers 0, 2 and 3.
+    KCon(_, CnFixed(n), _, [init], false) if n == 0 or n == 2 or n == 3 -> match init {
+      SIBoxed(p) -> word_wrap(p, n == 3, slot, d.pos, less)
+      SIInt64(p) -> match bind_op(less, KPrim(KpBox(RwInt), [p]), d.pos) {
+        LRes(b, st1) -> word_wrap(b, n == 3, slot, d.pos, st1)
+      }
+      _ -> word_unbox(x, v, slot, st)
+    }
+    _ -> word_unbox(x, v, slot, st)
+  }
+}
+
+# `Some` and `Ok` are their payload; `Err` tags it.
+fn word_wrap(p: KVal, err: Bool, slot: KSlot, pos: KPos, st: LowerSt): LRes =
+  if err {
+    bind_op_slot(st, KPrim(KpSum(SuErr, true), [p]), slot, pos)
+  } else {
+    # An op of its own: a plain copy would make the payload's register and the
+    # word one value to the passes that follow register copies.
+    bind_op_slot(st, KPrim(KpSum(SuWrap, slot == SRes), [p]), slot, pos)
   }
 
 # --- raw (unboxed) scalar lowering ----------------------------------------

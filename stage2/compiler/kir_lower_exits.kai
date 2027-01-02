@@ -13,6 +13,8 @@ import compiler.handler_alias
 import compiler.infer_clause_holes
 import compiler.infer_index
 import compiler.kir
+import compiler.ctor_num
+import compiler.kir_word
 import compiler.kir_lower
 import compiler.kir_lower_bind
 import compiler.kir_lower_raw
@@ -304,16 +306,33 @@ pub(pkg) fn if_join_init(slot: KSlot): KVal = match slot {
   _ -> KUnitV
 }
 
+# An early return leaves with the value in the form the function returns: a
+# word leaves a function that returns one as it is.
+fn ls_ret_value(v: KVal, word: Option[Bool], x: Expr, st: LowerSt): LRes = match word {
+  Some(res) ->
+    if kslot_is_word(st.fret) {
+      LRes(v, st)
+    } else {
+      bind_op(st, KPrim(KpSum(SuBox, res), [v]), kpos_of(x))
+    }
+  None -> match st.fret {
+    SOpt -> bind_op_slot(st, KPrim(KpSum(SuUnbox, false), [v]), SOpt, kpos_of(x))
+    SRes -> bind_op_slot(st, KPrim(KpSum(SuUnbox, true), [v]), SRes, kpos_of(x))
+    _ -> LRes(v, st)
+  }
+}
+
 # Build the success/fail fork over the lowered inner value `bv`. The join
 # register holds the unwrapped payload; the success path stores `KProj(bv,0)`
 # and branches to the continuation, the fail path early-returns `bv`. Mirror
 # of `lower_if_blocks`, but the else-branch is a `KRet` (short-circuit), not
 # a store-and-merge.
-pub(pkg) fn lower_bang_split(x: Expr, bv: KVal, ctor: SymId, st: LowerSt): LRes / Console =
+pub(pkg) fn lower_bang_split(x: Expr, bv0: KVal, ctor: SymId, st0: LowerSt): LRes / Console {
+  let (bv, word, st) = bang_operand(bv0, st0)
   match ls_fresh_reg(st) {
     LSReg(join, st1) -> {
       let st2 = ls_emit(st1, KLet(join, SBoxed, KLitOp(KUnitV), kpos_of(x)))
-      match bind_op(st2, KPrim(KpCtorIs, [bv, KCtorV(ls_ctor_num(st2, ctor))]), kpos_of(x)) {
+      match bang_test(x, bv, word, ctor, st2) {
         LRes(cond, st3) ->
           match three_labels(st3) {
             LSL3(lok, lfail, lcont, st4) -> {
@@ -322,7 +341,9 @@ pub(pkg) fn lower_bang_split(x: Expr, bv: KVal, ctor: SymId, st: LowerSt): LRes 
               # Fail block: release what the frame still owes past `x`, then
               # short-circuit the enclosing fn with the unmatched value.
               let st6 = match lower_exit(x, bv, st5) {
-                LRes(rv, st5b) -> ls_seal(st5b, KRet(rv, kpos_of(x)), lok)
+                LRes(rv, st5b) -> match ls_ret_value(rv, word, x, st5b) {
+                  LRes(out, st5c) -> ls_seal(st5c, KRet(out, kpos_of(x)), lok)
+                }
               }
               # Success block: take the payload out of slot 0 and release the
               # shell it came in, then store it into the join.
@@ -342,6 +363,38 @@ pub(pkg) fn lower_bang_split(x: Expr, bv: KVal, ctor: SymId, st: LowerSt): LRes 
       }
     }
   }
+}
+
+# The operand of `!` as the word its callee returned, when no arena is open: an
+# exit out of one copies the value, which a word does not survive.
+fn bang_operand(v: KVal, st: LowerSt): (KVal, Option[Bool], LowerSt) = match v {
+  KVar(n) if not any(st.opens, opens_arena) -> match kw_take_def(st.ss, n) {
+    Some(d) -> match d.op {
+      KPrim(KpSum(SuBox, res), [KVar(w)]) -> (
+        KVar(w),
+        Some(res),
+        LowerSt { ...st, ss: d.rest, words: [KwReg { reg: w, res }, ...st.words] }
+      )
+      _ -> (v, None, st)
+    }
+    None -> (v, None, st)
+  }
+  _ -> (v, None, st)
+}
+
+fn opens_arena(o: OpenScope): Bool = match o {
+  OpenArena(_, _) -> true
+  _ -> false
+}
+
+fn bang_test(x: Expr, v: KVal, word: Option[Bool], ctor: SymId, st: LowerSt): LRes = {
+  let num = ls_ctor_num(st, ctor)
+  match word {
+    Some(res) ->
+      bind_op_slot(st, KPrim(KpSum(SuAt, res), [v, KIntV(cnum_place(num))]), SBool, kpos_of(x))
+    None -> bind_op(st, KPrim(KpCtorIs, [v, KCtorV(num)]), kpos_of(x))
+  }
+}
 
 # Close every scope open around an exit that returns `v`, then release what
 # the frame still owes: the value that leaves, and the state past the exit.
