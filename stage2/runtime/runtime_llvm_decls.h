@@ -133,7 +133,7 @@ KaiValue *kaix_core_bytes_get_le(KaiValue *s, KaiValue *o, KaiValue *w);
 KaiValue *kaix_core_bytes_get_string(KaiValue *s, KaiValue *o, KaiValue *n);
 KaiValue *kaix_core_bytes_put_le(KaiValue *d, KaiValue *o, KaiValue *v, KaiValue *w);
 KaiValue *kaix_core_bytes_put_string(KaiValue *d, KaiValue *o, KaiValue *s);
-KaiValue *kaix_core_char_at(KaiValue *s, KaiValue *i);
+KaiValue *kaix_core_string_char_of_byte(KaiValue *s, KaiValue *i);
 KaiValue *kaix_core_char_to_int(KaiValue *c);
 KaiValue *kaix_core_char_to_string(KaiValue *c);
 static inline KaiValue *kaix_core_copy_bytes(KaiValue *b, KaiValue *n);

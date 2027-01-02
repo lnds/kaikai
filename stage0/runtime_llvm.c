@@ -1176,7 +1176,7 @@ KaiValue *kaix_core_string_to_byte_list(KaiValue *s)      { return kai_core_stri
 KaiValue *kaix_core_string_is_utf8(KaiValue *s)           { return kai_core_string_is_utf8(s); }
 KaiValue *kaix_core_to_int_radix(KaiValue *s, KaiValue *r)     { return kai_core_to_int_radix(s, r); }
 KaiValue *kaix_core_int_to_string_radix(KaiValue *v, KaiValue *r) { return kai_core_int_to_string_radix(v, r); }
-KaiValue *kaix_core_char_at(KaiValue *s, KaiValue *i)       { return kai_core_char_at(s, i); }
+KaiValue *kaix_core_string_char_of_byte(KaiValue *s, KaiValue *i) { return kai_core_char_at(s, i); }
 KaiValue *kaix_core_char_to_int(KaiValue *c)                { return kai_core_char_to_int(c); }
 KaiValue *kaix_core_int_to_char(KaiValue *i)                { return kai_core_int_to_char(i); }
 KaiValue *kaix_core_char_to_string(KaiValue *c)             { return kai_core_char_to_string(c); }

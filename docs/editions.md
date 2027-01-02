@@ -238,11 +238,11 @@ assembled from one list rather than reconstructed from git.
   | `string_concat_all(xs)` | `string.join(xs, "")` |
   | `int_to_string(n)`, `real_to_string(x)` | `"#{n}"`, or `show` |
   | `vec_from_list`, `vec_get`, `vec_length`, `vec_slice`, `vec_make`, `vec_empty`, `vec_reserve` | `vec.from`, `vec.get`, ... (`import collections.vec`) |
-  | `char_at(s, i)`, which returns one byte as a `Char` | `string.byte_at(s, i)`, which returns a `Byte` |
+  | `char_at(s, i)` | `string.char_at(s, i)` by codepoint index, or `string.byte_at(s, i)` by byte offset |
   | `from_list` on `vec`, `stack`, `queue` and `stream` | `from` |
 
-  `char_at` changes the type of its result, so `kai migrate` reports
-  it as `manual:`. It also reports a builtin whose module name the file
+  `char_at` has two readings, by codepoint and by byte, so `kai migrate`
+  reports it as `manual:`. It also reports a builtin whose module name the file
   binds (a parameter called `list`), and a builtin read as a value
   where no rewrite keeps its meaning. A name the file declares itself
   is left alone. `string.split` panics on an empty separator where
