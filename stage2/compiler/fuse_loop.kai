@@ -4,6 +4,7 @@
 # call with unboxed scalar parameters and needs no closure.
 
 import compiler.ast
+import compiler.ast_map
 import compiler.ast_build
 import compiler.ast_ids
 import compiler.expr_positions
@@ -28,6 +29,28 @@ pub(pkg) fn fz_rewrite(body: Expr, sub: Subst): Expr =
       site: body.site
     }
   }
+
+## Perceus tells the reads of a local apart by position, so each node a
+## rewrite wrote takes a column of its own, past any the text has.
+pub(pkg) fn fz_spread(body: Expr): Expr / Mutable = spread(body, array_make(1, 0))
+
+fn spread(e: Expr, used: Array[Int]): Expr / Mutable {
+  let col = if e.col < 0 {
+    let k = array_get(used, 0) + 1
+    let _set = array_set(used, 0, k)
+    0 - e.col - 1 + 256 * k
+  } else {
+    e.col
+  }
+  Expr {
+    kind: prc_map_expr_kind(e.kind, x => spread(x, used)),
+    line: e.line,
+    col,
+    ty: e.ty,
+    mode: e.mode,
+    site: e.site
+  }
+}
 
 # Chains inside the source and the stage functions, before they are placed.
 fn inner_first(c: FzChain, sub: Subst): FzChain =
@@ -68,7 +91,9 @@ type At = { line: Int, col: Int, key: String }
 fn at_of(e: Expr): At =
   At { line: e.line, col: e.col, key: concat_all(["__fz_", "#{e.line}", "_", "#{e.col}", "_"]) }
 
-fn node(at: At, k: ExprKind, t: Ty): Expr = with_ty(mk_expr(k, at.line, at.col), t)
+# A node written for a chain: its column is negated until the declaration's
+# nodes are told apart.
+fn node(at: At, k: ExprKind, t: Ty): Expr = with_ty(mk_expr(k, at.line, 0 - at.col - 1), t)
 
 fn binder(at: At, name: String): Binder = binder_minted(concat_all([at.key, name]))
 
@@ -143,21 +168,33 @@ fn consumer_slots(at: At, sink: FzSink, drains: Bool, result: Ty): [Slot] = matc
   FzFold(init, _) -> [acc_slot(at, result, init)]
   FzAny(_) -> if drains { [acc_slot(at, TyBool, bool_lit(at, false))] } else { [] }
   FzAll(_) -> if drains { [acc_slot(at, TyBool, bool_lit(at, true))] } else { [] }
-  FzFind(_) -> if drains { found_slots(at) } else { [] }
-  FzMax -> found_slots(at)
-  FzMin -> found_slots(at)
+  FzFind(_) -> if drains { found_slots(at, result) } else { [] }
+  FzMax -> found_slots(at, result)
+  FzMin -> found_slots(at, result)
   FzCollect -> []
   FzCollectVec -> [acc_slot(at, result, core_call(at, CmVec, "empty", [], result))]
 }
 
 fn acc_slot(at: At, t: Ty, seed: Expr): Slot = Slot { binder: binder(at, "acc"), ty: t, seed }
 
-# Whether an element was kept, and which.
-fn found_slots(at: At): [Slot] =
+# Whether an element was kept, and which. `result` is the `Option` answered.
+fn found_slots(at: At, result: Ty): [Slot] {
+  let elem = match result {
+    TyCon(_, [a]) -> a
+    _ -> TyInt
+  }
   [
     Slot { binder: binder(at, "found"), ty: TyBool, seed: bool_lit(at, false) },
-    Slot { binder: binder(at, "hit"), ty: TyInt, seed: int_lit(at, 0) }
+    Slot { binder: binder(at, "hit"), ty: elem, seed: blank(at, elem) }
   ]
+}
+
+# What the kept element holds before one is found; it is never read.
+fn blank(at: At, t: Ty): Expr = match t {
+  TyChar -> node(at, EChar('a'), TyChar)
+  TyString -> node(at, EStr("\"\"", false), TyString)
+  _ -> scalar(at, t, 0)
+}
 
 fn counter_slots(at: At, stages: [FzStage], i: Int): [Slot] = match stages {
   [] -> []
@@ -450,14 +487,14 @@ fn extreme(l: Loop, op: BinOp, x: Expr, next: Expr, cur: [Expr]): Expr =
         binop(l, op, x, hit, TyBool),
         TyBool
       )
-      let kept = node(l.at, EIf(better, x, Some(hit)), TyInt)
+      let kept = node(l.at, EIf(better, x, Some(hit)), ty_of(hit))
       again(l, next, put(put(cur, 0, bool_lit(l.at, true)), 1, kept))
     }
     _ -> again(l, next, cur)
   }
 
 fn some(l: Loop, x: Expr): Expr =
-  node(l.at, ECall(core_ctor(l, "Some", pure_fn_ty([TyInt], l.result)), [x]), l.result)
+  node(l.at, ECall(core_ctor(l, "Some", pure_fn_ty([ty_of(x)], l.result)), [x]), l.result)
 
 fn core_ctor(l: Loop, name: String, t: Ty): Expr =
   node(l.at, ESym(sym_derive(NCCtor, name, core_type_home()), spec_none()), t)
