@@ -25,6 +25,13 @@ static KaiValue *kai_core_array_length(KaiValue *a) {
     return r;
 }
 
+/* Whether the value is a String, which `Show` quotes inside another value. */
+static KaiValue *kai_core_value_is_string(KaiValue *v) {
+    KaiValue *r = kai_bool(v && kai_is_ptr(v) && v->tag == KAI_STR);
+    if (v) kai_decref(v);
+    return r;
+}
+
 /* Identity: whether both handles are the one array. */
 static KaiValue *kai_core_array_same(KaiValue *a, KaiValue *b) {
     KaiValue *r = kai_bool(a == b);

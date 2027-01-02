@@ -106,6 +106,7 @@ KaiValue *kaix_core_array_grow(KaiValue *a, KaiValue *n, KaiValue *init);
 KaiValue *kaix_core_array_length(KaiValue *a);
 KaiValue *kaix_core_array_length_borrow(KaiValue *a);
 KaiValue *kaix_core_array_make(KaiValue *n, KaiValue *init);
+KaiValue *kaix_core_value_is_string(KaiValue *v);
 KaiValue *kaix_core_array_same(KaiValue *a, KaiValue *b);
 KaiValue *kaix_core_array_set(KaiValue *a, KaiValue *i, KaiValue *v);
 KaiValue *kaix_core_array_take(KaiValue *a, KaiValue *i);
