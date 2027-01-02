@@ -8,6 +8,11 @@ trap 'rm -rf "$work"' EXIT INT TERM
 unset KAI_BACKEND KAI_PROFILE
 printf 'extern "C" fn no_such_symbol(x: Int): Int / Ffi\n\nfn main(): Unit / Stdout = Stdout.print("ok")\n' > "$work/m.kai"
 
+if ! "$root/tools/kaic2-native-capable.sh" "$root/stage2/kaic2" > /dev/null 2>&1; then
+  echo "test-extern-unused SKIP (C-only build; native backend not compiled)"
+  exit 0
+fi
+
 fail=0
 for profile in debug release; do
   for backend in c native; do

@@ -608,16 +608,10 @@ static KaiValue *kai_core_write_stdout(KaiValue *arg) {
 
 /* --debug stack trace. `__kai_build_debug` is 0 unless the native backend's
  * debug marker global (emitted only with DWARF) defines the strong symbol; the
- * weak one lets a binary without it link. A C build defines KAI_TRACE_NAMES in
- * every unit of a debug build instead, and has no line table. When 1, a panic
- * resolves its backtrace to `<file>.kai:<line>` via `atos` (macOS) or
- * `addr2line` (ELF); when 2, to kaikai function names; when 0 it stays the
- * one-line form and pays no symboliser cost. */
-#if defined(KAI_TRACE_NAMES)
-__attribute__((weak)) int __kai_build_debug = 2;
-#else
+ * weak one lets a binary without it link. When 1, a panic resolves its
+ * backtrace to `<file>.kai:<line>` via `atos` (macOS) or `addr2line` (ELF);
+ * when 0 it stays the one-line form and pays no symboliser cost. */
 __attribute__((weak)) int __kai_build_debug = 0;
-#endif
 
 #if KAI_HOST_BACKTRACE
 /* Best-effort absolute path of the running executable, into `buf`. Returns 1
@@ -693,31 +687,14 @@ static int kai_capture_frames(void **out, int max) {
 }
 #endif
 
-/* The kaikai function a symboliser line names, as `module.fn`: the emitted
- * symbol is `kaiu_<module>__<fn>` or `kai_<module>__<fn>`, possibly preceded by
- * an underscore. False for a line that names no such symbol. */
-static int kai_trace_name(const char *line, char *out, size_t n) {
-    const char *s = line[0] == '_' ? line + 1 : line;
-    if (strncmp(s, "kaiu_", 5) == 0) s += 5;
-    else if (strncmp(s, "kai_", 4) == 0 && strstr(s, "__")) s += 4;
-    else return 0;
-    const char *sep = strstr(s, "__");
-    size_t end = strcspn(s, " \t\n(.");
-    if (!sep || (size_t) (sep - s) >= end) return 0;
-    snprintf(out, n, "%.*s.%.*s", (int) (sep - s), s, (int) (end - (size_t) (sep - s) - 2), sep + 2);
-    return 1;
-}
-
 /* Print the panic backtrace as kaikai source positions, symbolising all return
  * addresses in one call. Silent when the symboliser is absent or resolves
  * nothing: the caller already printed `panic: <msg>`. */
 KAI_RT_SHARED void kai_panic_backtrace(void) {
 #if KAI_HOST_BACKTRACE
-    enum { KAI_TRACE_SHOWN = 64, KAI_TRACE_COUNTED = 4096 };
-    static void *frames[KAI_TRACE_COUNTED];
-    int total = kai_capture_frames(frames, KAI_TRACE_COUNTED);
-    if (total <= 0) return;
-    int n = total < KAI_TRACE_SHOWN ? total : KAI_TRACE_SHOWN;
+    void *frames[64];
+    int n = kai_capture_frames(frames, 64);
+    if (n <= 0) return;
     char exe[4096];
     if (!kai_self_exe_path(exe, sizeof exe)) return;
     char qexe[4112];   /* exe single-quoted for the shell (worst case grows it) */
@@ -763,22 +740,11 @@ KAI_RT_SHARED void kai_panic_backtrace(void) {
     char line[1024];
     int printed = 0;
     while (fgets(line, sizeof line, p)) {
-        if (__kai_build_debug == 2) {
-            char name[512];
-            if (!kai_trace_name(line, name, sizeof name)) continue;
-            if (!printed) { kai_eprintf("stack trace (kaikai functions):\n"); printed = 1; }
-            kai_eprintf("  %s\n", name);
-        } else {
-            if (!strstr(line, ".kai:")) continue;
-            if (!printed) { kai_eprintf("stack trace (kaikai source):\n"); printed = 1; }
-            kai_eprintf("  %s", line);
-        }
+        if (!strstr(line, ".kai:")) continue;
+        if (!printed) { kai_eprintf("stack trace (kaikai source):\n"); printed = 1; }
+        kai_eprintf("  %s", line);
     }
     pclose(p);
-    if (printed && total > n) {
-        kai_eprintf("  ... %s%d more frames not shown\n",
-                    total == KAI_TRACE_COUNTED ? "at least " : "", total - n);
-    }
 #else
     kai_eputs("kai: this host has no stack trace\n");
 #endif
