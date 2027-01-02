@@ -241,7 +241,8 @@ assembled from one list rather than reconstructed from git.
   | `char_at(s, i)`, which returns one byte as a `Char` | `string.byte_at(s, i)`, which returns a `Byte` |
   | `from_list` on `vec`, `stack`, `queue` and `stream` | `from` |
 
-  `char_at` changes the type of its result, so `kai migrate` rewrites it
+  `string.char_at` indexes codepoints. `kai migrate` reads a `char_at` call as
+  one written against byte offsets, and since the rewrite changes the type of the result, it rewrites it
   only where the behaviour stays the same: a comparison with an ASCII
   char literal, or a `match` on the call whose arms use the byte as
   `char_to_int(c)` or compare it with ASCII literals. Any other use is
