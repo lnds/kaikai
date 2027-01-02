@@ -203,7 +203,9 @@ static size_t kai_fiber_stack_size(void) {
      * bounds recursion before a larger one is reached. */
     size_t sz = 64 * 1024;
 #else
-    size_t sz = 8 * 1024 * 1024;
+    /* Room for a debug build, whose frames are several times those of an
+     * optimised one, to recurse as far as an optimised one needs. */
+    size_t sz = 32 * 1024 * 1024;
 #endif
     if (env && *env) {
         char *end = NULL;
@@ -498,11 +500,11 @@ static struct sigaction kai_prev_segv;
 static struct sigaction kai_prev_bus;
 #endif
 
-static void kai_write_stack_overflow(void *fiber) {
+static void kai_write_stack_overflow(const char *head, const char *how, void *at) {
     char buf[64];
     size_t n = 0;
-    for (const char *p = "kai: fiber stack overflow at 0x"; *p; p++) buf[n++] = *p;
-    uintptr_t v = (uintptr_t) fiber;
+    for (const char *p = head; *p; p++) buf[n++] = *p;
+    uintptr_t v = (uintptr_t) at;
     int digits = 1;
     for (uintptr_t t = v >> 4; t; t >>= 4) digits++;
     for (int i = 0; i < digits; i++) {
@@ -510,24 +512,54 @@ static void kai_write_stack_overflow(void *fiber) {
     }
     n += (size_t) digits;
     ssize_t w = write(2, buf, n);
-    static const char how[] =
-        "; for deeper recursion raise KAI_MAIN_STACK_SIZE (main) or "
-        "KAI_FIBER_STACK_SIZE (spawned fibers), in bytes\n";
-    w = write(2, how, sizeof how - 1);
+    w = write(2, how, strlen(how));
     (void) w;
 }
 
 /* How far under a guard page a fault still counts as that stack's overflow. */
 #define KAI_STACK_OVERSHOOT ((uintptr_t) 1 << 20)
 
+/* Whether a fault at `addr` is the stack whose lowest address is `lo`
+ * running out. */
+static int kai_stack_overrun(uintptr_t addr, uintptr_t lo) {
+    return lo != 0 && addr >= lo - KAI_STACK_OVERSHOOT && addr < lo + kai_page_size();
+}
+
+/* The lowest address of the calling thread's own stack, 0 where the host does
+ * not say. */
+static uintptr_t kai_thread_stack_low(void) {
+#if defined(__APPLE__)
+    pthread_t self = pthread_self();
+    return (uintptr_t) pthread_get_stackaddr_np(self) - pthread_get_stacksize_np(self);
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    void *lo = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    if (pthread_attr_getstack(&attr, &lo, &size) != 0) lo = NULL;
+    pthread_attr_destroy(&attr);
+    return (uintptr_t) lo;
+#else
+    return 0;
+#endif
+}
+
 static void kai_fiber_sigsegv_handler(int sig, siginfo_t *info, void *ucp) {
-    KaiFiber *f = kai_worker_here()->active;
-    if (f && f->stack_base && info && info->si_addr) {
-        uintptr_t guard_lo = (uintptr_t) f->stack_base;
-        uintptr_t guard_hi = guard_lo + kai_page_size();
-        uintptr_t addr     = (uintptr_t) info->si_addr;
-        if (addr >= guard_lo - KAI_STACK_OVERSHOOT && addr < guard_hi) {
-            kai_write_stack_overflow(f);
+    KaiWorker *w = kai_worker_here();
+    KaiFiber *f = w->active;
+    if (info && info->si_addr) {
+        uintptr_t addr = (uintptr_t) info->si_addr;
+        if (f && f->stack_base && kai_stack_overrun(addr, (uintptr_t) f->stack_base)) {
+            kai_write_stack_overflow("kai: fiber stack overflow at 0x",
+                "; for deeper recursion raise KAI_MAIN_STACK_SIZE (main) or "
+                "KAI_FIBER_STACK_SIZE (spawned fibers), in bytes\n", f);
+            _exit(1);
+        }
+        /* C code of a `#[native_stack]` call runs on the thread's stack. */
+        if (kai_stack_overrun(addr, w->os_stack_lo)) {
+            kai_write_stack_overflow("kai: thread stack overflow at 0x",
+                "; native code ran out of it: raise `ulimit -s` (main thread) or "
+                "KAI_WORKER_STACK_SIZE (workers), in bytes\n", f);
             _exit(1);
         }
     }
@@ -561,6 +593,7 @@ static void kai_fiber_sigsegv_handler(int sig, siginfo_t *info, void *ucp) {
  * thread releases it. */
 static void kai_install_thread_sigaltstack(KaiWorker *w) {
     if (w->sigalt_ready) return;
+    w->os_stack_lo = kai_thread_stack_low();
 
     stack_t cur;
     if (sigaltstack(NULL, &cur) == 0 && cur.ss_sp && !(cur.ss_flags & SS_DISABLE)) {

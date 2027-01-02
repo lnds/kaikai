@@ -1501,7 +1501,7 @@ test-ffi-cflags-shim: $(TARGET) bin-kai build
 # scheduler thread and at eight. A callback that suspends or leaves the call
 # panics; one that computes returns.
 FFI_NATIVE_STACK_OK := native_stack wide callback_computes
-FFI_NATIVE_STACK_TRAP := plain_aborts:stack~pointer~outside~the~thread~stack callback_suspends:cannot~suspend~or~escape callback_escapes:cannot~suspend~or~escape callback_traps:cannot~suspend~or~escape
+FFI_NATIVE_STACK_TRAP := plain_aborts:stack~pointer~outside~the~thread~stack overflow:thread~stack~overflow callback_suspends:cannot~suspend~or~escape callback_escapes:cannot~suspend~or~escape callback_traps:cannot~suspend~or~escape
 
 test-ffi-native-stack: $(TARGET) bin-kai build
 	@set -e; \

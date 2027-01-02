@@ -631,7 +631,14 @@ static void kai_stack_new_chunk(size_t slot_bytes) {
     size_t room = (pl->vma_budget - pl->vmas_used) / 2;
     size_t n = room < KAI_STACK_CHUNK_SLOTS ? room : KAI_STACK_CHUNK_SLOTS;
     if (n == 0) kai_stack_vma_exhausted(pl->vma_budget);
-    char *chunk = (char *) mmap(NULL, slot_bytes * n, PROT_READ | PROT_WRITE, kai_stack_map_flags(), -1, 0);
+    char *chunk;
+    /* A host that refuses the reservation (RLIMIT_AS, strict overcommit) gets
+     * smaller chunks down to one slot. */
+    for (;;) {
+        chunk = (char *) mmap(NULL, slot_bytes * n, PROT_READ | PROT_WRITE, kai_stack_map_flags(), -1, 0);
+        if (chunk != (char *) MAP_FAILED || n == 1) break;
+        n /= 2;
+    }
     if (chunk == (char *) MAP_FAILED) kai_stack_oom(slot_bytes * n);
     size_t page = kai_page_size();
     for (size_t i = 0; i < n; i++) {
@@ -780,6 +787,12 @@ static void kai_stack_unmap(void *base, size_t stack_size) {
 #if KAI_HOST_FIBERS
 #define KAI_CTX_END_RECORD 16
 
+#if defined(__APPLE__)
+/* makecontext zeroes the whole uc_stack: hand it the smallest window the host
+ * accepts. */
+#define KAI_CTX_WINDOW ((size_t) 32 * 1024)
+#endif
+
 /* Point `c` at the stack [lo, lo + size). Its top record is kept out of the
  * context and zeroed: the entry's saved frame pointer leads there, and a
  * frame walker stops on it instead of reading past the stack. TRAP (macOS):
@@ -792,14 +805,29 @@ static void kai_ctx_set_stack(ucontext_t *c, void *lo, size_t size) {
     memset((void *) end, 0, KAI_CTX_END_RECORD);
     size = end - (uintptr_t) lo;
 #if defined(__APPLE__)
-    size_t window = 32 * 1024;
-    if (size > window) {
-        lo = (char *) lo + (size - window);
-        size = window;
+    if (size > KAI_CTX_WINDOW) {
+        lo = (char *) lo + (size - KAI_CTX_WINDOW);
+        size = KAI_CTX_WINDOW;
     }
 #endif
     c->uc_stack.ss_sp   = lo;
     c->uc_stack.ss_size = size;
+}
+
+/* `kai_ctx_set_stack` for the usable region of a fiber's slot, which is zero
+ * above its frames. On macOS the window ends on a page boundary one page under
+ * the top, whose untouched zeroes are the end record: a window that straddles
+ * pages commits a third page per fiber. */
+static void kai_ctx_set_fiber_stack(ucontext_t *c, void *lo, size_t size) {
+#if defined(__APPLE__)
+    size_t usable = size - kai_page_size();
+    if (usable > KAI_CTX_WINDOW) {
+        c->uc_stack.ss_sp   = (char *) lo + (usable - KAI_CTX_WINDOW);
+        c->uc_stack.ss_size = KAI_CTX_WINDOW;
+        return;
+    }
+#endif
+    kai_ctx_set_stack(c, lo, size);
 }
 #endif
 
@@ -827,7 +855,7 @@ static void kai_fiber_init_ctx_sized(KaiFiber *f, size_t stack_size) {
      * stack_size bytes starts one page above it. */
     void *region = kai_stack_map(f->stack_size);
     f->stack_base = region;
-    kai_ctx_set_stack(&f->ctx, (char *) region + kai_page_size(), f->stack_size);
+    kai_ctx_set_fiber_stack(&f->ctx, (char *) region + kai_page_size(), f->stack_size);
     f->ctx.uc_link          = kai_uc_link_target();
     makecontext(&f->ctx, kai_fiber_trampoline, 0);
 #else
