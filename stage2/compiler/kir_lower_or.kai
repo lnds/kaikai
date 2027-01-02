@@ -1,0 +1,217 @@
+## One block for the body the alternatives of an or-pattern share.
+##
+## The alternatives reach the lowering as arms of their own, each over a copy
+## of one body with binders of its own. Each still tests and binds for itself;
+## after that, an alternative whose body and pending releases equal those of
+## one already lowered, binder for binder, moves what it bound into that one's
+## registers and jumps to its block.
+
+import compiler.ast
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.emit_tcrec_live
+import compiler.kir
+import compiler.kir_lower
+import compiler.site_ids
+import compiler.unique_binders
+import compiler.util
+import compiler.written
+
+## What is left to lower of an arm body: nothing, once the open block jumps to the label of a shared one, or all of it.
+pub(pkg) type OrStep = OrDone(String, LowerSt) | OrLower(LowerSt)
+
+## `st` for lowering the match of `arms`, knowing which of their bodies repeat.
+pub(pkg) fn or_enter_match(st: LowerSt, arms: [Arm]): LowerSt {
+  let spots = repeated_spots(arms, false, [])
+  match (spots, st.or_spots) {
+    ([], []) -> st
+    _ -> LowerSt { ...st, or_spots: spots }
+  }
+}
+
+# The arms of one alternation are neighbours over one source body.
+fn repeated_spots(arms: [Arm], joined: Bool, acc: [OrSpot]): [OrSpot] = match arms {
+  [] -> acc
+  [Arm(p, _, body), ...rest] -> {
+    let joins = match rest {
+      [Arm(_, _, next), ..._] -> body.line == next.line and body.col == next.col
+      [] -> false
+    }
+    if joined or joins {
+      let spot = OrSpot { site: body.site, binders: pattern_binder_sites(p) }
+      repeated_spots(rest, joins, [spot, ...acc])
+    } else {
+      repeated_spots(rest, false, acc)
+    }
+  }
+}
+
+## Jump to the block already lowered for the body `e` of an arm of the match joining at `join`, or open one for it when other arms repeat it.
+pub(pkg) fn or_branch(e: Expr, join: String, st: LowerSt): OrStep =
+  match st.or_spots {
+    [] -> OrLower(st)
+    spots -> match find(spots, s => s.site == e.site) {
+      Some(spot) if shareable(st) ->
+        match first_shared(st.or_bodies, e, spot.binders, join, st) {
+          Some(step) -> step
+          None -> OrLower(open_body(e, spot.binders, join, st))
+        }
+      _ -> OrLower(st)
+    }
+  }
+
+# A reuse arm rebuilds in its own scrutinee's cell, so its body is its own.
+fn shareable(st: LowerSt): Bool = list_is_empty(st.reuse_gc) and (not is_some(st.arm_tok))
+
+fn open_body(e: Expr, binders: [Binder], join: String, st: LowerSt): LowerSt =
+  match ls_fresh_label(st) {
+    LSLabel(label, st1) -> {
+      let body = OrBody {
+        join,
+        binders,
+        inner: body_binder_sites(e),
+        slots: map(binders, b => slot_bound(st1, b)),
+        code: encoding(e),
+        pend: st1.tcpend,
+        own: st1.unw.own,
+        label
+      }
+      let st2 = ls_seal(st1, KBr(label, KNoPos), label)
+      LowerSt { ...st2, or_bodies: [body, ...st2.or_bodies] }
+    }
+  }
+
+# Nodes the ownership passes add for a binder sit at its pattern, so positions
+# differ between copies of one body.
+fn encoding(e: Expr): Array[Byte] = to_bytes(site_renumber_expr(unplaced(e)))
+
+fn unplaced(e: Expr): Expr =
+  Expr { ...e, kind: prc_map_expr_kind(e.kind, x => unplaced(x)), line: 0, col: 0 }
+
+fn first_shared(
+  bodies: [OrBody],
+  e: Expr,
+  binders: [Binder],
+  join: String,
+  st: LowerSt
+): Option[OrStep] = match bodies {
+  [] -> None
+  [b, ...rest] -> match shared_with(b, e, binders, join, st) {
+    Some(step) -> Some(step)
+    None -> first_shared(rest, e, binders, join, st)
+  }
+}
+
+fn shared_with(
+  b: OrBody,
+  e: Expr,
+  binders: [Binder],
+  join: String,
+  st: LowerSt
+): Option[OrStep] {
+  let inner = body_binder_sites(e)
+  let mine = in_order_of(b.binders, binders)
+  if b.join != join
+    or list.length(mine) != list.length(b.binders)
+    or list.length(binders) != list.length(b.binders)
+    or list.length(inner) != list.length(b.inner)
+    or (not same_slots(map(mine, m => slot_bound(st, m)), b.slots)) {
+    None
+  } else {
+    let from = mine ++ inner
+    let to = b.binders ++ b.inner
+    let pend = map(st.tcpend, p => pending_as(p, from, to))
+    let own = map(st.unw.own, l => local_as(l, from, to))
+    if same_pending(b.pend, pend)
+      and all(b.own, l => any(own, m => local_raw(m) == local_raw(l)))
+      and b.code == encoding(retarget_binders(e, from, to)) {
+      Some(OrDone(b.label, move_binders(mine, b.binders, st)))
+    } else {
+      None
+    }
+  }
+}
+
+# The binders of `mine` that answer those of `theirs`, by the name written.
+fn in_order_of(theirs: [Binder], mine: [Binder]): [Binder] = match theirs {
+  [] -> []
+  [t, ...rest] -> match find(mine, m => written_text(m.name) == written_text(t.name)) {
+    Some(m) -> [m, ...in_order_of(rest, mine)]
+    None -> in_order_of(rest, mine)
+  }
+}
+
+# Each register the shared block reads takes what this alternative bound.
+fn move_binders(mine: [Binder], theirs: [Binder], st: LowerSt): LowerSt = match (mine, theirs) {
+  ([m, ...mr], [t, ...tr]) -> {
+    let next = match slot_bound(st, m) {
+      Some(slot) if local_raw(m.id) != local_raw(t.id) ->
+        ls_let(st, t, slot, KLitOp(KVar(ls_reg_of(st, m.id))), KNoPos)
+      _ -> st
+    }
+    move_binders(mr, tr, next)
+  }
+  _ -> st
+}
+
+# The slot the register of `b` was defined at, if this path bound it.
+fn slot_bound(st: LowerSt, b: Binder): Option[KSlot] =
+  if not ls_local_bound(st, b.id) {
+    None
+  } else {
+    let reg = ls_reg_of(st, b.id)
+    match slot_in(st.ss, reg) {
+      Some(s) -> Some(s)
+      None -> slot_in_blocks(st.bs, reg)
+    }
+  }
+
+fn slot_in(ss: [KStmt], reg: String): Option[KSlot] = match ss {
+  [] -> None
+  [s, ...rest] -> match s {
+    KLet(n, slot, _, _) if n == reg -> Some(slot)
+    _ -> slot_in(rest, reg)
+  }
+}
+
+fn slot_in_blocks(bs: [KBlock], reg: String): Option[KSlot] = match bs {
+  [] -> None
+  [b, ...rest] -> match slot_in(b.stmts, reg) {
+    Some(s) -> Some(s)
+    None -> slot_in_blocks(rest, reg)
+  }
+}
+
+fn same_slots(a: [Option[KSlot]], b: [Option[KSlot]]): Bool = match (a, b) {
+  ([], []) -> true
+  ([x, ...xr], [y, ...yr]) -> same_slot(x, y) and same_slots(xr, yr)
+  _ -> false
+}
+
+fn same_slot(a: Option[KSlot], b: Option[KSlot]): Bool = match (a, b) {
+  (None, None) -> true
+  (Some(x), Some(y)) -> x == y
+  _ -> false
+}
+
+fn local_as(l: LocalId, from: [Binder], to: [Binder]): LocalId = match (from, to) {
+  ([f, ...fr], [t, ...tr]) ->
+    if local_raw(f.id) == local_raw(l) { t.id } else { local_as(l, fr, tr) }
+  _ -> l
+}
+
+fn pending_as(p: TclEntry, from: [Binder], to: [Binder]): TclEntry = match p {
+  TclBinder(l) -> TclBinder(local_as(l, from, to))
+  _ -> p
+}
+
+fn same_pending(a: [TclEntry], b: [TclEntry]): Bool =
+  list.length(a) == list.length(b) and all(a, x => any(b, y => pending_eq(x, y)))
+
+fn pending_eq(a: TclEntry, b: TclEntry): Bool = match (a, b) {
+  (TclScr(x), TclScr(y)) -> x == y
+  (TclTok, TclTok) -> true
+  (TclUnw(x), TclUnw(y)) -> x == y
+  (TclBinder(x), TclBinder(y)) -> local_raw(x) == local_raw(y)
+  _ -> false
+}

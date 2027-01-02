@@ -135,7 +135,8 @@ any depth (`Rect(Red | Blue, w)`) and wherever a refutable pattern goes:
 A guard applies to the whole alternation, and a line may break after `|`.
 
 Every alternative binds the same names at the same types. Exhaustiveness
-and redundancy read each alternative as an arm of its own.
+and redundancy read each alternative as an arm of its own. Each one tests
+and binds for itself, and they all run one compiled copy of the body.
 
 ```kaikai
 type Card = Ace | Jack | Queen | King | Num(Int)
