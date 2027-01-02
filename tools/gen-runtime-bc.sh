@@ -37,11 +37,13 @@
 # The first word keeps the original active/optout vocabulary, so callers that
 # test it are unaffected by the added reason field.
 #
-# EXIT: 0 on success OR clean opt-out (no matching clang). Non-zero only on a real
-# generation error (clang present but the compile failed). The build treats
-# a missing .bc as "P2 off", never as a hard failure — except the release /
-# CI job, which asserts P2 is active where it MUST be (see the release
-# workflow + tools/assert-runtime-bc.sh).
+# EXIT: 0 on success OR clean opt-out (no LLVM to be found). Non-zero on a
+# generation error, and when the bitcode is left disabled although an LLVM is
+# installed but not on PATH, or although --force asked for it: a run that is
+# silently slower skews every timing taken with it. The build still treats a
+# missing .bc as "P2 off" — except the release / CI job, which asserts P2 is
+# active where it MUST be (see the release workflow +
+# tools/assert-runtime-bc.sh).
 
 set -eu
 
@@ -97,6 +99,32 @@ reader_major() {
   _rm_cfg="${LLVM_CONFIG:-llvm-config}"
   command -v "$_rm_cfg" >/dev/null 2>&1 || return 1
   "$_rm_cfg" --version 2>/dev/null | sed -n '1s/^\([0-9]*\)\..*/\1/p'
+}
+
+# A Homebrew LLVM is keg-only: installed, and invisible until its bin is on PATH.
+unlisted_llvm_config() {
+  [ -z "${LLVM_CONFIG:-}" ] && ! command -v llvm-config >/dev/null 2>&1 || return 1
+  for d in /opt/homebrew/opt/llvm/bin /opt/homebrew/opt/llvm@*/bin /usr/local/opt/llvm/bin /usr/local/opt/llvm@*/bin; do
+    if [ -x "$d/llvm-config" ]; then echo "$d/llvm-config"; return 0; fi
+  done
+  return 1
+}
+
+# Ends a run that left the bitcode disabled, after its reason was printed.
+leave_disabled() {
+  _ld_cfg="$(unlisted_llvm_config || true)"
+  if [ -n "$_ld_cfg" ]; then
+    _ld_bin="$(dirname "$_ld_cfg")"
+    echo "gen-runtime-bc: ERROR: LLVM is installed in $_ld_bin but is not on PATH. Run:" >&2
+    echo "gen-runtime-bc:   export PATH=$_ld_bin:\$PATH LIBRARY_PATH=$("$_ld_bin/llvm-config" --prefix | sed 's,/opt/llvm[^/]*$,,;s,/Cellar/.*$,,')/lib" >&2
+    echo "gen-runtime-bc: then run this again." >&2
+    exit 2
+  fi
+  if [ "$mode" = "--force" ]; then
+    echo "gen-runtime-bc: ERROR: --force asked for the bitcode and none was generated." >&2
+    exit 2
+  fi
+  exit 0
 }
 
 # The writer must MATCH the reader, not a fixed version. LLVM's rule is
@@ -169,7 +197,8 @@ ensure_trimmer() {
   { "${CC:-cc}" -c "$TRIM_SRC" -o "$TRIM_BIN.o" $("$_et_llvm" --cflags) &&
     "${CXX:-c++}" "$TRIM_BIN.o" -o "$TRIM_BIN.tmp" $("$_et_llvm" --ldflags) \
       $("$_et_llvm" --link-static --libs $TRIM_COMPONENTS) $("$_et_llvm" --link-static --system-libs $TRIM_COMPONENTS); } \
-    || { echo "gen-runtime-bc: cannot build $TRIM_SRC against $("$_et_llvm" --version | sed -n 1p); the runtime bitcode cannot be trimmed." >&2; exit 3; }
+    || { echo "gen-runtime-bc: cannot build $TRIM_SRC against $("$_et_llvm" --version | sed -n 1p); the runtime bitcode cannot be trimmed." >&2
+         echo "gen-runtime-bc:   if the linker could not find a system library (zstd), set LIBRARY_PATH to where it lives (macOS: export LIBRARY_PATH=/opt/homebrew/lib)." >&2; exit 3; }
   rm -f "$TRIM_BIN.o"
   mv -f "$TRIM_BIN.tmp" "$TRIM_BIN"
   TRIM="$TRIM_BIN"
@@ -277,7 +306,7 @@ if [ -z "$CLANG" ]; then
   _need="$(reader_major || echo 18)"
   echo "gen-runtime-bc: no clang $_need found (must match the libLLVM kaic2 links); native P2 bitcode disabled (build falls back to cc-links-runtime_llvm.c)." >&2
   echo "gen-runtime-bc:   install one to enable P2 — brew install llvm@$_need  /  apt-get install clang-$_need" >&2
-  exit 0
+  leave_disabled
 fi
 
 want="$(input_hash)"
@@ -289,7 +318,7 @@ fi
 if ! ensure_trimmer; then
   rm -f "$BC_OUT" "$BC_INLINE" "$STAMP"
   echo "gen-runtime-bc: llvm-config not found, so the runtime bitcode cannot be trimmed; native P2 bitcode disabled." >&2
-  exit 0
+  leave_disabled
 fi
 
 # HOT/OWNER SPLIT. Both bitcodes are compiled -DKAI_HOT_ONLY: they are merged
