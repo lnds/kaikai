@@ -34,7 +34,7 @@ A lone file is linted with the modules of its package it loads; with no
 `kai.toml`, those are the modules it imports from its own directory.
 
 `--json` prints one JSON array of `{file, line, col, rule, severity,
-message}` per compilation root, each on its own line (NDJSON): one
+message}` per compilation root (plus `fix` on some `deprecated` findings), each on its own line (NDJSON): one
 line for a file or a package with an entry, one per module for a
 library.
 
@@ -457,11 +457,20 @@ Move it directly above a declaration, or write `#`.
 
 ### deprecated
 
-A use of a `#[deprecated]` function, constant, type, effect or protocol, or a retired
-surface form (`{ case ... }` function body, `name @ pattern`). The
-compiler reports it in every mode, not only under `kai lint`; the
-message names the replacement, and `kai migrate --write` rewrites what
-is mechanical.
+A use of a `#[deprecated]` function, constant, type, effect or protocol, a
+retired builtin spelling, or a retired surface form (`{ case ... }` function
+body, `name @ pattern`). Every other command warns about it; `kai lint`
+reports each use as a finding of this rule, after the other findings.
+The message names the replacement, and `kai migrate --write` rewrites
+what is mechanical.
+
+```text
+src/main.kai:7:23: warning: `list_length` is deprecated: use `list.length(xs)` or `xs |> length` [deprecated]
+```
+
+In the JSON form a finding whose replacement `kai migrate` knows carries
+it as `"fix"` (`"list.length"`, `"name as pattern"`); a declaration the
+program itself marks deprecated has only its message.
 
 ### tuple_lambda_destructure
 
@@ -565,5 +574,5 @@ Today's rules: `discard_pure_value`, `point_free_nudge`,
 `effect_ffi_without_extern`, `tuple_record_literal`, `tuple_record_type`,
 `nested_tuple_access`, `tuple_lambda_destructure`, `qualified_call_pipe`,
 `redundant_plain_import`, `default_return_clause`, `identity_arm`,
-`concat_to_interpolation`. More land over time as new equivalences
+`concat_to_interpolation`, `deprecated`. More land over time as new equivalences
 earn their place.
