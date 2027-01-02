@@ -732,7 +732,7 @@ def manifests(out):
 def hello(out):
     manifests(out)
     write(f"{out}/kaikai/main.kai",
-          'fn main() : Unit / Stdout = {\n  let name = "edit-0"\n  Stdout.print("hello #{string_length(name)}")\n}\n')
+          'fn main() : Unit / Stdout = {\n  let name = "edit-0"\n  Stdout.print("hello #{string.length(name)}")\n}\n')
     write(f"{out}/rust/src/main.rs",
           'fn main() {\n    let name = "edit-0";\n    println!("hello {}", name.len());\n}\n')
     write(f"{out}/go/main.go",

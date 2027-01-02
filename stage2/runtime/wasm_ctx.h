@@ -107,7 +107,7 @@ __attribute__((noreturn, noinline, cold)) KAI_WCTX_NOINSTR
 static void kai_wctx_overflow(void) {
     static const char msg[] = "kai: fiber stack overflow\n";
     write(2, msg, sizeof msg - 1);
-    _Exit(139);
+    _Exit(1);
 }
 
 /* Emitted at the entry of every kaikai function; the runtime's own recursion is bounded and unchecked. */
