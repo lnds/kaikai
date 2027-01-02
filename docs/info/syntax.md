@@ -427,8 +427,9 @@ Eight declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
 `#[must_use]`, `#[deprecated]` or `#[deprecated("use `x`")]` (before a
 `fn`, `const`, `type`, `effect` or `protocol`: every use warns, with the
-message when there is one, and a deprecated type's constructors warn
-with it), `#[specialize]` (before a generic `fn`, see
+message when there is one; a deprecated type's constructors and a
+deprecated protocol's operations warn with it, and a type a file never
+writes warns where a value of it arrives), `#[specialize]` (before a generic `fn`, see
 `kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
 see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
@@ -1436,7 +1437,8 @@ one: `Point { y + 0, x }` is rejected; write `Point { x: ..., y: ... }`.
 
 `{ ...p, x: v }` is a copy of `p` with the named fields replaced. An
 override may name a field of a field, to any depth, and paths may share
-a prefix; `T { ...p, a.b: v }` takes paths too.
+a prefix; `T { ...p, a.b: v }` takes paths too. `{ ...p, x: }` is
+`{ ...p, x: x }`, the pun of a labelled argument.
 
 ```kaikai
 type Address = { city: String, zip: Int }
@@ -1753,7 +1755,8 @@ fn main(): Int / Stdout {
 
 `:=` is the single mark of mutability: `var x := init` declares the
 cell, `x := v` writes it, and a bare `x` reads it. On a `var` holding a
-`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`. A naked cell read
+`Vec`, `v[i] := x` is `v := vec.set(v, i, x)`, and the base may be a path
+(`m[i][j] := x`, `s.cells[i] := x`; see `kai info vec`). A naked cell read
 flows through string interpolation (`"#{tally}"`) like any other name.
 
 Array indexing — `a[i]` reads, `a[i] := v` writes:

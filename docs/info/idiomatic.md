@@ -480,6 +480,53 @@ and mirrors the `[head, ...tail]` destructuring pattern. Reach for
 `kai lint` flags the literal-on-the-left form as
 `list_concat_literal_to_spread`.
 
+## Appending and indexing in loops
+
+A list is a chain of cells: `xs ++ [x]` copies `xs`, and `list.nth(xs, i)`
+walks it. Written once per turn of a loop, either would be quadratic. The
+compiler makes these loops linear, without optimisation flags:
+
+```kaikai
+import loop
+
+fn squares(i: Int, n: Int, acc: [Int]): [Int] =
+  if i > n { acc } else { squares(i + 1, n, acc ++ [i * i]) }
+
+fn total(xs: [Int], i: Int, acc: Int): Int =
+  if i == list.length(xs) { acc } else { total(xs, i + 1, acc + (list.nth(xs, i) ?? 0)) }
+
+fn evens(n: Int): [Int] = {
+  var out := []
+  var i := 0
+  while { i < n } {
+    out := out ++ [i * 2]
+    i := i + 1
+  }
+  out
+}
+
+fn main(): Unit / Stdout = println("#{total(squares(1, 4, []), 0, 0)} #{evens(3)}")
+```
+
+Appends are linear in a function that calls itself in tail position, in a
+`foldl` whose function appends to its accumulator, and in a `var` of the
+function that is appended to. Positional reads are linear for a list the
+loop does not change: a parameter passed on unchanged, or a name bound
+outside a `while`, `until`, `repeat` or list stage.
+
+These still copy or walk the whole list on every turn:
+
+- an appended value that reads the list it extends (`acc ++ [list.length(acc)]`);
+- a loop that reads the accumulator on every turn (`if list.length(acc) == n`);
+- appends through a record field, a `Ref`, an effect's state or a function
+  that also calls itself outside tail position, and loops spread over two
+  functions;
+- a `var` initialised from another variable, or reached by a handler clause
+  or a function kept as a value;
+- `list.nth` on a record field, a `var` or a list that differs each turn.
+
+`kai lint` reports most of them (`append_in_loop`, `nth_in_loop`).
+
 ## False friends — you might write X, in kaikai write Z
 
 These are the reaches an agent makes from another language. Each

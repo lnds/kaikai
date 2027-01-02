@@ -10,8 +10,6 @@ import compiler.written
 import compiler.symtab
 import compiler.spec_names
 import compiler.proto_ids
-import compiler.exhaust
-import compiler.pattern_holes
 import compiler.native_prims
 import compiler.builtins
 import compiler.infer_index
@@ -391,8 +389,8 @@ fn ctor_sums(env: TyEnv, cs: [SymId]): [SymId] = match cs {
 ## Typer-internal type `PatCtor` shared across the infer modules.
 pub type PatCtor = PcOne(Option[CtorPick]) | PcTie([SymId])
 
-# The rewrite's contract, diagnosed before building: no guards, heads
-# are simple binders, and the arms cover every length (a catch-all, or a
+# The rewrite's contract, diagnosed before building: heads are simple
+# binders, and the unguarded arms cover every length (a catch-all, or a
 # spread arm plus one arm for each shorter length).
 pub(pkg) fn vec_match_validate(
   st: InferState,
@@ -404,7 +402,7 @@ pub(pkg) fn vec_match_validate(
   if any_arm(arms, vec_arm_catchall) {
     g
   } else {
-    let shapes = flat_map(arms, vec_arm_lengths)
+    let shapes = flat_map(filter(arms, a => not vec_arm_guarded(a)), vec_arm_lengths)
     match vec_length_missed(shapes, 0) {
       None -> g
       Some(n) -> {
@@ -739,147 +737,6 @@ pub(pkg) fn build_nonexhaustive_diag(
     header,
     build_nonexhaustive_related(file, line, col, missing, covered)
   )
-
-# A pattern hole reports what the arms before its own leave uncovered.
-pub(pkg) fn annotate_pattern_holes(st: InferState, arms: [Arm], scr_ty: Ty): InferState =
-  annotate_arm_holes(st, [], arms, scr_ty)
-
-fn annotate_arm_holes(st: InferState, before: [Arm], rest: [Arm], scr_ty: Ty): InferState =
-  match rest {
-    [] -> st
-    [Arm(p, g, b), ...tail] -> {
-      let holes = pattern_holes(p)
-      let st1 = if list_is_empty(holes) {
-        st
-      } else {
-        let rem = match x_match_remaining(before, XCtors(c => x_ctor_entry(st, c, scr_ty))) {
-          XMissing(ws) -> Some(ws)
-          XCovered -> Some([])
-          XUnknown -> None
-        }
-        InferState { ...st, holes: map(st.holes, h => set_pattern_remaining(h, holes, rem)) }
-      }
-      annotate_arm_holes(st1, before ++ [Arm(p, g, b)], tail, scr_ty)
-    }
-  }
-
-fn set_pattern_remaining(h: HoleSite, holes: [Pattern], rem: Option[[String]]): HoleSite =
-  match h {
-    HS(HKPattern(nm, _), line, col, fresh, scope, env_fresh, handled) ->
-      if any(holes, p => p.line == line and p.col == col) {
-        HS(HKPattern(nm, rem), line, col, fresh, scope, env_fresh, handled)
-      } else {
-        h
-      }
-    _ -> h
-  }
-
-# Arms naming every constructor can still miss a value: a guard, a literal
-# or a nested pattern narrows what an arm covers.
-pub(pkg) fn check_exhaustive_matrix(
-  st: InferState,
-  arms: [Arm],
-  scr_ty: Ty,
-  line: Int,
-  col: Int
-): InferState / Console + File =
-  match x_match_verdict(arms, XCtors(c => x_ctor_entry(st, c, scr_ty))) {
-    XMissing([w, ..._]) -> report_uncovered(st, w, line, col)
-    _ -> st
-  }
-
-pub(pkg) fn report_uncovered(
-  st: InferState,
-  w: String,
-  line: Int,
-  col: Int
-): InferState / Console + File {
-  let header = if w == "_" {
-    "non-exhaustive match: the arms' literals and guards do not cover every value"
-  } else {
-    "non-exhaustive match: no arm covers `#{w}`"
-  }
-  let help_msg =
-    "add an arm for the uncovered values, or a wildcard `_` arm; a guarded arm covers nothing on its own"
-  st_bump_err(
-    st_push_diag(
-      st,
-      mk_diag(SevError, st.file, line, col, header, [ri_help(st.file, line, col, help_msg)])
-    )
-  )
-}
-
-# A constructor's siblings. One the scrutinee's type does not declare is
-# left unplaced when more than one type declares its name: the check
-# then answers unknown rather than read the wrong type.
-pub(pkg) fn x_ctor_entry(st: InferState, c: SymId, scr_ty: Ty): Option[[XSib]] =
-  match x_ctor_scheme(st.env, c, scr_ty) {
-    Some(sc) -> Some(x_ctor_siblings(st, c, sc))
-    None -> match rec_find(st.recs, c) {
-      Some(_) -> Some([XSib(c, written_text(decl_name(st.env.tab, c)))])
-      None -> None
-    }
-  }
-
-pub(pkg) fn x_ctor_scheme(env: TyEnv, c: SymId, scr_ty: Ty): Option[TyScheme] = match ctor_entry(
-  env,
-  c
-) {
-  None -> None
-  Some(CtorPick(_, e)) ->
-    if sym_same(scheme_ret_sym(e.scheme), ut_ty_sym(scr_ty)) and sym_raw(ut_ty_sym(scr_ty)) >= 0 {
-      Some(e.scheme)
-    } else if ctor_has_homonym(env.tab, c) {
-      None
-    } else {
-      Some(e.scheme)
-    }
-}
-
-# True when another type declares a constructor spelled like `c`: a
-# second declaration in the table, or one the runtime builds.
-fn ctor_has_homonym(tab: SymTab, c: SymId): Bool =
-  match find(core_ctor_names(), n => sym_same(c, core_ctor_sym(n))) {
-    Some(n) -> any(st_candidates(tab, NCCtor, n), s => not sym_same(s, c))
-    None -> sym_contested(tab, c)
-      or any(
-        core_ctor_names(),
-        n => match st_lookup(tab, NCCtor, n, sym_owner(tab, c)) {
-          Some(s) -> sym_same(s, c)
-          None -> false
-        }
-      )
-  }
-
-# A type with no variant list has the one constructor. A variant no
-# constructor is bound for is headed by a record pattern of its type.
-fn x_ctor_siblings(st: InferState, c: SymId, sc: TyScheme): [XSib] {
-  let tsym = scheme_ret_sym(sc)
-  let tab = st.env.tab
-  match match_needs(st, tsym) {
-    [] -> [XSib(c, written_text(decl_name(tab, c)))]
-    sibs -> map(
-      sibs,
-      v => match v {
-        SumVar(s, t) -> match ctor_entry(st.env, s) {
-          Some(CtorPick(_, e)) ->
-            XSib(s, x_ctor_spelling(written_text(decl_name(tab, s)), e.scheme))
-          None -> XSib(t, written_text(decl_name(tab, s)))
-        }
-      }
-    )
-  }
-}
-
-fn x_ctor_spelling(cn: String, sc: TyScheme): String = match sc {
-  Scheme(_, _, _, _, TyFnT(params, _, _)) ->
-    if list_is_empty(params) {
-      cn
-    } else {
-      concat_all([cn, "(", string.join(map(params, p => "_"), ", "), ")"])
-    }
-  _ -> cn
-}
 
 # a tycon is a "union of types" when it was declared
 # as `type T = A | B | ...` where every A, B, ... is itself a

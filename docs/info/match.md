@@ -132,7 +132,8 @@ fn main(): Unit / Stdout {
 `A | B -> body` takes the arm when any alternative matches. It may sit at
 any depth (`Rect(Red | Blue, w)`) and wherever a refutable pattern goes:
 `match` arms, `case` arms, multi-scrutinee arms, `let ... else` and `is`.
-A guard applies to the whole alternation, and a line may break after `|`.
+A guard applies to the whole alternation. A line may break after `|` or
+before it; `kai fmt` joins the alternatives with a trailing `|`.
 
 Every alternative binds the same names at the same types. Exhaustiveness
 and redundancy read each alternative as an arm of its own. Each one tests
@@ -285,7 +286,9 @@ silence the checker.
 Coverage looks through nested patterns: `Some(0)` covers only part of
 `Some`, and `(Red, _)` only part of a pair. A guarded arm covers nothing
 on its own, so `Some(x) if x > 0` still needs a `Some(_)` arm after it.
-Only `true` and `false` exhaust a literal type: a match over `Int`,
+A union type is covered by the constructors of every component, whether an
+arm names them or narrows with `x: T`, in each column of a multi-column
+match and at any depth of a pattern. Only `true` and `false` exhaust a literal type: a match over `Int`,
 `Char`, `String` or `Real` literals needs a catch-all.
 
 A match over several scrutinees, and clauses over several parameters, are

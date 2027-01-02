@@ -1,0 +1,178 @@
+## The warning for a deprecated type a file never writes and a value of it
+## reaches by inference. A file that spells the type, or builds or reads it by a
+## constructor, is warned there.
+
+import compiler.infer_env
+import compiler.ast
+import compiler.ast_decl
+import compiler.decl_bodies
+import compiler.ast_ids
+import compiler.diag
+import compiler.diag_file
+import compiler.expr_positions
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+# A deprecated type or one of its constructors, and the message of its mark.
+type Old = Old(SymId, String)
+
+# A use: the file it is in, its mark's message and where it is.
+type Seen = Seen(String, String, SymId, Int, Int)
+
+# `written` holds the uses the file spells, as `file` + message.
+type Found = { written: [String], inferred: [Seen] }
+
+## A warning at the first expression of each user file among `ds` whose type that file never writes and a mark in `marks_seen` deprecates; `known` declares the constructors.
+pub(pkg) fn deprecated_inferred_diags(
+  ds: [Decl],
+  known: [Decl],
+  marks_seen: [MustUseEntry],
+  tab: SymTab,
+  df: DiagFiles
+): [Diagnostic] =
+  match old_types(marks_seen, []) {
+    [] -> []
+    olds -> {
+      let marks = with_ctors(ds, olds, with_ctors(known, olds, olds))
+      let all = list.foldl(
+        ds,
+        Found { written: [], inferred: [] },
+        (acc, d) => of_decl(d, marks, tab, df, acc)
+      )
+      report(list.reverse(all.inferred), all.written, tab, [])
+    }
+  }
+
+fn old_types(ms: [MustUseEntry], acc: [Old]): [Old] = match ms {
+  [] -> acc
+  [MU(m, Some(why)), ...rest] -> match deprecation_target(m) {
+    Some(t) -> old_types(rest, [Old(t, why), ...acc])
+    None -> old_types(rest, acc)
+  }
+  [_, ...rest] -> old_types(rest, acc)
+}
+
+fn with_ctors(ds: [Decl], olds: [Old], acc: [Old]): [Old] = match ds {
+  [] -> acc
+  [d, ...rest] -> match decl_unwrap(d) {
+    DType(_, s, _, TBSum(vs), _, _, _, _, _, _) -> match why_of(olds, s) {
+      Some(why) -> with_ctors(rest, olds, variant_olds(vs, why) ++ acc)
+      None -> with_ctors(rest, olds, acc)
+    }
+    _ -> with_ctors(rest, olds, acc)
+  }
+}
+
+fn variant_olds(vs: [Variant], why: String): [Old] = map(
+  vs,
+  v => match v {
+    Var(c, _, _, _, _) -> Old(c, why)
+  }
+)
+
+fn why_of(olds: [Old], s: SymId): Option[String] = match olds {
+  [] -> None
+  [Old(o, why), ...rest] -> if sym_same(o, s) { Some(why) } else { why_of(rest, s) }
+}
+
+fn of_decl(d: Decl, olds: [Old], tab: SymTab, df: DiagFiles, acc: Found): Found = match d {
+  DFn(_, _, _, ps, ret, _, body, _, _, _, _, _) -> {
+    let file = decl_diag_file(d, df)
+    if df_in_stdlib(df, file) {
+      acc
+    } else {
+      let sig = list.foldl(
+        ps,
+        of_annot(ret, olds, file, acc),
+        (a, p) => of_annot(p.ptype, olds, file, a)
+      )
+      of_expr(body, olds, file, sig)
+    }
+  }
+  DTest(_, body, _, _, _) -> of_body(d, body, olds, df, acc)
+  DBench(_, body, _, _, _) -> of_body(d, body, olds, df, acc)
+  DCheck(_, _, body, _, _, _) -> of_body(d, body, olds, df, acc)
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> of_decl(inner, olds, tab, df, acc)
+    None -> acc
+  }
+}
+
+fn of_body(d: Decl, body: Expr, olds: [Old], df: DiagFiles, acc: Found): Found {
+  let file = decl_diag_file(d, df)
+  if df_in_stdlib(df, file) { acc } else { of_expr(body, olds, file, acc) }
+}
+
+fn of_annot(t: Option[TypeExpr], olds: [Old], file: String, acc: Found): Found = match t {
+  Some(te) -> of_type_expr(te, olds, file, acc)
+  None -> acc
+}
+
+fn of_type_expr(t: TypeExpr, olds: [Old], file: String, acc: Found): Found = match t.tkind {
+  TyName(r, args) ->
+    list.foldl(
+      args,
+      note_written(ref_sym(r), olds, file, acc),
+      (a, x) => of_type_expr(x, olds, file, a)
+    )
+  TyList(x) -> of_type_expr(x, olds, file, acc)
+  _ -> acc
+}
+
+fn note_written(s: SymId, olds: [Old], file: String, acc: Found): Found = match why_of(olds, s) {
+  Some(why) -> Found { ...acc, written: [file ++ why, ...acc.written] }
+  None -> acc
+}
+
+fn of_expr(e: Expr, olds: [Old], file: String, acc: Found): Found {
+  let spelled = match e.kind {
+    ESym(s, _) -> note_written(s, olds, file, acc)
+    ERecordLit(r, _) -> note_written(ref_sym(r), olds, file, acc)
+    _ -> acc
+  }
+  let typed = match e.ty {
+    Some(t) -> of_ty(t, olds, file, e, spelled)
+    None -> spelled
+  }
+  list.foldl(
+    xp_positions(e),
+    typed,
+    (a, p) => match p {
+      XP(_, child) -> of_expr(child, olds, file, a)
+    }
+  )
+}
+
+fn of_ty(t: Ty, olds: [Old], file: String, e: Expr, acc: Found): Found = match t {
+  TyCon(s, args) -> {
+    let here = match why_of(olds, s) {
+      Some(why) if e.line > 0 ->
+        Found { ...acc, inferred: [Seen(file, why, s, e.line, e.col), ...acc.inferred] }
+      _ -> acc
+    }
+    list.foldl(args, here, (a, x) => of_ty(x, olds, file, e, a))
+  }
+  TyListT(x) -> of_ty(x, olds, file, e, acc)
+  _ -> acc
+}
+
+fn report(seen: [Seen], skip: [String], tab: SymTab, acc: [Diagnostic]): [Diagnostic] =
+  match seen {
+    [] -> list.reverse(acc)
+    [Seen(file, why, s, line, col), ...rest] ->
+      if list_has(skip, file ++ why) {
+        report(rest, skip, tab, acc)
+      } else {
+        let d = mk_diag_rule(
+          SevWarning,
+          file,
+          line,
+          col,
+          deprecation_message(written_text(sym_name(tab, s)), why),
+          [],
+          deprecated_rule()
+        )
+        report(rest, [file ++ why, ...skip], tab, [d, ...acc])
+      }
+  }

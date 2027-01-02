@@ -1,0 +1,324 @@
+## The coverage of a match as the typer sees it: which constructors a
+## column's type needs, a union needing those of each component, and the
+## types of the sub-columns a constructor opens.
+
+import compiler.ast
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag
+import compiler.exhaust
+import compiler.infer_apply
+import compiler.infer_arms_vec
+import compiler.infer_env
+import compiler.infer_env_exhaust
+import compiler.infer_index
+import compiler.infer_row_kinds
+import compiler.infer_state
+import compiler.pattern_holes
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+## The questions the coverage check asks, answered from `st`.
+pub(pkg) fn cover_ctors(st: InferState): XCtors =
+  XCtors(
+    (c, ty) => column_ctors(st, c, ty ?? TyAny),
+    (c, ty, names, arity) => sub_columns(st, c, ty ?? TyAny, names, arity)
+  )
+
+# Arms naming every constructor can still miss a value: a guard, a literal
+# or a nested pattern narrows what an arm covers.
+pub(pkg) fn check_exhaustive_matrix(
+  st: InferState,
+  arms: [Arm],
+  scr_ty: Ty,
+  line: Int,
+  col: Int
+): InferState / Console + File {
+  let open = map(arms, a => narrow_as_ctors(st, a))
+  match x_match_verdict(open, Some(scr_ty), cover_ctors(st)) {
+    XMissing([w, ..._]) -> report_uncovered(st, w, line, col)
+    _ -> st
+  }
+}
+
+# `x : T` covers every value of `T`, whichever of its constructors built it.
+fn narrow_as_ctors(st: InferState, a: Arm): Arm = match a {
+  Arm(p, g, body) -> match p.pkind {
+    PNarrow(_, te) ->
+      match leaf_ctors(st, ut_ty_sym(inf_resolve_ty(te, st_home_view(st)))) {
+        Some(sibs) -> Arm(any_of(sibs, p.line, p.col), g, body)
+        None -> a
+      }
+    _ -> a
+  }
+}
+
+fn any_of(sibs: [XSib], line: Int, col: Int): Pattern {
+  let alts = map(
+    sibs,
+    s => match s {
+      XSib(c, _) -> Pattern { pkind: PVariant(DrSym(c), []), line, col }
+    }
+  )
+  Pattern { pkind: PSurface(PsOr(alts)), line, col }
+}
+
+pub(pkg) fn report_uncovered(
+  st: InferState,
+  w: String,
+  line: Int,
+  col: Int
+): InferState / Console + File {
+  let header = if w == "_" {
+    "non-exhaustive match: the arms' literals and guards do not cover every value"
+  } else {
+    "non-exhaustive match: no arm covers `#{w}`"
+  }
+  let help_msg =
+    "add an arm for the uncovered values, or a wildcard `_` arm; a guarded arm covers nothing on its own"
+  st_bump_err(
+    st_push_diag(
+      st,
+      mk_diag(SevError, st.file, line, col, header, [ri_help(st.file, line, col, help_msg)])
+    )
+  )
+}
+
+fn column_ctors(st: InferState, c: SymId, ty: Ty): Option[[XSib]] =
+  match union_ctors(st, unwrap_refines(ty)) {
+    Some(sibs) -> Some(sibs)
+    None -> x_ctor_entry(st, c, ty)
+  }
+
+# The constructors of every component of a union, or `None` for any other type.
+fn union_ctors(st: InferState, ty: Ty): Option[[XSib]] = match ty {
+  TyCon(s, _) -> if sym_raw(s) >= 0 and is_union_of_types(st.env, s) {
+    leaf_ctors(st, s)
+  } else {
+    None
+  }
+  _ -> None
+}
+
+# The constructors of `tsym`, through the unions it lists; `None` when one of them declares none.
+fn leaf_ctors(st: InferState, tsym: SymId): Option[[XSib]] =
+  if sym_raw(tsym) < 0 {
+    None
+  } else if is_union_of_types(st.env, tsym) {
+    components_ctors(st, ut_components(st.env.unions, tsym), [])
+  } else {
+    match match_needs(st, tsym) {
+      [] -> None
+      needs -> Some(map(needs, v => sib_of(st, v)))
+    }
+  }
+
+fn components_ctors(st: InferState, comps: [Ty], acc: [XSib]): Option[[XSib]] = match comps {
+  [] -> Some(list.reverse(acc))
+  [t, ...rest] -> match leaf_ctors(st, ut_ty_sym(t)) {
+    Some(sibs) -> components_ctors(st, rest, list.foldl(sibs, acc, (a, x) => [x, ...a]))
+    None -> None
+  }
+}
+
+# A constructor's siblings. One the scrutinee's type does not declare is
+# left unplaced when more than one type declares its name: the check
+# then answers unknown rather than read the wrong type.
+pub(pkg) fn x_ctor_entry(st: InferState, c: SymId, scr_ty: Ty): Option[[XSib]] =
+  match x_ctor_scheme(st.env, c, scr_ty) {
+    Some(sc) -> Some(x_ctor_siblings(st, c, sc))
+    None -> match rec_find(st.recs, c) {
+      Some(_) -> Some([XSib(c, written_text(decl_name(st.env.tab, c)))])
+      None -> None
+    }
+  }
+
+pub(pkg) fn x_ctor_scheme(env: TyEnv, c: SymId, scr_ty: Ty): Option[TyScheme] = match ctor_entry(
+  env,
+  c
+) {
+  None -> None
+  Some(CtorPick(_, e)) ->
+    if sym_same(scheme_ret_sym(e.scheme), ut_ty_sym(scr_ty)) and sym_raw(ut_ty_sym(scr_ty)) >= 0 {
+      Some(e.scheme)
+    } else if ctor_has_homonym(env.tab, c) {
+      None
+    } else {
+      Some(e.scheme)
+    }
+}
+
+# True when another type declares a constructor spelled like `c`: a
+# second declaration in the table, or one the runtime builds.
+fn ctor_has_homonym(tab: SymTab, c: SymId): Bool =
+  match find(core_ctor_names(), n => sym_same(c, core_ctor_sym(n))) {
+    Some(n) -> any(st_candidates(tab, NCCtor, n), s => not sym_same(s, c))
+    None -> sym_contested(tab, c)
+      or any(
+        core_ctor_names(),
+        n => match st_lookup(tab, NCCtor, n, sym_owner(tab, c)) {
+          Some(s) -> sym_same(s, c)
+          None -> false
+        }
+      )
+  }
+
+# A type with no variant list has the one constructor. A variant no
+# constructor is bound for is headed by a record pattern of its type.
+fn x_ctor_siblings(st: InferState, c: SymId, sc: TyScheme): [XSib] {
+  let tsym = scheme_ret_sym(sc)
+  let tab = st.env.tab
+  match match_needs(st, tsym) {
+    [] -> [XSib(c, written_text(decl_name(tab, c)))]
+    sibs -> map(sibs, v => sib_of(st, v))
+  }
+}
+
+fn x_ctor_spelling(cn: String, sc: TyScheme): String = match sc {
+  Scheme(_, _, _, _, TyFnT(params, _, _)) ->
+    if list_is_empty(params) {
+      cn
+    } else {
+      concat_all([cn, "(", string.join(map(params, p => "_"), ", "), ")"])
+    }
+  _ -> cn
+}
+
+fn sib_of(st: InferState, v: SumVar): XSib = match v {
+  SumVar(s, t) -> match ctor_entry(st.env, s) {
+    Some(CtorPick(_, e)) ->
+      XSib(s, x_ctor_spelling(written_text(decl_name(st.env.tab, s)), e.scheme))
+    None -> XSib(t, written_text(decl_name(st.env.tab, s)))
+  }
+}
+
+# The types of the sub-columns of a record (`c` is `None`) or a constructor
+# under a column of type `col_ty`; `None` for one the tables do not give.
+fn sub_columns(
+  st: InferState,
+  c: Option[SymId],
+  col_ty: Ty,
+  names: [String],
+  arity: Int
+): [Option[Ty]] {
+  let ty = unwrap_refines(col_ty)
+  let args = match ty {
+    TyCon(_, xs) -> xs
+    _ -> []
+  }
+  let rec = match c {
+    Some(s) -> rec_find(st.recs, s)
+    None -> rec_find(st.recs, ut_ty_sym(ty))
+  }
+  match rec {
+    Some(RI(_, tps, fds, _)) ->
+      if list_is_empty(names) {
+        map(fds, fd => Some(field_ty(st, fd, tps, args)))
+      } else {
+        map(names, n => named_field_ty(st, fds, n, tps, args))
+      }
+    None -> match c {
+      Some(s) -> ctor_params(st, s, args, arity)
+      None -> unknown_columns(arity)
+    }
+  }
+}
+
+fn unknown_columns(n: Int): [Option[Ty]] =
+  if n <= 0 { [] } else { [None, ...unknown_columns(n - 1)] }
+
+fn named_field_ty(
+  st: InferState,
+  fds: [FieldDecl],
+  name: String,
+  tps: [TBinder],
+  args: [Ty]
+): Option[Ty] = match fds {
+  [] -> None
+  [fd, ...rest] -> match fd {
+    FD(_, n, _, _, _, _) ->
+      if n == name {
+        Some(field_ty(st, fd, tps, args))
+      } else {
+        named_field_ty(st, rest, name, tps, args)
+      }
+  }
+}
+
+fn field_ty(st: InferState, fd: FieldDecl, tps: [TBinder], args: [Ty]): Ty = match fd {
+  FD(_, _, te, _, _, _) -> {
+    let param = match te.tkind {
+      TyName(r, []) -> param_arg(ref_text(st.env.tab, r), tps, args)
+      _ -> None
+    }
+    param ?? inf_resolve_ty(te, st_home_view(st))
+  }
+}
+
+fn param_arg(name: String, tps: [TBinder], args: [Ty]): Option[Ty] = match (tps, args) {
+  ([t, ...tr], [a, ...ar]) ->
+    if written_text(t.name) == name { Some(a) } else { param_arg(name, tr, ar) }
+  _ -> None
+}
+
+# A constructor's parameter types, its result's type variables read as `args`.
+fn ctor_params(st: InferState, c: SymId, args: [Ty], arity: Int): [Option[Ty]] =
+  match ctor_entry(st.env, c) {
+    Some(CtorPick(_, e)) -> match e.scheme {
+      Scheme(_, _, _, _, TyFnT(params, TyCon(_, vars), _)) ->
+        map(params, p => Some(at_args(p, vars, args)))
+      _ -> unknown_columns(arity)
+    }
+    None -> unknown_columns(arity)
+  }
+
+fn at_args(t: Ty, vars: [Ty], args: [Ty]): Ty = match t {
+  TyVarT(id) -> var_arg(id, vars, args) ?? t
+  TyCon(s, xs) -> TyCon(s, map(xs, x => at_args(x, vars, args)))
+  TyListT(x) -> TyListT(at_args(x, vars, args))
+  _ -> t
+}
+
+fn var_arg(id: Int, vars: [Ty], args: [Ty]): Option[Ty] = match (vars, args) {
+  ([v, ...vr], [a, ...ar]) -> match v {
+    TyVarT(j) -> if j == id { Some(a) } else { var_arg(id, vr, ar) }
+    _ -> var_arg(id, vr, ar)
+  }
+  _ -> None
+}
+
+# A pattern hole reports what the arms before its own leave uncovered.
+pub(pkg) fn annotate_pattern_holes(st: InferState, arms: [Arm], scr_ty: Ty): InferState =
+  annotate_arm_holes(st, [], arms, scr_ty)
+
+# `before` holds the earlier arms, last first.
+fn annotate_arm_holes(st: InferState, before: [Arm], rest: [Arm], scr_ty: Ty): InferState =
+  match rest {
+    [] -> st
+    [Arm(p, g, b), ...tail] -> {
+      let holes = pattern_holes(p)
+      let st1 = if list_is_empty(holes) {
+        st
+      } else {
+        let rem = match x_match_remaining(list.reverse(before), Some(scr_ty), cover_ctors(st)) {
+          XMissing(ws) -> Some(ws)
+          XCovered -> Some([])
+          XUnknown -> None
+        }
+        InferState { ...st, holes: map(st.holes, h => set_pattern_remaining(h, holes, rem)) }
+      }
+      annotate_arm_holes(st1, [Arm(p, g, b), ...before], tail, scr_ty)
+    }
+  }
+
+fn set_pattern_remaining(h: HoleSite, holes: [Pattern], rem: Option[[String]]): HoleSite =
+  match h {
+    HS(HKPattern(nm, _), line, col, fresh, scope, env_fresh, handled) ->
+      if any(holes, p => p.line == line and p.col == col) {
+        HS(HKPattern(nm, rem), line, col, fresh, scope, env_fresh, handled)
+      } else {
+        h
+      }
+    _ -> h
+  }
