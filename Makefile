@@ -904,7 +904,7 @@ test-kai-cli-rebuilds: kaic2
 # `kai-<verb>` plugin on PATH, and prefix resolution in the installed layout.
 KAI_CLI_SCRIPTS_1 := tools/test-kai-cli.sh tests/kai_test_jobs.sh tests/kai_test_only.sh
 KAI_CLI_SCRIPTS_2 := tests/guard_memo.sh tests/guard_interfaces.sh tests/test_only_root.sh tests/own_blocks.sh tests/test_deps.sh tests/own_lint.sh tests/bin_memo.sh tests/cache_trim.sh tests/debug_map.sh tests/cache_limit.sh tests/kaic2_death.sh
-KAI_CLI_SCRIPTS_3 := tests/header_digest.sh tests/sha_nested.sh tests/src_entry.sh tests/build_memo.sh tests/ffi_header.sh tests/native_includes.sh tests/path_specs.sh tests/no_llvm_probe.sh tests/panic_trace.sh tests/kai_cli_args.sh tests/kai_cli_writes.sh tests/kai_cli_stale.sh
+KAI_CLI_SCRIPTS_3 := tests/header_digest.sh tests/sha_nested.sh tests/src_entry.sh tests/build_memo.sh tests/ffi_header.sh tests/native_includes.sh tests/path_specs.sh tests/no_llvm_probe.sh tests/extern_unused.sh tests/panic_trace.sh tests/kai_cli_args.sh tests/kai_cli_writes.sh tests/kai_cli_stale.sh
 
 test-kai-cli: kaic2
 	@set -e; for s in $(KAI_CLI_SCRIPTS_1) $(KAI_CLI_SCRIPTS_2) $(KAI_CLI_SCRIPTS_3); do $$s; done
