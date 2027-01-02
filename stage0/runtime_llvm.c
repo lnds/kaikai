@@ -625,6 +625,26 @@ KaiValue *kaix_eq_raw(KaiValue *a, KaiValue *b) { return kai_bool(kai_op_eq(a, b
  * several types. Borrows `v`. */
 KaiValue *kaix_ctor_is(KaiValue *v, int32_t ctor) { return kai_bool(kai_ctor_word_of(v) == ctor); }
 
+/* `Option` and `Result` held in one word (runtime/sum_word.h). The tag is the
+ * constructor's place in its type; every operand but a `dup`'s is consumed. */
+void kaix_pad_release(KaiValue *v) { kai_unw_decref(v); }
+KaiValue *kaix_opt_none(void) { return NULL; }
+int32_t kaix_opt_tag(KaiValue *w) { return w == NULL; }
+KaiValue *kaix_opt_is(KaiValue *w, int32_t place) { return kai_bool((w == NULL) == place); }
+KaiValue *kaix_opt_payload(KaiValue *w) { return w; }
+void      kaix_opt_take(KaiValue *w) { (void) w; }
+KaiValue *kaix_opt_box(KaiValue *w) { return kai_opt_box(w); }
+KaiValue *kaix_opt_unbox(KaiValue *v) { return kai_opt_unbox(v); }
+KaiValue *kaix_res_err(KaiValue *e) { return kai_res_err(e); }
+int32_t kaix_res_tag(KaiValue *w) { return 2 + kai_res_is_err(w); }
+KaiValue *kaix_res_is(KaiValue *w, int32_t place) { return kai_bool(2 + kai_res_is_err(w) == place); }
+KaiValue *kaix_res_payload(KaiValue *w) { return kai_res_payload(w); }
+void      kaix_res_dup(KaiValue *w) { kai_res_dup(w); }
+void      kaix_res_drop(KaiValue *w) { kai_res_drop(w); }
+void      kaix_res_take(KaiValue *w) { kai_res_take(w); }
+KaiValue *kaix_res_box(KaiValue *w) { return kai_res_box(w); }
+KaiValue *kaix_res_unbox(KaiValue *v) { return kai_res_unbox(v); }
+
 /* Does the constructor of the cell `v`, or the one its enum slot `i` names, have
  * that place in its type? Tells apart the constructors of one type only. The
  * place is the second byte of the constructor's word. */
