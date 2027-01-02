@@ -6013,6 +6013,20 @@ test-perceus-static-literals: $(TARGET) build
 	  && echo "perceus-static-literals OK (alloc_total=$$tot < 100)" \
 	  || { echo "perceus-static-literals FAIL (alloc_total=$$tot — a literal allocates)"; exit 1; }
 
+# A constructor built over a frozen String stays readable after `__par_map`.
+test-perceus-par-map-frozen-strings: $(TARGET) build
+	@set -e; \
+	src=../examples/perceus/par_map_frozen_strings.kai; \
+	exp=../examples/perceus/par_map_frozen_strings.out.expected; \
+	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-par-map-frozen-strings.c \
+	  || { echo "perceus-par-map-frozen-strings FAIL (kaic2 errored)"; exit 1; }; \
+	$(CC) $(CFLAGS) -g -fsanitize=address -DKAI_NO_CELL_POOL $(CPPFLAGS_CORE) -I ../stage0 build/s2-par-map-frozen-strings.c -o build/s2-par-map-frozen-strings $(LDLIBS_M) -lpthread; \
+	ASAN_OPTIONS=detect_leaks=0 KAI_THREADS=8 ./build/s2-par-map-frozen-strings > build/s2-par-map-frozen-strings.out \
+	  || { echo "perceus-par-map-frozen-strings FAIL (run)"; exit 1; }; \
+	diff -q $$exp build/s2-par-map-frozen-strings.out > /dev/null \
+	  && echo "perceus-par-map-frozen-strings OK" \
+	  || { echo "perceus-par-map-frozen-strings FAIL (output diff)"; diff $$exp build/s2-par-map-frozen-strings.out; exit 1; }
+
 # Inline-lambda stages fuse like named ones. A lambda left
 # inside the composed closure's body would allocate a fresh closure per
 # element (~1M at this N); the hoisted rewrite keeps the per-element
