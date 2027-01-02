@@ -6251,6 +6251,27 @@ test-perceus-1135-vec-value: $(TARGET) build
 	  || { echo "perceus-1135-vec FAIL (pure-row output diff)"; diff $$exp build/s2-vec_pure_row.out; exit 1; }; \
 	echo "perceus-1135-vec OK (in-place=150/cow=0 unique, cow=1 shared, 3 storage kinds round-trip, rows stay pure)"
 
+# Flat storage under the stdlib collections: output exact, and the trace
+# shows the buffers stayed unique (vec_cow=0) within the allocation bound.
+test-perceus-flat-collections: $(TARGET) build
+	@set -e; \
+	for name in sort_flat_buffer; do \
+	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
+	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
+	    || { echo "perceus-flat-collections FAIL ($$name kaic2 errored)"; exit 1; }; \
+	  $(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-$$name.c -o build/s2-$$name $(LDLIBS_M); \
+	  KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-$$name > build/s2-$$name.out 2> build/s2-$$name.rc; \
+	  diff -q $$exp build/s2-$$name.out > /dev/null \
+	    || { echo "perceus-flat-collections FAIL ($$name output diff)"; diff $$exp build/s2-$$name.out; exit 1; }; \
+	  grep -q 'leaked=0 ' build/s2-$$name.rc && grep -q 'vec_cow=0' build/s2-$$name.rc \
+	    || { echo "perceus-flat-collections FAIL ($$name leaked or copied a buffer)"; \
+	         grep 'alloc_total\|vec_' build/s2-$$name.rc; exit 1; }; \
+	done; \
+	grep -q 'tag cons    allocs=20004$$' build/s2-sort_flat_buffer.rc \
+	  || { echo "perceus-flat-collections FAIL (sort allocated beyond input + result cells)"; \
+	       grep 'tag ' build/s2-sort_flat_buffer.rc; exit 1; }; \
+	echo "perceus-flat-collections OK"
+
 # Vec[T] raw element paths. Three gates:
 #   1. raw fusion on the inline-record carrier: fused push/set/get-field
 #      round-trip (output exact), PENDING classified through the raw
