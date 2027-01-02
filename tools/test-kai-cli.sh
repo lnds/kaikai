@@ -104,6 +104,7 @@ expect_line "a flag is never a plugin" 2 "kai: error: unknown command: --hello" 
   env PATH="$TMP/plugins:$PATH" "$KAI" --hello
 expect_line "help" 0 " _      _ _      _" "$KAI" help
 expect_line "--version" 0 "kaikai $(cat "$ROOT/VERSION") - $(cat "$ROOT/EDITION") (stage 2, self-hosted)" "$KAI" --version
+expect_line "version" 0 "kaikai $(cat "$ROOT/VERSION") - $(cat "$ROOT/EDITION") (stage 2, self-hosted)" "$KAI" version
 ver="$("$KAI" --version)"
 case "$ver" in
   *"demos baseline"*|*"native p2"*|*"home:"*) fail "--version leaks internal fields: $ver" ;;
