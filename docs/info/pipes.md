@@ -202,6 +202,9 @@ fn main(): Unit / Stdout {
 }
 ```
 
+The same holds over a `Vec` written with `vec.map`, `vec.filter` and
+`vec.foldl`, and `|> vec.from` collects a chain without a list.
+
 `nth` and `++` inside a loop are not helped by fusion: each walks the
 list. Build with `[x, ...acc]` and `list.reverse` once, or use a `Vec`.
 

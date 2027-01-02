@@ -506,5 +506,5 @@ A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` ran
 in a fold-shaped consumer or a collected result, allocates only its
 result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
 stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
-over elements other than `Int`, `Vec` and string sources and
+over elements other than `Int`, string sources and
 `lazy` sequences still build their intermediate cells.

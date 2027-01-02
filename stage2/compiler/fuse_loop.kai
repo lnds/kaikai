@@ -13,6 +13,7 @@ import compiler.infer_row_kinds
 import compiler.fuse_chain
 import compiler.real_lit
 import compiler.symtab
+import compiler.core_refs
 
 ## `body` with each chain in it fused.
 pub(pkg) fn fz_rewrite(body: Expr, sub: Subst): Expr =
@@ -33,6 +34,7 @@ fn inner_first(c: FzChain, sub: Subst): FzChain =
   FzChain {
     source: match c.source {
       FzList(e) -> FzList(fz_rewrite(e, sub))
+      FzVec(e) -> FzVec(fz_rewrite(e, sub))
       FzRange(binds, a, b, step) -> FzRange(
         map(binds, s => inf_map_stmt_exprs(s, x => fz_rewrite(x, sub))),
         fz_rewrite(a, sub),
@@ -95,6 +97,20 @@ fn elem_ty(source: FzSource): Ty = match source {
     TyListT(a) -> a
     _ -> TyAny
   }
+  FzVec(e) -> match ty_of(e) {
+    TyCon(_, [a]) -> a
+    _ -> TyAny
+  }
+}
+
+# A call of the `vec` function `name`.
+fn vec_call(at: At, name: String, args: [Expr], ret: Ty): Expr {
+  let f = node(
+    at,
+    ESym(sym_derive(NCFn, name, core_module_name(CmVec)), spec_none()),
+    pure_fn_ty(map(args, x => ty_of(x)), ret)
+  )
+  node(at, ECall(f, args), ret)
 }
 
 # A value the loop carries from turn to turn, and what it starts as.
@@ -129,6 +145,7 @@ fn consumer_slots(at: At, sink: FzSink, drains: Bool, result: Ty): [Slot] = matc
   FzMax -> found_slots(at)
   FzMin -> found_slots(at)
   FzCollect -> []
+  FzCollectVec -> [acc_slot(at, result, vec_call(at, "empty", [], result))]
 }
 
 fn acc_slot(at: At, t: Ty, seed: Expr): Slot = Slot { binder: binder(at, "acc"), ty: t, seed }
@@ -167,8 +184,8 @@ fn build(c: FzChain, root: Expr): Expr {
   }
   let result = ty_of(root)
   let cursor_ty = match c.source {
-    FzRange(_, _, _, _) -> TyInt
     FzList(e) -> ty_of(e)
+    _ -> TyInt
   }
   let staged = hoist(c.stages, c.sink, at)
   let own = consumer_slots(at, staged.sink, drains, result)
@@ -189,6 +206,7 @@ fn build(c: FzChain, root: Expr): Expr {
   }
   let walk = match c.source {
     FzList(e) -> list_walk(loop, staged.stages, e, elem_ty(c.source))
+    FzVec(e) -> vec_walk(loop, staged.stages, e, elem_ty(c.source))
     FzRange(binds, a, b, step) -> wrap(at, binds, range_walk(loop, staged.stages, a, b, step))
   }
   wrap(at, staged.binds, walk)
@@ -396,6 +414,7 @@ fn consume(l: Loop, x: Expr, next: Expr, cur: [Expr]): Expr {
     FzMax -> extreme(l, BoGt, x, next, cur)
     FzMin -> extreme(l, BoLt, x, next, cur)
     FzCollect -> node(l.at, EList([ElPlain(x), ElSpread(again(l, next, cur))]), l.result)
+    FzCollectVec -> again(l, next, put(cur, 0, vec_call(l.at, "push", [acc, x], l.result)))
   }
 }
 
@@ -486,6 +505,33 @@ fn list_walk(l: Loop, stages: [FzStage], source: Expr, a: Ty): Expr {
   ]
   let body = node(l.at, EMatch(read(l.at, xs, list_ty), arms), l.result)
   looped(l, xs, body, source)
+}
+
+# The length is read once: nothing in a fused chain can change it.
+fn vec_walk(l: Loop, stages: [FzStage], source: Expr, a: Ty): Expr {
+  let v = binder(l.at, "v")
+  let n = binder(l.at, "len")
+  let i = binder(l.at, "i")
+  let vec = read(l.at, v, ty_of(source))
+  let iv = read(l.at, i, TyInt)
+  let x = binder(l.at, "x")
+  let turn = let_in(
+    l.at,
+    x,
+    vec_call(l.at, "get", [vec, iv], a),
+    element(
+      l,
+      stages,
+      read(l.at, x, a),
+      binop(l, BoAdd, iv, int_lit(l.at, 1), TyInt),
+      reads(l),
+      0,
+      0
+    )
+  )
+  let done = binop(l, BoGe, iv, read(l.at, n, TyInt), TyBool)
+  let walk = looped(l, i, if_else(l, done, finish(l), turn), int_lit(l.at, 0))
+  let_in(l.at, v, source, let_in(l.at, n, vec_call(l.at, "length", [vec], TyInt), walk))
 }
 
 # The bounds and the step are read once, in the order the range writes

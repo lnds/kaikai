@@ -32,9 +32,10 @@ pub(pkg) type FzSink
   | FzMax
   | FzMin
   | FzCollect
+  | FzCollectVec
 
-## Where the elements come from: a list value, or a range of `Int`s with the bindings written ahead of it, its bounds and its step.
-pub(pkg) type FzSource = FzList(Expr) | FzRange([Stmt], Expr, Expr, Option[Expr])
+## Where the elements come from: a list value, a `Vec` value, or a range of `Int`s with the bindings written ahead of it, its bounds and its step.
+pub(pkg) type FzSource = FzList(Expr) | FzVec(Expr) | FzRange([Stmt], Expr, Expr, Option[Expr])
 
 ## A recognised chain, its stages in application order.
 pub(pkg) type FzChain = { source: FzSource, stages: [FzStage], sink: FzSink }
@@ -55,14 +56,18 @@ fn recognise_call(e: Expr, s: SymId, args: [Expr], sub: Subst): Option[FzChain] 
   match args {
     [xs] -> unary_chain(s, xs, sub)
     [xs, f] -> if is_stage_fn(s) {
-      collect(e, sub)
+      collect(e, FzCollect, sub)
+    } else if is_vec_stage_fn(s) {
+      collect(e, FzCollectVec, sub)
     } else if applicable(f, sub) {
       predicate_chain(s, xs, f, sub)
     } else {
       None
     }
     [xs, init, f] ->
-      if is_list_fn(s, "foldl") and applicable(f, sub) and is_value(init, sub) {
+      if (is_list_fn(s, "foldl") or is_vec_fn(s, "foldl"))
+        and applicable(f, sub)
+        and is_value(init, sub) {
         consumer(xs, FzFold(init, f), sub)
       } else {
         None
@@ -71,7 +76,9 @@ fn recognise_call(e: Expr, s: SymId, args: [Expr], sub: Subst): Option[FzChain] 
   }
 
 fn unary_chain(s: SymId, xs: Expr, sub: Subst): Option[FzChain] =
-  if is_list_fn(s, "sum") {
+  if is_vec_fn(s, "from") {
+    into_vec(xs, sub)
+  } else if is_list_fn(s, "sum") {
     numeric_sink(xs, FzSum, sub)
   } else if is_list_fn(s, "product") {
     numeric_sink(xs, FzProduct, sub)
@@ -107,12 +114,17 @@ fn is_stage_fn(s: SymId): Bool =
     or is_list_fn(s, "take")
     or is_list_fn(s, "drop")
 
+fn is_vec_stage_fn(s: SymId): Bool = is_vec_fn(s, "map") or is_vec_fn(s, "filter")
+
+fn is_vec_fn(s: SymId, name: String): Bool =
+  sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmVec)))
+
 # A consumer of a plain list with no stage walks it once already.
 fn consumer(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] {
   let p = peel(xs, sub, [])
   let worth = match p.source {
     FzRange(_, _, _, _) -> true
-    FzList(_) -> match p.stages {
+    _ -> match p.stages {
       [] -> false
       _ -> true
     }
@@ -137,19 +149,34 @@ fn int_sink(xs: Expr, sink: FzSink, sub: Subst): Option[FzChain] =
     _ -> None
   }
 
-# A chain with no consumer builds its result: one stage over a list is
-# already the one list it must build.
-fn collect(e: Expr, sub: Subst): Option[FzChain] {
+# A chain with no consumer builds its result: one stage over a stored
+# sequence is already the one sequence it must build.
+fn collect(e: Expr, sink: FzSink, sub: Subst): Option[FzChain] {
   let p = peel(e, sub, [])
   let worth = match p.stages {
     [] -> false
     [_] -> match p.source {
       FzRange(_, _, _, _) -> true
-      FzList(_) -> false
+      _ -> false
     }
     _ -> true
   }
-  if worth { Some(FzChain { source: p.source, stages: p.stages, sink: FzCollect }) } else { None }
+  if worth { Some(FzChain { source: p.source, stages: p.stages, sink }) } else { None }
+}
+
+# `vec.from` takes the elements as they come instead of as a list.
+fn into_vec(xs: Expr, sub: Subst): Option[FzChain] {
+  let p = peel(xs, sub, [])
+  let worth = match (p.source, p.stages) {
+    (FzRange(_, _, _, _), _) -> true
+    (_, []) -> false
+    _ -> true
+  }
+  if worth {
+    Some(FzChain { source: p.source, stages: p.stages, sink: FzCollectVec })
+  } else {
+    None
+  }
 }
 
 fn peel(e: Expr, sub: Subst, after: [FzStage]): Peeled =
@@ -158,11 +185,23 @@ fn peel(e: Expr, sub: Subst, after: [FzStage]): Peeled =
       Some(s) -> peel(xs, sub, [s, ...after])
       None -> Peeled { source: FzList(e), stages: after }
     }
+    ECall(callee, [v]) ->
+      if calls_vec_fn(callee, "to_list") {
+        Peeled { source: FzVec(v), stages: after }
+      } else {
+        Peeled { source: source_of(e), stages: after }
+      }
     _ -> Peeled { source: source_of(e), stages: after }
   }
 
+fn calls_vec_fn(callee: Expr, name: String): Bool = match callee.kind {
+  ESym(s, _) -> is_vec_fn(s, name)
+  _ -> false
+}
+
 # A range of `Chars` is walked as the list it makes.
 fn source_of(e: Expr): FzSource = match e.ty {
+  Some(TyCon(c, _)) -> if core_ty_is(c, CtVec) { FzVec(e) } else { FzList(e) }
   Some(TyListT(TyInt)) -> match e.kind {
     ERange(a, b, step) -> FzRange([], a, b, step)
     EBlock(binds, Some(tail)) -> match tail.kind {
@@ -177,9 +216,9 @@ fn source_of(e: Expr): FzSource = match e.ty {
 fn stage_of(callee: Expr, f: Expr, sub: Subst): Option[FzStage] =
   match callee.kind {
     ESym(s, _) ->
-      if is_list_fn(s, "map") and applicable(f, sub) {
+      if (is_list_fn(s, "map") or is_vec_fn(s, "map")) and applicable(f, sub) {
         Some(FzMap(f))
-      } else if is_list_fn(s, "filter") and applicable(f, sub) {
+      } else if (is_list_fn(s, "filter") or is_vec_fn(s, "filter")) and applicable(f, sub) {
         Some(FzFilter(f))
       } else if is_list_fn(s, "take") and is_value(f, sub) {
         Some(FzTake(f))
