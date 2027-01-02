@@ -1197,6 +1197,10 @@ parameter mints `5` to `Byte`, and `double_byte(256)` is a range error. The latt
 `DecimalBig` — `let n: Int = 0.2` (or `3.0`) is an error, never a
 truncation.
 
+A negated literal is minted like a plain one, in the same positions: `-1`
+under `Int128` is an `Int128`, and under `Byte`, `UInt32` or `UInt64` it is
+a compile error.
+
 Minting fires ONLY when the context type is concrete. Passed to a type
 variable, an integer defaults to `Int` and a point literal to `Real`,
 then unifies as usual: `f(5)` where `fn f[a](x: a)` sends `5` in as
