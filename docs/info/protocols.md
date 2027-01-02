@@ -168,6 +168,10 @@ Derivable: Show, Eq, Ord, Hash, BinSerialize (partial — see
 `docs/binserialize-collections-design.md`), Layout (records of
 `U<N><be|le>` fields — `kai info kinds`), Json.
 
+A derived `Show` writes a record as `Point { x: 3, y: 4 }` and a variant
+as `Name(1, 2)`; a variant with named payloads shows their names,
+`Rect(w: 3, h: 4)`.
+
 A derive of Show, Eq or Hash needs the protocol on every type a field
 reaches, including through a list, an Option or a tuple:
 `[(Int, String)]` needs it on `List`, `Pair`, `Int` and `String`. A
