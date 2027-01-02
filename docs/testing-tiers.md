@@ -64,7 +64,9 @@ make tier1    # make test + demos baseline + fmt + negatives + stdlib modules + 
 ```
 
 CI does not run it as one job. `tier1.yml` builds the C `kaic2` once and
-partitions `make tier1` across the `tier1-shard-N` runners;
+partitions `make tier1` across the `tier1-shard-N` and `tier1-part-*` targets,
+packed into runners; a `preflight` job runs the checks that need no compiler of
+the tree first, and the fan-out needs it;
 `tier1-native.yml` builds the native `kaic2` once and gates that backend.
 The required checks are `tier1`, `tier1-native`, `tier1-tsan`,
 `tier1-mn-corpus`, `tier1-macos-mn` and `cost-ab`; the workflow structure
