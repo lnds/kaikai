@@ -457,7 +457,7 @@ Move it directly above a declaration, or write `#`.
 
 ### deprecated
 
-A use of a `#[deprecated("...")]` function or constant, or a retired
+A use of a `#[deprecated]` function, constant, type, effect or protocol, or a retired
 surface form (`{ case ... }` function body, `name @ pattern`). The
 compiler reports it in every mode, not only under `kai lint`; the
 message names the replacement, and `kai migrate --write` rewrites what

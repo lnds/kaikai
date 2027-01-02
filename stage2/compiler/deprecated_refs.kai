@@ -1,0 +1,321 @@
+## The warnings for a use of a `#[deprecated]` type, effect or protocol: the names a declaration
+## spells, judged under the scope of the file that wrote them. A program that deprecates none of
+## them is not walked. Functions and constants are judged by the resolver, which binds their uses.
+
+import compiler.ast
+import compiler.ast_build
+import compiler.decl_bodies
+import compiler.ast_decl
+import compiler.ast_ids
+import compiler.diag
+import compiler.diag_file
+import compiler.expr_positions
+import compiler.modules_paths
+import compiler.modules_segments
+import compiler.scope_view
+import compiler.symtab
+import compiler.util
+import compiler.written
+
+# A deprecated declaration, or a constructor of a deprecated type, and the message of its mark.
+type Gone = Gone(SymId, String)
+
+type Cx = { tab: SymTab, view: ScopeView, file: String, gone: [Gone] }
+
+## A warning for each use, in the declarations `decls` that `segs` splits by file, of a type, effect
+## or protocol that `all` marks deprecated. The standard library keeps using what it deprecates.
+pub(pkg) fn deprecated_ref_diags(
+  all: [Decl],
+  segs: [ImportSeg],
+  decls: [Decl],
+  tab: SymTab,
+  views: FileViews,
+  target: String,
+  df: DiagFiles
+): [Diagnostic] = match marked(all, []) {
+  [] -> []
+  marks -> walk_segs(segs, decls, tab, views, target, df, with_ctors(all, marks, marks), [])
+}
+
+fn marked(ds: [Decl], acc: [Gone]): [Gone] = match ds {
+  [] -> acc
+  [DMustUse(s, Some(why)), ...rest] -> match deprecation_target(s) {
+    Some(t) -> marked(rest, [Gone(t, why), ...acc])
+    None -> marked(rest, acc)
+  }
+  [_, ...rest] -> marked(rest, acc)
+}
+
+# A constructor of a deprecated type is as deprecated as the type.
+fn with_ctors(ds: [Decl], marks: [Gone], acc: [Gone]): [Gone] = match ds {
+  [] -> acc
+  [d, ...rest] -> match decl_unwrap(d) {
+    DType(_, s, _, TBSum(vs), _, _, _, _, _, _) -> match message_of(marks, s) {
+      Some(why) -> with_ctors(rest, marks, variant_marks(vs, why) ++ acc)
+      None -> with_ctors(rest, marks, acc)
+    }
+    _ -> with_ctors(rest, marks, acc)
+  }
+}
+
+fn variant_marks(vs: [Variant], why: String): [Gone] = map(
+  vs,
+  v => match v {
+    Var(c, _, _, _, _) -> Gone(c, why)
+  }
+)
+
+fn message_of(gs: [Gone], s: SymId): Option[String] = match gs {
+  [] -> None
+  [Gone(g, why), ...rest] -> if sym_same(g, s) { Some(why) } else { message_of(rest, s) }
+}
+
+fn walk_segs(
+  segs: [ImportSeg],
+  decls: [Decl],
+  tab: SymTab,
+  views: FileViews,
+  target: String,
+  df: DiagFiles,
+  gone: [Gone],
+  acc: [Diagnostic]
+): [Diagnostic] = match segs {
+  [] -> acc ++ walk_file(decls, tab, views, target, target, df, gone)
+  [ISeg(home, n), ...rest] -> {
+    let found = walk_file(seg_take(decls, n), tab, views, home, target, df, gone)
+    walk_segs(rest, seg_drop(decls, n), tab, views, target, df, gone, acc ++ found)
+  }
+}
+
+fn walk_file(
+  ds: [Decl],
+  tab: SymTab,
+  views: FileViews,
+  home: String,
+  target: String,
+  df: DiagFiles,
+  gone: [Gone]
+): [Diagnostic] {
+  let file = if home == target { df_root(df) } else { df_file_of(df, home) }
+  if df_in_stdlib(df, file) {
+    []
+  } else {
+    let cx = Cx { tab, view: fv_of(views, st_module_id(home)), file, gone }
+    flat_map(ds, d => of_decl(d, cx))
+  }
+}
+
+# The declaration of a deprecated symbol names itself freely.
+fn of_own(s: SymId, cx: Cx, found: () -> [Diagnostic]): [Diagnostic] =
+  if is_some(message_of(cx.gone, s)) { [] } else { found() }
+
+fn of_decl(d: Decl, cx: Cx): [Diagnostic] = match d {
+  DFn(_, _, tps, ps, ret, row, body, l, c, _, _, _) ->
+    of_binders(tps, cx)
+      ++ of_params(ps, cx)
+      ++ of_ty_opt(ret, cx)
+      ++ of_row(row, l, c, cx)
+      ++ of_expr(body, cx)
+  DConst(_, _, ty, body, _, _, _, _, _) -> of_ty(ty, cx) ++ of_expr(body, cx)
+  DTest(_, body, _, _, _) -> of_expr(body, cx)
+  DBench(_, body, _, _, _) -> of_expr(body, cx)
+  DCheck(_, ps, body, _, _, _) -> of_params(ps, cx) ++ of_expr(body, cx)
+  DType(_, s, tps, body, l, c, _, _, _, _) ->
+    of_own(s, cx) { of_binders(tps, cx) ++ of_type_body(body, l, c, cx) }
+  DEffect(_, s, tps, ops, _, _, _, _, _, _) ->
+    of_own(
+      s,
+      cx
+    ) {
+      of_binders(tps, cx)
+        ++ flat_map(
+          ops,
+          o => match o {
+            EffOp(_, _, ps, ret, _, _) -> of_params(ps, cx) ++ of_ty(ret, cx)
+          }
+        )
+    }
+  DProtocol(_, s, _, ops, _, _, _, _, _) ->
+    of_own(
+      s,
+      cx
+    ) {
+      flat_map(
+        ops,
+        o => match o {
+          POp(_, _, ps, ret, _, _) -> of_params(ps, cx) ++ of_ty(ret, cx)
+        }
+      )
+    }
+  DImpl(p, args, ty, methods, l, c, tps, _) ->
+    of_ref(NCProtocol, p, l, c, cx)
+      ++ of_binders(tps, cx)
+      ++ of_tys(args, cx)
+      ++ of_ty(ty, cx)
+      ++ flat_map(methods, m => of_decl(m, cx))
+  DDerive(names, inner, l, c) ->
+    flat_map(names, n => of_name(NCProtocol, n, l, c, cx)) ++ of_decl(inner, cx)
+  _ -> match decl_transparent_inner(d) {
+    Some(inner) -> of_decl(inner, cx)
+    None -> []
+  }
+}
+
+fn of_type_body(b: TypeBody, l: Int, c: Int, cx: Cx): [Diagnostic] = match b {
+  TBAlias(t) -> of_ty(t, cx)
+  TBRecord(fs) -> flat_map(
+    fs,
+    f => match f {
+      FD(_, _, t, _, _, _) -> of_ty(t, cx)
+    }
+  )
+  TBSum(vs) -> flat_map(
+    vs,
+    v => match v {
+      Var(_, ts, _, _, _) -> of_tys(ts, cx)
+    }
+  )
+  TBEffectAlias(ls) -> of_labels(ls, l, c, cx)
+}
+
+fn of_binders(tps: [TBinder], cx: Cx): [Diagnostic] = flat_map(
+  tps,
+  t => flat_map(t.bounds, b => of_ref(NCProtocol, b, t.line, t.col, cx))
+)
+
+fn of_params(ps: [Param], cx: Cx): [Diagnostic] = flat_map(ps, p => of_ty_opt(p.ptype, cx))
+
+fn of_ty_opt(t: Option[TypeExpr], cx: Cx): [Diagnostic] = match t {
+  Some(x) -> of_ty(x, cx)
+  None -> []
+}
+
+fn of_tys(ts: [TypeExpr], cx: Cx): [Diagnostic] = flat_map(ts, t => of_ty(t, cx))
+
+fn of_ty(t: TypeExpr, cx: Cx): [Diagnostic] = match t.tkind {
+  TyName(r, args) -> of_ref(NCType, r, t.line, t.col, cx) ++ of_tys(args, cx)
+  TyParam(_, args) -> of_tys(args, cx)
+  TyList(x) -> of_ty(x, cx)
+  TyFn(ps, ret, row) -> of_tys(ps, cx) ++ of_ty(ret, cx) ++ of_row(row, t.line, t.col, cx)
+  TyDim(x, _) -> of_ty(x, cx)
+  TyRefine(x, _, _) -> of_ty(x, cx)
+  TyRow(row) -> of_row(row, t.line, t.col, cx)
+  _ -> []
+}
+
+fn of_row(r: RowExpr, l: Int, c: Int, cx: Cx): [Diagnostic] = match r {
+  REmpty -> []
+  RClosed(ls) -> of_labels(ls, l, c, cx)
+  ROpen(_, ls) -> of_labels(ls, l, c, cx)
+}
+
+# A row label has no position of its own; the one around it stands in.
+fn of_labels(ls: [RowLabel], l: Int, c: Int, cx: Cx): [Diagnostic] = flat_map(
+  ls,
+  x => match x {
+    RL(r, ts) -> of_ref(NCEffect, r, l, c, cx) ++ of_tys(ts, cx)
+  }
+)
+
+fn of_expr(e: Expr, cx: Cx): [Diagnostic] =
+  of_here(e, cx)
+    ++ flat_map(
+      xp_positions(e),
+      p => match p {
+        XP(_, child) -> of_expr(child, cx)
+      }
+    )
+
+fn of_here(e: Expr, cx: Cx): [Diagnostic] = match e.kind {
+  EName(n) -> of_value(written_text(n), e.line, e.col, cx)
+  EModCall(m, _) -> of_name(NCEffect, written_text(m), e.line, e.col, cx)
+  EField(base, _) -> match base.kind {
+    EName(n) -> of_name(NCEffect, written_text(n), base.line, base.col, cx)
+    _ -> []
+  }
+  ERecordLit(r, _) -> of_ref(NCType, r, e.line, e.col, cx)
+  ELambda(ps, _) -> of_params(ps, cx)
+  EVariantsOf(t, _) -> of_ty(t, cx)
+  EHandle(_, eff, ts, _, _, _, _) -> of_ref(NCEffect, eff, e.line, e.col, cx) ++ of_tys(ts, cx)
+  EBlock(ss, _) -> flat_map(
+    ss,
+    s => match s {
+      SLet(p, t, _) -> of_pat(p, cx) ++ of_ty_opt(t, cx)
+      _ -> []
+    }
+  )
+  EMatch(_, arms) -> flat_map(
+    arms,
+    a => match a {
+      Arm(p, _, _) -> of_pat(p, cx)
+    }
+  )
+  _ -> []
+}
+
+fn of_pat(p: Pattern, cx: Cx): [Diagnostic] = match p.pkind {
+  PNarrow(_, t) -> of_ty(t, cx)
+  PVariant(r, subs) -> of_ref(NCCtor, r, p.line, p.col, cx) ++ flat_map(subs, s => of_pat(s, cx))
+  PVariantRecord(r, fs) -> of_ref(NCCtor, r, p.line, p.col, cx) ++ of_pfields(fs, cx)
+  PRecord(_, fs) -> of_pfields(fs, cx)
+  PList(subs, _) -> flat_map(subs, s => of_pat(s, cx))
+  PAs(_, inner) -> of_pat(inner, cx)
+  PSurface(ps) -> flat_map(patsurface_children(ps), s => of_pat(s, cx))
+  _ -> []
+}
+
+fn of_pfields(fs: [PField], cx: Cx): [Diagnostic] = flat_map(
+  fs,
+  f => match f {
+    PField(_, sub, _) -> of_pat(sub, cx)
+  }
+)
+
+# A bare name in value position is a constructor, or the type a record is built by.
+fn of_value(n: String, l: Int, c: Int, cx: Cx): [Diagnostic] =
+  match of_name(NCCtor, n, l, c, cx) {
+    [] -> of_name(NCType, n, l, c, cx)
+    found -> found
+  }
+
+fn of_ref(cls: NCls, r: DeclRef, l: Int, c: Int, cx: Cx): [Diagnostic] = match r {
+  DrSym(s) -> warn(s, written_text(sym_name(cx.tab, s)), l, c, cx)
+  DrWritten(Some(q), n) ->
+    of_name(cls, "#{written_text(q)}.#{written_text(n)}", l, c, cx)
+  DrWritten(None, n) -> of_name(cls, written_text(n), l, c, cx)
+}
+
+fn of_name(cls: NCls, name: String, l: Int, c: Int, cx: Cx): [Diagnostic] {
+  let found = match split_dotted_qualifier(name) {
+    Some(QSplit(m, bare)) -> match cls {
+      NCType -> sv_qualified_type(cx.tab, m, bare)
+      _ -> sv_qualified(cx.tab, cls, m, bare)
+    }
+    None -> match cls {
+      NCType -> sv_resolve_type(cx.tab, cx.view, name)
+      _ -> sv_resolve(cx.tab, cx.view, cls, name)
+    }
+  }
+  match found {
+    SvSym(s) -> warn(s, name, l, c, cx)
+    _ -> []
+  }
+}
+
+fn warn(s: SymId, name: String, l: Int, c: Int, cx: Cx): [Diagnostic] = match message_of(
+  cx.gone,
+  s
+) {
+  Some(why) -> [
+    mk_diag_rule(
+      SevWarning,
+      cx.file,
+      l,
+      c,
+      deprecation_message(name, why),
+      [],
+      deprecated_rule()
+    )
+  ]
+  None -> []
+}

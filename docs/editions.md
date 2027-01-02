@@ -365,12 +365,14 @@ clean-up, and the API is now under the edition contract.
 
 ## Deprecation
 
-`#[deprecated("use `twice`")]` before a `fn` or a `const` makes every
-use of it a warning carrying the message, with rule `deprecated` in
-`--diags-json` and in `kai lint`. The message names the replacement.
+`#[deprecated("use `twice`")]` before a `fn`, `const`, `type`, `effect`
+or `protocol` makes every use of it a warning carrying the message, with
+rule `deprecated` in `--diags-json` and in `kai lint`. A bare
+`#[deprecated]` warns without one. The message names the replacement. A
+deprecated type's constructors warn with it.
 Uses inside the shipped stdlib do not warn. The compiler also warns
-for a retired surface form it still parses. The attribute takes effect
-only with a string argument; in any other shape or position it is ignored. A deprecation is the first
+for a retired surface form it still parses. With any other argument than
+a string, or before any other declaration, the attribute is ignored. A deprecation is the first
 step of a removal: the old spelling keeps working until an edition cut
 removes it, and `kai migrate` rewrites it when the change is
 mechanical.

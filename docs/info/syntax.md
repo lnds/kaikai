@@ -425,8 +425,10 @@ block, not only in test bodies.
 
 Eight declaration-level `#[...]` meta-instructions exist —
 `#[derive(...)]`, `#[unstable]`, `#[doc("...")]`, `#[constructor]`,
-`#[must_use]`, `#[deprecated("use `x`")]` (before a `fn` or `const`:
-every use warns with the message), `#[specialize]` (before a generic `fn`, see
+`#[must_use]`, `#[deprecated]` or `#[deprecated("use `x`")]` (before a
+`fn`, `const`, `type`, `effect` or `protocol`: every use warns, with the
+message when there is one, and a deprecated type's constructors warn
+with it), `#[specialize]` (before a generic `fn`, see
 `kai info protocols`) and `#[native_stack]` (before an `extern "C" fn`,
 see `kai info ffi`) —
 plus the field-level `#[json(...)]` family and `#[c(member = "...")]` (a
