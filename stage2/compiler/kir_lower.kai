@@ -16,6 +16,7 @@ import compiler.fnreg
 import compiler.infer_index
 import compiler.handler_alias
 import compiler.kir
+import compiler.kir_word
 import compiler.kir_lin_model
 import compiler.local_names
 import compiler.perceus_reuse
@@ -153,6 +154,15 @@ pub(pkg) type LowerSt = {
   rnested: ReusePlan,
   # The match joins declared at a raw scalar slot: their arms store raw values.
   rjoins: [String],
+  # The registers holding an `Option` or a `Result` as one word (`kir_word`).
+  words: [KwReg],
+  # The slot the `if` or `match` being entered joins at, when its value is a word.
+  jword: KSlot,
+  wjoins: [(String, KSlot)],
+  # True in a `match` over a word, which has no cell for an arm to rebuild in.
+  noreuse: Bool,
+  # The return slot of the function being lowered.
+  fret: KSlot,
   # `or_spots` names the arms of the current match that carry a body others
   # carry too, restored around each match; `or_bodies` those lowered so far.
   or_spots: [OrSpot],
@@ -279,6 +289,11 @@ pub fn ls_new(
     reuse_gc: [],
     rnested: reuse_plan_none(),
     rjoins: [],
+    words: [],
+    jword: SBoxed,
+    wjoins: [],
+    noreuse: false,
+    fret: SBoxed,
     or_spots: [],
     or_bodies: [],
     recs,
@@ -331,6 +346,11 @@ pub fn ls_enter_fn_with(
     reuse_gc: [],
     rnested: reuse_plan_none(),
     rjoins: [],
+    words: [],
+    jword: SBoxed,
+    wjoins: [],
+    noreuse: false,
+    fret: SBoxed,
     or_spots: [],
     or_bodies: [],
     in_region: false,
@@ -460,6 +480,7 @@ pub fn ls_leave_match(st: LowerSt, outer: LowerSt): LowerSt =
     mscr: outer.mscr,
     reuse_gc: outer.reuse_gc,
     rnested: outer.rnested,
+    noreuse: outer.noreuse,
     or_spots: outer.or_spots
   }
 
@@ -614,8 +635,13 @@ fn ls_with_bc(st: LowerSt, bc: Int): LowerSt = LowerSt { ...st, bc: bc }
 # destination — the single chokepoint every match/let/record/variant
 # binder funnels through, so the scope set stays complete without
 # threading a bind callback through each binding site.
-pub(pkg) fn ls_emit(st: LowerSt, s: KStmt): LowerSt =
-  ls_emit_raw(ls_bind_reg_of(st, s), s)
+pub(pkg) fn ls_emit(st: LowerSt, s: KStmt): LowerSt = match st.words {
+  [] -> ls_emit_raw(ls_bind_reg_of(st, s), s)
+  _ -> {
+    let out = kw_stmt(st.words, s)
+    ls_emit_raw(ls_bind_reg_of(LowerSt { ...st, words: out.words }, s), out.stmt)
+  }
+}
 
 # The register a binder statement introduces, if any (`KLet`/`KStore` dest).
 fn ls_bind_reg_of(st: LowerSt, s: KStmt): LowerSt = match s {

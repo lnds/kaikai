@@ -3,11 +3,13 @@
 import compiler.arm_reuse_site
 import compiler.ast
 import compiler.ast_ids
+import compiler.ret_slots
 import compiler.ctor_ix
 import compiler.ctor_num
 import compiler.emit_shared_lams
 import compiler.emit_tcrec_live
 import compiler.kir
+import compiler.kir_word
 import compiler.kir_lower
 import compiler.kir_lower_arms
 import compiler.kir_lower_bind
@@ -50,6 +52,8 @@ pub(pkg) fn lower_block(x: Expr, stmts: [Stmt], tail: Option[Expr], st: LowerSt)
 # callee already returns the scalar raw.
 pub fn lower_fn_body_at(body: Expr, ret: KSlot, st: LowerSt): LRes / Console = match ret {
   SBoxed -> lower_expr(body, st)
+  SOpt -> lower_word(body, ret, st)
+  SRes -> lower_word(body, ret, st)
   _ -> match body.kind {
     EBlock(stmts, tail) -> lower_plain_block_at(body, stmts, tail, ret, st)
     _ -> if fn_body_lowers_raw(body) {
@@ -81,14 +85,18 @@ pub(pkg) fn lower_plain_block_at(
 ): LRes / Console {
   let snap = st.scope
   let lsnap = st.regs
-  let st1 = lower_stmts(stmts, st)
+  let held = word_held(tail, dst)
+  let st1 = match held {
+    Some(l) -> lower_held_stmts(stmts, l, dst, st)
+    None -> lower_stmts(stmts, st)
+  }
   # Invariant: every heap-allocated value bound to a dead `let` is decref'd
   # at scope exit — records, variants, lists, call results alike. Mirrors
   # the C oracle's `block_unused_lets` drops (boxed bindings only; a raw
   # scalar carries no rc).
   let st2 = lower_block_exit_drops(stmts, tail, st1)
   match tail {
-    Some(e) -> match lower_tail_at(x, e, dst, tcp_after_stmts(st2, stmts)) {
+    Some(e) -> match lower_block_tail(x, e, dst, held, tcp_after_stmts(st2, stmts)) {
       LRes(v, st3) -> match block_value_out(v, lsnap, dst, kpos_of(e), st3) {
         LRes(v4, st4) -> LRes(v4, ls_set_regs(ls_set_scope(st4, snap), lsnap))
       }
@@ -97,11 +105,60 @@ pub(pkg) fn lower_plain_block_at(
   }
 }
 
+# The ownership pass holds a block's value in a local of its own across the
+# scope's drops: where the block yields a word, that local holds the word.
+fn word_held(tail: Option[Expr], dst: KSlot): Option[LocalId] =
+  if not kslot_is_word(dst) {
+    None
+  } else {
+    tail
+      |> and_then(
+        e => match e.kind {
+          ELocal(l) -> if ret_slot_id_is_value(l) { Some(l) } else { None }
+          _ -> None
+        }
+      )
+  }
+
+fn lower_held_stmts(
+  stmts: [Stmt],
+  held: LocalId,
+  dst: KSlot,
+  st: LowerSt
+): LowerSt / Console = match stmts {
+  [] -> st
+  [s, ...rest] -> match s {
+    SLet(pat, _, rhs) if binds_local(pat, held) -> match lower_word(rhs, dst, st) {
+      LRes(v, st1) -> lower_stmts(rest, lower_let_bind_raw(pat, v, dst, st1))
+    }
+    _ -> lower_held_stmts(rest, held, dst, lower_stmt(s, st))
+  }
+}
+
+fn binds_local(p: Pattern, l: LocalId): Bool = match p.pkind {
+  PBind(b) -> local_eq(b.id, l)
+  _ -> false
+}
+
+# The held word is read as it is.
+fn lower_block_tail(
+  x: Expr,
+  e: Expr,
+  dst: KSlot,
+  held: Option[LocalId],
+  st: LowerSt
+): LRes / Console = match held {
+  Some(_) -> lower_expr(e, st)
+  None -> lower_tail_at(x, e, dst, st)
+}
+
 # A boxed block's tail is the block's own result, owned whatever its form, as
 # the C oracle takes the whole block's box; a raw block's tail crosses the
 # border like any raw operand.
 fn lower_tail_at(x: Expr, e: Expr, dst: KSlot, st: LowerSt): LRes / Console = match dst {
   SBoxed -> lower_expr(e, st)
+  SOpt -> lower_word(e, dst, st)
+  SRes -> lower_word(e, dst, st)
   _ -> match x.mode {
     MUnboxed -> lower_fn_body_at(e, dst, st)
     _ -> lower_owned_tail_at(e, dst, st)
@@ -265,16 +322,18 @@ fn lower_assert_with_value(
 # `if c { t } else { e }`: a raw condition lowers raw (`SBool`), so the
 # backend branches on the i32 without the `bool.box` + `kaix_truthy`
 # round-trip; a boxed condition keeps the boxed path.
-pub(pkg) fn lower_if(x: Expr, c: Expr, t: Expr, e_opt: Option[Expr], st: LowerSt): LRes / Console {
+pub(pkg) fn lower_if(x: Expr, c: Expr, t: Expr, e_opt: Option[Expr], st0: LowerSt): LRes / Console {
+  let want = st0.jword
+  let st = LowerSt { ...st0, jword: SBoxed }
   # The condition's reads refine the tcrec pending-release ledger before
   # either branch (and any goto inside one) lowers.
   if kir_node_is_raw(c) {
     match lower_expr_raw(c, st) {
-      LRes(cv, st1) -> lower_if_blocks(x, cv, t, e_opt, tcp_after(st1, c))
+      LRes(cv, st1) -> lower_if_blocks(x, cv, t, e_opt, want, tcp_after(st1, c))
     }
   } else {
     match lower_expr(c, st) {
-      LRes(cv, st1) -> lower_if_blocks(x, cv, t, e_opt, tcp_after(st1, c))
+      LRes(cv, st1) -> lower_if_blocks(x, cv, t, e_opt, want, tcp_after(st1, c))
     }
   }
 }
@@ -283,10 +342,18 @@ pub(pkg) fn lower_if(x: Expr, c: Expr, t: Expr, e_opt: Option[Expr], st: LowerSt
 # translator reads it as a mutable slot each branch's `KStore` writes. A raw
 # `if` (`MUnboxed`) joins at the raw slot `if_join_slot` picks, each arm
 # stored raw, with no RC; any other keeps a `SBoxed` join.
-fn lower_if_blocks(x: Expr, cv: KVal, t: Expr, e_opt: Option[Expr], st: LowerSt): LRes / Console {
-  let js = if_join_slot(x)
+fn lower_if_blocks(
+  x: Expr,
+  cv: KVal,
+  t: Expr,
+  e_opt: Option[Expr],
+  want: KSlot,
+  st: LowerSt
+): LRes / Console {
+  let js = if kslot_is_word(want) { want } else { if_join_slot(x) }
   match ls_fresh_reg(st) {
-    LSReg(join, st2) -> {
+    LSReg(join, st1) -> {
+      let st2 = word_join(join, want, st1)
       let st_decl = ls_emit(st2, KLet(join, js, KLitOp(if_join_init(js)), kpos_of(x)))
       match three_labels(st_decl) {
         LSL3(lt, le, lcont, st3) -> {
@@ -367,6 +434,8 @@ fn lower_branch_into_slot(
 
 fn if_branch_lower(e: Expr, js: KSlot, st: LowerSt): LRes / Console = match js {
   SBoxed -> lower_expr(e, st)
+  SOpt -> lower_word(e, js, st)
+  SRes -> lower_word(e, js, st)
   _ -> lower_expr_raw(e, st)
 }
 
@@ -402,9 +471,17 @@ fn lower_alt_branch(e: Expr, join: String, lcont: String, st: LowerSt): LowerSt 
   }
 
 fn lower_own_branch(e: Expr, join: String, lcont: String, st: LowerSt): LowerSt / Console =
-  match if any(st.rjoins, j => j == join) { lower_arm_raw(e, st) } else { lower_expr(e, st) } {
+  match lower_arm_value(e, join, st) {
     LRes(v, st1) ->
       ls_seal(ls_emit(st1, KStore(join, v, kpos_of(e))), KBr(lcont, kpos_of(e)), lcont)
+  }
+
+# The value of an arm body at the slot its join was declared with.
+fn lower_arm_value(e: Expr, join: String, st: LowerSt): LRes / Console =
+  match find(st.wjoins, j => j.fst == join) {
+    Some((_, slot)) -> lower_word(e, slot, st)
+    None ->
+      if any(st.rjoins, j => j == join) { lower_arm_raw(e, st) } else { lower_expr(e, st) }
   }
 
 # A boxed local in arm-tail position is moved into the result, so the raw
@@ -457,9 +534,11 @@ pub(pkg) fn lower_match(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Co
 
 fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Console {
   let owned = not match_scr_is_borrowed(scr)
+  let want = st.jword
   # Evaluating the scrutinee may consume enclosing ledger binders — refine
   # before any arm seeds on top of the pending set.
-  match hold_lit_scr(scr, lower_expr(scr, tcp_after(st, scr))) {
+  let lowered = lower_expr(scr, tcp_after(LowerSt { ...st, jword: SBoxed }, scr))
+  match match_scrutinee(arms, want, hold_lit_scr(scr, lowered)) {
     LRes(scrv, st1) ->
       # Each specialised path runs `match_preamble`, which mints a FRESH
       # `<join>$sd` exit-drop binder, and plants its OWN `match_finish` with
@@ -510,6 +589,31 @@ fn lower_match_scoped(x: Expr, scr: Expr, arms: [Arm], st: LowerSt): LRes / Cons
           SwCtor -> lower_match_blocks(x, arms, scrv, None, owned, st1)
         }
       }
+  }
+}
+
+# The scrutinee as the word its callee returned, when the arms can read one.
+fn match_scrutinee(arms: [Arm], want: KSlot, r: LRes): LRes = match r {
+  LRes(v, st) -> {
+    let boxed = LowerSt { ...st, jword: want, noreuse: false }
+    match v {
+      KVar(n) if kw_arms_read_word(arms) -> match kw_take_def(st.ss, n) {
+        Some(d) -> match d.op {
+          KPrim(KpSum(SuBox, res), [KVar(w)]) -> LRes(
+            KVar(w),
+            LowerSt {
+              ...boxed,
+              ss: d.rest,
+              noreuse: true,
+              words: [KwReg { reg: w, res }, ...st.words]
+            }
+          )
+          _ -> LRes(v, boxed)
+        }
+        None -> LRes(v, boxed)
+      }
+      _ -> LRes(v, boxed)
+    }
   }
 }
 
