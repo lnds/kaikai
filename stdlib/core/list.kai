@@ -364,24 +364,145 @@ fn merge_by_loop[a, e](xs: [a], ys: [a], cmp: (a, a) -> Int / e, acc: [a]): [a] 
 pub fn merge_by[a, e](xs: [a], ys: [a], cmp: (a, a) -> Int / e): [a] / e =
   merge_by_loop(xs, ys, cmp, [])
 
-## Stable merge sort. O(n log n) comparisons worst case; allocates O(n)
-## cons cells per level. Empty / singleton inputs are returned as-is.
-##
-## Merge sort, not quicksort: `[a]` is a singly-linked cons list with no
-## O(1) random access and no in-place swap, so quicksort's advantages
-## do not apply, while merge sort matches the data structure and stays
-## stable for free.
-pub fn sort_by[a, e](xs: [a], cmp: (a, a) -> Int / e): [a] / e {
-  let n = list_length(xs)
+## Stable sort by `cmp`, O(n log n) comparisons and O(n) when `xs` is
+## already sorted. Elements are copied once into a `Vec`, sorted there,
+## and rebuilt into a list.
+pub fn sort_by[a, e](xs: [a], cmp: (a, a) -> Int / e): [a] / e = match xs {
+  [] -> xs
+  [_] -> xs
+  _ -> sort_through_vec(vec_from_list(xs), cmp)
+}
+
+# Taking the Vec rather than the list lets the input cells be freed
+# before the result is built.
+fn sort_through_vec[a, e](v: Vec[a], cmp: (a, a) -> Int / e): [a] / e {
+  let sorted = sort_vec_by(v, cmp)
+  sort_to_list(sorted, vec_length(sorted) - 1, [])
+}
+
+# ---- Sorting a Vec ----------------------------------------------
+#
+# Bottom-up merge sort over insertion-sorted runs, with one scratch
+# buffer. Each pass reads one buffer and writes the other, so both stay
+# uniquely owned and every write is in place. Ties keep the left
+# element, which makes the sort stable.
+
+## Stable sort of `v` by `cmp`, in place when `v` is uniquely owned. Prefer `vec.sort_by`.
+pub fn sort_vec_by[a, e](v: Vec[a], cmp: (a, a) -> Int / e): Vec[a] / e {
+  let n = vec_length(v)
   if n <= 1 {
-    xs
+    v
   } else {
-    let mid = n / 2
-    let left = take(xs, mid)
-    let right = drop(xs, mid)
-    merge_by(sort_by(left, cmp), sort_by(right, cmp), cmp)
+    let runs = sort_runs(v, 0, n, cmp)
+    if n <= 16 {
+      runs
+    } else {
+      let scratch = vec_make(n, vec_get(runs, 0))
+      sort_passes(runs, scratch, 16, n, cmp)
+    }
   }
 }
+
+fn sort_runs[a, e](v: Vec[a], lo: Int, n: Int, cmp: (a, a) -> Int / e): Vec[a] / e =
+  if lo >= n {
+    v
+  } else {
+    let hi = if lo + 16 < n { lo + 16 } else { n }
+    sort_runs(sort_insert_from(v, lo, lo + 1, hi, cmp), hi, n, cmp)
+  }
+
+fn sort_insert_from[a, e](
+  v: Vec[a],
+  lo: Int,
+  i: Int,
+  hi: Int,
+  cmp: (a, a) -> Int / e
+): Vec[a] / e =
+  if i >= hi {
+    v
+  } else {
+    sort_insert_from(sort_insert(v, lo, i, vec_get(v, i), cmp), lo, i + 1, hi, cmp)
+  }
+
+# Shifts the sorted run `v[lo..j]` right until `x` has its place.
+fn sort_insert[a, e](v: Vec[a], lo: Int, j: Int, x: a, cmp: (a, a) -> Int / e): Vec[a] / e {
+  if j > lo {
+    let y = vec_get(v, j - 1)
+    if cmp(y, x) > 0 {
+      sort_insert(vec_set(v, j, y), lo, j - 1, x, cmp)
+    } else {
+      vec_set(v, j, x)
+    }
+  } else {
+    vec_set(v, j, x)
+  }
+}
+
+fn sort_passes[a, e](
+  src: Vec[a],
+  dst: Vec[a],
+  width: Int,
+  n: Int,
+  cmp: (a, a) -> Int / e
+): Vec[a] / e =
+  if width >= n {
+    src
+  } else {
+    sort_passes(sort_pass(src, dst, 0, width, n, cmp), src, width * 2, n, cmp)
+  }
+
+fn sort_pass[a, e](
+  src: Vec[a],
+  dst: Vec[a],
+  lo: Int,
+  width: Int,
+  n: Int,
+  cmp: (a, a) -> Int / e
+): Vec[a] / e {
+  if lo >= n {
+    dst
+  } else {
+    let mid = if lo + width < n { lo + width } else { n }
+    let hi = if mid + width < n { mid + width } else { n }
+    let out = if mid >= hi or cmp(vec_get(src, mid - 1), vec_get(src, mid)) <= 0 {
+      sort_copy(src, dst, lo, hi, lo)
+    } else {
+      sort_merge(src, dst, lo, mid, mid, hi, lo, cmp)
+    }
+    sort_pass(src, out, hi, width, n, cmp)
+  }
+}
+
+fn sort_merge[a, e](
+  src: Vec[a],
+  dst: Vec[a],
+  i: Int,
+  mid: Int,
+  j: Int,
+  hi: Int,
+  k: Int,
+  cmp: (a, a) -> Int / e
+): Vec[a] / e {
+  if i >= mid {
+    sort_copy(src, dst, j, hi, k)
+  } else if j >= hi {
+    sort_copy(src, dst, i, mid, k)
+  } else {
+    let x = vec_get(src, i)
+    let y = vec_get(src, j)
+    if cmp(x, y) <= 0 {
+      sort_merge(src, vec_set(dst, k, x), i + 1, mid, j, hi, k + 1, cmp)
+    } else {
+      sort_merge(src, vec_set(dst, k, y), i, mid, j + 1, hi, k + 1, cmp)
+    }
+  }
+}
+
+fn sort_copy[a](src: Vec[a], dst: Vec[a], i: Int, hi: Int, k: Int): Vec[a] =
+  if i >= hi { dst } else { sort_copy(src, vec_set(dst, k, vec_get(src, i)), i + 1, hi, k + 1) }
+
+fn sort_to_list[a](v: Vec[a], i: Int, acc: [a]): [a] =
+  if i < 0 { acc } else { sort_to_list(v, i - 1, [vec_get(v, i), ...acc]) }
 
 ## Sort a list ascending by the `Ord` ordering. Stable, O(n log n).
 ## Equivalent to `sort_by(xs, (a, b) => cmp(a, b))`; provided as a thin
