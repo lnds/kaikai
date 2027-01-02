@@ -18,6 +18,7 @@ import compiler.infer_index
 import compiler.kir
 import compiler.kir_forms
 import compiler.kir_inline_beta
+import compiler.kir_record_reuse
 import compiler.kir_sroa
 import compiler.kir_syms
 import compiler.util
@@ -160,18 +161,36 @@ fn km_split(f: KFn, sym: String, n: Int, forms: FormIx): [KFn] =
     if out.opaque {
       [f, km_unpack_form(f, sym, n)]
     } else if out.forwards {
-      if kir_forms_size(f.blocks) <= km_copy_cap() {
-        [f, km_word_form(f, out.blocks)]
-      } else {
-        [f, km_unpack_form(f, sym, n)]
-      }
+      km_both(f, sym, n, out.blocks)
     } else {
       match out.lit {
+        Some(_) if km_reuses(f) -> km_both(f, sym, n, out.blocks)
         Some(lit) -> [km_box_stub(f, sym, n, lit), km_word_form(f, out.blocks)]
         None -> [f, km_unpack_form(f, sym, n)]
       }
     }
   }
+
+# The declared function as it is, beside a copy in component form when small.
+fn km_both(f: KFn, sym: String, n: Int, words: [KBlock]): [KFn] =
+  if kir_forms_size(f.blocks) <= km_copy_cap() {
+    [f, km_word_form(f, words)]
+  } else {
+    [f, km_unpack_form(f, sym, n)]
+  }
+
+# A result built into a dying record has to stay that way for the callers that
+# keep the cell, which a stub over the components could not do.
+fn km_reuses(f: KFn): Bool =
+  any(
+    kir_record_reuse_blocks(f.params, f.blocks),
+    b => any(b.stmts, km_is_reuse)
+  )
+
+fn km_is_reuse(s: KStmt): Bool = match s {
+  KLet(_, _, KRecordReuse(_, _, _, _), _) -> true
+  _ -> false
+}
 
 fn km_word_form(f: KFn, bs: [KBlock]): KFn =
   KFn { ...f, unit: EuMrv(f.unit), donor: false, blocks: bs }
@@ -319,7 +338,7 @@ fn km_block(out: KmOut, f: KFn, bs: [KBlock], b: KBlock, n: Int, forms: FormIx):
 # What the block does to build the result `v`.
 type KmDef
   = KmBuilt([KStmt], [KFieldInit], HeadNum, [KStmt])
-  | KmPassed([KStmt], KStmt, [KStmt])
+  | KmPassed([KStmt], KStmt, [KStmt], String)
   | KmOther
 
 fn km_mentions(s: KStmt, v: String): Bool =
@@ -338,10 +357,13 @@ fn km_def(rev: [KStmt], v: String, after: [KStmt], forms: FormIx, n: Int): KmDef
       KmPassed(
         list.reverse(before),
         KLet(x, sl, KCall(cat2(sym, kir_mrv_suffix()), xs), pos),
-        after
+        after,
+        x
       )
     _ -> KmOther
   }
+  [KLet(x, _, KLitOp(KVar(y)), _), ...before] if x == v and (not any(after, s => km_mentions(s, y))) ->
+    km_def(before, y, after, forms, n)
   [KRC(op, pos), ...before] ->
     if km_mentions(KRC(op, pos), v) {
       KmOther
@@ -375,8 +397,8 @@ fn km_ret(
         [] -> km_generic(out, f, bs, b, v, pos, n, forms)
       }
     }
-    KmPassed(before, call, after) if only -> {
-      let done = KBlock { ...b, stmts: [...before, call, ...after] }
+    KmPassed(before, call, after, got) if only -> {
+      let done = KBlock { ...b, stmts: [...before, call, ...after], term: KRet(KVar(got), pos) }
       KmOut { ...out, blocks: [done, ...out.blocks], forwards: true }
     }
     _ -> km_generic(out, f, bs, b, v, pos, n, forms)
