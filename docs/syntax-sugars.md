@@ -1214,7 +1214,7 @@ builds no intermediate list.
 |----------|----------------------------------------------------------------|
 | source   | a list value; a `Vec` (through `vec.map`, `vec.filter`, `vec.foldl` or `vec.to_list`); `string.chars(s)`; a range `[a..b]`, `[a..<b]`, `[a, b..c]` of `Int` |
 | stages   | `\| f`, `\|> map(f)`, `\|? p`, `\|> filter(p)`, `\|> take(n)`, `\|> drop(n)` |
-| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max` and `min` (`Int`, `Real`, `Char`), `find(p)` (those and `String`), or none (the result is built once) |
+| consumer | `sum`, `product` (`Int` and `Real`), `length`, `count(p)`, `foldl(init, f)`, `any(p)`, `all(p)`, `max` and `min` (`Int`, `Real`), `find(p)` (those, `Char` and `String`), or none (the result is built once) |
 
 A range source is walked as a counter: the range is never built. A chain
 with no consumer fuses when it has two stages or more, or one over a
