@@ -8,7 +8,8 @@
 ## A record's `to_json` builds a `JObj` whose keys are the kaikai field
 ## names verbatim. A sum encodes under the adjacently-tagged envelope
 ## `{"tag": "<Variant>", "value": <payload>}` — `null` for a nullary
-## variant, the lone encoding for one payload, a `JArr` for several.
+## variant, an object keyed by name for named payloads, the lone encoding
+## for one unnamed payload, a `JArr` for several.
 ## `of_json` reads back through the `json_bind_*` readers in
 ## `stdlib/encoding/json_bind.kai`, threading the JSON path so a failure
 ## names the node it happened at; a sum decode routes on `tag` and reports
@@ -552,13 +553,61 @@ fn jd_sum_encode_arms(d: DeriveFor, variants: [Variant], slot: Int, line: Int, c
   }
 
 fn jd_sum_encode_arm(d: DeriveFor, v: Variant, slot: Int, line: Int, col: Int): Arm = match v {
-  Var(ctor, vargs, _, _, _) -> {
+  Var(ctor, vargs, _, _, names) -> {
     let subs = jd_bind_pats(vargs, 0, line, col)
     let pat = mk_pat(PVariant(DrSym(ctor), subs), line, col)
-    let value = jd_encode_payload(d, jd_shape_of_all(vargs), 0, slot, line, col)
+    let shapes = jd_shape_of_all(vargs)
+    let value = if jd_all_named(names) {
+      jd_encode_named(d, shapes, names, slot, line, col)
+    } else {
+      jd_encode_payload(d, shapes, 0, slot, line, col)
+    }
     Arm(pat, None, jd_envelope(jd_ctor_name(d, ctor), value, line, col))
   }
 }
+
+# A payload is written as an object only when every position has a name.
+fn jd_all_named(names: [String]): Bool = match names {
+  [] -> false
+  _ -> not any(names, n => n == "")
+}
+
+# `JObj` of the named payloads, keyed by name.
+fn jd_encode_named(
+  d: DeriveFor,
+  shapes: [JsonShape],
+  names: [String],
+  slot: Int,
+  line: Int,
+  col: Int
+): Expr =
+  jd_call(
+    "JObj",
+    [mk_expr(EList(jd_named_pairs(d, shapes, names, 0, slot, line, col)), line, col)],
+    line,
+    col
+  )
+
+fn jd_named_pairs(
+  d: DeriveFor,
+  shapes: [JsonShape],
+  names: [String],
+  i: Int,
+  slot: Int,
+  line: Int,
+  col: Int
+): [ListElem] =
+  match (shapes, names) {
+    ([s, ...ss], [n, ...ns]) -> {
+      let e =
+        jd_encode(d, s, jd_var(concat_all(["p", "#{i}"]), line, col), slot, line, col)
+      [
+        ElPlain(jd_pair(n, e, line, col)),
+        ...jd_named_pairs(d, ss, ns, i + 1, slot + jd_enc_lams(s), line, col)
+      ]
+    }
+    _ -> []
+  }
 
 # The wire object `JObj([Pair{tag}, Pair{value}])` for one variant.
 fn jd_envelope(name: String, value: Expr, line: Int, col: Int): Expr {
@@ -567,8 +616,8 @@ fn jd_envelope(name: String, value: Expr, line: Int, col: Int): Expr {
   jd_call("JObj", [mk_expr(EList([ElPlain(tag), ElPlain(val)]), line, col)], line, col)
 }
 
-# `null` for a nullary variant, the single encoding for one payload, a
-# `JArr` of encodings for several.
+# `null` for a nullary variant, the single encoding for one unnamed payload,
+# a `JArr` of encodings for several.
 fn jd_encode_payload(
   d: DeriveFor,
   shapes: [JsonShape],
@@ -690,9 +739,14 @@ fn jd_tag_arms(d: DeriveFor, variants: [Variant], slot: Int, line: Int, col: Int
   match variants {
     [] -> []
     [v, ...rest] -> match v {
-      Var(ctor, vargs, _, _, _) -> {
+      Var(ctor, vargs, _, _, names) -> {
         let pat = mk_pat(PLit(jd_str(jd_ctor_name(d, ctor), line, col)), line, col)
-        let body = jd_variant_decode(d, ctor, jd_shape_of_all(vargs), slot, line, col)
+        let shapes = jd_shape_of_all(vargs)
+        let body = if jd_all_named(names) {
+          jd_named_decode(d, ctor, shapes, names, 0, [], slot, line, col)
+        } else {
+          jd_variant_decode(d, ctor, shapes, slot, line, col)
+        }
         let next = slot + jd_variant_lams(v, false)
         [Arm(pat, None, body), ...jd_tag_arms(d, rest, next, line, col)]
       }
@@ -736,6 +790,48 @@ fn jd_variant_decode(
     }
     _ -> jd_tuple_decode(d, ctor, shapes, jd_count_shapes(shapes, 0), 0, [], slot, line, col)
   }
+
+# Read each named payload from its key of the `value` object, ending in
+# `Ok(Variant(p0, ..))`.
+fn jd_named_decode(
+  d: DeriveFor,
+  ctor: SymId,
+  shapes: [JsonShape],
+  names: [String],
+  i: Int,
+  bound: [String],
+  slot: Int,
+  line: Int,
+  col: Int
+): Expr = match (shapes, names) {
+  ([s, ...ss], [n, ...ns]) -> {
+    let node = jd_lib(
+      "json_bind_field",
+      [jd_value_node(line, col), jd_str(n, line, col)],
+      line,
+      col
+    )
+    let path = jd_lib(
+      "json_path_field",
+      [jd_value_path(line, col), jd_str(n, line, col)],
+      line,
+      col
+    )
+    let pname = concat_all(["p", "#{i}"])
+    let next = slot + jd_dec_lams(s)
+    let ok = Arm(
+      jd_ctor_pat("Ok", [jd_bind(pname, line, col)], line, col),
+      None,
+      jd_named_decode(d, ctor, ss, ns, i + 1, [pname, ...bound], next, line, col)
+    )
+    let read = jd_decode(d, s, node, path, slot, line, col)
+    mk_expr(EMatch(read, [ok, jd_err_arm(line, col)]), line, col)
+  }
+  _ -> {
+    let args = jd_bound_args(list.reverse(bound), line, col)
+    jd_call("Ok", [jd_construct(ctor, args, line, col)], line, col)
+  }
+}
 
 # Thread `json_bind_tuple_elem(value, i, arity, path.value)` for each
 # payload, then decode the element, ending in `Ok(Variant(p0, ..))`.

@@ -212,7 +212,9 @@ envelope:
 {"tag": "<VariantName>", "value": <payload>}
 ```
 
-The payload mirrors the variant's arity:
+A variant whose payloads are all named encodes them as an object keyed by
+name: `Rect(w: Real, h: Real)` → `"value": {"w": 3.0, "h": 4.0}`, and a
+failure is located at `root.value.w`. Unnamed payloads mirror the arity:
 
 - a nullary variant → `"value": null`;
 - a single-payload variant `Circle(Real)` → `"value": 1.5`;

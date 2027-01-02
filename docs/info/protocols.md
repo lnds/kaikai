@@ -219,8 +219,10 @@ Field names go to the wire verbatim — no case conversion. An
 both decoding to `None`; every other field is required. Keys the record
 does not declare are ignored. A failure carries the JSON path to the
 offending node (`address.boxes[2].zip: expected String, got Number`).
-Sum types are not derivable: a tagged-union encoding is a convention
-the derive does not pick for you. See `docs/json-derive-design.md`.
+A sum type encodes as `{"tag": "<Variant>", "value": ...}`: `null` for a
+nullary variant, an object keyed by name when every payload is named, else the
+payload itself for one and an array for several. See
+`docs/json-derive-design.md`.
 
 ## NOT IN KAIKAI
 
