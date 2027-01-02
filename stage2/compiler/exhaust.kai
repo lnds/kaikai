@@ -17,8 +17,12 @@ import compiler.parse_types
 ## A constructor of a sum type: its id and how a witness spells it with wildcard payload.
 pub(pkg) type XSib = XSib(SymId, String)
 
-## Every constructor of the type a constructor belongs to, or `None` when it cannot be placed; asked only for a column that needs it.
-pub(pkg) type XCtors = XCtors((SymId) -> Option[[XSib]])
+## What the check asks about the program, only for a column that needs it: every constructor of the type a column tests, named by one of them and by the column's type, or `None` when it cannot be placed; and the types of the sub-columns a constructor (`None` for a record) opens.
+pub(pkg) type XCtors
+  = XCtors(
+    (SymId, Option[Ty]) -> Option[[XSib]],
+    (Option[SymId], Option[Ty], [String], Int) -> [Option[Ty]]
+  )
 
 ## A coverage verdict: every value covered, a witness per column of a missed value, or undecidable.
 pub(pkg) type XVerdict = XCovered | XMissing([String]) | XUnknown
@@ -78,12 +82,12 @@ fn x_flat(p: Pattern): Bool = match p.pkind {
 }
 
 ## The coverage of a match's arms over its scrutinee.
-pub(pkg) fn x_match_verdict(arms: [Arm], tab: XCtors): XVerdict =
-  x_useful(x_rows(arms, []), 1, tab)
+pub(pkg) fn x_match_verdict(arms: [Arm], scr: Option[Ty], tab: XCtors): XVerdict =
+  x_useful(x_rows(arms, []), [scr], tab)
 
-## The coverage of rows of `n` columns, each row one unguarded arm.
-pub(pkg) fn x_columns_verdict(rows: [[Pattern]], n: Int, tab: XCtors): XVerdict =
-  x_useful(rows, n, tab)
+## The coverage of rows over columns of the types `tys`, each row one unguarded arm.
+pub(pkg) fn x_columns_verdict(rows: [[Pattern]], tys: [Option[Ty]], tab: XCtors): XVerdict =
+  x_useful(rows, tys, tab)
 
 # The arms that cover what their pattern matches, one single-column row each.
 fn x_rows(arms: [Arm], acc: [[Pattern]]): [[Pattern]] = match arms {
@@ -95,21 +99,21 @@ fn x_rows(arms: [Arm], acc: [[Pattern]]): [[Pattern]] = match arms {
   }
 }
 
-# Some vector of `n` values matches no row of `rows`.
-fn x_useful(rows: [[Pattern]], n: Int, tab: XCtors): XVerdict =
-  if n == 0 {
-    match rows {
-      [] -> XMissing([])
-      _ -> XCovered
-    }
-  } else {
+# Some vector of values, one per column of `tys`, matches no row of `rows`.
+fn x_useful(rows: [[Pattern]], tys: [Option[Ty]], tab: XCtors): XVerdict = match tys {
+  [] -> match rows {
+    [] -> XMissing([])
+    _ -> XCovered
+  }
+  [head, ...tail] -> {
     let keys = x_column_keys(rows, [])
-    match x_signature(keys, rows, tab) {
-      XSigComplete -> x_split(keys, rows, n, tab, XCovered)
-      XSigOpen(absent) -> x_prepend(absent, x_useful(x_default(rows, []), n - 1, tab))
+    match x_signature(keys, rows, head, tab) {
+      XSigComplete -> x_split(keys, rows, head, tail, tab, XCovered)
+      XSigOpen(absent) -> x_prepend(absent, x_useful(x_default(rows, []), tail, tab))
       XSigUnknown -> XUnknown
     }
   }
+}
 
 fn x_prepend(w: String, v: XVerdict): XVerdict = match v {
   XMissing(ws) -> XMissing([w, ...ws])
@@ -120,17 +124,17 @@ fn x_prepend(w: String, v: XVerdict): XVerdict = match v {
 # witness for a value none of them heads.
 type XSig = XSigComplete | XSigOpen(String) | XSigUnknown
 
-fn x_signature(keys: [XKey], rows: [[Pattern]], tab: XCtors): XSig =
+fn x_signature(keys: [XKey], rows: [[Pattern]], ty: Option[Ty], tab: XCtors): XSig =
   if x_any_head(rows, xh_is_odd) {
     XSigUnknown
   } else if x_any_head(rows, xh_is_lit) {
     XSigOpen("_")
   } else {
-    x_keys_signature(keys, tab)
+    x_keys_signature(keys, ty, tab)
   }
 
-# The column's type is the one its first key belongs to.
-fn x_keys_signature(keys: [XKey], tab: XCtors): XSig = match keys {
+# The column's type is the one its first key belongs to, unless `ty` is a union.
+fn x_keys_signature(keys: [XKey], ty: Option[Ty], tab: XCtors): XSig = match keys {
   [] -> XSigOpen("_")
   [k, ..._] -> match k {
     XKRecord -> XSigComplete
@@ -139,7 +143,7 @@ fn x_keys_signature(keys: [XKey], tab: XCtors): XSig = match keys {
     XKCons -> x_list_signature(keys)
     XKTrue -> x_bool_signature(keys)
     XKFalse -> x_bool_signature(keys)
-    XKVariant(c) -> x_variant_signature(c, keys, tab)
+    XKVariant(c) -> x_variant_signature(c, keys, ty, tab)
   }
 }
 
@@ -155,7 +159,11 @@ fn x_first_absent(need: [XKey], spell: [String], keys: [XKey]): XSig = match (ne
   _ -> XSigComplete
 }
 
-fn x_variant_signature(c: SymId, keys: [XKey], tab: XCtors): XSig = match x_siblings(c, tab) {
+fn x_variant_signature(c: SymId, keys: [XKey], ty: Option[Ty], tab: XCtors): XSig = match x_siblings(
+  c,
+  ty,
+  tab
+) {
   None -> XSigUnknown
   Some(sibs) ->
     if x_keys_among(keys, sibs) { x_absent_sibling(sibs, keys) } else { XSigUnknown }
@@ -173,14 +181,14 @@ fn x_sib_has(sibs: [XSib], c: SymId): Bool = match sibs {
 }
 
 ## The uncovered values of a match, every constructor of the scrutinee's own type the arms miss; a nested miss is one witness.
-pub(pkg) fn x_match_remaining(arms: [Arm], tab: XCtors): XVerdict {
+pub(pkg) fn x_match_remaining(arms: [Arm], scr: Option[Ty], tab: XCtors): XVerdict {
   let rows = x_rows(arms, [])
-  match x_useful(rows, 1, tab) {
+  match x_useful(rows, [scr], tab) {
     XMissing(ws) -> {
       let keys = x_column_keys(rows, [])
-      match x_signature(keys, rows, tab) {
+      match x_signature(keys, rows, scr, tab) {
         XSigOpen("_") -> XMissing(ws)
-        XSigOpen(_) -> XMissing(x_absent_all(keys, tab))
+        XSigOpen(_) -> XMissing(x_absent_all(keys, scr, tab))
         _ -> XMissing(ws)
       }
     }
@@ -188,10 +196,10 @@ pub(pkg) fn x_match_remaining(arms: [Arm], tab: XCtors): XVerdict {
   }
 }
 
-fn x_absent_all(keys: [XKey], tab: XCtors): [String] = match keys {
+fn x_absent_all(keys: [XKey], ty: Option[Ty], tab: XCtors): [String] = match keys {
   [] -> ["_"]
   [k, ..._] -> match k {
-    XKVariant(c) -> match x_siblings(c, tab) {
+    XKVariant(c) -> match x_siblings(c, ty, tab) {
       Some(sibs) -> list.reverse(x_absent_siblings(sibs, keys))
       None -> ["_"]
     }
@@ -225,14 +233,29 @@ fn x_absent_sibling(sibs: [XSib], keys: [XKey]): XSig = match sibs {
     if xk_has(keys, XKVariant(c)) { x_absent_sibling(rest, keys) } else { XSigOpen(spelled) }
 }
 
-fn x_siblings(c: SymId, tab: XCtors): Option[[XSib]] = match tab {
-  XCtors(lookup) -> lookup(c)
+fn x_siblings(c: SymId, ty: Option[Ty], tab: XCtors): Option[[XSib]] = match tab {
+  XCtors(lookup, _) -> lookup(c, ty)
 }
+
+fn x_sub_types(k: XKey, ty: Option[Ty], names: [String], arity: Int, tab: XCtors): [Option[Ty]] =
+  match k {
+    XKCons -> match ty {
+      Some(TyListT(elem)) -> [Some(elem), ty]
+      _ -> [None, None]
+    }
+    XKVariant(c) -> match tab {
+      XCtors(_, subs) -> subs(Some(c), ty, names, arity)
+    }
+    XKRecord -> match tab {
+      XCtors(_, subs) -> subs(None, ty, names, arity)
+    }
+    _ -> []
+  }
 
 # The name a witness writes a variant key with: its own wildcard
 # spelling, up to the payload.
-fn x_key_name(k: XKey, tab: XCtors): String = match k {
-  XKVariant(c) -> match x_siblings(c, tab) {
+fn x_key_name(k: XKey, ty: Option[Ty], tab: XCtors): String = match k {
+  XKVariant(c) -> match x_siblings(c, ty, tab) {
     Some(sibs) -> x_sib_name(sibs, c)
     None -> "_"
   }
@@ -261,33 +284,56 @@ fn x_column_keys(rows: [[Pattern]], acc: [XKey]): [XKey] = match rows {
   [r, ...rest] -> match xh_row_head(r) {
     XCon(k, _) ->
       if xk_has(acc, k) { x_column_keys(rest, acc) } else { x_column_keys(rest, [k, ...acc]) }
+    XAnyOf(cs) -> x_column_keys(rest, x_add_keys(cs, acc))
     _ -> x_column_keys(rest, acc)
+  }
+}
+
+fn x_add_keys(cs: [SymId], acc: [XKey]): [XKey] = match cs {
+  [] -> acc
+  [c, ...rest] -> {
+    let k = XKVariant(c)
+    x_add_keys(rest, if xk_has(acc, k) { acc } else { [k, ...acc] })
   }
 }
 
 # A complete signature: a value is missed iff it is missed under some
 # constructor of the column.
-fn x_split(keys: [XKey], rows: [[Pattern]], n: Int, tab: XCtors, seen: XVerdict): XVerdict =
+fn x_split(
+  keys: [XKey],
+  rows: [[Pattern]],
+  head: Option[Ty],
+  tail: [Option[Ty]],
+  tab: XCtors,
+  seen: XVerdict
+): XVerdict =
   match keys {
     [] -> seen
-    [k, ...rest] -> match x_under(k, rows, n, tab) {
+    [k, ...rest] -> match x_under(k, rows, head, tail, tab) {
       XMissing(ws) -> XMissing(ws)
-      XUnknown -> x_split(rest, rows, n, tab, XUnknown)
-      XCovered -> x_split(rest, rows, n, tab, seen)
+      XUnknown -> x_split(rest, rows, head, tail, tab, XUnknown)
+      XCovered -> x_split(rest, rows, head, tail, tab, seen)
     }
   }
 
 # The rows specialised to constructor `k`, with a missed vector's leading
 # sub-witnesses folded back under `k`.
-fn x_under(k: XKey, rows: [[Pattern]], n: Int, tab: XCtors): XVerdict {
+fn x_under(
+  k: XKey,
+  rows: [[Pattern]],
+  head: Option[Ty],
+  tail: [Option[Ty]],
+  tab: XCtors
+): XVerdict {
   let names = xh_column_fields(k, rows)
   let arity = xh_arity(k, rows, names)
   if arity < 0 {
     XUnknown
   } else {
-    match x_useful(xh_specialize(k, arity, names, rows), arity + n - 1, tab) {
+    let tys = x_sub_types(k, head, names, arity, tab) ++ tail
+    match x_useful(xh_specialize(k, arity, names, rows), tys, tab) {
       XMissing(ws) -> XMissing([
-        xh_spell(k, x_key_name(k, tab), names, xh_take(ws, arity)),
+        xh_spell(k, x_key_name(k, head, tab), names, xh_take(ws, arity)),
         ...xh_drop(ws, arity)
       ])
       v -> v
@@ -311,8 +357,8 @@ fn x_default(rows: [[Pattern]], acc: [[Pattern]]): [[Pattern]] = match rows {
 ## The constructor a row head tests: a record, the unit value, the empty list, a cons cell, a Bool literal, or a variant by its constructor's id (a named record or tuple pattern: its type's).
 type XKey = XKRecord | XKUnit | XKNil | XKCons | XKTrue | XKFalse | XKVariant(SymId)
 
-## A row head: a wildcard, a constructor key with its sub-patterns, a literal of an unbounded type, or an unmodelled shape.
-type XHead = XAny | XCon(XKey, XSubs) | XLit | XOdd
+## A row head: a wildcard, a constructor key with its sub-patterns, any of several constructors whatever their payloads (a union narrowing), a literal of an unbounded type, or an unmodelled shape.
+type XHead = XAny | XCon(XKey, XSubs) | XAnyOf([SymId]) | XLit | XOdd
 
 ## A constructor's sub-patterns, positional or by field name.
 pub(pkg) type XSubs = XPos([Pattern]) | XNamed([PField])
@@ -328,7 +374,13 @@ fn xh_head(p: Pattern): XHead = match p.pkind {
   PList(pats, rest) -> xh_list_head(pats, rest, p)
   PLit(lit) -> xh_lit_head(lit)
   PRange(_, _) -> XLit
+  PSurface(PsOr(alts)) -> XAnyOf(flat_map(alts, a => xh_alt_ctor(a)))
   _ -> XOdd
+}
+
+fn xh_alt_ctor(p: Pattern): [SymId] = match p.pkind {
+  PVariant(r, _) -> [ref_sym(r)]
+  _ -> []
 }
 
 # A reference nothing settled names no constructor the table could place.
@@ -455,6 +507,12 @@ fn xh_specialize(k: XKey, arity: Int, names: [String], rows: [[Pattern]]): [[Pat
             xh_subs(subs, names) ++ xh_row_tail(r),
             ...xh_specialize(k, arity, names, rest)
           ]
+        } else {
+          xh_specialize(k, arity, names, rest)
+        }
+      XAnyOf(cs) ->
+        if any(cs, c => xk_eq(XKVariant(c), k)) {
+          [xh_wilds(arity) ++ xh_row_tail(r), ...xh_specialize(k, arity, names, rest)]
         } else {
           xh_specialize(k, arity, names, rest)
         }

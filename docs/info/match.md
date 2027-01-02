@@ -285,7 +285,9 @@ silence the checker.
 Coverage looks through nested patterns: `Some(0)` covers only part of
 `Some`, and `(Red, _)` only part of a pair. A guarded arm covers nothing
 on its own, so `Some(x) if x > 0` still needs a `Some(_)` arm after it.
-Only `true` and `false` exhaust a literal type: a match over `Int`,
+A union type is covered by the constructors of every component, whether an
+arm names them or narrows with `x: T`, in each column of a multi-column
+match and at any depth of a pattern. Only `true` and `false` exhaust a literal type: a match over `Int`,
 `Char`, `String` or `Real` literals needs a catch-all.
 
 A match over several scrutinees, and clauses over several parameters, are
