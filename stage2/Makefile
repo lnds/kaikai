@@ -7172,7 +7172,7 @@ REUSE_NESTED_REBUILD = reuse_nested_rebuild reuse_nested_rebuild_deep reuse_flat
 
 test-perceus-vec-traps: $(TARGET) build
 	@set -e; \
-	for name in vec_write_field_reread vec_element_projection; do \
+	for name in vec_write_field_reread vec_element_projection nested_field_reread; do \
 	  src=../examples/perceus/$$name.kai; exp=../examples/perceus/$$name.out.expected; \
 	  $(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-$$name.c \
 	    || { echo "perceus-vec-traps FAIL ($$name kaic2 errored)"; exit 1; }; \
