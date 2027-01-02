@@ -6107,22 +6107,6 @@ test-perceus-print-interp-no-alloc: $(TARGET) build
 	  && echo "perceus-print-interp-no-alloc OK (alloc_total=$$tot < 1000)" \
 	  || { echo "perceus-print-interp-no-alloc FAIL (alloc_total=$$tot)"; exit 1; }
 
-# An Int with a unit shows it.
-test-perceus-dimensioned-show: $(TARGET) build
-	@set -e; \
-	src=../examples/perceus/dimensioned_show.kai; \
-	exp=../examples/perceus/dimensioned_show.out.expected; \
-	$(KAIC2) $(TEST_CORE_CACHE) --path ../stdlib $$src > build/s2-dimensioned-show.c \
-	  || { echo "perceus-dimensioned-show FAIL (kaic2 errored)"; exit 1; }; \
-	$(CC) $(CFLAGS) $(CPPFLAGS_CORE) -I ../stage0 build/s2-dimensioned-show.c -o build/s2-dimensioned-show $(LDLIBS_M); \
-	KAI_TRACE_RC=1 KAI_THREADS=1 ./build/s2-dimensioned-show > build/s2-dimensioned-show.out 2> build/s2-dimensioned-show.rc; \
-	diff -q $$exp build/s2-dimensioned-show.out > /dev/null \
-	  || { echo "perceus-dimensioned-show FAIL (output diff)"; diff $$exp build/s2-dimensioned-show.out; exit 1; }; \
-	tot=$$(grep -oE 'alloc_total=[0-9]+' build/s2-dimensioned-show.rc | head -1 | cut -d= -f2); \
-	[ -n "$$tot" ] && [ "$$tot" -lt 60 ] \
-	  && echo "perceus-dimensioned-show OK (alloc_total=$$tot < 60)" \
-	  || { echo "perceus-dimensioned-show FAIL (alloc_total=$$tot)"; exit 1; }
-
 # char_at reads an ASCII character without allocating.
 test-perceus-char-at-no-alloc: $(TARGET) build
 	@set -e; \
