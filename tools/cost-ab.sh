@@ -2,7 +2,10 @@
 # Compile-cost A/B of two kaic2 binaries on identical inputs.
 #
 # Both binaries compile the BASE tree's stage2/main.kai (self-compile) and an
-# empty program, plus any program given. A binary that compiled its own tree
+# empty program, plus any program given. A third probe, "edit", is what a user
+# pays after changing one module: each side keeps the units of a generated
+# multi-module program whose modules give warnings (benchmarks/compile-speed),
+# and every measured run follows a new edit of its leaf module. A binary that compiled its own tree
 # would measure the branch's source growth along with its compiler cost. Each
 # side reads its OWN tree's stdlib (kaic2 bakes its stdlib path at build time,
 # so --path is always explicit): a stdlib or core change is part of what a
@@ -37,10 +40,13 @@
 #                     tree's kai command (tools/kai) is compiled instead. For
 #                     a base far from the branch, where losses under the noise
 #                     of the clock would add up unseen.
+#   --edit-lines <n>  Size of the edit probe's program (default 30000; 0 skips
+#                     the probe).
 #   --markdown        Print the table as GitHub markdown.
 #   --fail-above <pct>
-#                     Exit 1 when self-compile or the empty program (with
-#                     --exact, any probe) is "up" by more than <pct> percent.
+#                     Exit 1 when self-compile, the empty program or the edit
+#                     (with --exact, any probe) is "up" by more than <pct>
+#                     percent.
 #
 # Unit: millions of instructions retired (macOS, Linux with perf, --exact),
 # else CPU milliseconds.
@@ -63,6 +69,7 @@ MARKDOWN=0
 CACHE_MODE=""
 FLOOR_PCT=0.1
 FAIL_ABOVE=""
+EDIT_LINES=30000
 pos=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +79,7 @@ while [ $# -gt 0 ]; do
     --rounds) ROUNDS="${2:?--rounds needs a number}"; shift 2 ;;
     --cache) CACHE_MODE="${2:?--cache needs cold or warm}"; shift 2 ;;
     --exact) EXACT=1; shift ;;
+    --edit-lines) EDIT_LINES="${2:?--edit-lines needs a number}"; shift 2 ;;
     --markdown) MARKDOWN=1; shift ;;
     --fail-above) FAIL_ABOVE="${2:?--fail-above needs a percentage}"; shift 2 ;;
     -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -223,11 +231,58 @@ if ! accepts "$BASE_TREE"; then
 fi
 EDITION="$(cat "$INPUT_TREE/EDITION")"
 
-# $1=binary $2=probe (input: the tree's own source; or a .kai path) $3=stdlib $4=side
+# The flags of a build that keeps its units, as `kai build` passes them: one
+# store and one id for each side.
+edit_flags() { # bin stdlib side
+  EDIT_FLAGS=(--emit=c-units --edition "$EDITION" --path . --path "$2"
+    --native-obj-dir "$WORK/edit-$3/units"
+    --user-cache --user-cache-dir "$WORK/edit-$3/cache" --core-cache-dir "$WORK/edit-$3/cache"
+    --toolchain-id "cost-ab-$(cksum < "$1" | cut -d' ' -f1)" main.kai)
+}
+
+# Each side's copy of the program, compiled once so that its units are kept.
+prime_edit() { # generator-tree
+  local side bin stdlib dir
+  python3 -I "$1/benchmarks/compile-speed/generate.py" "$WORK/edit-src" "$EDIT_LINES" || return 1
+  for side in base branch; do
+    if [ "$side" = base ]; then bin="$BASE_BIN"; stdlib="$BASE_STDLIB"; else bin="$BRANCH_BIN"; stdlib="$BRANCH_STDLIB"; fi
+    dir="$WORK/edit-$side"
+    rm -rf "$dir"
+    mkdir -p "$dir/units" "$dir/cache"
+    cp -R "$WORK/edit-src/kaikai" "$dir/program"
+    edit_flags "$bin" "$stdlib" "$side"
+    (cd "$dir/program" && KAIKAI_STDLIB_PATH="$stdlib" "$bin" "${EDIT_FLAGS[@]}" >/dev/null 2>"$WORK/edit-$side.err") || return 1
+    grep -q '^warning:' "$WORK/edit-$side.err" || die "the edit probe's program gives no warning: it no longer covers warned modules"
+    echo 0 > "$dir/edits"
+  done
+}
+
+# Change a string in the body of a function of the last module, which no
+# module imports. A new text each time: one seen before is a unit kept.
+edit_leaf() { # side
+  local dir="$WORK/edit-$1" n leaf
+  n=$(($(cat "$dir/edits") + 1))
+  echo "$n" > "$dir/edits"
+  leaf="$(cd "$dir/program" && ls g*/m*.kai | sort -t/ -k2.2 -n | tail -1)"
+  sed "s/\"edit-[0-9]*\"/\"edit-$n\"/" "$dir/program/$leaf" > "$dir/leaf"
+  cp "$dir/leaf" "$dir/program/$leaf"
+}
+
+# $1=binary $2=probe (input: the tree's own source; edit; or a .kai path) $3=stdlib $4=side
 # -> cost in $UNIT
 run_probe() {
   local bin="$1" file="$2" stdlib="$3" side="$4" dir n cflags=() out="$WORK/$4"
   mkdir -p "$out"
+  if [ "$file" = edit ]; then
+    edit_leaf "$side"
+    edit_flags "$bin" "$stdlib" "$side"
+    (cd "$WORK/edit-$side/program" && KAIKAI_STDLIB_PATH="$stdlib" measure_cmd "$bin" "${EDIT_FLAGS[@]}") \
+      || { head -30 "$out/err" >&2; die "$bin failed on the edited program"; }
+    n="$(cat "$out/count")"
+    [ -n "$n" ] || die "no measurement from $bin on the edited program"
+    echo $((n / DIV))
+    return
+  fi
   if [ -n "$CACHE_MODE" ]; then
     local cdir="$WORK/cache-$side-$(printf '%s' "$file" | cksum | cut -d' ' -f1)"
     [ "$CACHE_MODE" = cold ] && rm -rf "$cdir"
@@ -248,8 +303,15 @@ run_probe() {
 over=0
 probes=(input "$WORK/empty.kai")
 for p in "${progs[@]+"${progs[@]}"}"; do probes+=("$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"); done
+# The base tree's program is preferred, as with the self-compile.
+if [ "$EDIT_LINES" != 0 ]; then
+  { [ -f "$BASE_TREE/benchmarks/compile-speed/generate.py" ] && prime_edit "$BASE_TREE"; } \
+    || prime_edit "$BRANCH_TREE" \
+    || { head -30 "$WORK"/edit-*.err >&2; die "the edit probe's program does not compile"; }
+  probes+=(edit)
+fi
 
-label() { case "$1" in input) if [ "$EXACT" = 1 ]; then echo "kai command"; else echo "self-compile"; fi;; "$WORK/empty.kai") echo "empty";; *) basename "$1";; esac; }
+label() { case "$1" in input) if [ "$EXACT" = 1 ]; then echo "kai command"; else echo "self-compile"; fi;; "$WORK/empty.kai") echo "empty";; edit) echo "edit (${EDIT_LINES} lines)";; *) basename "$1";; esac; }
 stats() { # min mean of args
   printf '%s\n' "$@" | awk 'NR==1{m=$1} $1<m{m=$1} {s+=$1} END{printf "%d %d", m, s/NR}'
 }
@@ -292,7 +354,7 @@ for p in "${probes[@]}"; do
   pct="$(awk -v d="$delta" -v b="$bmean" 'BEGIN{printf "%+.2f", b ? 100*d/b : 0}')"
   [ "$verdict" != noise ] && awk -v p="$pct" -v f="$FLOOR_PCT" 'BEGIN{exit !((p < 0 ? -p : p) < f)}' && verdict=noise
   band="base ${bmin}..${bmax}, branch ${rmin}..${rmax}"
-  if [ -n "$FAIL_ABOVE" ] && [ "$verdict" = up ] && { [ "$EXACT" = 1 ] || [ "$p" = input ] || [ "$p" = "$WORK/empty.kai" ]; } \
+  if [ -n "$FAIL_ABOVE" ] && [ "$verdict" = up ] && { [ "$EXACT" = 1 ] || [ "$p" = input ] || [ "$p" = "$WORK/empty.kai" ] || [ "$p" = edit ]; } \
      && awk -v p="$pct" -v f="$FAIL_ABOVE" 'BEGIN{exit !(p > f)}'; then
     verdict="up, over the ${FAIL_ABOVE}% budget"; over=1
   fi

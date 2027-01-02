@@ -1,0 +1,163 @@
+## The warnings the code of a unit gave, kept with its record and given again by a build that leaves that code unread.
+
+import compiler.diag
+import compiler.infer_index
+import compiler.unit_surface
+
+## The warnings of a unit, a list for each pass that finds them in its code. A record names a file by its module.
+#[derive(BinSerialize)]
+pub(pkg) type UnitDiags = {
+  scope: [Diagnostic],
+  resolve: [Diagnostic],
+  brand: [Diagnostic],
+  typed: [Diagnostic]
+}
+
+## The files of the modules of a unit, and its warnings when its code is not read.
+pub(pkg) type DiagUnit = { srcs: [SurfaceSrc], kept: Option[UnitDiags] }
+
+## `fresh`, the diagnostics of a pass, by unit in the order of `units`: a unit whose code is not read gives the warnings `pick` takes of those kept, in place of any found in what was read of it. Errors stay.
+pub(pkg) fn replayed(
+  units: [DiagUnit],
+  pick: (UnitDiags) -> [Diagnostic],
+  fresh: [Diagnostic]
+): [Diagnostic] = match (units, fresh) {
+  ([], _) -> fresh
+  (_, []) -> flat_map(
+    units,
+    u => match u.kept {
+      Some(k) -> restored(pick(k), u.srcs)
+      None -> []
+    }
+  )
+  _ -> merged(units, pick, fresh)
+}
+
+fn merged(
+  units: [DiagUnit],
+  pick: (UnitDiags) -> [Diagnostic],
+  fresh: [Diagnostic]
+): [Diagnostic] {
+  let placed = enumerate(units)
+  let places = foldl(
+    placed,
+    idx_empty(),
+    (ix, u) => foldl(u.snd.srcs, ix, (ix, s) => idx_prepend(ix, s.file, (s.file, "#{u.fst}")))
+  )
+  let found = map(fresh, d => (place_of(places, diag_file(d)), d))
+  let by_place = foldl(list.reverse(found), idx_empty(), (ix, f) => idx_prepend(ix, f.fst, f))
+  let grouped = flat_map(placed, u => {
+    let own = chained(by_place, "#{u.fst}")
+    match u.snd.kept {
+      Some(k) -> restored(pick(k), u.snd.srcs) ++ filter(own, diag_is_error)
+      None -> own
+    }
+  })
+  grouped ++ flat_map(found, f => if f.fst == "" { [f.snd] } else { [] })
+}
+
+## The warnings `pick` takes of those kept for the modules `mods`; none when their code is read.
+pub(pkg) fn kept_for(
+  units: [DiagUnit],
+  mods: [String],
+  pick: (UnitDiags) -> [Diagnostic]
+): Option[[Diagnostic]] = match find(
+  units,
+  u => is_some(u.kept) and any(u.srcs, s => contains(mods, s.mod))
+) {
+  Some(u) -> {
+    let files = map(filter(u.srcs, s => contains(mods, s.mod)), .file)
+    map(u.kept, k => filter(restored(pick(k), u.srcs), d => contains(files, diag_file(d))))
+  }
+  None -> None
+}
+
+## Print `ds`; a build that starts over has printed the warnings already.
+pub(pkg) fn render_found(quiet: Bool, ds: [Diagnostic]): Unit / Console + File =
+  each(filter(ds, d => (not quiet) or diag_is_error(d)), render_diag)
+
+fn place_of(places: NameIndex[(String, String)], file: String): String =
+  match find(idx_chain(places, file), p => p.fst == file) {
+    Some(p) -> p.snd
+    None -> ""
+  }
+
+fn chained(ix: NameIndex[(String, Diagnostic)], key: String): [Diagnostic] =
+  flat_map(
+    idx_chain(ix, key),
+    e => if e.fst == key { [e.snd] } else { [] }
+  )
+
+fn restored(ds: [Diagnostic], srcs: [SurfaceSrc]): [Diagnostic] = map(
+  ds,
+  d => renamed(
+    d,
+    mod => match find(srcs, s => s.mod == mod) {
+      Some(s) -> s.file
+      None -> mod
+    }
+  )
+)
+
+fn diag_file(d: Diagnostic): String = match d {
+  D(_, file, _, _, _, _, _) -> file
+}
+
+fn renamed(d: Diagnostic, name: (String) -> String): Diagnostic = match d {
+  D(sev, file, line, col, msg, related, rule) ->
+    D(
+      sev,
+      name(file),
+      line,
+      col,
+      msg,
+      map(
+        related,
+        r => match r {
+          DR(f, l, c, m) -> DR(name(f), l, c, m)
+        }
+      ),
+      rule
+    )
+}
+
+# --- what a build keeps ---------------------------------------------------
+
+## The warnings of a build, by file.
+pub(pkg) type DiagIndex = {
+  priv scope: NameIndex[Diagnostic],
+  priv resolve: NameIndex[Diagnostic],
+  priv brand: NameIndex[Diagnostic],
+  priv typed: NameIndex[Diagnostic]
+}
+
+## The index of the warnings among `all`.
+pub(pkg) fn diag_index(all: UnitDiags): DiagIndex = DiagIndex {
+  scope: by_file(all.scope),
+  resolve: by_file(all.resolve),
+  brand: by_file(all.brand),
+  typed: by_file(all.typed)
+}
+
+fn by_file(ds: [Diagnostic]): NameIndex[Diagnostic] = foldl(
+  list.reverse(filter(ds, d => not diag_is_error(d))),
+  idx_empty(),
+  (ix, d) => idx_prepend(ix, diag_file(d), d)
+)
+
+## What the record of the unit of `srcs` keeps of `ix`.
+pub(pkg) fn kept_of(ix: DiagIndex, srcs: [SurfaceSrc]): UnitDiags {
+  let of = by => flat_map(
+    srcs,
+    s => flat_map(
+      idx_chain(by, s.file),
+      d => if diag_file(d) == s.file { [renamed(d, _file => s.mod)] } else { [] }
+    )
+  )
+  UnitDiags {
+    scope: of(ix.scope),
+    resolve: of(ix.resolve),
+    brand: of(ix.brand),
+    typed: of(ix.typed)
+  }
+}

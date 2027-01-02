@@ -102,7 +102,7 @@ joins them. They live in `<cache root>/units`, shared by every project
 
 | File | Holds | Its name is a digest of |
 |---|---|---|
-| `<key>.front` | the digest of a unit's text, what it shows to the others, what it was answered, and the name of its `.unit` | the kind of build, the unit's name and files, and what the build made of its test blocks |
+| `<key>.front` | the digest of a unit's text, what it shows to the others, what it was answered, the warnings of its code, and the name of its `.unit` | the kind of build, the unit's name and files, and what the build made of its test blocks |
 | `<key>.unit` | the record of the object: what the unit asked of the others with the answers, and what it tells them | the unit's typed code and the kind of build |
 | `<key>.o`, `.o.sum` | the object and its digest | the unit's typed code, the kind of build and the answers it got |
 | `runtime/<key>.o` | the runtime owner object | its sources, flags, C compiler and target |
@@ -382,7 +382,7 @@ Checks that the fast path builds the *same compiler* as the one in place: the fa
 
 ## `tools/cost-ab.sh` — compile-cost A/B
 
-A change to the compiler is held to its compile cost: an increase over noise blocks the merge until recovered. `tools/cost-ab.sh` is the one way to measure it. Both binaries compile **the same inputs** — the base tree's `stage2/main.kai` (self-compile, run from that tree's `stage2/`), an empty program, and any `.kai` files given — with the base tree's stdlib on an explicit `--path` (a `kaic2` bakes its stdlib path at build time, and a binary that compiled its own tree would charge the branch's source growth to the compiler). Each compile runs on every thread, as a user's does, and the count is the work of all of them; one warm-up, then N alternating rounds (default 3).
+A change to the compiler is held to its compile cost: an increase over noise blocks the merge until recovered. `tools/cost-ab.sh` is the one way to measure it. Both binaries compile **the same inputs** — the base tree's `stage2/main.kai` (self-compile, run from that tree's `stage2/`), an empty program, an edit (below), and any `.kai` files given — with the base tree's stdlib on an explicit `--path` (a `kaic2` bakes its stdlib path at build time, and a binary that compiled its own tree would charge the branch's source growth to the compiler). Each compile runs on every thread, as a user's does, and the count is the work of all of them; one warm-up, then N alternating rounds (default 3).
 
 ```sh
 tools/cost-ab.sh --base origin/main                      # base built from the ref, branch = ./stage2/kaic2
@@ -397,7 +397,9 @@ tools/cost-ab.sh --cache warm --base origin/main prog.kai  # per-project cache o
 
 Otherwise the cost is instructions retired (`/usr/bin/time -l` on macOS, `perf stat` on Linux), reported in millions (M); where a host exposes no counters (a virtualised runner) it falls back to CPU milliseconds and the header says so. Per probe it prints min/mean for both sides, the delta in units and %, and a verdict from the stated band: `up` when every branch round is above every base round, `down` when every one is below, else `noise`.
 
-CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1.yml`) as the required `cost-ab` job: the PR's `kaic2-c` artifact against the base commit's bootstrap-cache `kaic2`, posted as one PR comment that later pushes update in place. The job fails when self-compile or the empty program rises by more than 1 %.
+CI runs it on PRs that touch the compiler (the `compiler-touch` filter of `tier1.yml`) as the required `cost-ab` job: the PR's `kaic2-c` artifact against the base commit's bootstrap-cache `kaic2`, posted as one PR comment that later pushes update in place. The job fails when self-compile, the empty program or the edit rises by more than 1 %.
+
+The edit probe is what a user pays after changing one module. It generates the multi-module program of `benchmarks/compile-speed` (`--edit-lines`, default 30000; 0 skips the probe), whose modules give deprecation warnings, and compiles it once on each side keeping its units (`--emit=c-units`, as `kai build` passes it). Each measured run follows a new edit of a function body in the last module, so it pays the front end for the program, the code of one unit and whatever else the compiler fails to reuse. It measures `kaic2` alone, without `cc` or the link, and it fails when the probe's program stops giving a warning. It adds two compiles of the program and one incremental compile per side and round.
 
 Its base is the previous commit, so losses under 1 % would add up unseen. The `cost-ab-release` job closes that: `--exact --fail-above 1` against the compiler of the release `benchmarks/BASE` names, built from its tag by the same recipe (`cost-ab-release-base`, cached per tag). It runs once a day in `daily.yml`, not on pull requests; a red one opens the `daily-failure` issue.
 
