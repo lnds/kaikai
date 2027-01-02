@@ -106,6 +106,7 @@ fn bf_arith(op: BinOp): Bool = match op {
   BoSub -> true
   BoMul -> true
   BoDiv -> true
+  BoMod -> true
   _ -> false
 }
 
@@ -249,7 +250,8 @@ fn bf_def_of(cs: [BfCand], n: String): Option[BfDef] = match cs {
   [BfCand(m, d), ...rest] -> if m == n { Some(d) } else { bf_def_of(rest, n) }
 }
 
-# `/` traps on a zero integer divisor, so only a Real one runs raw.
+# An integer `/` or `%` traps on a zero divisor, so only a Real `/` runs raw, and a
+# `%` by a positive literal. An operand whose box stays is unboxed where it is read.
 fn bf_def_ok(cs: [BfCand], d: Option[BfDef], keep: [String]): Bool = match d {
   Some(BfBox(_, _, _)) -> true
   Some(BfCopy(s)) -> list_has(keep, s)
@@ -258,11 +260,10 @@ fn bf_def_ok(cs: [BfCand], d: Option[BfDef], keep: [String]): Bool = match d {
       Some(sc) -> sc == bf_cast_from(c)
       None -> false
     })
-  Some(BfArith(op, a, b)) -> bf_atom_ok(a, keep)
-    and bf_atom_ok(b, keep)
+  Some(BfArith(op, a, b)) -> bf_atom_ok(a)
+    and bf_atom_ok(b)
     and (match bf_arith_scalar(cs, a, b) {
-      Some(RwReal) -> true
-      Some(_) -> op != BoDiv
+      Some(sc) -> bf_op_ok(cs, op, sc, b)
       None -> false
     })
   None -> false
@@ -273,8 +274,23 @@ fn bf_arith_scalar(cs: [BfCand], a: KVal, b: KVal): Option[RawScalar] = match bf
   None -> bf_scalar(cs, b)
 }
 
-fn bf_atom_ok(v: KVal, keep: [String]): Bool = match v {
-  KVar(x) -> list_has(keep, x)
+fn bf_op_ok(cs: [BfCand], op: BinOp, sc: RawScalar, divisor: KVal): Bool = match op {
+  BoDiv -> sc == RwReal
+  BoMod -> sc == RwInt and bf_positive(cs, divisor)
+  _ -> true
+}
+
+fn bf_positive(cs: [BfCand], v: KVal): Bool = match v {
+  KIntV(n) -> n > 0
+  KVar(x) -> match bf_def_of(cs, x) {
+    Some(BfBox(_, KIntV(n), _)) -> n > 0
+    _ -> false
+  }
+  _ -> false
+}
+
+fn bf_atom_ok(v: KVal): Bool = match v {
+  KVar(_) -> true
   KIntV(_) -> true
   KRealV(_) -> true
   KFixedV(_, _) -> true
@@ -304,14 +320,13 @@ fn bf_stmt(s: KStmt, keep: [String], cs: [BfCand]): [KStmt] = match s {
     }
   KLet(z, _, KPrim(KpBin(op, _), [a, b]), pos) ->
     match (list_has(keep, z), bf_arith_scalar(cs, a, b)) {
-      (true, Some(sc)) -> [
-        KLet(
-          bf_raw_name(z),
-          raw_scalar_slot(sc),
-          KPrim(KpRawBin(sc, op), [bf_raw(a, cs), bf_raw(b, cs)]),
-          pos
-        )
-      ]
+      (true, Some(sc)) -> {
+        let (ra, before_a) = bf_operand(a, cat2(z, "$a"), sc, keep, cs, pos)
+        let (rb, before_b) = bf_operand(b, cat2(z, "$b"), sc, keep, cs, pos)
+        before_a
+          ++ before_b
+          ++ [KLet(bf_raw_name(z), raw_scalar_slot(sc), KPrim(KpRawBin(sc, op), [ra, rb]), pos)]
+      }
       _ -> [s]
     }
   KRC(KDup(KVar(x)), _) -> if list_has(keep, x) { [] } else { [s] }
@@ -319,6 +334,26 @@ fn bf_stmt(s: KStmt, keep: [String], cs: [BfCand]): [KStmt] = match s {
   KLet(u, sl, KPrim(KpUnbox(_), [KVar(x)]), pos) ->
     if list_has(keep, x) { [KLet(u, sl, KLitOp(bf_raw(KVar(x), cs)), pos)] } else { [s] }
   _ -> [s]
+}
+
+# The raw word of the operand `v`. The boxed operator consumed a box that stays,
+# so reading it raw releases it.
+fn bf_operand(
+  v: KVal,
+  name: String,
+  sc: RawScalar,
+  keep: [String],
+  cs: [BfCand],
+  pos: KPos
+): (KVal, [KStmt]) = match v {
+  KVar(x) if not list_has(keep, x) -> (
+    KVar(name),
+    [
+      KLet(name, raw_scalar_slot(sc), KPrim(KpUnbox(sc), [v]), pos),
+      KRC(KDrop(v), pos)
+    ]
+  )
+  _ -> (bf_raw(v, cs), [])
 }
 
 fn bf_pin(cs: [BfCand], x: String, sc: RawScalar, r: KVal, pos: KPos): [KStmt] =
