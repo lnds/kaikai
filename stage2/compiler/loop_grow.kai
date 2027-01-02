@@ -1,0 +1,153 @@
+## A list built by appending, read as the elements pushed on a list held
+## newest first: the shape both the loop parameter and the fold rewrite use.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_ids
+import compiler.loop_shape
+
+## What an append step is rewritten against: the local holding the list so
+## far, the list of appended elements (newest first) it becomes, and the
+## locals nothing else in the step may read.
+pub(pkg) type Step = {
+  ls: ListSyms,
+  own: LocalId,
+  rev: Expr,
+  banned: [LocalId],
+  key: String
+}
+
+## True when `e` reads none of `ids`.
+pub(pkg) fn free_of(e: Expr, ids: [LocalId]): Bool = not any(ids, i => mentions(e, i))
+
+## True when `e` is `own` with elements appended on some path.
+pub(pkg) fn grows(ls: ListSyms, e: Expr, own: LocalId): Bool = match e.kind {
+  EBinop(BoConcat, l, _) -> is_list_typed(e) and reaches(ls, l, own)
+  ECall(callee, [l, _]) -> calls_sym(callee, ls.list_append) and reaches(ls, l, own)
+  EList([ElSpread(x), _, ..._]) -> reaches(ls, x, own)
+  EIf(_, t, eo) -> grows(ls, t, own)
+    or (match eo {
+      Some(f) -> grows(ls, f, own)
+      None -> false
+    })
+  EMatch(_, arms) -> any(arms, a => grows(ls, arm_body(a), own))
+  EBlock(stmts, Some(tail)) -> grows(ls, unaliased(stmts, tail, own).tail, own)
+  _ -> false
+}
+
+fn reaches(ls: ListSyms, e: Expr, own: LocalId): Bool = is_read(e, own) or grows(ls, e, own)
+
+## The value of a match arm.
+pub(pkg) fn arm_body(a: Arm): Expr = match a {
+  Arm(_, _, body) -> body
+}
+
+## True when no guard of `arms` reads any of `ids`.
+pub(pkg) fn guards_free(arms: [Arm], ids: [LocalId]): Bool = all(
+  arms,
+  a => match a {
+    Arm(_, Some(g), _) -> free_of(g, ids)
+    Arm(_, None, _) -> true
+  }
+)
+
+type Unaliased = { stmts: [Stmt], tail: Expr }
+
+# `let b = own` only renames the list: the tail reads `own` instead.
+fn unaliased(stmts: [Stmt], tail: Expr, own: LocalId): Unaliased = match stmts {
+  [] -> Unaliased { stmts: [], tail }
+  [s, ...rest] -> match alias_of(s, own) {
+    Some(b) -> unaliased(
+      map(rest, x => rename_stmt(x, b, own)),
+      rename_reads(tail, b, own),
+      own
+    )
+    None -> {
+      let u = unaliased(rest, tail, own)
+      Unaliased { stmts: [s, ...u.stmts], tail: u.tail }
+    }
+  }
+}
+
+fn alias_of(s: Stmt, own: LocalId): Option[LocalId] = match s {
+  SLet(pat, _, value) -> match pat.pkind {
+    PBind(b) -> if is_read(value, own) { Some(b.id) } else { None }
+    _ -> None
+  }
+  _ -> None
+}
+
+fn rename_stmt(s: Stmt, from: LocalId, to: LocalId): Stmt = match s {
+  SLet(p, t, v) -> SLet(p, t, rename_reads(v, from, to))
+  SExprStmt(x) -> SExprStmt(rename_reads(x, from, to))
+  SAssert(c, m) -> SAssert(rename_reads(c, from, to), m)
+  _ -> s
+}
+
+## `e`, an append step on `cx.own`, as the new newest-first list; none when
+## `e` is not one, or reads a banned local outside the list it extends.
+pub(pkg) fn step_of(cx: Step, e: Expr): Option[Expr] = match e.kind {
+  ELocal(l) -> if local_eq(l, cx.own) { Some(cx.rev) } else { None }
+  EBinop(BoConcat, l, r) -> if is_list_typed(e) { step_push(cx, l, r) } else { None }
+  ECall(callee, [l, r]) ->
+    if calls_sym(callee, cx.ls.list_append) { step_push(cx, l, r) } else { None }
+  EList([ElSpread(x), ...more]) -> step_push(cx, x, with_kind(e, EList(more)))
+  EIf(c, t, Some(f)) -> step_if(cx, e, c, t, f)
+  EMatch(scr, arms) -> step_match(cx, e, scr, arms)
+  EBlock(stmts, Some(tail)) -> step_block(cx, e, stmts, tail)
+  _ -> None
+}
+
+fn step_push(cx: Step, l: Expr, r: Expr): Option[Expr] =
+  if free_of(r, cx.banned) {
+    match step_of(Step { ...cx, key: cx.key ++ "l" }, l) {
+      Some(rev) -> Some(push_reversed(rev, r, cx.key))
+      None -> None
+    }
+  } else {
+    None
+  }
+
+fn step_if(cx: Step, e: Expr, c: Expr, t: Expr, f: Expr): Option[Expr] =
+  if free_of(c, cx.banned) {
+    match (step_of(Step { ...cx, key: cx.key ++ "t" }, t), step_of(
+      Step { ...cx, key: cx.key ++ "f" },
+      f
+    )) {
+      (Some(t1), Some(f1)) -> Some(with_kind(e, EIf(c, t1, Some(f1))))
+      _ -> None
+    }
+  } else {
+    None
+  }
+
+fn step_match(cx: Step, e: Expr, scr: Expr, arms: [Arm]): Option[Expr] =
+  if free_of(scr, cx.banned) and guards_free(arms, cx.banned) {
+    match step_arms(cx, arms, 0, []) {
+      Some(done) -> Some(with_kind(e, EMatch(scr, done)))
+      None -> None
+    }
+  } else {
+    None
+  }
+
+fn step_arms(cx: Step, arms: [Arm], i: Int, done: [Arm]): Option[[Arm]] = match arms {
+  [] -> Some(list.reverse(done))
+  [Arm(p, g, body), ...rest] ->
+    match step_of(Step { ...cx, key: concat_all([cx.key, "a", "#{i}"]) }, body) {
+      Some(b) -> step_arms(cx, rest, i + 1, [Arm(p, g, b), ...done])
+      None -> None
+    }
+}
+
+fn step_block(cx: Step, e: Expr, stmts: [Stmt], tail: Expr): Option[Expr] {
+  let u = unaliased(stmts, tail, cx.own)
+  if free_of(with_kind(e, EBlock(u.stmts, None)), cx.banned) {
+    match step_of(Step { ...cx, key: cx.key ++ "b" }, u.tail) {
+      Some(t) -> Some(with_kind(e, EBlock(u.stmts, Some(t))))
+      None -> None
+    }
+  } else {
+    None
+  }
+}

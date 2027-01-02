@@ -1,0 +1,350 @@
+## Reading a list by position in a loop, made linear. The loop reads through
+## a cursor that remembers the last cell it reached, made once outside the
+## loop; `list.length` of the same list is counted once.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.expr_positions
+import compiler.monomorph_polys
+import compiler.loop_shape
+import compiler.loop_var
+
+# The list read and the local holding its cursor.
+type Through = { ls: ListSyms, xs: LocalId, cursor: Expr }
+
+## True when `e` reads some list by position.
+pub(pkg) fn reads_by_position(ls: ListSyms, e: Expr): Bool =
+  is_nth(ls, e) or any(xp_children(e), x => reads_by_position(ls, x))
+
+fn is_nth(ls: ListSyms, e: Expr): Bool = match e.kind {
+  ECall(callee, [_, _]) -> calls_sym(callee, ls.nth)
+  _ -> false
+}
+
+# The read of `xs` that `e` passes to `list.nth` somewhere a cursor can go.
+fn indexed(ls: ListSyms, e: Expr, xs: LocalId): Option[Expr] = match e.kind {
+  ECall(callee, [l, i]) ->
+    if calls_sym(callee, ls.nth) and is_read(l, xs) {
+      Some(l)
+    } else {
+      indexed_in(ls, reachable(ls, e), xs)
+    }
+  _ -> indexed_in(ls, reachable(ls, e), xs)
+}
+
+fn indexed_in(ls: ListSyms, es: [Expr], xs: LocalId): Option[Expr] = match es {
+  [] -> None
+  [e, ...rest] -> match indexed(ls, e, xs) {
+    Some(l) -> Some(l)
+    None -> indexed_in(ls, rest, xs)
+  }
+}
+
+# The sub-expressions that run where `e` runs. A function kept as a value
+# may run on another fiber, so its body is not among them.
+fn reachable(ls: ListSyms, e: Expr): [Expr] = match e.kind {
+  ELambda(_, _) -> []
+  EHandle(inner, _, _, init, _, _, _) -> match init {
+    Some(i) -> [i, inner]
+    None -> [inner]
+  }
+  ECall(callee, args) ->
+    if runs_here(ls, callee) { map(args, a => lambda_body(a)) } else { xp_children(e) }
+  EIntrinsic(name, args) ->
+    if is_loop(name) { map(args, a => lambda_body(a)) } else { xp_children(e) }
+  _ -> xp_children(e)
+}
+
+# `e` reading `t.xs` through its cursor.
+fn through(t: Through, e: Expr): Expr = match e.kind {
+  ELambda(_, _) -> e
+  # A clause can run on the fiber that performs, which is not the cursor's.
+  EHandle(inner, eff, targs, init, b, clauses, ret) -> {
+    let i = match init {
+      Some(x) -> Some(through(t, x))
+      None -> None
+    }
+    with_kind(e, EHandle(through(t, inner), eff, targs, i, b, clauses, ret))
+  }
+  ECall(callee, args) -> call_through(t, e, callee, args)
+  EIntrinsic(name, args) ->
+    if is_loop(name) {
+      with_kind(e, EIntrinsic(name, map(args, a => arg_through(t, a))))
+    } else {
+      kids_through(t, e)
+    }
+  _ -> kids_through(t, e)
+}
+
+fn kids_through(t: Through, e: Expr): Expr =
+  with_kind(e, prc_map_expr_kind(e.kind, x => through(t, x)))
+
+fn call_through(t: Through, e: Expr, callee: Expr, args: [Expr]): Expr =
+  match args {
+    [l, i] ->
+      if calls_sym(callee, t.ls.nth) and is_read(l, t.xs) {
+        list_call(e, "list_cursor_nth", [t.cursor, through(t, i)], type_of(e))
+      } else {
+        hof_through(t, e, callee, args)
+      }
+    [l] ->
+      if (calls_sym(callee, t.ls.length) or calls_sym(callee, t.ls.list_length))
+        and is_read(l, t.xs) {
+        list_call(e, "list_cursor_length", [t.cursor], TyInt)
+      } else {
+        hof_through(t, e, callee, args)
+      }
+    _ -> hof_through(t, e, callee, args)
+  }
+
+fn hof_through(t: Through, e: Expr, callee: Expr, args: [Expr]): Expr =
+  if runs_here(t.ls, callee) {
+    with_kind(e, ECall(callee, map(args, a => arg_through(t, a))))
+  } else {
+    kids_through(t, e)
+  }
+
+fn arg_through(t: Through, a: Expr): Expr = match a.kind {
+  ELambda(ps, body) -> with_kind(a, ELambda(ps, through(t, body)))
+  _ -> through(t, a)
+}
+
+fn cursor_binder(at: Expr, i: Int): Binder =
+  binder_minted(concat_all(["__lx", "#{at.line}", "_", "#{at.col}", "_", "#{i}"]))
+
+fn new_cursor(list: Expr): Expr = list_call(list, "list_cursor", [list], TyAny)
+
+# --- loops written with lambdas --------------------------------------------
+
+## `body` with each loop of lambdas that indexes a list bound outside it
+## reading that list through a cursor. `scope` holds the locals in scope.
+pub(pkg) fn cursor_loops(ls: ListSyms, body: Expr, scope: [LocalId]): Expr =
+  match body.kind {
+    EIntrinsic(name, _) ->
+      if is_loop(name) { loop_here(ls, body, scope) } else { descend(ls, body, scope) }
+    ECall(callee, args) ->
+      if runs_here(ls, callee) and any(args, a => is_lambda(a)) {
+        loop_here(ls, body, scope)
+      } else {
+        descend(ls, body, scope)
+      }
+    _ -> descend(ls, body, scope)
+  }
+
+fn is_lambda(a: Expr): Bool = match a.kind {
+  ELambda(_, _) -> true
+  _ -> false
+}
+
+fn descend(ls: ListSyms, e: Expr, scope: [LocalId]): Expr = match e.kind {
+  ELambda(ps, b) ->
+    with_kind(e, ELambda(ps, cursor_loops(ls, b, map(ps, p => p.binder.id) ++ scope)))
+  EBlock(stmts, tail) -> block_loops(ls, e, stmts, tail, scope, [])
+  _ -> with_kind(e, prc_map_expr_kind(e.kind, x => cursor_loops(ls, x, scope)))
+}
+
+fn block_loops(
+  ls: ListSyms,
+  e: Expr,
+  stmts: [Stmt],
+  tail: Option[Expr],
+  scope: [LocalId],
+  done: [Stmt]
+): Expr =
+  match stmts {
+    [] -> {
+      let last = match tail {
+        Some(t) -> Some(cursor_loops(ls, t, scope))
+        None -> None
+      }
+      with_kind(e, EBlock(list.reverse(done), last))
+    }
+    [SLet(p, ty, v), ...rest] -> {
+      let s = SLet(p, ty, cursor_loops(ls, v, scope))
+      let inner = match p.pkind {
+        PBind(b) -> [b.id, ...scope]
+        _ -> scope
+      }
+      block_loops(ls, e, rest, tail, inner, [s, ...done])
+    }
+    [SExprStmt(x), ...rest] -> block_loops(
+      ls,
+      e,
+      rest,
+      tail,
+      scope,
+      [SExprStmt(cursor_loops(ls, x, scope)), ...done]
+    )
+    [s, ...rest] -> block_loops(ls, e, rest, tail, scope, [s, ...done])
+  }
+
+type Wrapped = { binds: [Stmt], node: Expr, rest: [LocalId] }
+
+# One cursor for each list of `scope` the loop `e` indexes.
+fn loop_here(ls: ListSyms, e: Expr, scope: [LocalId]): Expr {
+  let w = cursors(ls, e, scope, 0)
+  let inner = descend(ls, w.node, w.rest)
+  if list_is_empty(w.binds) { inner } else { block_of(w.binds, inner) }
+}
+
+fn cursors(ls: ListSyms, e: Expr, scope: [LocalId], i: Int): Wrapped =
+  match scope {
+    [] -> Wrapped { binds: [], node: e, rest: [] }
+    [xs, ...more] -> match indexed(ls, e, xs) {
+      Some(read) -> {
+        let b = cursor_binder(e, i)
+        let t = Through { ls, xs, cursor: read_at(e, b.id, TyAny) }
+        let w = cursors(ls, through(t, e), more, i + 1)
+        Wrapped { binds: [let_of(b, new_cursor(read)), ...w.binds], node: w.node, rest: w.rest }
+      }
+      None -> {
+        let w = cursors(ls, e, more, i)
+        Wrapped { binds: w.binds, node: w.node, rest: [xs, ...w.rest] }
+      }
+    }
+  }
+
+# --- recursive functions -----------------------------------------------------
+
+# A parameter handed on unchanged and read by position: its read, its type.
+type Held = { binder: Binder, read: Expr, cursor: Binder }
+
+## A recursive function split in two: the body that makes the cursors, and
+## the loop that reads through them.
+pub(pkg) type Indexed = { entry: Expr, params: [Param], body: Expr }
+
+## The function `me` with its unchanging indexed parameters read through
+## cursors carried by the loop `next`; none when it indexes no such list, or
+## calls itself from a function kept as a value.
+pub(pkg) fn split_indexed(
+  ls: ListSyms,
+  me: FnId,
+  next: FnId,
+  params: [Param],
+  body: Expr
+): Option[Indexed] =
+  if holds_self_call(body, me) and stays(ls, body, me) {
+    let calls = self_calls(body, me, [])
+    match held(ls, body, params, calls, 0) {
+      [] -> None
+      hs -> match calls {
+        [call, ..._] -> Some(split(ls, me, next, call, params, body, hs))
+        [] -> None
+      }
+    }
+  } else {
+    None
+  }
+
+fn self_calls(e: Expr, me: FnId, acc: [Expr]): [Expr] {
+  let here = if is_self_call(e, me) { [e, ...acc] } else { acc }
+  foldl(xp_children(e), here, (a, x) => self_calls(x, me, a))
+}
+
+# Every self-call runs where the function runs.
+fn stays(ls: ListSyms, e: Expr, me: FnId): Bool = match e.kind {
+  ELambda(_, _) -> not holds_self_call(e, me)
+  _ -> all(reachable(ls, e), x => stays(ls, x, me))
+}
+
+fn held(
+  ls: ListSyms,
+  body: Expr,
+  params: [Param],
+  calls: [Expr],
+  i: Int
+): [Held] =
+  match params {
+    [] -> []
+    [p, ...rest] -> {
+      let more = held(ls, body, rest, calls, i + 1)
+      let xs = p.binder.id
+      if all(calls, c => passes(c, i, xs)) {
+        match indexed(ls, body, xs) {
+          Some(read) -> [Held { binder: p.binder, read, cursor: cursor_binder(body, i) }, ...more]
+          None -> more
+        }
+      } else {
+        more
+      }
+    }
+  }
+
+fn passes(call: Expr, i: Int, xs: LocalId): Bool = match call.kind {
+  ECall(_, args) -> match list.nth(args, i) {
+    Some(a) -> is_read(a, xs)
+    None -> false
+  }
+  _ -> false
+}
+
+fn split(
+  ls: ListSyms,
+  me: FnId,
+  next: FnId,
+  call: Expr,
+  params: [Param],
+  body: Expr,
+  hs: [Held]
+): Indexed {
+  let tys = match call.kind {
+    ECall(_, args) -> map(args, a => type_of(a))
+    _ -> []
+  }
+  let reads = map(zip(params, tys), pt => read_at(body, pt.fst.binder.id, pt.snd))
+  let entry = loop_call(next, body, reads ++ map(hs, h => new_cursor(h.read)), None)
+  let cursor_params = map(hs, h => cursor_param(h, body))
+  let loop_body = foldl(
+    hs,
+    body,
+    (b, h) => through(
+      Through { ls, xs: h.binder.id, cursor: read_at(b, h.cursor.id, TyAny) },
+      b
+    )
+  )
+  Indexed {
+    entry,
+    params: params ++ cursor_params,
+    body: redirect(me, next, loop_body, map(hs, h => read_at(body, h.cursor.id, TyAny)))
+  }
+}
+
+fn cursor_param(h: Held, at: Expr): Param =
+  Param {
+    binder: h.cursor,
+    ptype: Some(ty_to_typeexpr(TyAny)),
+    pline: at.line,
+    pcol: at.col,
+    pborrow: false
+  }
+
+fn loop_call(next: FnId, at: Expr, args: [Expr], fx: Option[Row]): Expr {
+  let row = match fx {
+    Some(r) -> r
+    None -> Row { labels: [], tail: None, display_alias: None }
+  }
+  let ft = TyFnT(map(args, a => type_of(a)), type_of(at), row)
+  let callee = match next {
+    FnId(s, inst) -> node_at(at, ESym(s, inst), ft)
+  }
+  node_at(at, ECall(callee, args), type_of(at))
+}
+
+# Each call of `me` becomes a call of the loop, passing the cursors on.
+fn redirect(me: FnId, next: FnId, e: Expr, cursors: [Expr]): Expr =
+  match e.kind {
+    ECall(callee, args) ->
+      if is_self_call(e, me) {
+        let fx = match callee.ty {
+          Some(TyFnT(_, _, r)) -> Some(r)
+          _ -> None
+        }
+        loop_call(next, e, map(args, a => redirect(me, next, a, cursors)) ++ cursors, fx)
+      } else {
+        with_kind(e, prc_map_expr_kind(e.kind, x => redirect(me, next, x, cursors)))
+      }
+    _ -> with_kind(e, prc_map_expr_kind(e.kind, x => redirect(me, next, x, cursors)))
+  }

@@ -1,0 +1,379 @@
+## Appending to an accumulator in a loop, made linear. The list a
+## self-recursive function or a fold appends to is carried as the list it
+## started from plus the elements appended since, newest first, and joined
+## only where the function reads it.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.expr_positions
+import compiler.monomorph_polys
+import compiler.loop_shape
+import compiler.loop_grow
+
+# An accumulator parameter: its position, the local that stands for its
+# value here, what it started from and what was appended since. Once read,
+# it is `live` no longer and `own` names the joined list.
+type Acc = { at: Int, own: LocalId, front: Expr, rev: Expr, live: Bool }
+
+type Cx = { ls: ListSyms, me: FnId, next: FnId }
+
+## A self-recursive function split in two: the body that enters the loop,
+## and the loop's parameters and body.
+pub(pkg) type Split = { entry: Expr, params: [Param], body: Expr }
+
+## The function `me` with each appended accumulator split, as the loop
+## `next`; none when it appends to no parameter, or calls itself elsewhere
+## than in tail position.
+pub(pkg) fn split_appends(
+  ls: ListSyms,
+  me: FnId,
+  next: FnId,
+  params: [Param],
+  body: Expr
+): Option[Split] =
+  match linear_appends(ls, me, params, body) {
+    [] -> None
+    at -> match self_calls(body, me, []) {
+      [call, ..._] -> Some(split_at(Cx { ls, me, next }, call, params, body, at))
+      [] -> None
+    }
+  }
+
+## The positions of the parameters of `me` whose appends are made linear.
+pub(pkg) fn linear_appends(ls: ListSyms, me: FnId, params: [Param], body: Expr): [Int] =
+  if tail_only(body, me) {
+    candidates(ls, params, self_calls(body, me, []), 0)
+  } else {
+    []
+  }
+
+# Every call of `me` under `e`.
+fn self_calls(e: Expr, me: FnId, acc: [Expr]): [Expr] {
+  let here = if is_self_call(e, me) { [e, ...acc] } else { acc }
+  foldl(xp_children(e), here, (a, x) => self_calls(x, me, a))
+}
+
+fn tail_only(e: Expr, me: FnId): Bool = match e.kind {
+  ECall(_, args) ->
+    if is_self_call(e, me) {
+      not any(args, a => holds_self_call(a, me))
+    } else {
+      not holds_self_call(e, me)
+    }
+  EIf(c, t, eo) -> not holds_self_call(c, me)
+    and tail_only(t, me)
+    and (match eo {
+      Some(f) -> tail_only(f, me)
+      None -> true
+    })
+  EMatch(scr, arms) -> not holds_self_call(scr, me) and all(arms, a => arm_tail_only(a, me))
+  EBlock(stmts, Some(tail)) ->
+    not holds_self_call(with_kind(e, EBlock(stmts, None)), me) and tail_only(tail, me)
+  _ -> not holds_self_call(e, me)
+}
+
+fn arm_tail_only(a: Arm, me: FnId): Bool = match a {
+  Arm(_, Some(g), body) -> not holds_self_call(g, me) and tail_only(body, me)
+  Arm(_, None, body) -> tail_only(body, me)
+}
+
+# The positions some self-call extends.
+fn candidates(ls: ListSyms, params: [Param], calls: [Expr], i: Int): [Int] = match params {
+  [] -> []
+  [p, ...rest] -> {
+    let more = candidates(ls, rest, calls, i + 1)
+    if any(calls, c => extends(ls, c, i, p.binder.id)) { [i, ...more] } else { more }
+  }
+}
+
+fn extends(ls: ListSyms, call: Expr, i: Int, p: LocalId): Bool = match call.kind {
+  ECall(_, args) -> match list.nth(args, i) {
+    Some(a) -> grows(ls, a, p)
+      and (match step_of(Step { ls, own: p, rev: nil_of(a, type_of(a)), banned: [p], key: "c" }, a) {
+        Some(_) -> true
+        None -> false
+      })
+    None -> false
+  }
+  _ -> false
+}
+
+fn split_at(cx: Cx, call: Expr, params: [Param], body: Expr, at: [Int]): Split {
+  let tys = match call.kind {
+    ECall(_, args) -> map(args, a => type_of(a))
+    _ -> []
+  }
+  let accs = accs_of(body, params, tys, at, 0)
+  let loop_params = params_of(params, tys, at, 0)
+  Split {
+    entry: entry_call(cx, body, params, tys, at),
+    params: loop_params,
+    body: tail(cx, body, accs, "__la")
+  }
+}
+
+fn rev_binder(i: Int): Binder = binder_minted(concat_all(["__la_rev", "#{i}"]))
+
+fn has_index(at: [Int], i: Int): Bool = any(at, x => x == i)
+
+fn accs_of(body: Expr, params: [Param], tys: [Ty], at: [Int], i: Int): [Acc] =
+  match (params, tys) {
+    ([p, ...ps], [t, ...ts]) -> {
+      let more = accs_of(body, ps, ts, at, i + 1)
+      if has_index(at, i) {
+        [
+          Acc {
+            at: i,
+            own: p.binder.id,
+            front: read_at(body, p.binder.id, t),
+            rev: read_at(body, rev_binder(i).id, t),
+            live: true
+          },
+          ...more
+        ]
+      } else {
+        more
+      }
+    }
+    _ -> []
+  }
+
+# Each accumulator is followed by the parameter holding what was appended.
+fn params_of(params: [Param], tys: [Ty], at: [Int], i: Int): [Param] =
+  match (params, tys) {
+    ([p, ...ps], [t, ...ts]) -> {
+      let more = params_of(ps, ts, at, i + 1)
+      if has_index(at, i) {
+        let ptype = match p.ptype {
+          Some(te) -> te
+          None -> ty_to_typeexpr(t)
+        }
+        let own = Param { ...p, ptype: Some(ptype), pborrow: false }
+        [own, Param { ...own, binder: rev_binder(i) }, ...more]
+      } else {
+        [p, ...more]
+      }
+    }
+    _ -> params
+  }
+
+fn entry_call(cx: Cx, body: Expr, params: [Param], tys: [Ty], at: [Int]): Expr =
+  loop_call(cx, body, entry_args(body, params, tys, at, 0), type_of(body), None)
+
+fn entry_args(body: Expr, params: [Param], tys: [Ty], at: [Int], i: Int): [Expr] =
+  match (params, tys) {
+    ([p, ...ps], [t, ...ts]) -> {
+      let read = read_at(body, p.binder.id, t)
+      let more = entry_args(body, ps, ts, at, i + 1)
+      if has_index(at, i) { [read, nil_of(body, t), ...more] } else { [read, ...more] }
+    }
+    _ -> []
+  }
+
+fn loop_call(cx: Cx, at: Expr, args: [Expr], ret: Ty, fx: Option[Row]): Expr {
+  let row = match fx {
+    Some(r) -> r
+    None -> Row { labels: [], tail: None, display_alias: None }
+  }
+  let ft = TyFnT(map(args, a => type_of(a)), ret, row)
+  let callee = match cx.next {
+    FnId(s, inst) -> node_at(at, ESym(s, inst), ft)
+  }
+  node_at(at, ECall(callee, args), ret)
+}
+
+# --- the loop body -------------------------------------------------------
+
+fn live_ids(accs: [Acc]): [LocalId] = map(filter(accs, a => a.live), a => a.own)
+
+# `e` in tail position. A part that reads an accumulator joins it first.
+fn tail(cx: Cx, e: Expr, accs: [Acc], path: String): Expr = match e.kind {
+  ECall(callee, args) ->
+    if is_self_call(e, cx.me) {
+      again(cx, e, callee, args, accs, path)
+    } else {
+      leaf(cx, e, accs, path)
+    }
+  EIf(c, t, eo) ->
+    if free_of(c, live_ids(accs)) {
+      let f = match eo {
+        Some(x) -> Some(tail(cx, x, accs, path ++ "f"))
+        None -> None
+      }
+      with_kind(e, EIf(c, tail(cx, t, accs, path ++ "t"), f))
+    } else {
+      join(cx, e, accs, path)
+    }
+  EMatch(scr, arms) -> {
+    let live = live_ids(accs)
+    if free_of(scr, live) and guards_free(arms, live) {
+      with_kind(e, EMatch(scr, tail_arms(cx, arms, accs, path, 0)))
+    } else {
+      join(cx, e, accs, path)
+    }
+  }
+  EBlock(stmts, Some(last)) ->
+    if free_of(with_kind(e, EBlock(stmts, None)), live_ids(accs)) {
+      with_kind(e, EBlock(stmts, Some(tail(cx, last, accs, path ++ "b"))))
+    } else {
+      join(cx, e, accs, path)
+    }
+  _ -> leaf(cx, e, accs, path)
+}
+
+fn tail_arms(cx: Cx, arms: [Arm], accs: [Acc], path: String, i: Int): [Arm] =
+  match arms {
+    [] -> []
+    [Arm(p, g, body), ...rest] ->
+      [
+        Arm(p, g, tail(cx, body, accs, concat_all([path, "a", "#{i}"]))),
+        ...tail_arms(cx, rest, accs, path, i + 1)
+      ]
+  }
+
+fn leaf(cx: Cx, e: Expr, accs: [Acc], path: String): Expr =
+  if free_of(e, live_ids(accs)) { e } else { join(cx, e, accs, path) }
+
+type Joined = { lets: [Stmt], node: Expr, accs: [Acc] }
+
+# Bind the whole list of each accumulator `e` reads, then rewrite `e` over it.
+fn join(cx: Cx, e: Expr, accs: [Acc], path: String): Expr {
+  let j = joined(accs, e, path)
+  block_of(j.lets, tail(cx, j.node, j.accs, path ++ "j"))
+}
+
+fn joined(accs: [Acc], e: Expr, path: String): Joined = match accs {
+  [] -> Joined { lets: [], node: e, accs: [] }
+  [a, ...rest] ->
+    if a.live and mentions(e, a.own) {
+      let b = binder_minted(concat_all([path, "_q", "#{a.at}"]))
+      let t = type_of(a.front)
+      let whole = list_call(e, "list_append_reversed", [a.front, a.rev], t)
+      let j = joined(rest, rename_reads(e, a.own, b.id), path)
+      let done = Acc {
+        at: a.at,
+        own: b.id,
+        front: read_at(e, b.id, t),
+        rev: nil_of(e, t),
+        live: false
+      }
+      Joined { lets: [let_of(b, whole), ...j.lets], node: j.node, accs: [done, ...j.accs] }
+    } else {
+      let j = joined(rest, e, path)
+      Joined { lets: j.lets, node: j.node, accs: [a, ...j.accs] }
+    }
+}
+
+# The next turn. An argument that appends passes the front on untouched and
+# pushes; any other value becomes the new front.
+fn again(
+  cx: Cx,
+  e: Expr,
+  callee: Expr,
+  args: [Expr],
+  accs: [Acc],
+  path: String
+): Expr =
+  match turn_args(cx, args, accs, path, 0) {
+    Some(out) -> {
+      let fx = match callee.ty {
+        Some(TyFnT(_, _, r)) -> Some(r)
+        _ -> None
+      }
+      loop_call(cx, e, out, type_of(e), fx)
+    }
+    None -> join(cx, e, accs, path)
+  }
+
+fn acc_at(accs: [Acc], i: Int): Option[Acc] = find(accs, a => a.at == i)
+
+fn turn_args(
+  cx: Cx,
+  args: [Expr],
+  accs: [Acc],
+  path: String,
+  i: Int
+): Option[[Expr]] =
+  match args {
+    [] -> Some([])
+    [x, ...rest] -> match turn_args(cx, rest, accs, path, i + 1) {
+      None -> None
+      Some(more) -> match acc_at(accs, i) {
+        Some(a) -> turn_acc(cx, x, a, accs, concat_all([path, "p", "#{i}"]), more)
+        None -> if free_of(x, live_ids(accs)) { Some([x, ...more]) } else { None }
+      }
+    }
+  }
+
+fn turn_acc(
+  cx: Cx,
+  x: Expr,
+  a: Acc,
+  accs: [Acc],
+  key: String,
+  more: [Expr]
+): Option[[Expr]] {
+  let banned = live_ids(accs)
+  match step_of(Step { ls: cx.ls, own: a.own, rev: a.rev, banned, key }, x) {
+    Some(rev) -> Some([a.front, rev, ...more])
+    None -> if free_of(x, banned) { Some([x, nil_of(x, type_of(x)), ...more]) } else { None }
+  }
+}
+
+# --- folds -----------------------------------------------------------------
+
+## `body` with each fold that appends to its list accumulator prepending,
+## and joined once after the fold.
+pub(pkg) fn fold_appends(ls: ListSyms, body: Expr): Expr =
+  match body.kind {
+    ECall(callee, [xs, init, f]) ->
+      if calls_sym(callee, ls.foldl) and is_list_typed(body) {
+        fold_split(ls, body, callee, xs, init, f)
+      } else {
+        fold_kids(ls, body)
+      }
+    _ -> fold_kids(ls, body)
+  }
+
+fn fold_kids(ls: ListSyms, e: Expr): Expr =
+  with_kind(e, prc_map_expr_kind(e.kind, x => fold_appends(ls, x)))
+
+fn fold_split(
+  ls: ListSyms,
+  e: Expr,
+  callee: Expr,
+  xs: Expr,
+  init: Expr,
+  f: Expr
+): Expr =
+  match f.kind {
+    ELambda([a, x], body) -> {
+      let own = a.binder.id
+      let t = type_of(e)
+      let cx = Step { ls, own, rev: read_at(body, own, t), banned: [own], key: "__lf" }
+      match step_of(cx, body) {
+        Some(step) ->
+          if grows(ls, body, own) {
+            let lam = with_kind(f, ELambda([a, x], fold_appends(ls, step)))
+            fold_joined(e, callee, fold_appends(ls, xs), fold_appends(ls, init), lam)
+          } else {
+            fold_kids(ls, e)
+          }
+        None -> fold_kids(ls, e)
+      }
+    }
+    _ -> fold_kids(ls, e)
+  }
+
+# The source and the seed keep their order of evaluation.
+fn fold_joined(e: Expr, callee: Expr, xs: Expr, init: Expr, lam: Expr): Expr {
+  let t = type_of(e)
+  let s = binder_minted(concat_all(["__lf_s", "#{e.line}", "_", "#{e.col}"]))
+  let i = binder_minted(concat_all(["__lf_i", "#{e.line}", "_", "#{e.col}"]))
+  let source = read_at(xs, s.id, type_of(xs))
+  let pushed = node_at(e, ECall(callee, [source, nil_of(e, t), lam]), t)
+  let whole = list_call(e, "list_append_reversed", [read_at(init, i.id, t), pushed], t)
+  block_of([let_of(s, xs), let_of(i, init)], whole)
+}

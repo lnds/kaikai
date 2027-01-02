@@ -1,0 +1,216 @@
+## The shapes the loop rewrites read and write on a typed body: self-calls,
+## reads of a local, and the list nodes they build.
+
+import compiler.util
+import compiler.ast
+import compiler.ast_build
+import compiler.ast_ids
+import compiler.ast_map
+import compiler.core_refs
+import compiler.expr_positions
+import compiler.symtab
+import compiler.written
+
+## The symbols the rewrites recognise and call, looked up once.
+pub(pkg) type ListSyms = {
+  nth: SymId,
+  length: SymId,
+  list_length: SymId,
+  list_append: SymId,
+  foldl: SymId,
+  map: SymId,
+  filter: SymId,
+  each: SymId,
+  flat_map: SymId,
+  any: SymId,
+  all: SymId,
+  count: SymId,
+  find: SymId,
+  filter_map: SymId
+}
+
+## The symbol of the function `name` of `core.list`.
+pub(pkg) fn list_sym(name: String): SymId = sym_derive(NCFn, name, core_module_name(CmList))
+
+## Every symbol the rewrites look for.
+pub(pkg) fn list_syms(): ListSyms =
+  ListSyms {
+    nth: list_sym("nth"),
+    length: list_sym("length"),
+    list_length: list_sym("list_length"),
+    list_append: list_sym("list_append"),
+    foldl: list_sym("foldl"),
+    map: list_sym("map"),
+    filter: list_sym("filter"),
+    each: list_sym("each"),
+    flat_map: list_sym("flat_map"),
+    any: list_sym("any"),
+    all: list_sym("all"),
+    count: list_sym("count"),
+    find: list_sym("find"),
+    filter_map: list_sym("filter_map")
+  }
+
+## True when `callee` names the function `s`, at any instance.
+pub(pkg) fn calls_sym(callee: Expr, s: SymId): Bool = match callee.kind {
+  ESym(x, _) -> sym_raw(x) == sym_raw(s)
+  _ -> false
+}
+
+## True when `e` calls the function `me`.
+pub(pkg) fn is_self_call(e: Expr, me: FnId): Bool = match e.kind {
+  ECall(callee, _) -> match callee.kind {
+    ESym(s, inst) -> fnid_eq(FnId(s, inst), me)
+    _ -> false
+  }
+  _ -> false
+}
+
+## True when `e` calls `me` anywhere inside.
+pub(pkg) fn holds_self_call(e: Expr, me: FnId): Bool =
+  is_self_call(e, me) or any(xp_children(e), x => holds_self_call(x, me))
+
+## True when `e` is a read of the local `id`.
+pub(pkg) fn is_read(e: Expr, id: LocalId): Bool = match e.kind {
+  ELocal(l) -> local_eq(l, id)
+  _ -> false
+}
+
+## True when `e` reads the local `id` anywhere inside.
+pub(pkg) fn mentions(e: Expr, id: LocalId): Bool =
+  is_read(e, id) or any(xp_children(e), x => mentions(x, id))
+
+## `e` with every read of `from` reading `to`.
+pub(pkg) fn rename_reads(e: Expr, from: LocalId, to: LocalId): Expr =
+  Expr {
+    kind: match e.kind {
+      ELocal(l) -> if local_eq(l, from) { ELocal(to) } else { e.kind }
+      _ -> prc_map_expr_kind(e.kind, x => rename_reads(x, from, to))
+    },
+    line: e.line,
+    col: e.col,
+    ty: e.ty,
+    mode: e.mode,
+    site: e.site
+  }
+
+## `e` with the kind `k`, keeping its position and type.
+pub(pkg) fn with_kind(e: Expr, k: ExprKind): Expr =
+  Expr { kind: k, line: e.line, col: e.col, ty: e.ty, mode: e.mode, site: e.site }
+
+## A node of type `t` at the position of `at`.
+pub(pkg) fn node_at(at: Expr, k: ExprKind, t: Ty): Expr = with_ty(mk_expr(k, at.line, at.col), t)
+
+## A read of `b` of type `t`.
+pub(pkg) fn read_at(at: Expr, id: LocalId, t: Ty): Expr = node_at(at, ELocal(id), t)
+
+## The type of `e`, or the opaque one.
+pub(pkg) fn type_of(e: Expr): Ty = e.ty ?? TyAny
+
+## True when `e` is a list.
+pub(pkg) fn is_list_typed(e: Expr): Bool = match e.ty {
+  Some(TyListT(_)) -> true
+  _ -> false
+}
+
+## `stmts` ahead of `value`.
+pub(pkg) fn block_of(stmts: [Stmt], value: Expr): Expr =
+  node_at(value, EBlock(stmts, Some(value)), type_of(value))
+
+## `let b = value`.
+pub(pkg) fn let_of(b: Binder, value: Expr): Stmt =
+  SLet(mk_pat(PBind(b), value.line, value.col), None, value)
+
+## A call of `core.list`'s `name`, returning `ret`.
+pub(pkg) fn list_call(at: Expr, name: String, args: [Expr], ret: Ty): Expr {
+  let ft = TyFnT(
+    map(args, x => type_of(x)),
+    ret,
+    Row { labels: [], tail: None, display_alias: None }
+  )
+  node_at(at, ECall(node_at(at, ESym(list_sym(name), spec_none()), ft), args), ret)
+}
+
+## The empty list of type `t`.
+pub(pkg) fn nil_of(at: Expr, t: Ty): Expr = node_at(at, EList([]), t)
+
+# A read or an empty list can be evaluated after anything else.
+fn movable(e: Expr): Bool = match e.kind {
+  ELocal(_) -> true
+  EList(els) -> list_is_empty(els)
+  _ -> false
+}
+
+## True when `e` is a list literal with no spread.
+pub(pkg) fn is_plain_literal(e: Expr): Bool = match e.kind {
+  EList(els) -> all(
+    els,
+    el => match el {
+      ElPlain(_) -> true
+      ElSpread(_) -> false
+    }
+  )
+  _ -> false
+}
+
+## `rev`, a list held newest first, with the elements of `more` pushed on.
+## `rev` is evaluated ahead of `more`, as the append it replaces reads its
+## left side first.
+pub(pkg) fn push_reversed(rev: Expr, more: Expr, key: String): Expr {
+  let t = type_of(rev)
+  if movable(rev) {
+    push_onto(rev, more, key)
+  } else {
+    let b = binder_minted(concat_all([key, "_r"]))
+    block_of([let_of(b, rev)], push_onto(read_at(rev, b.id, t), more, key))
+  }
+}
+
+fn push_onto(rev: Expr, more: Expr, key: String): Expr = match more.kind {
+  EList(els) -> if is_plain_literal(more) {
+    push_literal(rev, els, key)
+  } else {
+    push_general(rev, more)
+  }
+  _ -> push_general(rev, more)
+}
+
+fn push_general(rev: Expr, more: Expr): Expr {
+  let t = type_of(rev)
+  let back = list_call(more, "list_reverse", [more], t)
+  list_call(more, "list_append", [back, rev], t)
+}
+
+fn push_literal(rev: Expr, els: [ListElem], key: String): Expr = match els {
+  [] -> rev
+  [ElPlain(x)] -> node_at(x, EList([ElPlain(x), ElSpread(rev)]), type_of(rev))
+  _ -> push_many(rev, els, key, 0, [], [])
+}
+
+# The elements are bound in the order written, then consed back to front.
+fn push_many(
+  rev: Expr,
+  els: [ListElem],
+  key: String,
+  i: Int,
+  binds: [Stmt],
+  done: [ListElem]
+): Expr =
+  match els {
+    [] -> block_of(
+      list.reverse(binds),
+      node_at(rev, EList(done ++ [ElSpread(rev)]), type_of(rev))
+    )
+    [ElPlain(x), ...rest] -> {
+      let b = binder_minted(concat_all([key, "_e", "#{i}"]))
+      push_many(
+        rev,
+        rest,
+        key,
+        i + 1,
+        [let_of(b, x), ...binds],
+        [ElPlain(read_at(x, b.id, type_of(x))), ...done]
+      )
+    }
+    [_, ...rest] -> push_many(rev, rest, key, i, binds, done)
+  }

@@ -387,6 +387,15 @@ KAIX_CORE_THUNK2(string_join)
 KAIX_CORE_THUNK1(list_length)
 KAIX_CORE_THUNK2(list_append)
 KAIX_CORE_THUNK1(list_reverse)
+KAIX_CORE_THUNK2(list_append_reversed)
+KAIX_CORE_THUNK0(list_builder)
+KAIX_CORE_THUNK2(list_builder_push)
+KAIX_CORE_THUNK2(list_builder_extend)
+KAIX_CORE_THUNK2(list_builder_flush)
+KAIX_CORE_THUNK1(list_builder_clear)
+KAIX_CORE_THUNK1(list_cursor)
+KAIX_CORE_THUNK2(list_cursor_nth)
+KAIX_CORE_THUNK1(list_cursor_length)
 KAIX_CORE_THUNK2(map)
 KAIX_CORE_THUNK2(flat_map)
 KAIX_CORE_THUNK2(filter)
@@ -926,6 +935,15 @@ KaiValue *kaix_capture(KaiValue *self, int i)             { return self->as.clo.
 KaiValue *kaix_core_list_length(KaiValue *xs)          { return kai_core_list_length(xs); }
 KaiValue *kaix_core_list_append(KaiValue *a, KaiValue *b) { return kai_core_list_append(a, b); }
 KaiValue *kaix_core_list_reverse(KaiValue *xs)         { return kai_core_list_reverse(xs); }
+KaiValue *kaix_core_list_append_reversed(KaiValue *a, KaiValue *b) { return kai_core_list_append_reversed(a, b); }
+KaiValue *kaix_core_list_builder(void) { return kai_core_list_builder(); }
+KaiValue *kaix_core_list_builder_push(KaiValue *a, KaiValue *b) { return kai_core_list_builder_push(a, b); }
+KaiValue *kaix_core_list_builder_extend(KaiValue *a, KaiValue *b) { return kai_core_list_builder_extend(a, b); }
+KaiValue *kaix_core_list_builder_flush(KaiValue *a, KaiValue *b) { return kai_core_list_builder_flush(a, b); }
+KaiValue *kaix_core_list_builder_clear(KaiValue *a) { return kai_core_list_builder_clear(a); }
+KaiValue *kaix_core_list_cursor(KaiValue *a) { return kai_core_list_cursor(a); }
+KaiValue *kaix_core_list_cursor_nth(KaiValue *a, KaiValue *b) { return kai_core_list_cursor_nth(a, b); }
+KaiValue *kaix_core_list_cursor_length(KaiValue *a) { return kai_core_list_cursor_length(a); }
 
 /* ---------- M12: chars, reals, records, fields ---------- */
 KaiValue *kaix_char(uint32_t c)                           { return kai_char(c); }

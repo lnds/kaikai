@@ -1,4 +1,5 @@
-## Lints for list idioms that walk the list once per turn of a loop.
+## Lints for list idioms that walk the list once per turn of a loop, in the
+## shapes the compiler does not make linear.
 ##
 ## A loop here is a function that calls itself, whose varying parameters are
 ## those a self-call changes, or a lambda, whose parameters all count.
@@ -6,26 +7,33 @@
 import compiler.ast
 import compiler.ast_ids
 import compiler.trmc_self_call
-import compiler.symtab
-import compiler.core_refs
 import compiler.expr_positions
+import compiler.loop_shape
+import compiler.loop_grow
+import compiler.loop_append
 import compiler.lint_idiom
 
-# The function linted and the locals that vary from turn to turn.
-type QCx = { me: SymId, arity: Int, params: [LocalId], loops: [LocalId], tab: SymTab }
+# The function linted, the locals that vary from turn to turn, the positions
+# whose appends are made linear and whether this is inside a lambda.
+type QCx = {
+  params: [LocalId],
+  loops: [LocalId],
+  linear: [Int],
+  inner: Bool,
+  ls: ListSyms
+}
 
 ## The findings of one fn: `append_in_loop` and `nth_in_loop`.
 pub(pkg) fn quadratic_findings(
   fid: FnId,
   params: [Param],
-  body: Expr,
-  tab: SymTab
+  body: Expr
 ): [LintFinding] {
-  let me = fnid_sym(fid)
   let ids = map(params, .binder.id)
-  let n = list.length(params)
   let loops = q_varying(body, SelfRef(fid), ids, [])
-  q_walk(body, SelfRef(fid), QCx { me, arity: n, params: ids, loops, tab }, [])
+  let ls = list_syms()
+  let linear = linear_appends(ls, fid, params, body)
+  q_walk(body, SelfRef(fid), QCx { params: ids, loops, linear, inner: false, ls }, [])
 }
 
 # The parameters some self-call passes a different value for.
@@ -58,7 +66,7 @@ fn q_walk(e: Expr, self: SelfRef, cx: QCx, acc: [LintFinding]): [LintFinding] =
     ELambda(ps, body) -> q_walk(
       body,
       self,
-      QCx { ...cx, loops: map(ps, .binder.id) ++ cx.loops },
+      QCx { ...cx, loops: map(ps, .binder.id) ++ cx.loops, inner: true },
       acc
     )
     _ -> q_kids(e, self, cx, acc)
@@ -76,17 +84,25 @@ fn q_self_args(
   acc: [LintFinding]
 ): [LintFinding] =
   if tcrec_callee_is_self(callee, self) {
-    q_appends(args, cx.params, acc)
+    q_appends(args, cx.params, cx.linear, 0, acc)
   } else {
     acc
   }
 
-fn q_appends(args: [Expr], params: [LocalId], acc: [LintFinding]): [LintFinding] =
+fn q_appends(
+  args: [Expr],
+  params: [LocalId],
+  linear: [Int],
+  i: Int,
+  acc: [LintFinding]
+): [LintFinding] =
   match (args, params) {
-    ([a, ...rest], [p, ...more]) -> match appends_to(a, p) {
-      true -> q_appends(rest, more, [append_finding(a), ...acc])
-      false -> q_appends(rest, more, acc)
-    }
+    ([a, ...rest], [p, ...more]) ->
+      if appends_to(a, p) and not any(linear, x => x == i) {
+        q_appends(rest, more, linear, i + 1, [append_finding(a), ...acc])
+      } else {
+        q_appends(rest, more, linear, i + 1, acc)
+      }
     _ -> acc
   }
 
@@ -111,7 +127,9 @@ fn q_fold(callee: Expr, args: [Expr], cx: QCx, acc: [LintFinding]): [LintFinding
   match args {
     [_, _, f] -> match f.kind {
       ELambda([a, ..._], body) ->
-        if calls_list_fn(callee, "foldl") and appends_to(body, a.binder.id) {
+        if calls_sym(callee, cx.ls.foldl)
+          and appends_to(body, a.binder.id)
+          and not fold_made_linear(cx.ls, a.binder.id, body) {
           [append_finding(body), ...acc]
         } else {
           acc
@@ -121,21 +139,28 @@ fn q_fold(callee: Expr, args: [Expr], cx: QCx, acc: [LintFinding]): [LintFinding
     _ -> acc
   }
 
-fn calls_list_fn(callee: Expr, name: String): Bool = match callee.kind {
-  ESym(s, _) -> sym_raw(s) == sym_raw(sym_derive(NCFn, name, core_module_name(CmList)))
-  _ -> false
+fn fold_made_linear(ls: ListSyms, own: LocalId, body: Expr): Bool {
+  let rev = nil_of(body, type_of(body))
+  is_some(step_of(Step { ls, own, rev, banned: [own], key: "lint" }, body))
 }
 
 fn q_nth(e: Expr, callee: Expr, args: [Expr], cx: QCx, acc: [LintFinding]): [LintFinding] =
   match args {
-    [_, i] ->
-      if calls_list_fn(callee, "nth") and mentions(i, cx.loops) {
+    [xs, i] ->
+      if calls_sym(callee, cx.ls.nth) and mentions(i, cx.loops) and not held(xs, cx) {
         [nth_finding(e), ...acc]
       } else {
         acc
       }
     _ -> acc
   }
+
+# A list the loop does not change is read through a cursor.
+fn held(xs: Expr, cx: QCx): Bool = match xs.kind {
+  ELocal(l) -> not any(cx.loops, p => local_eq(l, p))
+    and (cx.inner or any(cx.params, p => local_eq(l, p)))
+  _ -> false
+}
 
 fn mentions(e: Expr, ids: [LocalId]): Bool = match e.kind {
   ELocal(l) -> any(ids, p => local_eq(l, p))
@@ -147,7 +172,7 @@ fn append_finding(e: Expr): LintFinding =
     "append_in_loop",
     e.line,
     e.col,
-    "`++` copies the whole list on every turn, so the loop is quadratic; help: prepend with `[x, ...acc]` and `list.reverse` once at the end, or push into a `Vec`"
+    "`++` copies the whole list on every turn here, so the loop is quadratic; help: append in tail position and do not read the accumulator in the appended value, or prepend with `[x, ...acc]` and `list.reverse` once at the end"
   )
 
 fn nth_finding(e: Expr): LintFinding =
@@ -155,5 +180,5 @@ fn nth_finding(e: Expr): LintFinding =
     "nth_in_loop",
     e.line,
     e.col,
-    "`nth` walks the list from its head on every turn, so the loop is quadratic; help: match `[h, ...t]` and recurse on the tail, or keep the elements in a `Vec`"
+    "`nth` walks the list from its head on every turn, so the loop is quadratic; help: read a list the loop does not change, bound to a name, match `[h, ...t]` and recurse on the tail, or keep the elements in a `Vec`"
   )
