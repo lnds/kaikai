@@ -474,6 +474,7 @@ typedef struct KaiWorker {
     KaiValue   *pending_sched_drop;
     void       *sigalt_stack;
     int         sigalt_ready;
+    uintptr_t   os_stack_lo;    /* lowest address of this thread's OS stack, 0 if unknown */
     int         uc_link_ready;
     KaiFiber    main_fiber;
     KaiFreeStack free_stack;    /* the root fiber's */

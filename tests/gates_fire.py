@@ -392,8 +392,10 @@ def trailer_check_needs_its_commits(_tmp):
 
 
 @case
-def cost_ab_refuses_trees_it_would_ignore(_tmp):
-    fails(Tree(ROOT).run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent"), "--base with --base-tree", "do not apply")
+def cost_ab_refuses_trees_it_would_ignore(tmp):
+    # A run dir of its own: the host's temp may hold leftovers of killed runs.
+    result = Tree(ROOT).run("bash", "tools/cost-ab.sh", "--base", "HEAD", "--base-tree", "/nonexistent", TMPDIR=tmp)
+    fails(result, "--base with --base-tree", "do not apply")
 
 
 @case

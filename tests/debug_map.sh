@@ -32,7 +32,7 @@ find "$XDG_CACHE_HOME/kai" -name '*.o' -exec touch -t 202001010000 {} +
 printf 'fn main() : Unit / Console = println("other")\n' > "$WORK/other.kai"
 rm -f "$XDG_CACHE_HOME/kai/trim-stamp"
 KAI_CACHE_TRIM=1 KAI_CACHE_TRIM_DAYS=1 "$KAI" build "$WORK/other.kai" -o "$WORK/other" > "$WORK/log" 2>&1 || fail "trimming build"
-sleep 3
+perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die "$!\n"; flock($f, LOCK_EX) or die "$!\n"' "$XDG_CACHE_HOME/kai/trim-lock"
 traces "the trim took an object the executable names"
 
 # With an object gone, the memo entry is not used and the build makes it again.

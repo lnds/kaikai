@@ -121,7 +121,8 @@ kai build --release app.kai    # -O2, stripped + smaller: ship this
 - **`--optimized`** — `-O2`, symbols kept, no DWARF. For measuring or using a
   program while you still work on it.
 - **`--release`** — `-O2`, and the binary is stripped, so it is smaller. The C
-  backend also gets LTO where the toolchain has a cache for it.
+  backend also gets LTO where the toolchain has a cache for it. A panic prints
+  its message and no stack trace: rebuild without `--release` to get one.
 
 `KAI_PROFILE=debug|optimized|release` names the profile of a build that
 passes no flag, for a script or a CI job. A `KAI_NATIVE_OPT` or `KAI_C_OPT`

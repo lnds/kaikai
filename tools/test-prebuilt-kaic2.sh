@@ -75,6 +75,16 @@ check() { # kind
   "$p" seed >"$log" 2>&1 || fail "$kind: seed"
   cmp -s stage2/kaic2 "$stored/stage2/kaic2" || fail "$kind: seed restored no kaic2"
   [ "$(cat bin/kai)" = "$sha" ] || fail "$kind: seed restored no bin/kai"
+
+  # A store whose build tree is another clone's, and the lock of a killed run.
+  git init -q "$work/other-$kind"
+  git -C "$work/other-$kind" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m other
+  rm -rf "${stored:?}" "${KAI_PREBUILT_STORE:?}/tree"
+  git -C "$work/other-$kind" worktree add -q --detach "$KAI_PREBUILT_STORE/tree" HEAD
+  mkdir "$KAI_PREBUILT_STORE/lock"
+  echo 999999999 > "$KAI_PREBUILT_STORE/lock/pid"
+  "$p" build >"$log" 2>&1 || fail "$kind: build over another clone's tree and a dead lock"
+  [ "$(cat "$stored/bin/kai")" = "$sha" ] || fail "$kind: rebuilt no build of $sha"
   echo "test-prebuilt-kaic2: ok — build, has, path and seed from a worktree of a $kind repository"
 }
 
