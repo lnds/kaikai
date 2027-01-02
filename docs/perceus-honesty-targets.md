@@ -555,6 +555,7 @@ rewrite, so its own loops are constant-stack too.
 A chain of `map` / `filter` / `take` / `drop` stages over a list or an `Int` range, ending
 in a fold-shaped consumer or a collected result, allocates only its
 result (`test-perceus-pipe-fusion-loops`). Chains with an effect, other
+<<<<<<< HEAD
 stages (`enumerate`, `zip`), `max` / `min` / `find`
 over elements other than `Int`, `string.bytes` and
 `lazy` sequences still build their intermediate cells.
@@ -562,3 +563,8 @@ over elements other than `Int`, `string.bytes` and
 (`test-perceus-range-foreach-cells`). The walk is a runtime
 loop: like any kaikai loop it is cancelled at the effect operations of its
 body, not between them (`test-perceus-foreach-cancel`).
+=======
+stages (`enumerate`, `zip`), `foreach` / `each`, `max` / `min` / `find`
+over elements other than `Int`, `string.bytes` and
+`lazy` sequences still build their intermediate cells.
+>>>>>>> origin/main
