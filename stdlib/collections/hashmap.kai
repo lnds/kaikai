@@ -1,6 +1,6 @@
-## Mutable, separately-chained hash table `HashMap[k, v]` behind the
+## Mutable, open-addressing hash table `HashMap[k, v]` behind the
 ## `Mutable` effect: O(1)-average insert and lookup. Reach for it inside
-## an effectful body; reach for `Map` (AVL) when you need ordered
+## an effectful body; reach for `Map` when you need ordered
 ## iteration or a pure/persistent value.
 ##
 ## Conventions:
@@ -20,10 +20,11 @@
 ##     `hash(a) == hash(b)` — every stdlib `impl Hash` and
 ##     `#[derive(Hash)]` upholds this.
 ##   - **Keys need `Hash` and `Eq`** (derived or hand-written impls).
-##   - **Iteration order is unspecified** (bucket order) and NOT stable
-##     across resizes. Use `Map` (AVL) if you need ordered iteration.
-##   - Negative hashes are fine: the bucket index normalises with
-##     `((h % cap) + cap) % cap`.
+##   - A `NaN` key is never found, since it is not `==` to itself; each
+##     `put` of it adds another entry.
+##   - **Iteration order is unspecified**; a removal moves another entry.
+##     Use `Map` if you need ordered iteration.
+##   - Negative hashes are fine: the slot is taken from the mixed bits.
 ##   - **No HashDoS mitigation.** Keys are assumed non-adversarial.
 ##
 ## The `m[key]` read-side indexing sugar dispatches to `hashmap.get`
@@ -38,207 +39,279 @@
 
 # ---- Carrier -----------------------------------------------------
 #
-# Separate chaining: `buckets` is an `Array` of chains, each chain a
-# `[Pair[k, v]]`. The array, the live entry count, and the current
-# capacity all live in `Ref` cells so a resize can swap the whole
-# bucket array atomically from inside a `/ Mutable` body.
+# Entries sit densely in three parallel vectors: key, value and hash.
+# `index` is an open-addressing table of a power-of-two size, probed
+# linearly, whose slots hold an entry number plus one, or 0 when free.
+# It doubles past a load of 3/4. The live entries are the first `count`;
+# a slot of the vectors past that holds a copy of a live entry.
 #
-# Capacity is always a power of two starting at 16; resize doubles
-# when the load factor exceeds 0.75 (`count * 4 > cap * 3`).
+# The whole table is one value in one cell: an operation reads or takes
+# it once, and works on it without an effect.
 
-## A mutable hash map using separate chaining over a power-of-two bucket array; resizes at load factor 0.75. Operations ride `Mutable`.
-pub type HashMap[k, v] = {
-  priv buckets: Ref[Array[[Pair[k, v]]]],
-  priv count: Ref[Int],
-  priv cap: Ref[Int]
-}
+type HmTable[k, v] = HmTable(Vec[Int], Vec[k], Vec[v], Vec[Int], Int)
+
+pub type HashMap[k, v] = { priv cell: Ref[HmTable[k, v]] }
 
 fn hashmap_initial_cap(): Int = 16
 
-# Bucket index for a hash under capacity `cap`. Absorbs a negative
-# `hash` (the `impl Hash` contract permits two's-complement wrap).
-fn bucket_index(h: Int, cap: Int): Int {
-  let m = h % cap
-  if m < 0 { m + cap } else { m }
-}
+# The slot a hash starts probing at. The multiplication spreads keys that
+# differ only in their low or high bits, which an `Int` hashes to itself.
+fn home_slot(h: Int, mask: Int): Int = bit_and(bit_ushr(h * 6364136223846793005, 32), mask)
 
-# ---- Chain primitives (pure over [Pair[k, v]]) ------------------
+fn table_empty(): HmTable[k, v] =
+  HmTable(vec_make(hashmap_initial_cap(), 0), vec_empty(), vec_empty(), vec_empty(), 0)
 
-fn chain_get(ps: [Pair[k, v]], key: k): Option[v] = match ps {
-  [] -> None
-  [p, ...r] -> if p.fst == key { Some(p.snd) } else { chain_get(r, key) }
-}
+# Writes `x` at `i`, which is at most one past the vector's end.
+fn vec_store(v: Vec[a], i: Int, x: a): Vec[a] =
+  if i < vec_length(v) { vec_set(v, i, x) } else { vec_push(v, x) }
 
-# Replace `key`'s value if present, else append. Returns the new
-# chain plus whether the key already existed (so the caller keeps the
-# live count exact without a separate probe). `seen` is the walked
-# prefix, reversed.
-fn chain_put(ps: [Pair[k, v]], key: k, value: v): Pair[[Pair[k, v]], Bool] =
-  chain_put_loop(ps, key, value, [])
+# ---- Probing -----------------------------------------------------
 
-fn chain_put_loop(
-  ps: [Pair[k, v]],
+# The slot holding `key`, or `-(free slot) - 1` where it would go.
+fn probe[k: Eq](
+  ^index: Vec[Int],
+  ^hashes: Vec[Int],
+  ^keys: Vec[k],
   key: k,
-  value: v,
-  seen: [Pair[k, v]]
-): Pair[[Pair[k, v]], Bool] = match ps {
-  [] -> Pair { fst: list.reverse([Pair { fst: key, snd: value }, ...seen]), snd: false }
-  [p, ...r] ->
-    if p.fst == key {
-      Pair {
-        fst: list.reverse(seen) ++ [Pair { fst: key, snd: value }, ...r],
-        snd: true
-      }
-    } else {
-      chain_put_loop(r, key, value, [p, ...seen])
-    }
+  h: Int,
+  slot: Int,
+  mask: Int
+): Int {
+  let e = vec_get(index, slot)
+  if e == 0 {
+    0 - slot - 1
+  } else if vec_get(hashes, e - 1) == h and vec_get(keys, e - 1) == key {
+    slot
+  } else {
+    probe(index, hashes, keys, key, h, bit_and(slot + 1, mask), mask)
+  }
 }
 
-# Drop `key` from a chain. Returns the new chain plus whether a key
-# was actually removed.
-fn chain_remove(ps: [Pair[k, v]], key: k): Pair[[Pair[k, v]], Bool] =
-  chain_remove_loop(ps, key, [])
+# The first free slot from `slot`.
+fn free_slot(^index: Vec[Int], slot: Int, mask: Int): Int =
+  if vec_get(index, slot) == 0 { slot } else { free_slot(index, bit_and(slot + 1, mask), mask) }
 
-fn chain_remove_loop(ps: [Pair[k, v]], key: k, seen: [Pair[k, v]]): Pair[[Pair[k, v]], Bool] =
-  match ps {
-    [] -> Pair { fst: list.reverse(seen), snd: false }
-    [p, ...r] ->
-      if p.fst == key {
-        Pair { fst: list.reverse(seen) ++ r, snd: true }
-      } else {
-        chain_remove_loop(r, key, [p, ...seen])
-      }
+fn table_get[k: Eq](^t: HmTable[k, v], key: k, h: Int): Option[v] = match t {
+  HmTable(index, keys, vals, hashes, _) -> {
+    let mask = vec_length(index) - 1
+    let slot = probe(index, hashes, keys, key, h, home_slot(h, mask), mask)
+    if slot < 0 { None } else { Some(vec_get(vals, vec_get(index, slot) - 1)) }
+  }
+}
+
+fn table_has[k: Eq](^t: HmTable[k, v], key: k, h: Int): Bool = match t {
+  HmTable(index, keys, _, hashes, _) -> {
+    let mask = vec_length(index) - 1
+    probe(index, hashes, keys, key, h, home_slot(h, mask), mask) >= 0
+  }
+}
+
+# ---- Insert ------------------------------------------------------
+
+fn reindex(index: Vec[Int], ^hashes: Vec[Int], e: Int, count: Int): Vec[Int] =
+  if e >= count {
+    index
+  } else {
+    let mask = vec_length(index) - 1
+    let slot = free_slot(index, home_slot(vec_get(hashes, e), mask), mask)
+    reindex(vec_set(index, slot, e + 1), hashes, e + 1, count)
   }
 
-# ---- Resize ------------------------------------------------------
-
-# Scatter one chain's pairs into the destination bucket array under
-# `new_cap`. Order within a destination bucket is not preserved (and
-# is unspecified anyway).
-fn rehash_chain(ps: [Pair[k, v]], dst: Array[[Pair[k, v]]], new_cap: Int): Unit / Mutable =
-  match ps {
-    [] -> ()
-    [p, ...r] -> {
-      let j = bucket_index(hash(p.fst), new_cap)
-      dst[j] := [p, ...dst[j]]
-      rehash_chain(r, dst, new_cap)
+fn table_put[k: Eq](t: HmTable[k, v], key: k, value: v, h: Int): HmTable[k, v] = match t {
+  HmTable(index, keys, vals, hashes, count) -> {
+    let mask = vec_length(index) - 1
+    let slot = probe(index, hashes, keys, key, h, home_slot(h, mask), mask)
+    if slot >= 0 {
+      let e = vec_get(index, slot) - 1
+      HmTable(index, keys, vec_set(vals, e, value), hashes, count)
+    } else {
+      let filled = vec_set(index, 0 - slot - 1, count + 1)
+      let kept = vec_store(hashes, count, h)
+      HmTable(
+        grown(filled, kept, count + 1),
+        vec_store(keys, count, key),
+        vec_store(vals, count, value),
+        kept,
+        count + 1
+      )
     }
   }
+}
 
-fn rehash_loop(
-  src: Array[[Pair[k, v]]],
-  i: Int,
-  cap: Int,
-  dst: Array[[Pair[k, v]]],
-  new_cap: Int
-): Unit / Mutable =
-  if i >= cap {
-    ()
+fn grown(index: Vec[Int], ^hashes: Vec[Int], count: Int): Vec[Int] {
+  let cap = vec_length(index)
+  if count * 4 > cap * 3 { reindex(vec_make(cap * 2, 0), hashes, 0, count) } else { index }
+}
+
+# ---- Removal -----------------------------------------------------
+
+# Frees slot `hole`, moving back each later entry of the run whose probe
+# passes over it.
+fn close_gap(index: Vec[Int], ^hashes: Vec[Int], hole: Int, at: Int): Vec[Int] {
+  let mask = vec_length(index) - 1
+  let e = vec_get(index, at)
+  if e == 0 {
+    vec_set(index, hole, 0)
+  } else if bit_and(at - home_slot(vec_get(hashes, e - 1), mask), mask)
+    >= bit_and(at - hole, mask) {
+    close_gap(vec_set(index, hole, e), hashes, at, bit_and(at + 1, mask))
   } else {
-    rehash_chain(src[i], dst, new_cap)
-    rehash_loop(src, i + 1, cap, dst, new_cap)
+    close_gap(index, hashes, hole, bit_and(at + 1, mask))
+  }
+}
+
+# The slot that names entry number `e`, probing from `slot`.
+fn slot_of(^index: Vec[Int], e: Int, slot: Int, mask: Int): Int =
+  if vec_get(index, slot) == e + 1 {
+    slot
+  } else {
+    slot_of(index, e, bit_and(slot + 1, mask), mask)
   }
 
-# Grow + rehash when the load factor passes 0.75. Allocates a fresh
-# bucket array of double the capacity and swaps it in through the Ref.
-fn maybe_grow(m: HashMap[k, v]): Unit / Mutable {
-  let cap = Mutable.ref_get(m.cap)
-  let cnt = Mutable.ref_get(m.count)
-  if cnt * 4 > cap * 3 {
-    let new_cap = cap * 2
-    let src = Mutable.ref_get(m.buckets)
-    let dst = Mutable.array_make(new_cap, [])
-    rehash_loop(src, 0, cap, dst, new_cap)
-    Mutable.ref_set(m.buckets, dst)
-    Mutable.ref_set(m.cap, new_cap)
+fn table_remove[k: Eq](t: HmTable[k, v], key: k, h: Int): HmTable[k, v] = match t {
+  HmTable(index, keys, vals, hashes, count) -> {
+    let mask = vec_length(index) - 1
+    let slot = probe(index, hashes, keys, key, h, home_slot(h, mask), mask)
+    if slot < 0 {
+      HmTable(index, keys, vals, hashes, count)
+    } else {
+      let e = vec_get(index, slot) - 1
+      let closed = close_gap(index, hashes, slot, bit_and(slot + 1, mask))
+      drop_entry(closed, keys, vals, hashes, e, count - 1)
+    }
   }
+}
+
+# Borrowing the vector, the element read holds a reference of its own and the
+# vector can still be written in place.
+fn element(^v: Vec[a], i: Int): a = vec_get(v, i)
+
+# The element at `from` also written at `to`.
+fn vec_copy(v: Vec[a], from: Int, to: Int): Vec[a] {
+  let x = element(v, from)
+  vec_set(v, to, x)
+}
+
+# Each path below reads each vector exactly once, which keeps a uniquely held
+# one written in place.
+
+fn emptied(v: Vec[a]): Vec[a] = vec_empty()
+
+# Entry `e` is gone from the index; the last one moves into its place. The
+# dead slot takes a copy of entry 0, so that a removed key and value are not
+# kept alive.
+fn drop_entry(
+  index: Vec[Int],
+  keys: Vec[k],
+  vals: Vec[v],
+  hashes: Vec[Int],
+  e: Int,
+  last: Int
+): HmTable[k, v] =
+  if last == 0 {
+    HmTable(index, emptied(keys), emptied(vals), emptied(hashes), 0)
+  } else if e == last {
+    HmTable(index, vec_copy(keys, 0, last), vec_copy(vals, 0, last), hashes, last)
+  } else {
+    relocate(index, keys, vals, hashes, e, last)
+  }
+
+fn relocate(
+  index: Vec[Int],
+  keys: Vec[k],
+  vals: Vec[v],
+  hashes: Vec[Int],
+  e: Int,
+  last: Int
+): HmTable[k, v] {
+  let mask = vec_length(index) - 1
+  let slot = slot_of(index, last, home_slot(element(hashes, last), mask), mask)
+  HmTable(
+    vec_set(index, slot, e + 1),
+    vec_copy(vec_copy(keys, last, e), 0, last),
+    vec_copy(vec_copy(vals, last, e), 0, last),
+    vec_copy(hashes, last, e),
+    last
+  )
+}
+
+# ---- The cell ----------------------------------------------------
+
+fn cell_put[k: Eq](r: Ref[HmTable[k, v]], key: k, value: v, h: Int): Unit / Mutable {
+  r := table_put(@r, key, value, h)
+}
+
+fn cell_remove[k: Eq](r: Ref[HmTable[k, v]], key: k, h: Int): Unit / Mutable {
+  r := table_remove(@r, key, h)
 }
 
 # ---- Iteration helper -------------------------------------------
 
-fn collect_buckets(
-  arr: Array[[Pair[k, v]]],
+fn collect_entries(
+  ^keys: Vec[k],
+  ^vals: Vec[v],
   i: Int,
-  cap: Int,
   acc: [Pair[k, v]]
-): [Pair[k, v]] / Mutable =
-  if i >= cap {
+): [Pair[k, v]] =
+  if i < 0 {
     acc
   } else {
-    collect_buckets(arr, i + 1, cap, arr[i] ++ acc)
+    collect_entries(keys, vals, i - 1, [
+      Pair { fst: vec_get(keys, i), snd: vec_get(vals, i) },
+      ...acc
+    ])
   }
 
-fn each_bucket(arr: Array[[Pair[k, v]]], i: Int, f: (Pair[k, v]) -> Unit / e): Unit / Mutable + e =
-  if i < 0 {
-    ()
-  } else {
-    list.foreach(arr[i], f)
-    each_bucket(arr, i - 1, f)
+fn each_entry(
+  keys: Vec[k],
+  vals: Vec[v],
+  i: Int,
+  count: Int,
+  f: (Pair[k, v]) -> Unit / e
+): Unit / e =
+  if i < count {
+    f(Pair { fst: vec_get(keys, i), snd: vec_get(vals, i) })
+    each_entry(keys, vals, i + 1, count, f)
   }
+
+fn table_pairs(^t: HmTable[k, v]): [Pair[k, v]] = match t {
+  HmTable(_, keys, vals, _, count) -> collect_entries(keys, vals, count - 1, [])
+}
+
+fn table_count(^t: HmTable[k, v]): Int = match t {
+  HmTable(_, _, _, _, count) -> count
+}
 
 # ---- Public surface ---------------------------------------------
 
-## Returns a fresh empty hash map with initial capacity 16.
-pub fn empty(): HashMap[k, v] / Mutable {
-  let cap0 = hashmap_initial_cap()
-  let arr = Mutable.array_make(cap0, [])
-  HashMap {
-    buckets: Mutable.ref_make(arr),
-    count: Mutable.ref_make(0),
-    cap: Mutable.ref_make(cap0)
-  }
-}
+## Returns a fresh empty hash map.
+pub fn empty(): HashMap[k, v] / Mutable = HashMap { cell: Mutable.ref_make(table_empty()) }
 
 ## Number of live entries in the map.
-pub fn size(m: HashMap[k, v]): Int / Mutable = Mutable.ref_get(m.count)
+pub fn size(m: HashMap[k, v]): Int / Mutable = table_count(Mutable.ref_get(m.cell))
 
 ## True when the map has no entries.
-pub fn is_empty(m: HashMap[k, v]): Bool / Mutable = Mutable.ref_get(m.count) == 0
+pub fn is_empty(m: HashMap[k, v]): Bool / Mutable = size(m) == 0
 
 ## Returns the value bound to `key`, or `None` when absent.
-pub fn get[k: Eq + Hash](m: HashMap[k, v], key: k): Option[v] / Mutable {
-  let arr = Mutable.ref_get(m.buckets)
-  let cap = Mutable.ref_get(m.cap)
-  chain_get(arr[bucket_index(hash(key), cap)], key)
-}
+pub fn get[k: Eq + Hash](m: HashMap[k, v], key: k): Option[v] / Mutable =
+  table_get(Mutable.ref_get(m.cell), key, hash(key))
 
 ## True when `key` has a binding in the map.
-pub fn contains[k: Eq + Hash](m: HashMap[k, v], key: k): Bool / Mutable = match get(m, key) {
-  Some(_) -> true
-  None -> false
-}
+pub fn contains[k: Eq + Hash](m: HashMap[k, v], key: k): Bool / Mutable =
+  table_has(Mutable.ref_get(m.cell), key, hash(key))
 
 ## Inserts or replaces the binding for `key` in place, growing the table when the load factor is exceeded.
-pub fn put[k: Eq + Hash](m: HashMap[k, v], key: k, value: v): Unit / Mutable {
-  let arr = Mutable.ref_get(m.buckets)
-  let cap = Mutable.ref_get(m.cap)
-  let i = bucket_index(hash(key), cap)
-  let res = chain_put(arr[i], key, value)
-  arr[i] := res.fst
-  if not res.snd {
-    Mutable.ref_set(m.count, Mutable.ref_get(m.count) + 1)
-    maybe_grow(m)
-  }
-}
+pub fn put[k: Eq + Hash](m: HashMap[k, v], key: k, value: v): Unit / Mutable =
+  cell_put(m.cell, key, value, hash(key))
 
 ## Removes `key`'s binding in place; a no-op when `key` is absent.
-pub fn remove[k: Eq + Hash](m: HashMap[k, v], key: k): Unit / Mutable {
-  let arr = Mutable.ref_get(m.buckets)
-  let cap = Mutable.ref_get(m.cap)
-  let i = bucket_index(hash(key), cap)
-  let res = chain_remove(arr[i], key)
-  arr[i] := res.fst
-  if res.snd {
-    Mutable.ref_set(m.count, Mutable.ref_get(m.count) - 1)
-  }
-}
+pub fn remove[k: Eq + Hash](m: HashMap[k, v], key: k): Unit / Mutable =
+  cell_remove(m.cell, key, hash(key))
 
-## Returns all entries as `Pair`s in unspecified (bucket) order.
-pub fn to_pairs(m: HashMap[k, v]): [Pair[k, v]] / Mutable {
-  let arr = Mutable.ref_get(m.buckets)
-  let cap = Mutable.ref_get(m.cap)
-  collect_buckets(arr, 0, cap, [])
-}
+## Returns all entries as `Pair`s in unspecified order.
+pub fn to_pairs(m: HashMap[k, v]): [Pair[k, v]] / Mutable =
+  table_pairs(Mutable.ref_get(m.cell))
 
 ## Returns the keys in unspecified order.
 pub fn keys(m: HashMap[k, v]): [k] / Mutable =
@@ -248,9 +321,11 @@ pub fn keys(m: HashMap[k, v]): [k] / Mutable =
 pub fn values(m: HashMap[k, v]): [v] / Mutable =
   list.map(to_pairs(m), p => p.snd)
 
-## Runs `f` on every entry, in the same unspecified order as `to_pairs`.
+## Runs `f` on every entry the map held when called, in the order of `to_pairs`.
 pub fn each(m: HashMap[k, v], f: (Pair[k, v]) -> Unit / e): Unit / Mutable + e =
-  each_bucket(Mutable.ref_get(m.buckets), Mutable.ref_get(m.cap) - 1, f)
+  match Mutable.ref_get(m.cell) {
+    HmTable(_, keys, vals, _, count) -> each_entry(keys, vals, 0, count, f)
+  }
 
 # Build a fresh table from pairs; duplicate keys collapse to the last.
 fn from_loop(ps: [Pair[k, v]], acc: HashMap[k, v]): Unit / Mutable = match ps {

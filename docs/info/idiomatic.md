@@ -425,7 +425,7 @@ Both are associative containers, and the naming maps onto languages
 where `Map` IS a hash map — so the default carried in from elsewhere is
 usually the wrong one here. The property that decides is not speed:
 
-- **`Map` / `Set` are AVL-backed.** They iterate in key order and
+- **`Map` / `Set` are trees ordered by key.** They iterate in key order and
   compare structurally, so two equal maps behave the same wherever
   they came from. Reach for them when the result is compared,
   printed, hashed, or serialised.
