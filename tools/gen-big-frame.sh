@@ -9,8 +9,8 @@ set -eu
 awk 'BEGIN {
   n = 5000
   print "import spawn\nimport time\n"
-  print "fn id(x: Int): Int = if x % 7 == 3 { id(x / 2) + 1 } else { x }\n"
-  print "fn big(n: Int): Int = if n == 0 {\n  0\n} else if n > 0 {\n  (big(n - 1) * 31 + n) % 1000003\n} else {"
+  print "fn id(x: Int): Int = if x > 1000000000 { id(x - 1) } else { x }\n"
+  print "fn big(n: Int): Int = if n == 0 {\n  0\n} else if n > 0 {\n  big(n - 1) + 1\n} else {"
   for (i = 0; i < n; i++) printf "  let a%d = id(n + %d)\n", i, i
   for (k = 0; k * 50 < n; k++) {
     printf "  let s%d = a%d", k, k * 50
