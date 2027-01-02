@@ -397,8 +397,16 @@ check_one() {
     return 0
   fi
 
+  # A file fmt returns unchanged parses to the tree it had and formats to
+  # itself again, so (b) and (d) take the results already in hand.
+  fixed=0
+  if cmp -s "$abs" "$p1"; then fixed=1; fi
+
   # (b) the output must re-parse.
-  if "$KAIC2" $EDITION_FLAG $KPATH $extra --ast "$p1" > "$b.ast1" 2> "$b.err"; then
+  if [ "$fixed" -eq 1 ]; then
+    cp "$b.ast0" "$b.ast1"
+    reparsed=1
+  elif "$KAIC2" $EDITION_FLAG $KPATH $extra --ast "$p1" > "$b.ast1" 2> "$b.err"; then
     reparsed=1
   else
     reparsed=0
@@ -444,7 +452,9 @@ check_one() {
   fi
 
   # (d) idempotency.
-  if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-plain "$p1" > "$p2" 2> "$b.err"; then
+  if [ "$fixed" -eq 1 ]; then
+    cp "$p1" "$p2"
+  elif ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt-plain "$p1" > "$p2" 2> "$b.err"; then
     { echo "  FAIL $rel — (d) fmt refused its own output:"
       sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
@@ -520,10 +530,12 @@ check_one() {
 
   # (g) the rewrites `kai fmt` adds on top of the printer keep the program
   # and settle in one pass.
+  # The same holds for a file the rewrites leave unchanged.
   if ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$abs" > "$p1" 2> "$b.err" ||
      ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$abs" > "$b.ast0" 2> "$b.err" ||
-     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$p1" > "$b.ast1" 2> "$b.err" ||
-     ! "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$p1" > "$p2" 2> "$b.err"; then
+     ! { if cmp -s "$abs" "$p1"; then cp "$b.ast0" "$b.ast1" && cp "$p1" "$p2"; else
+           "$KAIC2" $EDITION_FLAG $KPATH $extra --ast-canon "$p1" > "$b.ast1" 2> "$b.err" &&
+           "$KAIC2" $EDITION_FLAG $KPATH $extra --fmt "$p1" > "$p2" 2> "$b.err"; fi; }; then
     { echo "  FAIL $rel — (g) the canonical output does not format or re-parse:"
       sed 's/^/      /' "$b.err"; } >> "$failures"
     printf 'F' >> "$results"
